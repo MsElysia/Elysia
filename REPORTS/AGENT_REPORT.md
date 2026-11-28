@@ -3577,3 +3577,34 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+
+---
+
+## 2026-11-28 product workflow — mutation file required for apply tasks
+
+**Status:** COMPLETE on this branch only. Not on `main`. No pull request.
+
+**Branch:** `cursor/bc-dc1abfe1-223f-49cf-8c09-00bb1be344a5-92c5`
+
+**Base:** `722d8e4` (`main`). Not based on earlier product branches, including the 2026-11-27 mutation-create conflict branch or the 2026-11-26 task-create conflict branch.
+
+**Implementation commit:** `b564898ff0f860ee313381ea954b99365b3e6900`
+
+**Files:** `project_guardian/ui/app.py`, `tests/test_ui_task_mutation_file.py`, `CHANGELOG.md`, `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `POST /tasks/create` with `APPLY_MUTATION` returns HTTP 400 when `MUTATIONS/<path>.json` is missing, is not a file, contains `..`, a newline, or a NUL, or resolves outside `MUTATIONS/` (including a symlink). No task file is written and `CONTROL.md` stays unchanged, including when `activate_now` is true. An existing file inside `MUTATIONS/`, including a nested path, still returns HTTP 200 `created`. `activate_now=true` sets `CURRENT_TASK` only after that check passes. `RUN_ACCEPTANCE` is unchanged.
+
+**Before:** Live TestClient `POST /tasks/create` for fictional `TASK-FICTIONAL-MISS` and missing `MUTATIONS/fictional-missing.json` with `activate_now=true` at `/tmp/elysia-before-task-3xl6u0zn` returned HTTP 200 `{"status":"created","task_id":"TASK-FICTIONAL-MISS"}`, wrote the task file, and set `CURRENT_TASK: TASK-FICTIONAL-MISS`.
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_task_mutation_file.py -v --tb=short` — 2 passed. TestClient and live uvicorn HTTP on 127.0.0.1, real `project_guardian.ui.app` route, fictional files in a temporary project root, no external services. Missing file, newline injection, a directory named `fictional-dir.json`, `MUTATIONS/../fictional.json`, and a symlink to a file outside `MUTATIONS/` all returned HTTP 400 and left `CONTROL.md` at `CURRENT_TASK: NONE`. `MUTATIONS/nested/fictional.json` returned HTTP 200 and set `CURRENT_TASK: TASK-FICTIONAL-OK`. Live HTTP returned 400 for `TASK-FICTIONAL-LIVE` and 200 for `TASK-FICTIONAL-LIVEOK` without changing `CONTROL.md` because `activate_now` was false. The task builder already alerts `data.detail` when the response is not OK, so a 400 shows that text once the page can render.
+
+**Could not verify in the browser:** `GET /tasks/new` on this checkout still raises `TypeError: unhashable type: 'dict'` on the installed Starlette/FastAPI. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). This run did not copy it. `python3 -m uvicorn project_guardian.ui.app:app` still exits because `project_guardian/__init__.py` imports missing `project_guardian.module_activity`. `tests/test_ui_smoke.py` still cannot be collected for that reason.
+
+**Left untouched:** `project_guardian/ui_control_panel.py`. Memory workflow today is `76c410e` on `origin/cursor/bc-69121ba5-f7d7-4eb3-9bd2-68970986a1d4-3d8f` (`bc-69121ba5`) and that branch includes the panel. It does not change `project_guardian/ui/app.py` relative to `main`. Open draft PR #235 still owns the panel document-preview change. Application runtime safety today is `d0ea5e7` on `origin/cursor/bc-e09e3e0a-8e74-4454-a274-a4233f01fbeb-d642` (`bc-e09e3e0a`, `elysia/cli.py`, `elysia/core/proposal_system.py`, `elysia/runtime.py`, and `tests/test_elysia_runtime_lifecycle.py` only). Did not edit those files, `elysia/api/server.py`, `elysia/agents/implementer.py`, or `elysia.py`. `POST /tasks/create` on this branch still replaces an existing task file. That fix stays on `origin/cursor/product-workflow-engineering-process-3b57` (`fa2f45e`, handoff `ab20d6d`). `POST /mutations/create` on this branch still replaces an existing payload. That fix stays on `origin/cursor/bc-4b39d6fd-78c2-4e7f-b733-cfa9c6f3e8ba-602a` (`7f28626`, handoff `bc85615`).
+
+**Limitation:** The check is at create time. A payload deleted after the task file is written still fails later in GuardianCore with `MUTATION_FILE_NOT_FOUND`. An existing task file is still overwritten by a later create of the same id.
+
+**Queue:** `CURRENT_TASK: NONE`. `TASK-0053` remains OPEN review-only on the brain-bridge line (`bf6c72c`). Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+A branch commit is not integrated product readiness. Next product run should pick a different unclaimed API or dashboard error path. Do not open a second copy of this mutation-file check. Do not copy the task-create conflict fix, the mutation-payload conflict fix, or the Starlette page-render fix. Re-check the memory-workflow branch and PR #235 before editing `project_guardian/ui_control_panel.py`.

@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-11-28 product workflow — mutation file required for apply tasks
+
+- `POST /tasks/create` with `APPLY_MUTATION` returns HTTP 400 when the mutation file is missing, is not a file, contains `..` or a newline, or resolves outside `MUTATIONS/`. No task file is written and `CONTROL.md` stays unchanged, including when `activate_now` is true.
+- An existing file inside `MUTATIONS/` is still created. `activate_now=true` sets `CURRENT_TASK` only after that file check passes.
+- Contract: `tests/test_ui_task_mutation_file.py`.

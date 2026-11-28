@@ -289,6 +289,47 @@ def _read_control_md() -> Dict[str, Any]:
     return {"current_task": current_task, "content": content}
 
 
+def _require_apply_mutation_file(mutation_file: str) -> None:
+    """Reject an APPLY_MUTATION path the runtime will not load.
+
+    The task builder used to store the contract and, when asked, set
+    CURRENT_TASK before checking that MUTATIONS/<file>.json exists inside
+    the mutations directory. GuardianCore then reports MUTATION_FILE_NOT_FOUND
+    or TASK_CONTRACT_INVALID. This check runs before either write.
+    """
+    if (
+        not mutation_file.startswith("MUTATIONS/")
+        or not mutation_file.endswith(".json")
+        or "\n" in mutation_file
+        or "\r" in mutation_file
+        or "\x00" in mutation_file
+    ):
+        raise HTTPException(status_code=400, detail="MUTATION_FILE must be MUTATIONS/*.json")
+    if ".." in mutation_file:
+        raise HTTPException(status_code=400, detail="MUTATION_FILE must not contain .. segments")
+
+    relative_name = mutation_file[len("MUTATIONS/"):]
+    if not relative_name or Path(relative_name).is_absolute():
+        raise HTTPException(status_code=400, detail="MUTATION_FILE must be MUTATIONS/*.json")
+
+    mutations_dir = (project_root / "MUTATIONS").resolve()
+    candidate = (mutations_dir / relative_name).resolve()
+    try:
+        candidate.relative_to(mutations_dir)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="MUTATION_FILE is outside MUTATIONS/")
+    if not candidate.is_file():
+        if candidate.exists():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Mutation file is not a file: {mutation_file}",
+            )
+        raise HTTPException(
+            status_code=400,
+            detail=f"Mutation file not found: {mutation_file}",
+        )
+
+
 def _write_control_md(current_task: str) -> bool:
     """Write CURRENT_TASK to CONTROL.md"""
     control_file = project_root / "CONTROL.md"
@@ -1487,8 +1528,7 @@ async def create_task(
     if task_type == "APPLY_MUTATION":
         if not mutation_file:
             raise HTTPException(status_code=400, detail="MUTATION_FILE required for APPLY_MUTATION")
-        if not mutation_file.startswith("MUTATIONS/") or not mutation_file.endswith(".json"):
-            raise HTTPException(status_code=400, detail="MUTATION_FILE must be MUTATIONS/*.json")
+        _require_apply_mutation_file(mutation_file)
         lines.append(f"MUTATION_FILE: {mutation_file}")
         lines.append(f"ALLOW_GOVERNANCE_MUTATION: {allow_governance_mutation}")
         if request_id:

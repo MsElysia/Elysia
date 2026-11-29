@@ -376,3 +376,142 @@ class TestLivePanelRestrictedRoutes:
         assert panel._dashboard_operator_token() in html
         assert "searchMemories" in html
         assert "/api/memory/search" in html
+
+
+def test_saved_fact_lookup_rendered_handler(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the rendered dashboard JavaScript")
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
+    html = panel.app.test_client().get("/").get_data(as_text=True)
+    assert 'id="saved-facts-lookup" onclick="lookupSavedFacts()"' in html
+    assert "Look up saved facts (no model)" in html
+    other = _panel(_memory(tmp_path / "other.json"))
+    assert 'id="saved-facts-lookup"' not in other.app.test_client().get("/").get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, flags=re.S).group(1)
+    handlers = []
+    for name in ("lookupSavedFacts", "sendLocalModelChat", "sendHomeChat"):
+        match = re.search(r"^        window\." + name + r" = (?:async )?function\(\) \{.*?^        \};", script, flags=re.S | re.M)
+        assert match, name
+        handlers.append(match.group(0))
+    mode = re.search(r"var CONTAINED_DASHBOARD = (true|false);", script).group(0)
+    harness = """
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const result = {textContent: ''};
+const message = {value: 'Veridia'};
+const calculator = {checked: true};
+const documents = {checked: true};
+const elements = {'api-chat-message': message, 'api-chat-result': result,
+    'allow-labor-calculator': calculator, 'allow-documents-search': documents,
+    'documents-search-folder': {value: 'not authorized'},
+    'conversation-select': {value: 'existing-conversation'}};
+const window = {_activeConversationId: 'existing-conversation'};
+const requests = [];
+let respond, reject;
+const context = {window, document: {getElementById: id => elements[id] || null},
+    addLog() {}, fetch(url, options) {
+        requests.push({url, body: JSON.parse(options.body)});
+        return new Promise((resolve, fail) => { respond = resolve; reject = fail; });
+    }};
+vm.runInNewContext(fs.readFileSync(0, 'utf8'), context);
+const tick = () => new Promise(setImmediate);
+const reply = (data, status = 200) => respond({ok: status < 400, status, json: async () => data});
+async function check() {
+    message.value = ' ';
+    await window.lookupSavedFacts();
+    assert.equal(requests.length, 0);
+    assert.equal(calculator.checked && documents.checked, true);
+    message.value = 'Veridia';
+    const pending = window.lookupSavedFacts();
+    await window.lookupSavedFacts();
+    window.sendHomeChat();
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0], {url: '/api/chat', body: {
+        message: 'Veridia', use_local_model: false, saved_facts_only: true}});
+    assert.equal(calculator.checked || documents.checked, false);
+    reply({success: true, provider: 'restricted-memory', reply: 'fact-1 revision 2: <b>Glasshaven</b>'});
+    await pending;
+    assert.match(result.textContent, /no model.*fact-1 revision 2: <b>Glasshaven<\/b>/);
+    assert.equal(window._activeConversationId, 'existing-conversation');
+    assert.equal(window._chatPending, false);
+    const absent = window.lookupSavedFacts();
+    reply({success: true, provider: 'restricted-memory', reply: 'No current durable fact matched that wording.'});
+    await absent;
+    assert.match(result.textContent, /No current durable fact/);
+    const failed = window.lookupSavedFacts();
+    reply({success: false, error: 'restricted runtime is not attached'}, 503);
+    await failed;
+    assert.match(result.textContent, /unavailable.*restricted runtime is not attached/);
+    const rejected = window.lookupSavedFacts();
+    reject(new Error('synthetic connection failure'));
+    await rejected;
+    assert.match(result.textContent, /unavailable.*synthetic connection failure/);
+    const wrong = window.lookupSavedFacts();
+    reply({success: true, provider: 'local-ollama', reply: 'not a saved fact'});
+    await wrong;
+    assert.match(result.textContent, /unexpected response/);
+    assert.equal(window._chatPending, false);
+    window.sendHomeChat();
+    assert.equal(requests.at(-1).body.use_local_model, true);
+    assert.equal(requests.at(-1).body.allow_calculator, false);
+    assert.equal(requests.at(-1).body.allow_documents_search, false);
+    const count = requests.length;
+    await window.lookupSavedFacts();
+    assert.equal(requests.length, count);
+    reply({success: false, error: 'local model unavailable'}, 503);
+    await tick();
+    assert.equal(window._chatPending, false);
+    context.CONTAINED_DASHBOARD = false;
+    await window.lookupSavedFacts();
+    assert.equal(requests.length, count);
+}
+check().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    result = subprocess.run([node, "-e", harness], input=mode + "\n" + "\n".join(handlers),
+                            capture_output=True, text=True, encoding="utf-8", timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
+    from project_guardian.local_memory_chat import LOCAL_MODEL_ENV, LocalOllama
+
+    monkeypatch.delenv(LOCAL_MODEL_ENV, raising=False)
+    def forbidden(*args, **kwargs):
+        pytest.fail("saved-fact lookup must not call Ollama")
+    monkeypatch.setattr(LocalOllama, "_request", forbidden)
+    monkeypatch.setattr(LocalOllama, "generate", forbidden)
+    path = tmp_path / "memory.json"
+    panel = _panel(_memory(path), config={"contained_startup": True, "memory_filepath": str(path)})
+    client = panel.app.test_client()
+    saved = client.post("/api/restricted/v1/facts", headers=_auth(panel), json={"statement": ORIGINAL})
+    assert saved.status_code == 201
+    fact_id = saved.get_json()["fact"]["fact_id"]
+    corrected = client.post(f"/api/restricted/v1/facts/{fact_id}/corrections",
+                            headers=_auth(panel), json={"statement": CORRECTED})
+    assert corrected.status_code == 200
+    before = path.read_bytes()
+    model = client.post("/api/chat", json={"message": OTHER_WORDING, "use_local_model": True})
+    assert model.status_code == 503
+    lookup = {"message": OTHER_WORDING, "use_local_model": False, "saved_facts_only": True}
+    response = client.post("/api/chat", json=lookup)
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["success"] is True and body["provider"] == "restricted-memory"
+    assert [(m["fact_id"], m["revision"], m["statement"]) for m in body["matches"]] == [(fact_id, 2, CORRECTED)]
+    assert f"{fact_id} revision 2: {CORRECTED}" in body["reply"]
+    assert ORIGINAL not in body["reply"]
+    assert not body.get("tools_executed") and not body.get("conversation_id")
+    absent = client.post("/api/chat", json={**lookup, "message": "ultraviolet mandolin"})
+    assert absent.status_code == 200 and absent.get_json()["matches"] == []
+    assert "No current durable fact" in absent.get_json()["reply"]
+    conflict = client.post("/api/chat", json={**lookup, "use_local_model": True})
+    assert conflict.status_code == 400
+    remote = client.post("/api/chat", json=lookup, environ_overrides={"REMOTE_ADDR": "192.0.2.1"})
+    assert remote.status_code == 403
+    panel.orchestrator.config["contained_startup"] = False
+    panel.orchestrator.ask_ai = forbidden
+    stale = client.post("/api/chat", json=lookup)
+    assert stale.status_code == 400 and stale.get_json()["provider"] == "none"
+    assert path.read_bytes() == before

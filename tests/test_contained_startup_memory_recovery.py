@@ -18,6 +18,7 @@ from project_guardian.contained_startup import (
     RESTORE_MARKER_NAME,
     ContainedStartupError,
     build_contained_startup_config,
+    complete_deferred_initialization,
     preflight_memory_store,
     snapshot_memory_on_startup,
 )
@@ -339,6 +340,156 @@ def test_startup_snapshot_without_snapshot_support_is_skipped():
     assert report["persisted"] is False and report["skipped"]
 
 
+# --- complete_deferred_initialization ------------------------------------------
+
+
+class _FakePhaseBGuardian:
+    """Just enough of GuardianCore for Phase B: consolidates to the configured threshold."""
+
+    def __init__(self, memory, threshold, *, defer=True, raise_with=None):
+        self.memory = memory
+        self.config = {"memory_cleanup_threshold": threshold}
+        self._defer_heavy_startup = defer
+        self.deferred_init_complete = not defer
+        self.deferred_init_failed = False
+        self.deferred_init_error = None
+        self.calls = 0
+        self._raise_with = raise_with
+
+    def start_deferred_initialization(self):
+        self.calls += 1
+        if self._raise_with is not None:
+            raise self._raise_with
+        self.memory.load_if_needed()
+        self.memory.consolidate(max_memories=self.config["memory_cleanup_threshold"], keep_recent_days=30)
+        self.deferred_init_complete = True
+
+
+def _ledger_rows(count: int, days_old: int = 5):
+    """Routine 0.5-priority rows written ``days_old`` days ago (recent: only the cap removes them)."""
+    from datetime import datetime, timedelta
+
+    now = datetime.now()
+    return [
+        {
+            "time": (now - timedelta(days=days_old, minutes=count - i)).isoformat(),
+            "thought": f"Willowmere loan L-{i:04d} issued at the front desk",
+            "category": "ledger",
+            "priority": 0.5,
+            "metadata": {"source": "lending-ledger-2026.csv", "row": i},
+        }
+        for i in range(count)
+    ]
+
+
+def _over_threshold_store(cfg, rows: int = 12):
+    primary = Path(cfg["memory_filepath"])
+    primary.write_text(json.dumps(_ledger_rows(rows)), encoding="utf-8")
+    core = MemoryCore(str(primary), enable_timeline_logging=False)
+    _ingest(core)  # 4 recent facts on top of the old rows
+    return primary, core
+
+
+def test_phase_b_runs_below_threshold_without_restore_point(disposable):
+    cfg = _config(disposable)
+    core = MemoryCore(cfg["memory_filepath"], enable_timeline_logging=False)
+    _ingest(core)
+    guardian = _FakePhaseBGuardian(core, threshold=50)
+
+    report = complete_deferred_initialization(guardian, restore_point={"persisted": False, "error": "ENOSPC"})
+
+    assert guardian.calls == 1
+    assert report["ran"] is True and report["complete"] is True and report["failed"] is False
+    assert report["memory_count_before"] == report["memory_count_after"] == 4
+    assert report["removed"] == 0 and report["skipped"] is None
+
+
+def test_phase_b_over_threshold_without_restore_point_is_skipped_and_store_untouched(disposable):
+    cfg = _config(disposable)
+    primary, core = _over_threshold_store(cfg)
+    before = primary.read_bytes()
+    guardian = _FakePhaseBGuardian(core, threshold=8)
+
+    report = complete_deferred_initialization(guardian, restore_point={"persisted": False, "path": None, "error": "No space left"})
+
+    assert guardian.calls == 0
+    assert report["ran"] is False and report["complete"] is False
+    assert "No space left" in report["skipped"] and "restore point" in report["skipped"]
+    assert report["memory_count_before"] == report["memory_count_after"] == 16
+    assert primary.read_bytes() == before
+    assert guardian.deferred_init_complete is False
+
+
+def test_phase_b_over_threshold_with_restore_point_consolidates_and_reports(disposable):
+    cfg = _config(disposable)
+    primary, core = _over_threshold_store(cfg)
+    manager = MemorySnapshot(**cfg["snapshot_config"])
+    snap = manager.create_snapshot(core.dump_all())
+    guardian = _FakePhaseBGuardian(core, threshold=8)
+
+    report = complete_deferred_initialization(guardian, restore_point={"persisted": True, "path": snap})
+
+    assert guardian.calls == 1
+    assert report["ran"] and report["complete"] and not report["failed"]
+    assert report["threshold"] == 8
+    assert (report["memory_count_before"], report["memory_count_after"], report["removed"]) == (16, 8, 8)
+    assert report["restore_point"] == snap
+    on_disk = json.loads(primary.read_text(encoding="utf-8"))
+    assert len(on_disk) == 8
+    assert len([m for m in on_disk if m["metadata"]["source"] == SOURCE]) == 4, "facts outrank 0.5 rows"
+    assert [m["metadata"]["row"] for m in on_disk if m["category"] == "ledger"] == [8, 9, 10, 11], "newest rows kept"
+    # everything removed is still in the restore point
+    assert len(json.loads(Path(snap).read_text(encoding="utf-8"))["memories"]) == 16
+
+
+def test_phase_b_skips_fenced_store(disposable):
+    cfg = _config(disposable)
+    primary = Path(cfg["memory_filepath"])
+    primary.write_text("{broken", encoding="utf-8")
+    core = MemoryCore(str(primary), enable_timeline_logging=False)
+    assert core.persistence_blocked
+    guardian = _FakePhaseBGuardian(core, threshold=1)
+
+    report = complete_deferred_initialization(guardian, restore_point={"persisted": False})
+
+    assert guardian.calls == 0
+    assert report["ran"] is False and report["skipped"].startswith("memory store fenced")
+    assert primary.read_text(encoding="utf-8") == "{broken"
+
+
+def test_phase_b_failure_is_reported_never_raised(disposable):
+    cfg = _config(disposable)
+    core = MemoryCore(cfg["memory_filepath"], enable_timeline_logging=False)
+    _ingest(core)
+    guardian = _FakePhaseBGuardian(core, threshold=50, raise_with=RuntimeError("embedding model missing"))
+
+    report = complete_deferred_initialization(guardian, restore_point={"persisted": True, "path": "x"})
+
+    assert report["ran"] is True and report["failed"] is True and report["complete"] is False
+    assert "embedding model missing" in report["error"]
+    assert report["memory_count_after"] == 4
+
+
+def test_phase_b_not_deferred_is_a_no_op(disposable):
+    cfg = _config(disposable)
+    core = MemoryCore(cfg["memory_filepath"], enable_timeline_logging=False)
+    guardian = _FakePhaseBGuardian(core, threshold=1, defer=False)
+
+    report = complete_deferred_initialization(guardian, restore_point=None)
+
+    assert guardian.calls == 0
+    assert report["ran"] is False and report["complete"] is True
+    assert "already ran" in report["skipped"]
+
+
+def test_phase_b_without_support_is_skipped():
+    class Bare:
+        memory = None
+
+    report = complete_deferred_initialization(Bare())
+    assert report["ran"] is False and report["skipped"]
+
+
 # --- full chain through the real contained GuardianCore boot --------------------
 
 
@@ -369,6 +520,80 @@ def test_contained_boot_writes_startup_snapshot(disposable, reset_guardian):
         data = json.loads(path.read_text(encoding="utf-8"))
         assert data["memory_count"] == len(store.memory_log) >= 1
         assert guardian.memory_snapshot.get_latest_snapshot() == str(path)
+        # Phase B resolves in the same boot: deferred state terminal, nothing removed below threshold.
+        di = config["deferred_init"]
+        assert di["ran"] is True and di["complete"] is True and di["failed"] is False, di
+        assert guardian.deferred_init_complete is True
+        assert di["removed"] == 0 and di["restore_point"] == str(path)
+    finally:
+        _stop(guardian)
+
+
+def test_contained_boot_consolidates_over_threshold_only_after_snapshot(disposable, reset_guardian, monkeypatch):
+    """Willowmere lending ledger: old rows above the threshold are consolidated at boot,
+    the boot snapshot taken first holds every removed row, and the taught correction
+    is still the answer after the restart."""
+    monkeypatch.setenv("ELYSIA_MEMORY_CLEANUP_THRESHOLD", "100")
+    cfg = _config(disposable)
+    primary = Path(cfg["memory_filepath"])
+    primary.parent.mkdir(parents=True, exist_ok=True)
+    primary.write_text(json.dumps(_ledger_rows(90)), encoding="utf-8")
+
+    # Session 1: boot (diagnostics push the store over 100), teach the logbook.
+    guardian, config = _boot(disposable)
+    store = guardian.memory.json_memory if hasattr(guardian.memory, "json_memory") else guardian.memory
+    di1 = config["deferred_init"]
+    assert di1["ran"] and di1["complete"], di1
+    assert di1["memory_count_before"] > 100 == di1["memory_count_after"] == len(store.memory_log)
+    snap1 = json.loads(Path(config["startup_snapshot"]["path"]).read_text(encoding="utf-8"))
+    assert snap1["memory_count"] == di1["memory_count_before"], "restore point predates consolidation"
+    _ingest(store)
+    _stop(guardian)
+    after_s1 = len(json.loads(primary.read_text(encoding="utf-8")))
+    assert after_s1 >= 104  # 100 kept + 4 facts (+ shutdown diagnostics)
+
+    # Session 2: restart consolidates again; facts and correction survive with provenance.
+    guardian, config = _boot(disposable)
+    try:
+        store = guardian.memory.json_memory if hasattr(guardian.memory, "json_memory") else guardian.memory
+        di2 = config["deferred_init"]
+        assert di2["ran"] and di2["complete"] and di2["removed"] > 0, di2
+        assert len(store.memory_log) == 100 == len(json.loads(primary.read_text(encoding="utf-8")))
+        assert guardian.deferred_init_complete is True
+        assert len(_facts(store)) == 4
+        hit = store.search_memories("summer level", limit=1)[0]
+        assert hit["metadata"]["source"] == SOURCE and hit["metadata"]["supersedes"] == "level#1"
+        snap2 = json.loads(Path(config["startup_snapshot"]["path"]).read_text(encoding="utf-8"))
+        assert snap2["memory_count"] == di2["memory_count_before"] > after_s1, "restore point predates consolidation"
+        removed_thoughts = {m["thought"] for m in snap2["memories"]} - {m["thought"] for m in store.memory_log}
+        assert len(removed_thoughts) == di2["removed"], "every removed entry is in the boot snapshot"
+    finally:
+        _stop(guardian)
+
+
+def test_contained_boot_does_not_consolidate_when_snapshot_failed(disposable, reset_guardian, monkeypatch):
+    monkeypatch.setenv("ELYSIA_MEMORY_CLEANUP_THRESHOLD", "100")
+    monkeypatch.setattr(
+        MemorySnapshot, "_write_text_durably",
+        staticmethod(lambda *_: (_ for _ in ()).throw(OSError(28, "No space left"))),
+    )
+    cfg = _config(disposable)
+    primary = Path(cfg["memory_filepath"])
+    primary.parent.mkdir(parents=True, exist_ok=True)
+    primary.write_text(json.dumps(_ledger_rows(90)), encoding="utf-8")
+
+    guardian, config = _boot(disposable)
+    try:
+        store = guardian.memory.json_memory if hasattr(guardian.memory, "json_memory") else guardian.memory
+        assert config["startup_snapshot"]["persisted"] is False
+        di = config["deferred_init"]
+        assert di["ran"] is False and di["complete"] is False, di
+        assert "No space left" in di["skipped"] and "restore point" in di["skipped"]
+        assert di["memory_count_before"] == di["memory_count_after"] == len(store.memory_log) > 100
+        assert guardian.deferred_init_complete is False
+        on_disk = json.loads(primary.read_text(encoding="utf-8"))
+        assert len(on_disk) == len(store.memory_log), "nothing removed without a restore point"
+        assert sum(1 for m in on_disk if m.get("category") == "ledger") == 90
     finally:
         _stop(guardian)
 

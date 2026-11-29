@@ -402,6 +402,104 @@ def snapshot_memory_on_startup(guardian: Any) -> Dict[str, Any]:
     return report
 
 
+def _memory_count(guardian: Any) -> Optional[int]:
+    memory = getattr(guardian, "memory", None)
+    json_memory = getattr(memory, "json_memory", memory)
+    try:
+        if hasattr(json_memory, "get_memory_count"):
+            return json_memory.get_memory_count(load_if_needed=True)
+        log = getattr(json_memory, "memory_log", None)
+        return None if log is None else len(log)
+    except Exception:
+        return None
+
+
+def complete_deferred_initialization(
+    guardian: Any, *, restore_point: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
+    """Run GuardianCore Phase B synchronously once the startup snapshot exists.
+
+    The contained config sets ``defer_heavy_startup=True`` and starts no
+    background workers, and nothing else in the contained launcher calls
+    ``start_deferred_initialization``. Without this step the deferred state
+    never resolved: the configured ``memory_cleanup_threshold`` was never
+    enforced (every boot added its diagnostics to the store for good) and
+    startup memory-thin mode stayed active for its full wall-clock limit.
+
+    Phase B's startup consolidation permanently removes entries, so when the
+    store is over the threshold it only runs if this boot's snapshot (the
+    ``restore_point`` report from ``snapshot_memory_on_startup``) was
+    persisted. Otherwise it is skipped and reported; the store is left exactly
+    as loaded and the next boot tries again. Never raises.
+    """
+    report: Dict[str, Any] = {
+        "ran": False,
+        "complete": False,
+        "failed": False,
+        "skipped": None,
+        "error": None,
+        "threshold": None,
+        "memory_count_before": None,
+        "memory_count_after": None,
+        "removed": 0,
+        "restore_point": (restore_point or {}).get("path") if restore_point else None,
+    }
+    run = getattr(guardian, "start_deferred_initialization", None)
+    if not callable(run):
+        report["skipped"] = "guardian has no deferred initialization"
+        return report
+    if not getattr(guardian, "_defer_heavy_startup", False):
+        report["skipped"] = "defer_heavy_startup disabled; Phase B already ran in construction"
+        report["complete"] = bool(getattr(guardian, "deferred_init_complete", False))
+        return report
+    memory = getattr(guardian, "memory", None)
+    json_memory = getattr(memory, "json_memory", memory)
+    if getattr(json_memory, "persistence_blocked", False):
+        report["skipped"] = f"memory store fenced: {getattr(json_memory, 'last_load_error', None)}"
+        logger.warning("Deferred initialization skipped; %s", report["skipped"])
+        return report
+
+    try:
+        threshold = int((getattr(guardian, "config", {}) or {}).get("memory_cleanup_threshold", 3500))
+    except (TypeError, ValueError):
+        threshold = 3500
+    report["threshold"] = threshold
+    before = _memory_count(guardian)
+    report["memory_count_before"] = before
+    would_consolidate = before is not None and before > threshold
+    if would_consolidate and not (restore_point or {}).get("persisted"):
+        report["skipped"] = (
+            f"store holds {before} memories (> {threshold}) and this boot wrote no snapshot "
+            f"({(restore_point or {}).get('error') or (restore_point or {}).get('skipped')}); "
+            "not consolidating without a restore point"
+        )
+        report["memory_count_after"] = before
+        logger.warning("Deferred initialization skipped; %s", report["skipped"])
+        return report
+
+    try:
+        report["ran"] = True
+        run()
+        report["complete"] = bool(getattr(guardian, "deferred_init_complete", False))
+        report["failed"] = bool(getattr(guardian, "deferred_init_failed", False))
+        report["error"] = getattr(guardian, "deferred_init_error", None)
+    except Exception as exc:
+        report["failed"] = True
+        report["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    after = _memory_count(guardian)
+    report["memory_count_after"] = after
+    if before is not None and after is not None:
+        report["removed"] = max(0, before - after)
+    if report["complete"] and not report["failed"]:
+        logger.info(
+            "Deferred initialization complete: memories %s -> %s (threshold %d, removed %d, restore point %s)",
+            before, after, threshold, report["removed"], report["restore_point"],
+        )
+    else:
+        logger.warning("Deferred initialization did not complete: %s", report["error"])
+    return report
+
+
 def start_contained_guardian(
     disposable_root: Path | str,
     *,
@@ -491,7 +589,11 @@ def start_contained_guardian(
             f"Provider credential env vars still present after scrub: {present}"
         )
 
+    # Snapshot first so Phase B's startup consolidation has a restore point.
     config["startup_snapshot"] = snapshot_memory_on_startup(guardian)
+    config["deferred_init"] = complete_deferred_initialization(
+        guardian, restore_point=config["startup_snapshot"]
+    )
 
     return guardian, config
 

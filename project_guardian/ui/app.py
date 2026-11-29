@@ -323,6 +323,35 @@ def _write_control_md(current_task: str) -> bool:
     return False
 
 
+def _require_activatable_task_file(task: str) -> None:
+    """Refuse to mark a task current when GuardianCore cannot load its file."""
+    tasks_dir = (project_root / "TASKS").resolve()
+    candidate = tasks_dir / f"{task}.md"
+    label = f"TASKS/{task}.md"
+    if candidate.is_symlink():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Task file must be a regular file inside TASKS: {label}",
+        )
+    try:
+        candidate.resolve().relative_to(tasks_dir)
+    except (OSError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Task file must be a regular file inside TASKS: {label}",
+        )
+    if not candidate.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Task file not found: {label}",
+        )
+    if not candidate.is_file():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Task file must be a regular file inside TASKS: {label}",
+        )
+
+
 def _read_eai_safety_status() -> Dict[str, Any]:
     """Read EAI safety config and local lineage registry for the dashboard."""
 
@@ -896,6 +925,10 @@ async def set_current_task(task: str = Form(...)):
     import re
     if not re.match(r'^[A-Za-z0-9_\-\.]+$', task):
         raise HTTPException(status_code=400, detail="Task name contains invalid characters")
+
+    # NONE is the idle sentinel. Any other name must already be a task file.
+    if task.upper() != "NONE":
+        _require_activatable_task_file(task)
     
     try:
         success = _write_control_md(task)

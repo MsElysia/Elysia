@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-11-29 product workflow — current task must exist
+
+- `POST /control/task` returns HTTP 404 when `TASKS/<name>.md` is missing. `CONTROL.md` stays unchanged.
+- A symlink or a non-file returns HTTP 400 and is not followed. `NONE` still clears the current task. An existing regular file inside `TASKS/` is still activated.
+- Contract: `tests/test_ui_set_current_task.py`.

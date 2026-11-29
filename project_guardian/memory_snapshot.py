@@ -7,9 +7,10 @@ import json
 import shutil
 import logging
 import hashlib
+import re
 import tempfile
 from contextlib import nullcontext
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,6 +19,9 @@ logger = logging.getLogger(__name__)
 # Suffix for the byte-for-byte copy of the primary taken before a restore
 # replaces it. Deliberately not ``.json`` so nothing treats it as a store.
 PRE_RESTORE_SUFFIX = ".pre-restore."
+
+# ``snapshot_YYYYMMDD_HHMMSS[_n].json`` / ``daily_YYYYMMDD.json``
+_SNAPSHOT_NAME_RE = re.compile(r"^[a-z]+_(?P<stamp>\d{8}(?:_\d{6})?)(?:_(?P<n>\d+))?\.json$")
 
 
 class MemorySnapshot:
@@ -341,6 +345,20 @@ class MemorySnapshot:
             return None, reason
         return snapshot_data, None
 
+    @staticmethod
+    def _snapshot_sequence(name: str) -> Tuple[str, int]:
+        """``(stamp, n)`` from ``<prefix>_<stamp>[_<n>].json`` so same-second snapshots order by creation.
+
+        Modification times tie for snapshots written within the filesystem's
+        timestamp granularity (a few ms on Linux, 2 s on FAT-formatted USB
+        drives); without this the newest of them was whichever glob listed
+        first.
+        """
+        match = _SNAPSHOT_NAME_RE.match(name)
+        if match is None:
+            return name, 0
+        return match.group("stamp"), int(match.group("n") or 0)
+
     def _snapshot_names_newest_first(self, pattern: str, include_shards: bool) -> List[str]:
         """Distinct file names matching ``pattern`` ordered by the newest existing copy."""
         newest: Dict[str, float] = {}
@@ -353,7 +371,9 @@ class MemorySnapshot:
                     continue
                 if mtime > newest.get(path.name, float("-inf")):
                     newest[path.name] = mtime
-        return sorted(newest, key=lambda name: newest[name], reverse=True)
+        return sorted(
+            newest, key=lambda name: (newest[name], self._snapshot_sequence(name)), reverse=True
+        )
 
     def _latest_readable(self, pattern: str, include_shards: bool) -> Optional[str]:
         for name in self._snapshot_names_newest_first(pattern, include_shards):
@@ -391,7 +411,9 @@ class MemorySnapshot:
             List of snapshot info
         """
         snapshots = list(self.snapshot_dir.glob("snapshot_*.json"))
-        snapshots.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        snapshots.sort(
+            key=lambda p: (p.stat().st_mtime, self._snapshot_sequence(p.name)), reverse=True
+        )
         
         snapshot_info = []
         for snapshot_file in snapshots[:limit]:

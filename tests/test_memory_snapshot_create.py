@@ -213,6 +213,49 @@ def test_daily_replaces_today_and_removes_earlier_dates_only_after_success(store
     assert [p.name for p in mgr.snapshot_dir.glob("daily_*.json")] == [Path(first).name]
 
 
+def test_same_mtime_snapshots_order_by_sequence_not_glob_order(store):
+    """Snapshots written within the filesystem's mtime granularity (ms on Linux,
+    2 s on FAT USB drives) tie on st_mtime; the ``_<n>`` suffix must decide."""
+    _, _, mgr = store
+    paths = [mgr.create_snapshot([{"thought": f"s{i}", "time": f"t{i}"}]) for i in range(12)]
+    assert len(set(paths)) == 12
+    stamp = os.stat(paths[0]).st_mtime
+    for p in paths:
+        os.utime(p, (stamp, stamp))
+        for shard in mgr.shard_dirs:
+            copy = shard / Path(p).name
+            if copy.exists():
+                os.utime(copy, (stamp, stamp))
+
+    assert mgr.get_latest_snapshot() == paths[-1]
+    assert Path(paths[-1]).name.endswith("_11.json")
+    listing = mgr.list_snapshots()
+    assert [s["path"] for s in listing] == list(reversed(paths))
+    # error_handler picks max("timestamp"); with equal stamps max() keeps the first, i.e. the newest
+    assert max(listing, key=lambda s: s.get("timestamp", ""))["path"] == paths[-1]
+    # a shard-only copy of the newest same-second snapshot is still found first
+    Path(paths[-1]).unlink()
+    latest = mgr.get_latest_snapshot()
+    assert Path(latest).name == Path(paths[-1]).name and Path(latest).parent in mgr.shard_dirs
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("snapshot_20261129_131716.json", ("20261129_131716", 0)),
+        ("snapshot_20261129_131716_1.json", ("20261129_131716", 1)),
+        ("snapshot_20261129_131716_10.json", ("20261129_131716", 10)),
+        ("daily_20261129.json", ("20261129", 0)),
+        ("snapshot_odd.json", ("snapshot_odd.json", 0)),
+    ],
+)
+def test_snapshot_sequence_parses_names(name, expected):
+    assert MemorySnapshot._snapshot_sequence(name) == expected
+    assert MemorySnapshot._snapshot_sequence("snapshot_20261129_131716_10.json") > MemorySnapshot._snapshot_sequence(
+        "snapshot_20261129_131716_2.json"
+    )
+
+
 def test_list_snapshots_timestamp_alias_selects_newest(store):
     _, _, mgr = store
     older = mgr.create_snapshot([{"thought": "older"}])

@@ -3577,3 +3577,34 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+
+---
+
+## 2026-11-29 product workflow — current task must exist
+
+**Status:** COMPLETE on this branch only. Not on `main`. No pull request.
+
+**Branch:** `cursor/bc-c294c559-d844-4a48-b1d1-ba83d9cd2e23-6972`
+
+**Base:** `722d8e4` (`main`). Not based on earlier product branches, including the 2026-11-28 mutation-file branch.
+
+**Implementation commit:** `c38d6608e5baee40bc5219a0517a004d770e3945`
+
+**Files:** `project_guardian/ui/app.py`, `tests/test_ui_set_current_task.py`, `CHANGELOG.md`, `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `POST /control/task` returns HTTP 404 when `TASKS/<name>.md` is missing. `CONTROL.md` stays unchanged. A symlink, including one that points outside `TASKS/`, and a directory in place of the task file return HTTP 400 and are not followed. `NONE` (any case) still clears the current task. An existing regular file inside `TASKS/` still returns HTTP 200 and sets `CURRENT_TASK`. An invalid name still returns HTTP 400.
+
+**Before:** Live TestClient `POST /control/task` for fictional `TASK-FICTIONAL-MISSING` at `/tmp/elysia-before-task-vp2mu1_c` returned HTTP 200 `{"status":"updated","current_task":"TASK-FICTIONAL-MISSING"}` and wrote `CURRENT_TASK: TASK-FICTIONAL-MISSING` while `TASKS/TASK-FICTIONAL-MISSING.md` did not exist.
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_set_current_task.py -v --tb=short` — 2 passed. TestClient and live uvicorn HTTP on 127.0.0.1, real `project_guardian.ui.app` route, fictional files in a temporary project root, no external services. Missing `TASK-FICTIONAL-MISSING` returned HTTP 404 and left `CURRENT_TASK: NONE`. A symlink to a file outside `TASKS/` and a directory named `TASK-FICTIONAL-DIR.md` returned HTTP 400. `none` and `NONE` returned HTTP 200. `TASK-FICTIONAL-OK` returned HTTP 200 and set `CURRENT_TASK: TASK-FICTIONAL-OK`. Live HTTP at `/tmp/elysia-after-task-61uuz6ea` returned 404 for `TASK-FICTIONAL-LIVE`, 200 for `TASK-FICTIONAL-LIVEOK`, and 200 for `NONE`, restoring `CURRENT_TASK: NONE`. The dashboard script already alerts `data.detail` when the response is not OK.
+
+**Could not verify in the browser:** `GET /` on this checkout still raises `TypeError: unhashable type: 'dict'` on the installed Starlette/FastAPI, so the Set Current Task form does not render. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). This run did not copy it. `python3 -m uvicorn project_guardian.ui.app:app` still exits because `project_guardian/__init__.py` imports missing `project_guardian.module_activity`.
+
+**Left untouched:** `project_guardian/ui_control_panel.py`. Memory workflow today is `b019551` on `origin/cursor/bc-b6aae40b-73e8-4ec4-8ec0-f1aa351d2a72-0368` (`bc-b6aae40b`). It does not change `project_guardian/ui/app.py` relative to `main`. Open draft PR #235 still owns the panel document-preview change. Runtime integrity today is `9b21928` on `origin/cursor/bc-a2cb07ad-24d3-4ded-a95f-d2ff8c8f49e8-e1b8` (`bc-a2cb07ad`, `elysia/runtime.py` and `tests/test_elysia_runtime_heartbeat_truth.py` only). Did not edit those files, `elysia/api/server.py`, `elysia/agents/implementer.py`, `elysia/runtime.py`, or `elysia.py`. `POST /tasks/create` on this branch still replaces an existing task file. That fix stays on `origin/cursor/product-workflow-engineering-process-3b57` (`fa2f45e`, handoff `ab20d6d`). `POST /mutations/create` on this branch still replaces an existing payload. That fix stays on `origin/cursor/bc-4b39d6fd-78c2-4e7f-b733-cfa9c6f3e8ba-602a` (`7f28626`, handoff `bc85615`). `POST /tasks/create` with a missing mutation file still returns HTTP 200. That fix stays on `origin/cursor/bc-dc1abfe1-223f-49cf-8c09-00bb1be344a5-92c5` (`b564898`, handoff `9601cfa`).
+
+**Limitation:** The check is at activation time. A task file deleted after `CURRENT_TASK` is set still fails later in GuardianCore with `TASK_NOT_FOUND`. A file that exists is activated even when it has no `TASK_TYPE`.
+
+**Queue:** `CURRENT_TASK: NONE`. `TASK-0053` remains OPEN review-only on the brain-bridge line (`bf6c72c`). Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+A branch commit is not integrated product readiness. Next product run should pick a different unclaimed API or dashboard error path. Do not open a second copy of this current-task file check. Do not copy the task-create conflict fix, the mutation-payload conflict fix, the mutation-file check, or the Starlette page-render fix. Re-check the memory-workflow branch and PR #235 before editing `project_guardian/ui_control_panel.py`.

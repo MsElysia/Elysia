@@ -536,7 +536,7 @@ CONTROL_PANEL_TEMPLATE = """
                     <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                         <input type="text" id="api-chat-message" placeholder="Type a message…" style="flex: 1; min-width: 200px;" aria-label="Message box">
                         <button onclick="sendHomeChat()" aria-label="Send message">Send</button>
-                        {% if contained_dashboard %}
+                        {% if contained_dashboard and restricted_identity and restricted_token %}
                         <button type="button" id="saved-facts-lookup" onclick="lookupSavedFacts()">Look up saved facts (no model)</button>
                         {% endif %}
                         <button type="button" onclick="showTab('documents', document.querySelectorAll('.tab')[1]); refreshDocumentLibrary();" title="Save files into durable memory (separate from chat)">Add to Memory</button>
@@ -3132,6 +3132,7 @@ CONTROL_PANEL_TEMPLATE = """
             if (!CONTAINED_DASHBOARD || window._chatPending) return;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
+            if (!restrictedReady()) { if (el) el.textContent = 'Saved-fact lookup unavailable: operator authentication required.'; return; }
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a search query first.'; return; }
             window._chatPending = true;
             try {
@@ -3142,7 +3143,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (el) el.textContent = 'Looking up saved facts (no model)...';
                 const response = await fetch('/api/chat', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: restrictedHeaders(),
                     body: JSON.stringify({message: msg, use_local_model: false, saved_facts_only: true})
                 });
                 const data = await response.json();
@@ -5947,11 +5948,15 @@ class UIControlPanel:
                 if not message:
                     return jsonify({"error": "message is required"}), 400
                 use_local_model = data.get("use_local_model") is True
-                if data.get("saved_facts_only") is True:
+                saved_facts_only = data.get("saved_facts_only") is True
+                if saved_facts_only:
                     if use_local_model or not self._contained_startup_active():
                         return jsonify({"success": False, "error": "saved-fact lookup requires contained startup without a model", "reply": None, "provider": "none"}), 400
-                    if not _is_loopback_addr(request.remote_addr):
-                        return jsonify({"success": False, "error": "saved-fact lookup is loopback only", "reply": None, "provider": "none"}), 403
+                    if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
+                        return jsonify({"success": False, "error": "saved-fact lookup requires loopback bind and peer", "reply": None, "provider": "none"}), 403
+                    auth_failure = self._dashboard_operator_auth_failure()
+                    if auth_failure is not None:
+                        return auth_failure
                 allow_calculator = data.get("allow_calculator") is True
                 allow_documents_search = data.get("allow_documents_search") is True
                 documents_folder = data.get("documents_folder")
@@ -5987,6 +5992,9 @@ class UIControlPanel:
                         "POST",
                         "/api/restricted/v1/facts/retrieve",
                         headers={
+                            "X-Elysia-Identity": request.headers.get("X-Elysia-Identity", ""),
+                            "X-Elysia-Token": request.headers.get("X-Elysia-Token", ""),
+                        } if saved_facts_only else {
                             "X-Elysia-Identity": _DASHBOARD_OPERATOR_IDENTITY,
                             "X-Elysia-Token": self._dashboard_operator_token(),
                         },

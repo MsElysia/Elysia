@@ -588,3 +588,257 @@ def test_monitor_pressure_path_keeps_latest_session_writes(tmp_path):
     latest = restarted.recall_last(1)[0]
     assert latest["metadata"].get("fact_id") == "b12"
     assert restarted.search_memories("Windlass", limit=1)[0]["metadata"]["revision"] == 2
+
+
+# --- consolidate_memories: an imported document is kept or removed whole -------
+# Fictional example: the Greywater Mill Historical Society minutes. document_ingestion
+# stores one import as receipt rows plus chunk rows that share metadata.source_id,
+# all at priority 0.8. A cap that landed inside that run kept the newest rows --
+# the "completed" receipt -- and dropped the oldest chunks, so the import still
+# reported complete, retrieval returned partial text, and re-importing the same
+# file was refused as a duplicate. Chunks without their receipt are never
+# retrievable either, so the rows are only useful together.
+
+MILL_SOURCE = "doc_" + "7a" * 32
+MILL_OTHER = "doc_" + "3c" * 32
+
+
+def _document_rows(source_id, chunks, start_days_ago, *, filename="mill-minutes-1998.txt"):
+    """Receipt + chunk rows in the order document_ingestion writes them, one second apart."""
+    base = (datetime.now() - timedelta(days=start_days_ago)).replace(microsecond=0)
+    rows = []
+
+    def stamp(i):
+        return (base + timedelta(seconds=i)).isoformat()
+
+    receipt = {"source_id": source_id, "filename": filename, "status": "processing", "attempt": 1,
+               "managed_copy": source_id + ".txt"}
+    rows.append({"time": stamp(0), "thought": "Document import started", "category": "document_source",
+                 "priority": 0.8, "metadata": dict(receipt)})
+    for n in range(chunks):
+        rows.append({
+            "time": stamp(1 + n),
+            "thought": f"Minute {n + 1}: the Greywater Mill sluice inspection was assigned (ref GM-{n + 1:03d}).",
+            "category": "document_chunk", "priority": 0.8,
+            "metadata": {"source_id": source_id, "chunk_id": f"{source_id}:document-v1:{n}",
+                         "filename": filename, "page": 1},
+        })
+    rows.append({"time": stamp(chunks + 1), "thought": "Indexing progress 100%", "category": "document_source",
+                 "priority": 0.8, "metadata": dict(receipt, chunks_written=chunks, progress_pct=100)})
+    rows.append({"time": stamp(chunks + 2), "thought": "Document chunks persisted and verified",
+                 "category": "document_source", "priority": 0.8,
+                 "metadata": dict(receipt, status="completed", chunk_count=chunks, chunks_written=chunks,
+                                  progress_pct=100, completed_at=stamp(chunks + 2))})
+    return rows
+
+
+def _diagnostic_rows(count, days_ago):
+    base = (datetime.now() - timedelta(days=days_ago)).replace(microsecond=0)
+    return [{"time": (base + timedelta(seconds=i)).isoformat(),
+             "thought": f"[Startup] diagnostic {i}: module registry healthy",
+             "category": "system", "priority": 0.9, "metadata": {}} for i in range(count)]
+
+
+def _rows_for(disk, source_id):
+    return [e for e in disk if (e.get("metadata") or {}).get("source_id") == source_id]
+
+
+def test_cap_inside_a_document_removes_the_whole_document_not_its_oldest_chunks(tmp_path):
+    path = tmp_path / "guardian_memory.json"
+    doc = _document_rows(MILL_SOURCE, chunks=12, start_days_ago=45)  # 15 rows, outside keep_recent_days
+    diags = _diagnostic_rows(8, days_ago=44)  # 0.9 tier outranks the 0.8 document
+    _seed(path, doc + diags)
+    memory = _open(path)
+    memory.remember("Greywater Mill wheel diameter is 4.2 m (surveyed 2026).", "restricted_fact", 0.95,
+                    {"kind": "restricted_fact", "fact_id": "fact_0000000000000001", "revision": 1})
+    assert len(memory.memory_log) == 24
+
+    result = memory.consolidate(max_memories=17, keep_recent_days=30)  # cap lands mid-document
+
+    assert result["action"] == "consolidated"
+    assert result["persisted"] is True
+    assert result["documents_removed"] == [MILL_SOURCE]
+    disk = _disk(path)
+    # previously: 7 removed, the completed receipt and 6 chunks of 12 survived
+    assert result["removed"] == 15 and len(disk) == 9
+    assert _rows_for(disk, MILL_SOURCE) == [], "no receipt and no chunk of the split document remains"
+    assert sum(1 for e in disk if e["category"] == "system") == 8
+    assert disk[-1]["metadata"]["fact_id"] == "fact_0000000000000001"
+    assert [e["thought"] for e in memory.memory_log] == [e["thought"] for e in disk]
+
+
+def test_document_that_fits_under_the_cap_is_kept_whole(tmp_path):
+    path = tmp_path / "guardian_memory.json"
+    doc = _document_rows(MILL_SOURCE, chunks=5, start_days_ago=45)  # 8 rows
+    old_notes = [_slip_entry(i, _old_stamp(100 + i), priority=0.75) for i in range(10)]
+    _seed(path, old_notes + doc)
+    memory = _open(path)
+
+    result = memory.consolidate(max_memories=12, keep_recent_days=30)
+
+    assert result["action"] == "consolidated"
+    assert result["documents_removed"] == []
+    disk = _disk(path)
+    assert len(disk) == 12
+    assert len(_rows_for(disk, MILL_SOURCE)) == 8, "all receipt and chunk rows of the document kept"
+    # slip i is stamped 100+i days ago, so the newest four of the 0.75 tier are 0..3
+    assert [e["metadata"]["slip"] for e in disk if "slip" in e["metadata"]] == [0, 1, 2, 3]
+
+
+def test_only_the_split_document_is_removed_and_the_newer_one_stays_intact(tmp_path):
+    path = tmp_path / "guardian_memory.json"
+    older = _document_rows(MILL_SOURCE, chunks=6, start_days_ago=60)  # 9 rows
+    newer = _document_rows(MILL_OTHER, chunks=4, start_days_ago=40, filename="mill-accounts-1999.txt")  # 7 rows
+    _seed(path, older + newer)
+    memory = _open(path)
+
+    result = memory.consolidate(max_memories=10, keep_recent_days=30)  # newer fits, older is split
+
+    assert result["action"] == "consolidated"
+    assert result["documents_removed"] == [MILL_SOURCE]
+    disk = _disk(path)
+    assert _rows_for(disk, MILL_SOURCE) == []
+    assert len(_rows_for(disk, MILL_OTHER)) == 7
+    assert len(disk) == 7
+
+
+def test_document_removed_entirely_by_the_cap_is_reported(tmp_path):
+    path = tmp_path / "guardian_memory.json"
+    doc = _document_rows(MILL_SOURCE, chunks=3, start_days_ago=60)  # 6 rows, oldest tier member
+    facts = [_slip_entry(i, _old_stamp(40 + i), priority=0.95) for i in range(4)]
+    _seed(path, doc + facts)
+    memory = _open(path)
+
+    result = memory.consolidate(max_memories=4, keep_recent_days=30)
+
+    assert result["action"] == "consolidated"
+    assert result["removed"] == 6
+    assert result["documents_removed"] == [MILL_SOURCE]
+    assert _rows_for(_disk(path), MILL_SOURCE) == []
+
+
+def test_no_cap_consolidation_writes_log_back_in_original_order(tmp_path):
+    path = tmp_path / "guardian_memory.json"
+    entries = [
+        _slip_entry(0, _old_stamp(100), priority=0.9),   # old, high priority -> kept
+        _slip_entry(1, _old_stamp(90), priority=0.2),    # old, low -> removed
+        _slip_entry(2, _recent_stamp(1), priority=0.2),  # recent -> kept
+        _slip_entry(3, _old_stamp(80), priority=0.9),    # old, high -> kept
+    ]
+    _seed(path, entries)
+    memory = _open(path)
+
+    # over the threshold, but recent + high-priority already fit: no cap sort
+    result = memory.consolidate(max_memories=3, keep_recent_days=30)
+
+    assert result["action"] == "consolidated" and result["removed"] == 1
+    assert result["documents_removed"] == []
+    # previously the kept set was written as recent-first then high-priority: [2, 0, 3]
+    assert [e["metadata"]["slip"] for e in _disk(path)] == [0, 2, 3]
+
+
+@pytest.mark.parametrize("metadata", [None, "not-a-dict", {}, {"source_id": ""}, {"source_id": 12}])
+def test_document_rows_without_a_usable_source_id_are_ordinary_rows(tmp_path, metadata):
+    path = tmp_path / "guardian_memory.json"
+    rows = _document_rows(MILL_SOURCE, chunks=3, start_days_ago=45)  # 6 rows, intact unit
+    stray = dict(rows[1], metadata=metadata, thought="orphan chunk text", time=_old_stamp(46))
+    newer_facts = [_slip_entry(i, _old_stamp(31 + i), priority=0.95) for i in range(3)]
+    _seed(path, [stray] + rows + newer_facts)
+    memory = _open(path)
+
+    result = memory.consolidate(max_memories=9, keep_recent_days=30)  # drops exactly the stray
+
+    assert result["action"] == "consolidated"
+    assert result["removed"] == 1 and result["documents_removed"] == []
+    disk = _disk(path)
+    assert len(_rows_for(disk, MILL_SOURCE)) == 6
+    assert not any(e["thought"] == "orphan chunk text" for e in disk)
+
+
+def test_failed_save_with_a_split_document_restores_every_row(tmp_path, monkeypatch):
+    path = tmp_path / "guardian_memory.json"
+    _seed(path, _document_rows(MILL_SOURCE, chunks=12, start_days_ago=45) + _diagnostic_rows(8, days_ago=44))
+    memory = _open(path)
+    before = path.read_bytes()
+    monkeypatch.setattr(memory, "_save", lambda: (_ for _ in ()).throw(RuntimeError("disk full")))
+
+    result = memory.consolidate(max_memories=17, keep_recent_days=30)
+
+    assert result["action"] == "error" and result["no_op_reason"] == "save_failed"
+    assert result["removed"] == 0 and result["persisted"] is False
+    assert len(memory.memory_log) == 23
+    assert path.read_bytes() == before
+
+
+def test_real_import_survives_consolidation_or_can_be_imported_again(tmp_path):
+    """Greywater Mill minutes through the real DocumentLibrary: after a cap lands inside the
+    document, the store carries no half-import, retrieval does not claim the text, and the
+    same file imports again from the same bytes (its managed original is still preserved)."""
+    ingestion = pytest.importorskip("project_guardian.document_ingestion")
+    path = tmp_path / "memory" / "guardian_memory.json"
+    path.parent.mkdir()
+    minutes = "\n".join(
+        f"Minute {i}: the Greywater Mill Historical Society resolved item {i} of the 1998 annual meeting; "
+        f"the millrace sluice inspection was assigned to the wheelwright committee (ref GM-{i:03d})."
+        for i in range(1, 61)
+    ).encode("utf-8")
+    memory = _open(path)
+    library = ingestion.DocumentLibrary(memory)
+    receipt = library.import_bytes("mill-minutes-1998.txt", minutes)
+    assert receipt["status"] == "completed" and receipt["chunk_count"] >= 10
+    original = path.parent / "documents" / receipt["managed_copy"]
+    assert original.read_bytes() == minutes
+    assert library.search("GM-003", limit=1), "text from the first chunk is retrievable"
+
+    # Age the import past keep_recent_days and put a 0.9 diagnostics tier above it.
+    rows = _disk(path)
+    base = (datetime.now() - timedelta(days=45)).replace(microsecond=0)
+    doc_rows = 0
+    for i, row in enumerate(rows):
+        if row.get("category") in ("document_source", "document_chunk"):
+            row["time"] = (base + timedelta(seconds=i)).isoformat()
+            doc_rows += 1
+    _seed(path, rows + _diagnostic_rows(8, days_ago=44))
+    memory = _open(path)
+    cap = len(memory.memory_log) - doc_rows // 2
+
+    result = memory.consolidate(max_memories=cap, keep_recent_days=30)
+
+    assert result["action"] == "consolidated"
+    assert result["documents_removed"] == [receipt["source_id"]]
+    # restart: the document workflow sees no import at all, not a complete one with holes
+    restarted = _open(path)
+    library = ingestion.DocumentLibrary(restarted)
+    assert library.receipts() == []
+    assert library.search("GM-003", limit=1) == []
+    assert not any(e.get("category") == "document_chunk" for e in restarted.memory_log)
+    assert original.read_bytes() == minutes, "preserved original untouched by consolidation"
+    # previously: receipts() still said completed, GM-003's chunk was gone, and
+    # import_bytes returned duplicate=True without writing anything
+    again = library.import_bytes("mill-minutes-1998.txt", minutes)
+    assert again["duplicate"] is False and again["status"] == "completed"
+    assert again["chunk_count"] == receipt["chunk_count"]
+    final = _open(path)
+    assert ingestion.DocumentLibrary(final).search("GM-003", limit=1)[0]["source_id"] == receipt["source_id"]
+    assert sum(1 for e in final.memory_log if e.get("category") == "document_chunk") == receipt["chunk_count"]
+
+
+def test_monitor_pressure_path_never_leaves_a_half_imported_document(tmp_path):
+    path = tmp_path / "guardian_memory.json"
+    doc = _document_rows(MILL_SOURCE, chunks=30, start_days_ago=45)  # 33 rows
+    _seed(path, _diagnostic_rows(20, days_ago=46) + doc)
+    memory = _open(path)
+    memory.remember("Greywater Mill wheel diameter is 4.2 m (surveyed 2026).", "restricted_fact", 0.95,
+                    {"kind": "restricted_fact", "fact_id": "fact_0000000000000001", "revision": 1})
+    monitoring, monitor = _monitor(memory)
+
+    result = monitor._perform_cleanup(
+        memory_threshold=10, reason=monitoring.CLEANUP_REASON_SYSTEM_MEMORY_PRESSURE,
+        system_memory_percent=0.96, consolidation_threshold=10,
+    )
+
+    assert result["outcome"] == monitoring.CLEANUP_OUTCOME_CONSOLIDATED
+    disk = _disk(path)
+    kept_doc = _rows_for(disk, MILL_SOURCE)
+    assert kept_doc == [] or len(kept_doc) == 33, "document is whole or gone, never partial"
+    assert disk[-1]["metadata"]["fact_id"] == "fact_0000000000000001"

@@ -50,6 +50,60 @@ def _memory_priority(memory: Any, default: float = 0.5) -> float:
     return value
 
 
+_DOCUMENT_UNIT_CATEGORIES = frozenset({"document_source", "document_chunk"})
+
+
+def _document_unit_key(memory: Any) -> Optional[str]:
+    """
+    ``source_id`` of an imported document row, else None.
+
+    ``document_ingestion`` stores one import as several rows that share
+    ``metadata.source_id``: receipt rows (``document_source``: started,
+    progress, completed/failed; the last one is authoritative) and the text
+    rows (``document_chunk``). Only chunks whose source has a *completed*
+    receipt are retrievable, and a completed receipt makes a later import of
+    the same bytes a no-op.
+    """
+    try:
+        if memory.get("category") not in _DOCUMENT_UNIT_CATEGORIES:
+            return None
+        metadata = memory.get("metadata")
+        source_id = metadata.get("source_id") if isinstance(metadata, dict) else None
+    except AttributeError:
+        return None
+    return source_id if isinstance(source_id, str) and source_id else None
+
+
+def _settle_document_units(log: List[Any], kept_ids: set) -> List[str]:
+    """
+    Remove every row of any imported document that ``kept_ids`` only partly
+    retains, mutating ``kept_ids``. Returns the ``source_id`` of every
+    document that ends up with no row kept (split ones included).
+
+    A cap that keeps a document's completed receipt but drops some of its
+    chunks leaves an import that reports complete, retrieves partial text and
+    refuses re-import as a duplicate; keeping chunks without their receipt
+    leaves unretrievable rows. Either way the rows are only useful together,
+    so a document that does not fit under the cap is removed whole. The
+    preserved original under the document library is untouched, and with no
+    receipt left the same file imports again normally.
+    """
+    unit_ids: Dict[str, List[int]] = {}
+    for memory in log:
+        key = _document_unit_key(memory)
+        if key is not None:
+            unit_ids.setdefault(key, []).append(id(memory))
+    removed: List[str] = []
+    for key, ids in unit_ids.items():
+        kept = sum(1 for i in ids if i in kept_ids)
+        if 0 < kept < len(ids):
+            kept_ids.difference_update(ids)
+            kept = 0
+        if kept == 0:
+            removed.append(key)
+    return sorted(removed)
+
+
 def _persist_memory_log(json_mem: Any) -> Optional[bool]:
     """
     Call ``json_mem._save()`` and report the outcome.
@@ -222,11 +276,15 @@ class MemoryCleanup:
                     key=lambda x: (_memory_priority(x), parsed_time[id(x)]),
                     reverse=True,
                 )
-                kept_ids = {id(x) for x in memories_to_keep[:max_memories]}
-                # Keep the log in its original (append) order: recall_last and
-                # history readers rely on position, and the old priority-sorted
-                # result left the log scrambled on disk.
-                memories_to_keep = [m for m in original_log if id(m) in kept_ids]
+                del memories_to_keep[max_memories:]
+            kept_ids = {id(x) for x in memories_to_keep}
+            # An imported document's receipt and chunks are only useful
+            # together; never leave a "completed" import with missing text.
+            documents_removed = _settle_document_units(original_log, kept_ids)
+            # Keep the log in its original (append) order: recall_last and
+            # history readers rely on position, and the old priority-sorted
+            # result left the log scrambled on disk.
+            memories_to_keep = [m for m in original_log if id(m) in kept_ids]
             
             # Update JSON memory log
             removed_count = original_count - len(memories_to_keep)
@@ -358,6 +416,12 @@ class MemoryCleanup:
                 pass
             
             logger.info(f"Memory consolidation: {original_count} -> {len(memories_to_keep)} (removed {removed_count})")
+            if documents_removed:
+                logger.warning(
+                    "Memory consolidation removed %d imported document(s) whole (originals under "
+                    "the document library are untouched; re-import restores them): %s",
+                    len(documents_removed), ", ".join(documents_removed),
+                )
             
             return {
                 "action": "consolidated",
@@ -367,6 +431,7 @@ class MemoryCleanup:
                 "original_count": original_count,
                 "final_count": len(memories_to_keep),
                 "removed": removed_count,
+                "documents_removed": documents_removed,
                 "metadata_before": metadata_before,
                 "metadata_after": metadata_after,
                 "faiss_before": faiss_before,

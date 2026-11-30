@@ -323,6 +323,29 @@ def _write_control_md(current_task: str) -> bool:
     return False
 
 
+def _present_task_missing_type(task: str) -> Optional[str]:
+    """Return an error when a regular task file has no TASK_TYPE line.
+
+    NONE, a missing file, a symlink, and a non-file are not this check.
+    Those cases stay with the current-task file check on its own branch.
+    """
+    if task.upper() == "NONE":
+        return None
+    task_path = project_root / "TASKS" / f"{task}.md"
+    try:
+        if task_path.is_symlink() or not task_path.is_file():
+            return None
+        text = task_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return f"Task file is not readable: TASKS/{task}.md"
+    for line in text.splitlines():
+        if line.strip().startswith("TASK_TYPE:"):
+            return None
+    return f"Missing TASK_TYPE directive: TASKS/{task}.md"
+
+
 def _read_eai_safety_status() -> Dict[str, Any]:
     """Read EAI safety config and local lineage registry for the dashboard."""
 
@@ -896,6 +919,10 @@ async def set_current_task(task: str = Form(...)):
     import re
     if not re.match(r'^[A-Za-z0-9_\-\.]+$', task):
         raise HTTPException(status_code=400, detail="Task name contains invalid characters")
+
+    missing_type = _present_task_missing_type(task)
+    if missing_type:
+        raise HTTPException(status_code=400, detail=missing_type)
     
     try:
         success = _write_control_md(task)

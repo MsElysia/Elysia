@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-11-30 product workflow — current task needs TASK_TYPE
+
+- `POST /control/task` returns HTTP 400 when `TASKS/<name>.md` is a regular file and has no `TASK_TYPE:` line. `CONTROL.md` stays unchanged and the task file is not rewritten.
+- An unreadable regular task file returns HTTP 400 and is not activated. A file that contains a `TASK_TYPE:` line is still activated. `NONE` still clears the current task.
+- Contract: `tests/test_ui_task_type_required.py`.

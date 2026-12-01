@@ -323,6 +323,36 @@ def _write_control_md(current_task: str) -> bool:
     return False
 
 
+def _present_task_type_conflict(task: str) -> Optional[str]:
+    """Return an error when a regular task file has a blank or repeated TASK_TYPE.
+
+    NONE, a missing file, a symlink, a non-file, an unreadable file, and a file
+    with no TASK_TYPE line are not this check. Those cases stay on their own
+    branches.
+    """
+    if task.upper() == "NONE":
+        return None
+    task_path = project_root / "TASKS" / f"{task}.md"
+    try:
+        if task_path.is_symlink() or not task_path.is_file():
+            return None
+        text = task_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return None
+    values = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("TASK_TYPE:"):
+            values.append(stripped.split(":", 1)[1].strip())
+    if len(values) > 1:
+        return f"Multiple TASK_TYPE directives: TASKS/{task}.md"
+    if len(values) == 1 and not values[0]:
+        return f"Blank TASK_TYPE directive: TASKS/{task}.md"
+    return None
+
+
 def _read_eai_safety_status() -> Dict[str, Any]:
     """Read EAI safety config and local lineage registry for the dashboard."""
 
@@ -896,6 +926,10 @@ async def set_current_task(task: str = Form(...)):
     import re
     if not re.match(r'^[A-Za-z0-9_\-\.]+$', task):
         raise HTTPException(status_code=400, detail="Task name contains invalid characters")
+
+    type_conflict = _present_task_type_conflict(task)
+    if type_conflict:
+        raise HTTPException(status_code=400, detail=type_conflict)
     
     try:
         success = _write_control_md(task)

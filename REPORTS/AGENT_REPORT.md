@@ -3577,3 +3577,33 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## 2026-12-01 product workflow — blank or repeated TASK_TYPE
+
+**Status:** COMPLETE on this branch only. Not on `main`. No pull request.
+
+**Branch:** `cursor/product-workflow-engineering-process-1f0d`
+
+**Base:** `722d8e4` (`main`). Not based on earlier product branches, including the 2026-11-30 missing-type check.
+
+**Implementation commit:** `e95b71aba04b4535fab4c5b1c811bc7905b81f8d`
+
+**Files:** `project_guardian/ui/app.py`, `tests/test_ui_task_type_conflict.py`, `CHANGELOG.md`, `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `POST /control/task` returns HTTP 400 when `TASKS/<name>.md` is a regular file and a stripped line starts with `TASK_TYPE:` whose value is empty, or more than one stripped line starts with `TASK_TYPE:`. `CONTROL.md` stays unchanged and the task file is not rewritten. A single non-blank `TASK_TYPE:` line still returns HTTP 200 and sets `CURRENT_TASK`. `NONE` and `none` still clear the current task. The dashboard script already alerts `data.detail` when the response is not OK.
+
+**Before:** Live TestClient `POST /control/task` at `/tmp/elysia-before-tasktype-e96281w6` returned HTTP 200 and wrote `CURRENT_TASK` for fictional `TASK-FICTIONAL-BLANK` (`TASK_TYPE:`), `TASK-FICTIONAL-SPACES` (`TASK_TYPE:` followed by spaces), and `TASK-FICTIONAL-MULTI` (two directives).
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_task_type_conflict.py -v --tb=short` — 2 passed. TestClient and live uvicorn HTTP on 127.0.0.1, real `project_guardian.ui.app` route, fictional files in a temporary project root, no external services. Blank, whitespace-only, and repeated directives returned HTTP 400 and left `CURRENT_TASK: NONE`. A single indented `TASK_TYPE: RUN_ACCEPTANCE` returned HTTP 200. `none` and `NONE` returned HTTP 200. Live HTTP returned 400 for `TASK-FICTIONAL-LIVE`, 400 for `TASK-FICTIONAL-LIVEMULTI`, 200 for `TASK-FICTIONAL-LIVEOK`, and 200 for `NONE`, restoring `CURRENT_TASK: NONE`. After probe at `/tmp/elysia-after-tasktype-7_puipws` returned HTTP 400 for `TASK-FICTIONAL-BLANK` and `TASK-FICTIONAL-MULTI` and left `CURRENT_TASK: NONE` until the unknown-type probe.
+
+**Could not verify in the browser:** `GET /` on this checkout still raises `TypeError: unhashable type: 'dict'` on Starlette 1.7.0, so the Set Current Task form does not render. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). This run did not copy it. `python3 -m uvicorn project_guardian.ui.app:app` still exits because `project_guardian/__init__.py` imports missing `project_guardian.module_activity`.
+
+**Left untouched:** `project_guardian/ui_control_panel.py`. Memory workflow today (`bc-e03f7787`) recorded no diff and has no remote branch. Open draft PR #235 still owns the panel document-preview change. Application runtime safety today is `1bded4a` on `origin/cursor/bc-6811d654-2958-4d66-affe-5da4f88c71d5-7a1b` (`bc-6811d654`, `elysia/runtime.py` and `tests/test_elysia_runtime_heartbeat_truth.py` only). Did not edit those files, `elysia/api/server.py`, `elysia/agents/implementer.py`, `elysia/runtime.py`, `elysia/core/proposal_system.py`, or `elysia.py`.
+
+**Limitation:** A single non-blank unknown value is still activated. After probe confirmed HTTP 200 for fictional `TASK-FICTIONAL-UNKNOWN` with `TASK_TYPE: FICTIONAL_KIND`. A file with no `TASK_TYPE:` line is still activated on this branch. That check stays on `origin/cursor/product-workflow-engineering-process-243e` (`884abc0`, handoff `c45cfcd`). A missing file and a symlink are still activated. That file check stays on `origin/cursor/bc-c294c559-d844-4a48-b1d1-ba83d9cd2e23-6972` (`c38d660`, handoff `8b1782a`). `POST /tasks/create` on this branch still replaces an existing task file. That fix stays on `origin/cursor/product-workflow-engineering-process-3b57` (`fa2f45e`, handoff `ab20d6d`). `POST /mutations/create` on this branch still replaces an existing payload. That fix stays on `origin/cursor/bc-4b39d6fd-78c2-4e7f-b733-cfa9c6f3e8ba-602a` (`7f28626`, handoff `bc85615`). `POST /tasks/create` with a missing mutation file still returns HTTP 200. That fix stays on `origin/cursor/bc-dc1abfe1-223f-49cf-8c09-00bb1be344a5-92c5` (`b564898`, handoff `9601cfa`). An unreadable regular file is still not refused here.
+
+**Queue:** `CURRENT_TASK: NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only on that line. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb` on `origin/codex/limited-live-activation-wrapper`. Do not implement live memory or vector writes.
+
+A branch commit is not integrated product readiness. Next product run should refuse a single `TASK_TYPE` value outside `RUN_ACCEPTANCE`, `CLEAR_CURRENT_TASK`, `APPLY_MUTATION`, and `READ_ONLY_ANALYSIS`, or pick a different unclaimed API or dashboard error path. Do not open a second copy of this blank-or-repeated check. Do not copy the missing-type check, the current-task file check, the task-create conflict fix, the mutation-payload conflict fix, the mutation-file check, or the Starlette page-render fix. Re-check the memory-workflow branch and PR #235 before editing `project_guardian/ui_control_panel.py`.

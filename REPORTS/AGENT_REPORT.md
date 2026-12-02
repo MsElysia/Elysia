@@ -3577,3 +3577,51 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## Product workflow: unknown current-task type (2026-12-02)
+
+**Status:** COMPLETE on this branch. Not on `main`. No pull request.
+
+**Branch:** `cursor/bc-63b90527-291d-4308-bc5b-54c410d47550-ce11`
+
+**Base:** `722d8e4` (`main`). Not based on the 2026-12-01 blank-or-repeated type branch.
+
+**Implementation commit:** `fbfe3f39b4d05569ec168b84997f8d2702e3a726`
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_task_type_unknown.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md` (this entry)
+
+**Behavior:**
+- `POST /control/task` returns HTTP 400 when `TASKS/<name>.md` is a regular file and exactly one stripped line starts with `TASK_TYPE:` whose value is not `RUN_ACCEPTANCE`, `CLEAR_CURRENT_TASK`, `APPLY_MUTATION`, or `READ_ONLY_ANALYSIS`.
+- `CONTROL.md` stays unchanged and the task file is not rewritten.
+- A single allowed value, including surrounding whitespace, still returns HTTP 200 and sets `CURRENT_TASK`.
+- `NONE` and `none` still clear the current task.
+- On this branch, a missing file, a symlink, a file with no `TASK_TYPE` line, a blank `TASK_TYPE`, and more than one `TASK_TYPE` line are still activated. Those checks stay on their own branches.
+
+**Evidence:**
+- Before, live HTTP 200 set `CURRENT_TASK: TASK-FICTIONAL-UNKNOWN` at `/tmp/elysia-before-tasktype-jkb6o1io` for `TASK_TYPE: FICTIONAL_KIND`.
+- After: `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_task_type_unknown.py -v --tb=short` — 2 passed. TestClient and live uvicorn HTTP.
+- After probe at `/tmp/elysia-after-tasktype-0oa9lils` returned HTTP 400 for `TASK-FICTIONAL-UNKNOWN` and left `CURRENT_TASK: NONE`, then HTTP 200 for `TASK-FICTIONAL-OK` (`READ_ONLY_ANALYSIS`), then HTTP 200 for `NONE`.
+- Fictional task files only. No external services. `UnifiedElysiaSystem` was not constructed.
+
+**Left on other branches:**
+- Blank or repeated `TASK_TYPE` stays on `origin/cursor/product-workflow-engineering-process-1f0d` (`e95b71a`, handoff `832791b`). Do not copy it.
+- A file with no `TASK_TYPE` line stays on `origin/cursor/product-workflow-engineering-process-243e` (`884abc0`, handoff `c45cfcd`).
+- A missing file and a symlink stay on `origin/cursor/bc-c294c559-d844-4a48-b1d1-ba83d9cd2e23-6972` (`c38d660`, handoff `8b1782a`).
+- Task-create overwrite stays on `origin/cursor/product-workflow-engineering-process-3b57` (`fa2f45e`, handoff `ab20d6d`).
+- Mutation-payload overwrite stays on `origin/cursor/bc-4b39d6fd-78c2-4e7f-b733-cfa9c6f3e8ba-602a` (`7f28626`, handoff `bc85615`).
+- Missing mutation-file check stays on `origin/cursor/bc-dc1abfe1-223f-49cf-8c09-00bb1be344a5-92c5` (`b564898`, handoff `9601cfa`).
+- Starlette page render stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). `GET /` on this branch can still raise `TypeError: unhashable type: 'dict'` on Starlette 1.x. The dashboard alert was not exercised in a browser.
+
+**Ownership:**
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 still owns the panel document-preview change. Open draft PR #253 (`fix/ea06b-r2-caller-boundary`, updated 2026-12-02) owns today's panel chat-boundary edit.
+- Did not edit `elysia/runtime.py`, `elysia/cli.py`, or `elysia/core/proposal_system.py`. Runtime integrity today is `ac3404f` on `origin/cursor/bc-b03a4c74-dd80-4cc6-9576-24b8e4195702-470b` (`bc-b03a4c74`). Application runtime safety remains `1bded4a` on `origin/cursor/bc-6811d654-2958-4d66-affe-5da4f88c71d5-7a1b`.
+- Memory workflow `bc-e03f7787` has no remote branch.
+- `CURRENT_TASK` in `CONTROL.md` remains `NONE`. `TASK-0053` remains the review-only reconciliation item on the brain-bridge line. Do not merge `elysia-local-reconciliation-20260909-1657`.
+
+**Next action:** The task builder still rejects `READ_ONLY_ANALYSIS` on `POST /tasks/create`, so an operator cannot create the type this route can now activate. Do not copy the checks listed above. Re-check PR #235 and PR #253 before editing `project_guardian/ui_control_panel.py`. A branch commit is not integrated product readiness.

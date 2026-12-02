@@ -491,6 +491,13 @@
   - ReviewQueue enqueue is allowed (permitted side-effect)
 - **Acceptance**: All tests pass, invariants locked, no violations found
 
+## Product workflow: unknown current-task type
+
+- `POST /control/task` returns HTTP 400 when `TASKS/<name>.md` is a regular file with exactly one non-blank `TASK_TYPE` outside `RUN_ACCEPTANCE`, `CLEAR_CURRENT_TASK`, `APPLY_MUTATION`, and `READ_ONLY_ANALYSIS`.
+- `CONTROL.md` stays unchanged and the task file is not rewritten.
+- A single allowed type still sets `CURRENT_TASK`. `NONE` still clears it.
+- Contract: `tests/test_ui_task_type_unknown.py`.
+
 - **Gateways audit**: Verified WebReader, FileWriter, SubprocessRunner allow/deny/review/replay paths
 - **Context safety**: Verified only safe data stored (domain only, filename only, command name only)
 - **Forbidden patterns**: Verified no shell=True, no arbitrary commands, mode restrictions enforced

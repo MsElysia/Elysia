@@ -323,6 +323,45 @@ def _write_control_md(current_task: str) -> bool:
     return False
 
 
+_ALLOWED_CURRENT_TASK_TYPES = (
+    "RUN_ACCEPTANCE",
+    "CLEAR_CURRENT_TASK",
+    "APPLY_MUTATION",
+    "READ_ONLY_ANALYSIS",
+)
+
+
+def _unknown_task_type(task: str) -> Optional[str]:
+    """Return an error when a regular task file names one unknown TASK_TYPE.
+
+    NONE, a missing file, a symlink, a non-file, an unreadable file, a file
+    with no TASK_TYPE line, a blank TASK_TYPE, and more than one TASK_TYPE
+    line are not this check. Those cases stay on their own branches.
+    """
+    if task.upper() == "NONE":
+        return None
+    task_path = project_root / "TASKS" / f"{task}.md"
+    try:
+        if task_path.is_symlink() or not task_path.is_file():
+            return None
+        text = task_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        return None
+    values = []
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("TASK_TYPE:"):
+            values.append(stripped.split(":", 1)[1].strip())
+    if len(values) != 1 or not values[0]:
+        return None
+    if values[0] in _ALLOWED_CURRENT_TASK_TYPES:
+        return None
+    allowed = ", ".join(_ALLOWED_CURRENT_TASK_TYPES)
+    return f"Unknown TASK_TYPE: {values[0]}. Allowed: {allowed}"
+
+
 def _read_eai_safety_status() -> Dict[str, Any]:
     """Read EAI safety config and local lineage registry for the dashboard."""
 
@@ -896,6 +935,10 @@ async def set_current_task(task: str = Form(...)):
     import re
     if not re.match(r'^[A-Za-z0-9_\-\.]+$', task):
         raise HTTPException(status_code=400, detail="Task name contains invalid characters")
+
+    unknown_type = _unknown_task_type(task)
+    if unknown_type:
+        raise HTTPException(status_code=400, detail=unknown_type)
     
     try:
         success = _write_control_md(task)

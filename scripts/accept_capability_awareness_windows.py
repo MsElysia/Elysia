@@ -20,13 +20,13 @@ MODEL = os.environ.get("ELYSIA_LOCAL_MODEL", "llama3.2:3b")
 EVIDENCE = ROOT / "docs" / "evidence" / "native-windows-capability-awareness.json"
 
 
-def http_json(method: str, path: str, body: dict | None = None, timeout: float = 60.0):
+def http_json(method: str, path: str, body: dict | None = None, timeout: float = 60.0, *, headers: dict | None = None):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         f"http://{HOST}:{PORT}{path}",
         data=data,
         method=method,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers={"Content-Type": "application/json", "Accept": "application/json", **(headers or {})},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -165,10 +165,11 @@ def main() -> int:
             LocalOllama(MODEL, endpoint="http://127.0.0.1:1").installed_models()
         except ChatBoundaryError:
             dead_ok = True
-        status_mem, body_mem = http_json("POST", "/api/chat", {"message": "status check memory path"})
+        headers = {"X-Elysia-Identity": "dashboard-operator", "X-Elysia-Token": env["ELYSIA_DASHBOARD_OPERATOR_TOKEN"]}
+        status_mem, body_mem = http_json("POST", "/api/chat", {"message": "status check memory path"}, headers=headers)
         # May 400 if no content words — use a real query
         status_mem, body_mem = http_json(
-            "POST", "/api/chat", {"message": "retrieve any fictional labor rate facts"}
+            "POST", "/api/chat", {"message": "retrieve any fictional labor rate facts"}, headers=headers
         )
         f_pass = dead_ok and status_mem == 200 and body_mem.get("provider") == "restricted-memory"
         results["acceptance"]["F"] = {

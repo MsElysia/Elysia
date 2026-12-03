@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## Product workflow 2026-12-03
+
+- `POST /tasks/create` accepts `READ_ONLY_ANALYSIS` and writes `ANALYSIS_KIND`, `INPUTS`, and `OUTPUT_REPORT`.
+- A missing or invalid analysis contract returns HTTP 400 and does not write a task file.
+- The task builder form includes the same fields. `GET /tasks/new` still fails on Starlette 1.x until the existing page-render fix is integrated.

@@ -97,9 +97,37 @@
                         <option value="RUN_ACCEPTANCE">RUN_ACCEPTANCE</option>
                         <option value="CLEAR_CURRENT_TASK">CLEAR_CURRENT_TASK</option>
                         <option value="APPLY_MUTATION">APPLY_MUTATION</option>
+                        <option value="READ_ONLY_ANALYSIS">READ_ONLY_ANALYSIS</option>
                     </select>
                 </div>
                 
+                <div id="analysis_fields" class="conditional-field">
+                    <div class="form-group">
+                        <label for="analysis_kind">Analysis kind:</label>
+                        <select id="analysis_kind" name="analysis_kind" onchange="syncAnalysisInput()">
+                            <option value="REPO_SUMMARY">REPO_SUMMARY</option>
+                            <option value="FILE_SET">FILE_SET</option>
+                            <option value="URL_RESEARCH">URL_RESEARCH</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="output_report">Output report (REPORTS/*.json):</label>
+                        <input type="text" id="output_report" name="output_report" placeholder="REPORTS/fictional-summary.json">
+                    </div>
+                    <div class="form-group">
+                        <label for="input_type">Input type:</label>
+                        <select id="input_type" name="input_type">
+                            <option value="repo">repo</option>
+                            <option value="file">file</option>
+                            <option value="url">url</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="input_value">Input value:</label>
+                        <input type="text" id="input_value" name="input_value" placeholder=".">
+                    </div>
+                </div>
+
                 <div id="mutation_fields" class="conditional-field">
                     <div class="form-group">
                         <label for="mutation_file">Mutation File (MUTATIONS/*.json):</label>
@@ -133,14 +161,25 @@
     </div>
     
     <script>
+        function syncAnalysisInput() {
+            const expected = {
+                REPO_SUMMARY: 'repo',
+                FILE_SET: 'file',
+                URL_RESEARCH: 'url'
+            };
+            const kind = document.getElementById('analysis_kind').value;
+            document.getElementById('input_type').value = expected[kind] || 'repo';
+        }
+
         function toggleConditionalFields() {
             const taskType = document.getElementById('task_type').value;
             const mutationFields = document.getElementById('mutation_fields');
+            const analysisFields = document.getElementById('analysis_fields');
             
-            if (taskType === 'APPLY_MUTATION') {
-                mutationFields.classList.add('show');
-            } else {
-                mutationFields.classList.remove('show');
+            mutationFields.classList.toggle('show', taskType === 'APPLY_MUTATION');
+            analysisFields.classList.toggle('show', taskType === 'READ_ONLY_ANALYSIS');
+            if (taskType === 'READ_ONLY_ANALYSIS') {
+                syncAnalysisInput();
             }
         }
         

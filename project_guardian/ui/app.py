@@ -1463,6 +1463,76 @@ async def task_builder(request: Request):
     })
 
 
+_READ_ONLY_INPUT_TYPES = {
+    "REPO_SUMMARY": "repo",
+    "FILE_SET": "file",
+    "URL_RESEARCH": "url",
+}
+
+
+def _form_list(value) -> list:
+    """Normalize a form field that may be omitted, a string, or repeated."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return list(value)
+
+
+def _checked_analysis_input(expected: str, raw_value: str) -> str:
+    """Return one INPUTS value the read-only contract parser can store."""
+    if "\n" in raw_value or "\r" in raw_value:
+        raise HTTPException(status_code=400, detail="INPUTS value must be a single line")
+    value = raw_value.strip()
+    if not value:
+        raise HTTPException(status_code=400, detail="INPUTS value must be a single line")
+    if expected == "file":
+        drive_path = len(value) >= 2 and value[1] == ":"
+        if value.startswith("/") or value.startswith("\\") or "\\" in value or ".." in value or drive_path:
+            raise HTTPException(status_code=400, detail="file input must be a relative path inside the repo")
+    elif expected == "url":
+        if not (value.startswith("https://") or value.startswith("http://")):
+            raise HTTPException(status_code=400, detail="url input must start with http:// or https://")
+    return value
+
+
+def _read_only_analysis_lines(analysis_kind: str, output_report: str, input_type, input_value) -> list:
+    """Build READ_ONLY_ANALYSIS directives the Guardian contract parser accepts."""
+    if "\n" in analysis_kind or "\r" in analysis_kind or analysis_kind.strip() not in _READ_ONLY_INPUT_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="ANALYSIS_KIND must be one of: REPO_SUMMARY, FILE_SET, URL_RESEARCH",
+        )
+    kind = analysis_kind.strip()
+    report = output_report.strip()
+    if (
+        "\n" in output_report
+        or "\r" in output_report
+        or not report.startswith("REPORTS/")
+        or not report.endswith(".json")
+        or ".." in report
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="OUTPUT_REPORT must be REPORTS/*.json and must not contain ..",
+        )
+    expected = _READ_ONLY_INPUT_TYPES[kind]
+    types_ = _form_list(input_type)
+    values = _form_list(input_value)
+    if len(types_) != len(values):
+        raise HTTPException(status_code=400, detail="Number of input types must match number of input values")
+    lines = [f"ANALYSIS_KIND: {kind}", "INPUTS:"]
+    for raw_type, raw_value in zip(types_, values):
+        if raw_type.strip() != expected:
+            raise HTTPException(status_code=400, detail=f"INPUTS type must be {expected} for {kind}")
+        lines.append(f"  - type: {expected}")
+        lines.append(f"    value: {_checked_analysis_input(expected, raw_value)}")
+    if len(lines) == 2:
+        raise HTTPException(status_code=400, detail="INPUTS required for READ_ONLY_ANALYSIS")
+    lines.append(f"OUTPUT_REPORT: {report}")
+    return lines
+
+
 @app.post("/tasks/create")
 async def create_task(
     task_id: str = Form(...),
@@ -1470,7 +1540,11 @@ async def create_task(
     mutation_file: str = Form(""),
     allow_governance_mutation: str = Form("false"),
     request_id: str = Form(""),
-    activate_now: str = Form("false")
+    activate_now: str = Form("false"),
+    analysis_kind: str = Form(""),
+    output_report: str = Form(""),
+    input_type: Optional[list] = Form(None),
+    input_value: Optional[list] = Form(None),
 ):
     """Create a new task file"""
     # Validate task_id
@@ -1478,7 +1552,7 @@ async def create_task(
         raise HTTPException(status_code=400, detail="Invalid task_id format. Must match: TASK-[A-Za-z0-9_-]{1,32}")
     
     # Validate task_type
-    if task_type not in ["RUN_ACCEPTANCE", "CLEAR_CURRENT_TASK", "APPLY_MUTATION"]:
+    if task_type not in ["RUN_ACCEPTANCE", "CLEAR_CURRENT_TASK", "APPLY_MUTATION", "READ_ONLY_ANALYSIS"]:
         raise HTTPException(status_code=400, detail=f"Invalid task_type: {task_type}")
     
     # Build task content
@@ -1493,6 +1567,8 @@ async def create_task(
         lines.append(f"ALLOW_GOVERNANCE_MUTATION: {allow_governance_mutation}")
         if request_id:
             lines.append(f"REQUEST_ID: {request_id}")
+    elif task_type == "READ_ONLY_ANALYSIS":
+        lines.extend(_read_only_analysis_lines(analysis_kind, output_report, input_type, input_value))
     
     task_content = "\n".join(lines) + "\n"
     

@@ -209,6 +209,35 @@ def _rename_unique(path: Path, suffix: str) -> str:
     return str(target)
 
 
+def _finalize_claimed_marker(claimed_path: str, outcome: str) -> str:
+    """Rename a claimed marker to ``RESTORE_MARKER_NAME.<outcome>-<stamp>``."""
+    claimed = Path(claimed_path)
+    base = f"{claimed.parent / RESTORE_MARKER_NAME}.{outcome}-{_utc_stamp()}"
+    target = Path(base)
+    n = 1
+    while target.exists():
+        target = Path(f"{base}.{n}")
+        n += 1
+    os.replace(claimed, target)
+    return str(target)
+
+
+def _primary_bytes_readable(raw: bytes) -> Tuple[bool, Optional[str]]:
+    """Apply MemoryCore.load()'s content rule to an already-read primary buffer."""
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"[:200]
+    if not isinstance(decoded, list) or any(not isinstance(x, dict) for x in decoded):
+        return False, "ValueError: memory history must be a JSON list of records"
+    return True, None
+
+
+def _read_primary_authorization_bytes(memory_filepath: str) -> bytes:
+    """Read the primary once for corruption validation and generation binding."""
+    return Path(memory_filepath).read_bytes()
+
+
 def _primary_content_readable(memory_filepath: str) -> Tuple[bool, Optional[str]]:
     """Independent check of the primary bytes, using MemoryCore.load()'s own rule.
 
@@ -217,15 +246,12 @@ def _primary_content_readable(memory_filepath: str) -> Tuple[bool, Optional[str]
     another process (restore would clobber a healthy store).
     """
     try:
-        with open(memory_filepath, "rb") as handle:
-            decoded = json.loads(handle.read().decode("utf-8"))
+        raw = _read_primary_authorization_bytes(memory_filepath)
     except FileNotFoundError:
         return True, None
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"[:200]
-    if not isinstance(decoded, list) or any(not isinstance(x, dict) for x in decoded):
-        return False, "ValueError: memory history must be a JSON list of records"
-    return True, None
+    return _primary_bytes_readable(raw)
 
 
 def _snapshot_manager(config: Dict[str, Any]):
@@ -267,21 +293,18 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
       exists, and the operator consented by creating ``RESTORE_MARKER_NAME``
       beside the store. The restore keeps the unreadable bytes as a
       ``.pre-restore.`` sidecar (``MemorySnapshot.restore_from_snapshot``).
-    * ``aborted_generation_conflict`` -- consent was present and a snapshot
-      was available, but another writer changed the primary generation after
-      the corruption check and before replacement. The newer primary bytes are
-      preserved byte-for-byte, restore is not reported as success, and the
-      marker is renamed to require fresh authorization if restore is still
-      needed later.
+    * ``aborted_generation_conflict`` -- consent was claimed, but the primary
+      generation changed before replacement (or became healthy before the
+      authorized digest was bound). The newer primary bytes are preserved
+      byte-for-byte, restore is not reported as success, and the marker is
+      finalized so fresh authorization is required if restore is still needed.
 
-    Otherwise ``ContainedStartupError`` names the store, the load error, the
-    newest readable snapshot (if any) and the exact opt-in, and leaves every
-    file as it was. Nothing is restored automatically: a fence that is not a
-    content problem (for example the sidecar lock held by another process)
-    never triggers a restore and leaves the marker alone. A restore attempt
-    consumes the marker (renamed) according to its outcome: ``consumed`` on
-    success or ordinary failure, ``conflicted`` when the authorized generation
-    no longer matches.
+    Corruption validation, primary generation identity, and one-time marker
+    consent are bound together: one primary buffer is validated and hashed,
+    the marker is claimed exclusively before restore, and that digest is
+    rechecked under the restore process lock. A fence that is not a content
+    problem (for example the sidecar lock held by another process) never
+    triggers a restore and leaves the marker alone.
     """
     from project_guardian.memory import MemoryCore
 
@@ -314,20 +337,56 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
         return report
 
     report["load_error"] = probe.last_load_error
-    content_ok, content_error = _primary_content_readable(memory_filepath)
+
+    # One primary buffer authorizes recovery: validate corruption and bind the
+    # generation digest from the same bytes (no separate later re-read).
+    try:
+        authorized_bytes = _read_primary_authorization_bytes(memory_filepath)
+    except FileNotFoundError:
+        raise ContainedStartupError(
+            f"Memory store {memory_filepath} could not be loaded ({probe.last_load_error}) and the "
+            "primary file is missing; no restore was attempted and nothing was changed."
+        )
+    except OSError as exc:
+        raise ContainedStartupError(
+            f"Memory store {memory_filepath} could not be loaded ({probe.last_load_error}) and could not "
+            f"be re-read to authorize recovery ({type(exc).__name__}: {exc}). "
+            "No restore was attempted and the marker was left unchanged."
+        ) from exc
+
+    content_ok, content_error = _primary_bytes_readable(authorized_bytes)
     if content_ok:
+        # Either a non-corruption fence, or a peer repaired after the probe.
+        try:
+            probe.load()
+        except Exception as exc:
+            logger.warning("Post-authorization memory reload failed for %s: %s", memory_filepath, exc)
+        if not probe.persistence_blocked:
+            report["status"] = "aborted_generation_conflict"
+            report["memory_count"] = len(probe.memory_log)
+            report["authorized_primary_digest"] = hashlib.sha256(authorized_bytes).hexdigest()
+            if marker.exists():
+                report["marker"] = _rename_unique(marker, "conflicted")
+            logger.warning(
+                "Memory store %s became readable after the initial fence; preserving current primary "
+                "(%d memories) and not restoring. Marker renamed to %s.",
+                memory_filepath, report["memory_count"], report["marker"],
+            )
+            return report
         raise ContainedStartupError(
             f"Memory store {memory_filepath} could not be loaded ({probe.last_load_error}) although its "
             "content parses. This is not corruption (another process may hold the store lock); "
             "no restore was attempted and nothing was changed. Stop the other Elysia process and relaunch."
         )
 
+    authorized_digest = hashlib.sha256(authorized_bytes).digest()
+    report["authorized_primary_digest"] = authorized_digest.hex()
+
     manager = _snapshot_manager(config)
     latest = manager.get_latest_snapshot() or manager.get_latest_daily_snapshot()
     report["snapshot"] = _describe_snapshot(latest)
-    consent = marker.exists()
 
-    if not consent:
+    if not marker.exists():
         if latest:
             snap = report["snapshot"]
             how = (
@@ -346,25 +405,22 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
             f"start on it and no file was changed. {how}"
         )
 
-    # Bind authorization to the exact corrupt generation inspected here. The
-    # digest is revalidated under the restore process lock before replacement.
+    # One-shot consent: exclusive claim before any restore attempt.
     try:
-        authorized_bytes = Path(memory_filepath).read_bytes()
-    except OSError as exc:
-        report["marker"] = _rename_unique(marker, "consumed") if marker.exists() else None
+        claimed = _rename_unique(marker, "claimed")
+    except FileNotFoundError as exc:
         raise ContainedStartupError(
-            f"Memory store {memory_filepath} is unreadable ({content_error}) and could not be re-read "
-            f"to authorize recovery ({type(exc).__name__}: {exc}). "
-            f"Marker renamed to {report['marker']}; nothing was restored."
+            f"Memory store {memory_filepath} is unreadable ({content_error}), but {RESTORE_MARKER_NAME} "
+            "was claimed by another launch before this one could authorize recovery. "
+            "No restore was attempted by this launch; create a fresh marker only if recovery is still required."
         ) from exc
-    authorized_digest = hashlib.sha256(authorized_bytes).digest()
-    report["authorized_primary_digest"] = authorized_digest.hex()
+    report["marker"] = claimed
 
     if not latest:
-        report["marker"] = _rename_unique(marker, "consumed") if marker.exists() else None
+        report["marker"] = _finalize_claimed_marker(claimed, "consumed")
         raise ContainedStartupError(
             f"Memory store {memory_filepath} is unreadable ({content_error}) and {RESTORE_MARKER_NAME} was "
-            f"present (renamed to {report['marker']}), but no readable snapshot exists under "
+            f"present (finalized as {report['marker']}), but no readable snapshot exists under "
             f"{manager.snapshot_dir}. Nothing was changed."
         )
 
@@ -377,8 +433,7 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
     report["preserved_original"] = report["restore"].get("preserved_original")
 
     if report["restore"].get("generation_conflict"):
-        if marker.exists():
-            report["marker"] = _rename_unique(marker, "conflicted")
+        report["marker"] = _finalize_claimed_marker(claimed, "conflicted")
         # Observe whatever now occupies the primary without claiming restore success.
         try:
             probe.load()
@@ -389,7 +444,7 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
             report["memory_count"] = len(probe.memory_log)
             logger.warning(
                 "Memory restore from %s aborted: primary generation changed after authorization. "
-                "Current healthy primary preserved (%d memories). Marker renamed to %s; "
+                "Current healthy primary preserved (%d memories). Marker finalized as %s; "
                 "create a fresh %s only if a snapshot restore is still required.",
                 latest,
                 report["memory_count"],
@@ -400,21 +455,19 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
         raise ContainedStartupError(
             f"Memory store {memory_filepath} changed after restore authorization and remains unreadable "
             f"({probe.last_load_error or content_error}). Restore from {latest} was not applied. "
-            f"Marker renamed to {report['marker']}; create a fresh {RESTORE_MARKER_NAME} to authorize "
+            f"Marker finalized as {report['marker']}; create a fresh {RESTORE_MARKER_NAME} to authorize "
             "recovery of the current generation."
         )
 
     if not restored or probe.persistence_blocked:
-        if marker.exists():
-            report["marker"] = _rename_unique(marker, "consumed")
+        report["marker"] = _finalize_claimed_marker(claimed, "consumed")
         raise ContainedStartupError(
             f"Memory store {memory_filepath} is unreadable ({content_error}); restore from {latest} failed "
-            f"({report['restore'].get('error')}). Marker renamed to {report['marker']}; original store "
+            f"({report['restore'].get('error')}). Marker finalized as {report['marker']}; original store "
             f"{'kept at ' + str(report['preserved_original']) if report['preserved_original'] else 'left in place'}."
         )
 
-    if marker.exists():
-        report["marker"] = _rename_unique(marker, "consumed")
+    report["marker"] = _finalize_claimed_marker(claimed, "consumed")
     report["status"] = "restored"
     report["memory_count"] = len(probe.memory_log)
     logger.warning(

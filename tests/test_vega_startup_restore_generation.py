@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import project_guardian.contained_startup as startup
 from project_guardian.contained_startup import (
     RESTORE_MARKER_NAME,
     ContainedStartupError,
@@ -241,3 +242,135 @@ def test_recovery_preserves_records_metadata_and_damaged_evidence(disposable):
     assert [m["thought"] for m in reloaded.memory_log] == [m["thought"] for m in snap_memories]
     assert [m.get("metadata") for m in reloaded.memory_log] == [m.get("metadata") for m in snap_memories]
     assert [m.get("time") for m in reloaded.memory_log] == [m.get("time") for m in snap_memories]
+
+
+def test_repair_between_corruption_probe_and_digest_is_not_replaced(disposable, monkeypatch):
+    """Healthy repair before authorization digest capture must not be overwritten."""
+    cfg = _config(disposable)
+    primary, _ = _seed_store_and_snapshot(cfg)
+    original = primary.read_bytes()
+    _corrupt(primary)
+    _marker(cfg).touch()
+    peer_bytes = []
+    real_read = startup._read_primary_authorization_bytes
+
+    def repair_before_authorization_read(path):
+        primary.write_bytes(original)
+        peer = MemoryCore(str(primary), enable_timeline_logging=False)
+        peer.remember("Peer repaired before digest capture.", "canal", 0.7)
+        peer_bytes.append(primary.read_bytes())
+        return real_read(path)
+
+    monkeypatch.setattr(startup, "_read_primary_authorization_bytes", repair_before_authorization_read)
+    report = preflight_memory_store(cfg)
+
+    assert peer_bytes, report
+    assert primary.read_bytes() == peer_bytes[0], report
+    assert report["status"] == "aborted_generation_conflict", report
+    assert report["status"] != "restored"
+    assert report.get("restore") is None
+    assert _sidecars(primary) == []
+    assert not _marker(cfg).exists()
+    assert Path(report["marker"]).name.startswith(f"{RESTORE_MARKER_NAME}.conflicted-")
+    reloaded = MemoryCore(str(primary), enable_timeline_logging=False)
+    assert not reloaded.persistence_blocked
+    assert any("Peer repaired before digest capture." in m["thought"] for m in reloaded.memory_log)
+
+
+def test_two_complete_preflights_claim_one_marker_once(disposable, monkeypatch):
+    """Two full startup preflights must not both enter restore on one marker."""
+    cfg = _config(disposable)
+    primary, _ = _seed_store_and_snapshot(cfg)
+    damaged = _corrupt(primary)
+    _marker(cfg).touch()
+    restore_calls = []
+    restore = MemorySnapshot.restore_from_snapshot
+    lock = threading.Lock()
+
+    def counting_restore(self, snapshot_path, target, *args, **kwargs):
+        with lock:
+            restore_calls.append(threading.current_thread().name)
+        return restore(self, snapshot_path, target, *args, **kwargs)
+
+    monkeypatch.setattr(MemorySnapshot, "restore_from_snapshot", counting_restore)
+    outcomes = {}
+    errors = {}
+    barrier = threading.Barrier(2)
+
+    def worker(name):
+        barrier.wait()
+        try:
+            outcomes[name] = preflight_memory_store(cfg)
+        except Exception as exc:
+            errors[name] = exc
+
+    threads = [
+        threading.Thread(target=worker, args=("a",), name="preflight-a"),
+        threading.Thread(target=worker, args=("b",), name="preflight-b"),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(restore_calls) == 1, (restore_calls, outcomes, errors)
+    restored = [name for name, report in outcomes.items() if report.get("status") == "restored"]
+    assert len(restored) == 1, (outcomes, errors)
+    winner = outcomes[restored[0]]
+    assert winner["memory_count"] == 4
+    assert Path(winner["marker"]).name.startswith(f"{RESTORE_MARKER_NAME}.consumed-")
+    assert not _marker(cfg).exists()
+    assert list(primary.parent.glob(f"{RESTORE_MARKER_NAME}.claimed-*")) == []
+    loser_name = "b" if restored[0] == "a" else "a"
+    if loser_name in outcomes:
+        assert outcomes[loser_name]["status"] != "restored"
+    else:
+        assert loser_name in errors
+        msg = str(errors[loser_name]).lower()
+        assert (
+            "claimed by another launch" in msg
+            or "create an empty file named restore_memory_from_snapshot" in msg
+        ), errors[loser_name]
+    reloaded = MemoryCore(str(primary), enable_timeline_logging=False)
+    assert not reloaded.persistence_blocked
+    assert len(_facts(reloaded)) == 4
+    sidecars = _sidecars(primary)
+    assert len(sidecars) == 1 and sidecars[0].read_bytes() == damaged
+
+
+def test_claimed_marker_survives_interrupt_until_finalized(disposable, monkeypatch):
+    """If restore is interrupted after claiming consent, the marker is not reusable as-is."""
+    cfg = _config(disposable)
+    primary, _ = _seed_store_and_snapshot(cfg)
+    damaged = _corrupt(primary)
+    _marker(cfg).touch()
+    real_restore = MemorySnapshot.restore_from_snapshot
+
+    def boom(self, snapshot_path, target, *args, **kwargs):
+        # KeyboardInterrupt bypasses restore's Exception handler, simulating a
+        # hard interrupt after the marker was already claimed.
+        raise KeyboardInterrupt("simulated crash after consent claim")
+
+    monkeypatch.setattr(MemorySnapshot, "restore_from_snapshot", boom)
+    with pytest.raises(KeyboardInterrupt, match="simulated crash"):
+        preflight_memory_store(cfg)
+
+    assert not _marker(cfg).exists(), "consent must already be claimed"
+    claimed = list(primary.parent.glob(f"{RESTORE_MARKER_NAME}.claimed-*"))
+    assert len(claimed) == 1
+    assert primary.read_bytes() == damaged
+    assert _sidecars(primary) == []
+
+    # Restart without a fresh marker cannot restore; claimed residue is not consent.
+    monkeypatch.setattr(MemorySnapshot, "restore_from_snapshot", real_restore)
+    with pytest.raises(ContainedStartupError) as exc:
+        preflight_memory_store(cfg)
+    assert RESTORE_MARKER_NAME in str(exc.value)
+    assert primary.read_bytes() == damaged
+
+    # Fresh marker authorizes a later recovery after the interrupted claim.
+    _marker(cfg).touch()
+    report = preflight_memory_store(cfg)
+    assert report["status"] == "restored"
+    assert report["memory_count"] == 4
+    assert Path(report["marker"]).name.startswith(f"{RESTORE_MARKER_NAME}.consumed-")

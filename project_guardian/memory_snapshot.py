@@ -444,7 +444,9 @@ class MemorySnapshot:
     def restore_from_snapshot(
         self,
         snapshot_path: str,
-        target_memory: Any
+        target_memory: Any,
+        *,
+        expected_primary_digest: Optional[bytes] = None,
     ) -> bool:
         """
         Restore memory from snapshot.
@@ -452,6 +454,11 @@ class MemorySnapshot:
         Args:
             snapshot_path: Path to snapshot file
             target_memory: MemoryCore instance to restore into
+            expected_primary_digest: Optional SHA-256 digest of the primary
+                bytes that authorized this restore. When set, the digest is
+                re-checked under the same process lock used for replacement.
+                A mismatch aborts without overwriting the new primary and
+                sets ``last_restore_report["generation_conflict"]``.
             
         Returns:
             True only when the restored history is on disk and the target has
@@ -474,6 +481,11 @@ class MemorySnapshot:
           lock, then the target performs an explicit ``load()``. This is the
           only sanctioned way past the ``persistence_blocked`` fence that a
           corrupt primary raises, which is exactly the case recovery is for.
+        * When ``expected_primary_digest`` is provided, replacement is
+          authorized only for that exact primary generation. A peer that
+          repaired or otherwise changed the primary before this lock is
+          acquired leaves the new bytes untouched and reports a conflict
+          instead of a false success.
         * Replaying through ``remember()`` is not used: it re-stamps time,
           drops metadata, applies startup/noise/pressure write filters and
           refuses outright while persistence is blocked.
@@ -487,6 +499,7 @@ class MemorySnapshot:
             "changed": False,
             "persisted": False,
             "preserved_original": None,
+            "generation_conflict": False,
             "error": None,
         }
         self.last_restore_report = report
@@ -548,6 +561,21 @@ class MemorySnapshot:
                     tmp_path, staged = self._stage_primary(filepath, staged_text)
                     try:
                         current = self._read_primary_bytes(filepath)
+                        if expected_primary_digest is not None:
+                            current_digest = (
+                                hashlib.sha256(current).digest() if current is not None else None
+                            )
+                            if current_digest != expected_primary_digest:
+                                report["generation_conflict"] = True
+                                report["error"] = (
+                                    "primary generation changed since authorization; "
+                                    "leaving current primary untouched"
+                                )
+                                logger.warning(
+                                    "Restore aborted for %s: authorized primary generation no longer matches",
+                                    snapshot_path,
+                                )
+                                return False
                         if current is not None and hashlib.sha256(current).digest() == hashlib.sha256(staged).digest():
                             logger.info("Restore no-op: primary already matches snapshot %s", snapshot_path)
                         else:

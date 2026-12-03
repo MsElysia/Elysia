@@ -11,6 +11,7 @@ start the dashboard unless the caller enables ui_config.auto_start.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -266,13 +267,21 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
       exists, and the operator consented by creating ``RESTORE_MARKER_NAME``
       beside the store. The restore keeps the unreadable bytes as a
       ``.pre-restore.`` sidecar (``MemorySnapshot.restore_from_snapshot``).
+    * ``aborted_generation_conflict`` -- consent was present and a snapshot
+      was available, but another writer changed the primary generation after
+      the corruption check and before replacement. The newer primary bytes are
+      preserved byte-for-byte, restore is not reported as success, and the
+      marker is renamed to require fresh authorization if restore is still
+      needed later.
 
     Otherwise ``ContainedStartupError`` names the store, the load error, the
     newest readable snapshot (if any) and the exact opt-in, and leaves every
     file as it was. Nothing is restored automatically: a fence that is not a
     content problem (for example the sidecar lock held by another process)
-    never triggers a restore and leaves the marker alone. Otherwise the marker
-    is consumed (renamed) by the launch that evaluates it, whatever the result.
+    never triggers a restore and leaves the marker alone. A restore attempt
+    consumes the marker (renamed) according to its outcome: ``consumed`` on
+    success or ordinary failure, ``conflicted`` when the authorized generation
+    no longer matches.
     """
     from project_guardian.memory import MemoryCore
 
@@ -289,6 +298,7 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
         "restore": None,
         "preserved_original": None,
         "marker": None,
+        "authorized_primary_digest": None,
     }
 
     probe = MemoryCore(memory_filepath, enable_timeline_logging=False)
@@ -316,8 +326,6 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
     latest = manager.get_latest_snapshot() or manager.get_latest_daily_snapshot()
     report["snapshot"] = _describe_snapshot(latest)
     consent = marker.exists()
-    if consent:
-        report["marker"] = _rename_unique(marker, "consumed")
 
     if not consent:
         if latest:
@@ -338,22 +346,75 @@ def preflight_memory_store(config: Dict[str, Any]) -> Dict[str, Any]:
             f"start on it and no file was changed. {how}"
         )
 
+    # Bind authorization to the exact corrupt generation inspected here. The
+    # digest is revalidated under the restore process lock before replacement.
+    try:
+        authorized_bytes = Path(memory_filepath).read_bytes()
+    except OSError as exc:
+        report["marker"] = _rename_unique(marker, "consumed") if marker.exists() else None
+        raise ContainedStartupError(
+            f"Memory store {memory_filepath} is unreadable ({content_error}) and could not be re-read "
+            f"to authorize recovery ({type(exc).__name__}: {exc}). "
+            f"Marker renamed to {report['marker']}; nothing was restored."
+        ) from exc
+    authorized_digest = hashlib.sha256(authorized_bytes).digest()
+    report["authorized_primary_digest"] = authorized_digest.hex()
+
     if not latest:
+        report["marker"] = _rename_unique(marker, "consumed") if marker.exists() else None
         raise ContainedStartupError(
             f"Memory store {memory_filepath} is unreadable ({content_error}) and {RESTORE_MARKER_NAME} was "
             f"present (renamed to {report['marker']}), but no readable snapshot exists under "
             f"{manager.snapshot_dir}. Nothing was changed."
         )
 
-    restored = manager.restore_from_snapshot(latest, probe)
+    restored = manager.restore_from_snapshot(
+        latest,
+        probe,
+        expected_primary_digest=authorized_digest,
+    )
     report["restore"] = dict(manager.last_restore_report)
     report["preserved_original"] = report["restore"].get("preserved_original")
+
+    if report["restore"].get("generation_conflict"):
+        if marker.exists():
+            report["marker"] = _rename_unique(marker, "conflicted")
+        # Observe whatever now occupies the primary without claiming restore success.
+        try:
+            probe.load()
+        except Exception as exc:
+            logger.warning("Post-conflict memory reload failed for %s: %s", memory_filepath, exc)
+        if not probe.persistence_blocked:
+            report["status"] = "aborted_generation_conflict"
+            report["memory_count"] = len(probe.memory_log)
+            logger.warning(
+                "Memory restore from %s aborted: primary generation changed after authorization. "
+                "Current healthy primary preserved (%d memories). Marker renamed to %s; "
+                "create a fresh %s only if a snapshot restore is still required.",
+                latest,
+                report["memory_count"],
+                report["marker"],
+                RESTORE_MARKER_NAME,
+            )
+            return report
+        raise ContainedStartupError(
+            f"Memory store {memory_filepath} changed after restore authorization and remains unreadable "
+            f"({probe.last_load_error or content_error}). Restore from {latest} was not applied. "
+            f"Marker renamed to {report['marker']}; create a fresh {RESTORE_MARKER_NAME} to authorize "
+            "recovery of the current generation."
+        )
+
     if not restored or probe.persistence_blocked:
+        if marker.exists():
+            report["marker"] = _rename_unique(marker, "consumed")
         raise ContainedStartupError(
             f"Memory store {memory_filepath} is unreadable ({content_error}); restore from {latest} failed "
             f"({report['restore'].get('error')}). Marker renamed to {report['marker']}; original store "
             f"{'kept at ' + str(report['preserved_original']) if report['preserved_original'] else 'left in place'}."
         )
+
+    if marker.exists():
+        report["marker"] = _rename_unique(marker, "consumed")
     report["status"] = "restored"
     report["memory_count"] = len(probe.memory_log)
     logger.warning(

@@ -3577,3 +3577,53 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+
+---
+
+## Product workflow 2026-12-03 — READ_ONLY_ANALYSIS task create
+
+**Status:** COMPLETED on this branch. Not on `main`. No PR.
+
+**Branch:** `cursor/bc-2aebf106-029a-4e62-a8ea-93af91b2c150-991d`
+
+**Implementation commit:** `215ecfbcec041454def9218c5b096081ea18c76e`
+
+**Base:** `722d8e4`. Not based on the 2026-12-02 unknown-type branch.
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `project_guardian/ui/templates/task_builder.html`
+- `tests/test_ui_task_create_analysis.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md`
+
+**Behavior:**
+- `POST /tasks/create` accepts `READ_ONLY_ANALYSIS` and writes `ANALYSIS_KIND`, `INPUTS`, and `OUTPUT_REPORT`.
+- `REPO_SUMMARY` requires `repo` inputs, `FILE_SET` requires relative `file` inputs, and `URL_RESEARCH` requires `http://` or `https://` inputs.
+- A missing kind, a report outside `REPORTS/*.json`, a mismatched input, or an unknown task type returns HTTP 400. No task file is written and `CONTROL.md` stays unchanged, including when `activate_now` is true.
+- A valid contract returns HTTP 200 `created`. `activate_now=true` sets `CURRENT_TASK` only after the file is written.
+- `RUN_ACCEPTANCE` still creates a one-line task when the new fields are omitted.
+- The task builder form includes the same fields and selects the matching input type for the analysis kind.
+
+**Evidence:**
+- Before: live `POST /tasks/create` for fictional `TASK-FICTIONAL-ROA` returned HTTP 400 `Invalid task_type: READ_ONLY_ANALYSIS`. No file was written. `CURRENT_TASK` stayed `NONE`.
+- After: `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_task_create_analysis.py -v --tb=short` — 3 passed.
+- TestClient and live uvicorn HTTP on loopback. Fictional ids only. No external fetch.
+- The live URL case returned HTTP 400 for `output_report=not-a-report`, then HTTP 200 for `REPORTS/fictional-url.json` with `https://example.invalid/fictional`. `CURRENT_TASK` became `TASK-FICTIONAL-LIVE` only after that write.
+- The real `GuardianCore.load_task_contract` body, executed from `project_guardian/core.py`, returned `status: ready` for the repo, file, and URL contracts.
+
+**Limitations:**
+- `GET /tasks/new` still raises `TypeError: unhashable type: 'dict'` on Starlette 1.7.0. The form fields are in the template and are not reachable through that route on this branch. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- `POST /tasks/create` still replaces an existing task file. That fix stays on `origin/cursor/product-workflow-engineering-process-3b57` (`fa2f45e`, handoff `ab20d6d`).
+- `POST /control/task` on this branch still activates a missing file, a file with no `TASK_TYPE`, a blank or repeated `TASK_TYPE`, and an unknown `TASK_TYPE`. Those checks stay on their existing branches. Do not copy them.
+- Importing `project_guardian.core` still fails. `module_activity` is missing, and `planner_readiness` does not define `log_autonomy_exploration_routine`. This lane did not add either. A created task is not executed here.
+- `activate_now=true` still returns HTTP 200 `created` when `CONTROL.md` is absent and the current task is not saved.
+
+**Ownership:**
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 and PR #253 own it.
+- Did not edit `project_guardian/core.py`, `elysia/runtime.py`, `elysia/cli.py`, or `elysia/core/proposal_system.py`.
+- Runtime integrity today is `bc-d1ca7dc5` and has no recorded diff.
+- `CURRENT_TASK` remains `NONE`. `TASK-0053` remains OPEN review-only on the brain-bridge line (`bf6c72c`). Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Pick a different unclaimed API or dashboard error path. One candidate is returning an error from `POST /tasks/create` when `activate_now=true` does not update `CONTROL.md`. Do not copy the Starlette page-render fix, the task-create overwrite fix, or the current-task type checks.

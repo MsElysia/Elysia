@@ -142,6 +142,12 @@ class MemorySnapshot:
         try:
             with open(snapshot_path, 'r', encoding='utf-8') as f:
                 snapshot_data = json.load(f)
+            if not isinstance(snapshot_data, dict) or not isinstance(snapshot_data.get("memories"), list):
+                raise ValueError("Snapshot must contain a memories list")
+            if "memory_count" in snapshot_data:
+                count = snapshot_data["memory_count"]
+                if type(count) is not int or count < 0 or count != len(snapshot_data["memories"]):
+                    raise ValueError("Snapshot memory_count must match the memories list")
             logger.info(f"Snapshot loaded: {snapshot_path}")
             return snapshot_data
         except Exception as e:

@@ -497,3 +497,10 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## Product workflow 2026-12-04
+
+- `POST /tasks/create` with `activate_now=true` returns HTTP 500 `Failed to update CONTROL.md` when `CONTROL.md` is missing, is not a readable file, or has no `CURRENT_TASK` line.
+- That failure does not write a new task file and does not change an existing task file.
+- `activate_now=false` still creates the task when `CONTROL.md` is absent.
+- A writable `CONTROL.md` with a `CURRENT_TASK` line still returns HTTP 200 and sets `CURRENT_TASK` after the task file is written.

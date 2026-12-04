@@ -289,10 +289,22 @@ def _read_control_md() -> Dict[str, Any]:
     return {"current_task": current_task, "content": content}
 
 
+def _control_md_accepts_update() -> bool:
+    """Return True when CONTROL.md has a CURRENT_TASK line that can be replaced."""
+    control_file = project_root / "CONTROL.md"
+    if not control_file.exists():
+        return False
+    try:
+        content = control_file.read_text(encoding="utf-8")
+    except IOError:
+        return False
+    return any(line.startswith("CURRENT_TASK:") for line in content.split("\n"))
+
+
 def _write_control_md(current_task: str) -> bool:
     """Write CURRENT_TASK to CONTROL.md"""
     control_file = project_root / "CONTROL.md"
-    if not control_file.exists():
+    if not _control_md_accepts_update():
         return False
     
     try:
@@ -1495,12 +1507,16 @@ async def create_task(
             lines.append(f"REQUEST_ID: {request_id}")
     
     task_content = "\n".join(lines) + "\n"
-    
+    activate = activate_now.lower() == "true"
+    if activate and not _control_md_accepts_update():
+        raise HTTPException(status_code=500, detail="Failed to update CONTROL.md")
+
     # Write task file atomically
     tasks_dir = project_root / "TASKS"
     tasks_dir.mkdir(exist_ok=True)
     task_file = tasks_dir / f"{task_id}.md"
-    
+    created_new = not task_file.exists()
+
     import os
     tmp_file = task_file.with_suffix('.tmp')
     try:
@@ -1508,11 +1524,17 @@ async def create_task(
         os.replace(tmp_file, task_file)
     except IOError as e:
         raise HTTPException(status_code=500, detail=f"Error writing task file: {str(e)}")
-    
-    # Optionally activate task
-    if activate_now.lower() == "true":
-        _write_control_md(task_id)
-    
+
+    # Activate only after the task file is in place. A failed control update
+    # must not report success, and a file created by this request is removed.
+    if activate and not _write_control_md(task_id):
+        if created_new:
+            try:
+                task_file.unlink()
+            except OSError:
+                pass
+        raise HTTPException(status_code=500, detail="Failed to update CONTROL.md")
+
     return JSONResponse({
         "status": "created",
         "task_id": task_id,

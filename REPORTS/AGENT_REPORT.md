@@ -3577,3 +3577,50 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+
+---
+
+## Product workflow 2026-12-04 — refuse activation when CONTROL.md cannot be updated
+
+**Status:** COMPLETED on this branch. Not on `main`. No PR.
+
+**Branch:** `cursor/bc-04dea28d-af26-4735-b8b5-f25791ee3faf-8c3b`
+
+**Base:** `722d8e4` (`origin/main`). Not based on earlier product branches, including the 2026-12-03 `READ_ONLY_ANALYSIS` branch `origin/cursor/bc-2aebf106-029a-4e62-a8ea-93af91b2c150-991d` (`215ecfb`, handoff `acd9b67`).
+
+**Implementation commit:** `9ce963ce965cacaf6ba573ee6049b6a5387b0d01`
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_task_create_activation.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md` (this handoff)
+
+**Behavior:**
+- `POST /tasks/create` with `activate_now=true` returns HTTP 500 `Failed to update CONTROL.md` when `CONTROL.md` is missing, is a directory, or has no `CURRENT_TASK` line.
+- That failure does not write a new task file and does not change an existing task file. `CONTROL.md` stays unchanged.
+- `activate_now=false` still returns HTTP 200 `created` and writes the task file when `CONTROL.md` is absent.
+- When `CONTROL.md` has a `CURRENT_TASK` line, `activate_now=true` still returns HTTP 200 `created` and sets `CURRENT_TASK` only after the task file is written. Other lines in `CONTROL.md` stay in place.
+
+**Evidence:**
+- Before: live `POST /tasks/create` for fictional `TASK-FICTIONAL-NOCONTROL` at `/tmp/elysia-before-activate-t8917n6f` returned HTTP 200 `{"status":"created",...}` while `CONTROL.md` was absent and `TASKS/TASK-FICTIONAL-NOCONTROL.md` was written.
+- After: `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_task_create_activation.py -v --tb=short` — 2 passed. TestClient and live uvicorn HTTP on loopback. Fictional ids only.
+- After probe at `/tmp/elysia-after-activate-udwuznki` returned HTTP 500 `Failed to update CONTROL.md` for `TASK-FICTIONAL-NOCONTROL`. The task file was not written and `CONTROL.md` was not created.
+- The same live server then set `CURRENT_TASK: TASK-FICTIONAL-SET` through `POST /control/task` when `CONTROL.md` existed.
+
+**Limitations:**
+- `GET /tasks/new` still raises `TypeError: unhashable type: 'dict'` on Starlette 1.x and returns HTTP 500. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- `POST /tasks/create` still replaces an existing task file when `CONTROL.md` can be updated. That fix stays on `origin/cursor/product-workflow-engineering-process-3b57` (`fa2f45e`, handoff `ab20d6d`).
+- `POST /tasks/create` still rejects `READ_ONLY_ANALYSIS`. That fix stays on `origin/cursor/bc-2aebf106-029a-4e62-a8ea-93af91b2c150-991d` (`215ecfb`, handoff `acd9b67`).
+- `POST /control/task` on this branch still activates a missing file, a file with no `TASK_TYPE`, a blank or repeated `TASK_TYPE`, and an unknown `TASK_TYPE`. Those checks stay on their existing branches. Do not copy them.
+- `POST /control/task` with no `CONTROL.md` still returns HTTP 500, but the detail is `Error updating task: 500: Failed to update CONTROL.md` because the handler catches `HTTPException`. Reproduced on the after probe. Left for the next product run.
+- `tests/test_ui_smoke.py` still skips with `FastAPI not available` because importing `project_guardian` loads missing `project_guardian.module_activity`. This lane did not add that module.
+
+**Ownership:**
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 and PR #253 own it.
+- Did not edit `elysia/runtime.py`, `elysia/cli.py`, or `elysia/core/proposal_system.py`. Functional runtime safety today is `2390bca` on `origin/cursor/bc-93a778cd-1756-47a7-a7e6-84e71df17d54-c334` (`bc-93a778cd`) and changes only those runtime files plus `tests/test_elysia_runtime_lifecycle.py`.
+- Memory workflow `bc-e03f7787` remains the latest memory lane in this environment and has no remote branch. No memory lane ran today.
+- `CURRENT_TASK` remains `NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Make `POST /control/task` return the plain `Failed to update CONTROL.md` detail when `CONTROL.md` cannot be updated, instead of wrapping that `HTTPException`. Do not copy the Starlette page-render fix, the task-create overwrite fix, the `READ_ONLY_ANALYSIS` create fix, or the current-task type checks.

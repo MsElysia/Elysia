@@ -3577,3 +3577,51 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+
+---
+
+## Product workflow 2026-12-05 — plain CONTROL.md error from POST /control/task
+
+**Status:** COMPLETED on this branch. Not on `main`. No PR.
+
+**Branch:** `cursor/bc-79b772ed-0080-4b07-8576-54f6683ea7fd-6685`
+
+**Base:** `722d8e4` (`origin/main`). Not based on earlier product branches, including the 2026-12-04 activation branch `origin/cursor/bc-04dea28d-af26-4735-b8b5-f25791ee3faf-8c3b` (`9ce963c`, handoff `a452657`).
+
+**Implementation commit:** `e70f48066d15d78fcb6085dd3870a3662c2a442f`
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_control_task_update.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md` (this handoff)
+
+**Behavior:**
+- `POST /control/task` returns HTTP 500 with detail exactly `Failed to update CONTROL.md` when `CONTROL.md` is missing, is a directory, or has no `CURRENT_TASK` line.
+- That failure does not create `CONTROL.md` and does not change an existing file.
+- A writable `CONTROL.md` with a `CURRENT_TASK` line still returns HTTP 200 `updated` and rewrites only that line. `NONE` still clears it.
+- An unexpected writer exception still returns HTTP 500 `Error updating task: ...`.
+- A task name with invalid characters still returns HTTP 400 and does not write `CONTROL.md`.
+
+**Evidence:**
+- Before: live `POST /control/task` for fictional `TASK-FICTIONAL-MISSING` at `/tmp/elysia-before-control-igtzvvho` returned HTTP 500 `{"detail":"Error updating task: 500: Failed to update CONTROL.md"}`. The same wrapped detail was returned for a file with no `CURRENT_TASK` line and for a directory. A valid file still returned HTTP 200 and set `CURRENT_TASK: TASK-FICTIONAL-OK`.
+- After: `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_control_task_update.py -v --tb=short` — 2 passed. TestClient and live uvicorn HTTP on loopback. Fictional ids only. No `UnifiedElysiaSystem`.
+- After probe at `/tmp/elysia-after-control-t9sptdg2` returned HTTP 500 `Failed to update CONTROL.md` for a missing file, a file with no `CURRENT_TASK` line, and a directory. The missing file was not created and the existing text stayed `NOTES: keep-fictional\n`. The same live server then returned HTTP 200 and set `CURRENT_TASK: TASK-FICTIONAL-LIVEOK`.
+
+**Limitations:**
+- `GET /tasks/new` still raises `TypeError: unhashable type: 'dict'` on Starlette 1.x. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- `POST /tasks/create` with `activate_now=true` on this branch still returns HTTP 200 `created` when `CONTROL.md` is absent. That fix stays on `origin/cursor/bc-04dea28d-af26-4735-b8b5-f25791ee3faf-8c3b` (`9ce963c`, handoff `a452657`). Do not copy it.
+- `POST /tasks/create` still replaces an existing task file. That fix stays on `origin/cursor/product-workflow-engineering-process-3b57` (`fa2f45e`, handoff `ab20d6d`).
+- `POST /tasks/create` still rejects `READ_ONLY_ANALYSIS`. That fix stays on `origin/cursor/bc-2aebf106-029a-4e62-a8ea-93af91b2c150-991d` (`215ecfb`, handoff `acd9b67`).
+- `POST /control/task` on this branch still activates a missing task file, a file with no `TASK_TYPE`, a blank or repeated `TASK_TYPE`, and an unknown `TASK_TYPE`. Those checks stay on their existing branches. Do not copy them.
+- `POST /reviews/{request_id}/approve` and `/deny` still catch `HTTPException` inside the same `except Exception` pattern. Not reproduced this run. Left for the next product run to confirm with a fictional review before editing.
+- `tests/test_ui_smoke.py` still skips with `FastAPI not available` because importing `project_guardian` loads missing `project_guardian.module_activity`. This lane did not add that module.
+
+**Ownership:**
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 and PR #253 own it.
+- Did not edit `elysia/runtime.py`, `elysia/cli.py`, or `elysia/core/proposal_system.py`. Functional runtime safety today is `844066f` on `origin/cursor/bc-8e35b095-bac5-4bc9-b918-c54d8e8b8884-7d50` (`bc-8e35b095`) and changes only those runtime files plus `tests/test_elysia_runtime_lifecycle.py`.
+- No memory-workflow lane ran today. The newest memory-related remote update is `bd01565` on `origin/integration/mem-snapshot-count-248-r1` (2026-12-04). It was not edited.
+- `CURRENT_TASK` remains `NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Reproduce whether `POST /reviews/{request_id}/approve` turns an in-handler HTTP 400 into `Error approving request: 400: ...`, using a fictional review. Do not copy the Starlette page-render fix, the task-create activation fix, the task-create overwrite fix, the `READ_ONLY_ANALYSIS` create fix, or the current-task type checks.

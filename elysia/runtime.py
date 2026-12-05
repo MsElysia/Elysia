@@ -73,8 +73,14 @@ class ElysiaRuntime:
             return
 
         self._start_time = datetime.now(timezone.utc)
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=2)
         self._heartbeat_stop.clear()
         self._start_heartbeat()
+
+        if self.proposal_system and getattr(self.proposal_system, "watcher", None):
+            self.proposal_system.watcher.start()
 
         if self.api_server:
             self.api_server.start()
@@ -90,17 +96,33 @@ class ElysiaRuntime:
         # Callers embedding the runtime can ignore this and manage their own loop.
 
     def stop(self) -> None:
-        if not self._running:
+        # Watcher/API/heartbeat can exist before _initialized and _running are set
+        # (init starts the watcher, then later sets the flags). Interrupt or stop()
+        # during bring-up must still join that work. A pristine runtime is a no-op.
+        if (
+            not self._running
+            and not self._initialized
+            and self.proposal_system is None
+            and self.api_server is None
+            and self.webscout is None
+            and not (self._heartbeat_thread and self._heartbeat_thread.is_alive())
+        ):
             return
 
         logger.info("Stopping ElysiaRuntime...")
         self._running = False
 
         if self.webscout:
-            self.webscout.stop()
+            try:
+                self.webscout.stop()
+            except Exception:
+                logger.exception("Failed to stop WebScout")
 
         if self.api_server:
-            self.api_server.stop()
+            try:
+                self.api_server.stop()
+            except Exception:
+                logger.exception("Failed to stop API server")
 
         if self.proposal_system:
             try:

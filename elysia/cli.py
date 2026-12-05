@@ -66,12 +66,14 @@ def main(argv: list[str] | None = None) -> None:
 
         cfg = load_runtime_config(mode=args.mode, env=args.env, overrides=overrides)
         runtime = ElysiaRuntime(cfg)
-        runtime.start()
 
         try:
+            runtime.start()
             while True:
                 time.sleep(1)
         except KeyboardInterrupt:
+            pass
+        finally:
             runtime.stop()
         return
 

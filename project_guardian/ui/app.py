@@ -908,6 +908,8 @@ async def set_current_task(task: str = Form(...)):
             "current_task": task,
             "message": f"CURRENT_TASK set to {task}"
         })
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error updating task: {str(e)}")
 

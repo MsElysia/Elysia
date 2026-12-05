@@ -497,3 +497,10 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## Product workflow 2026-12-05
+
+- `POST /control/task` returns HTTP 500 `Failed to update CONTROL.md` when `CONTROL.md` is missing, is a directory, or has no `CURRENT_TASK` line.
+- That failure does not create `CONTROL.md` and does not change an existing file.
+- A writable `CONTROL.md` with a `CURRENT_TASK` line still returns HTTP 200 and updates that line.
+- An unexpected writer exception still returns HTTP 500 `Error updating task: ...`.

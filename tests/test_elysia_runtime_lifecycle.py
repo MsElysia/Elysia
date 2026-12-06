@@ -160,8 +160,101 @@ def test_restart_does_not_duplicate_watcher(runtime_config, monkeypatch):
             runtime.start()
         except RuntimeError:
             assert watcher._thread is old
+            heartbeat = runtime._heartbeat_thread
+            assert heartbeat is None or not heartbeat.is_alive()
             return
         assert not (old.is_alive() and watcher._thread is not old and second.wait(timeout=2))
+    finally:
+        release.set()
+        runtime.stop()
+        if old is not None:
+            old.join(timeout=3)
+
+
+def test_start_does_not_duplicate_blocked_heartbeat(runtime_config, monkeypatch):
+    """Timed join can return while a slow heartbeat emit is still in progress (Issue #243 Vega)."""
+    entered, release, second = (threading.Event() for _ in range(3))
+    runtime = ElysiaRuntime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+    emit = runtime.event_bus.emit
+
+    def slow_emit(source, event_type, payload):
+        if (source, event_type) == ("runtime", "heartbeat"):
+            if not entered.is_set():
+                entered.set()
+                release.wait(timeout=15)
+            else:
+                second.set()
+        return emit(source, event_type, payload)
+
+    monkeypatch.setattr(runtime.event_bus, "emit", slow_emit)
+    old = None
+    try:
+        runtime.start()
+        assert entered.wait(timeout=2)
+        old = runtime._heartbeat_thread
+        runtime.stop()
+        assert old.is_alive()
+        try:
+            runtime.start()
+        except RuntimeError:
+            assert runtime._heartbeat_thread is old
+            assert runtime.get_status()["running"] is False
+            assert second.is_set() is False
+            assert _watcher(runtime)._running is False
+            return
+        assert not (
+            old.is_alive()
+            and runtime._heartbeat_thread is not old
+            and second.wait(timeout=2)
+        )
+    finally:
+        release.set()
+        runtime.stop()
+        if old is not None:
+            old.join(timeout=3)
+
+
+def test_start_after_released_heartbeat_restarts_single_generation(
+    runtime_config, monkeypatch
+):
+    """After the blocked emitter exits, start() may create exactly one new generation."""
+    entered, release, restarted = (threading.Event() for _ in range(3))
+    runtime = ElysiaRuntime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+    emit = runtime.event_bus.emit
+    old_holder: list = []
+
+    def tracking_emit(source, event_type, payload):
+        if (source, event_type) == ("runtime", "heartbeat"):
+            current = threading.current_thread()
+            if not entered.is_set():
+                entered.set()
+                release.wait(timeout=15)
+            elif old_holder and current is not old_holder[0]:
+                restarted.set()
+        return emit(source, event_type, payload)
+
+    monkeypatch.setattr(runtime.event_bus, "emit", tracking_emit)
+    old = None
+    try:
+        runtime.start()
+        assert entered.wait(timeout=2)
+        old = runtime._heartbeat_thread
+        old_holder.append(old)
+        runtime.stop()
+        assert old.is_alive()
+        release.set()
+        old.join(timeout=3)
+        assert not old.is_alive()
+
+        runtime.start()
+        assert runtime._heartbeat_thread is not old
+        assert runtime._heartbeat_thread.is_alive()
+        assert runtime.get_status()["running"] is True
+        assert restarted.wait(timeout=2)
+        assert not old.is_alive()
+        assert old not in threading.enumerate()
     finally:
         release.set()
         runtime.stop()

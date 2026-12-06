@@ -497,3 +497,10 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## Product workflow 2026-12-06
+
+- A repeat `POST /reviews/{id}/approve` or `/deny` returns HTTP 400 `Request already approved/denied`.
+- The queue line written by that decision stays readable, so the repeat request does not crash.
+- Pending review counts use the latest status for each request.
+- The first decision still returns HTTP 200. An unexpected store error still returns HTTP 500.

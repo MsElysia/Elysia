@@ -842,6 +842,8 @@ async def approve_review(request_id: str, notes: str = Form(""), approver: str =
             "request_id": request_id,
             "message": f"Request {request_id} approved by {approver}"
         })
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error approving request: {str(e)}")
 
@@ -876,6 +878,8 @@ async def deny_review(request_id: str, notes: str = Form(""), approver: str = Fo
             "request_id": request_id,
             "message": f"Request {request_id} denied by {approver}"
         })
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error denying request: {str(e)}")
 

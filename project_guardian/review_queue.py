@@ -37,8 +37,14 @@ class ReviewRequest:
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'ReviewRequest':
-        """Create from dictionary"""
-        return cls(**data)
+        """Create from dictionary.
+
+        Status updates append approver, notes, and updated_at beside the
+        request fields. Those extras are not part of this record. Ignore them
+        so the latest queue line stays readable.
+        """
+        known = ("request_id", "component", "action", "context", "created_at", "status")
+        return cls(**{key: data[key] for key in known if key in data})
 
 
 class ReviewQueue:
@@ -98,16 +104,17 @@ class ReviewQueue:
     
     def list_pending(self) -> List[ReviewRequest]:
         """
-        List all pending review requests.
-        
+        List review requests whose latest status is pending.
+
         Returns:
             List of ReviewRequest objects with status="pending"
         """
         if not self.queue_file.exists():
             return []
-        
-        pending = []
-        
+
+        latest = {}
+        order = []
+
         with open(self.queue_file, 'r', encoding='utf-8') as f:
             for line in f:
                 if not line.strip():
@@ -115,13 +122,18 @@ class ReviewQueue:
                 try:
                     data = json.loads(line)
                     request = ReviewRequest.from_dict(data)
-                    if request.status == "pending":
-                        pending.append(request)
-                except (json.JSONDecodeError, ValueError):
+                except (json.JSONDecodeError, ValueError, TypeError, KeyError):
                     # Skip malformed lines
                     continue
-        
-        return pending
+                if request.request_id not in latest:
+                    order.append(request.request_id)
+                latest[request.request_id] = request
+
+        return [
+            latest[request_id]
+            for request_id in order
+            if latest[request_id].status == "pending"
+        ]
     
     def get_request(self, request_id: str) -> Optional[ReviewRequest]:
         """
@@ -152,7 +164,7 @@ class ReviewQueue:
                     request = ReviewRequest.from_dict(data)
                     if request.request_id == request_id:
                         latest_request = request  # Keep overwriting to get latest
-                except (json.JSONDecodeError, ValueError):
+                except (json.JSONDecodeError, ValueError, TypeError, KeyError):
                     continue
         
         return latest_request

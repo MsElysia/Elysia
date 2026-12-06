@@ -73,14 +73,41 @@ class ElysiaRuntime:
             return
 
         self._start_time = datetime.now(timezone.utc)
-        self._heartbeat_stop.set()
-        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+
+        leftover_heartbeat = bool(
+            self._heartbeat_thread and self._heartbeat_thread.is_alive()
+        )
+        watcher = (
+            getattr(self.proposal_system, "watcher", None)
+            if self.proposal_system
+            else None
+        )
+        leftover_watcher = bool(
+            watcher
+            and not watcher._running
+            and watcher._thread
+            and watcher._thread.is_alive()
+        )
+
+        # A timed join can return while a previous emit/scan is still in
+        # progress. Keep that generation's stop event set and refuse a second
+        # worker before starting any replacement thread.
+        if leftover_heartbeat:
+            self._heartbeat_stop.set()
             self._heartbeat_thread.join(timeout=2)
-        self._heartbeat_stop.clear()
+            if self._heartbeat_thread.is_alive():
+                raise RuntimeError(
+                    "Heartbeat previous generation is still stopping"
+                )
+        if leftover_watcher:
+            raise RuntimeError(
+                "ProposalWatcher previous generation is still stopping"
+            )
+
         self._start_heartbeat()
 
-        if self.proposal_system and getattr(self.proposal_system, "watcher", None):
-            self.proposal_system.watcher.start()
+        if watcher:
+            watcher.start()
 
         if self.api_server:
             self.api_server.start()
@@ -211,8 +238,16 @@ class ElysiaRuntime:
         )
 
     def _start_heartbeat(self) -> None:
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            raise RuntimeError(
+                "Heartbeat previous generation is still stopping"
+            )
+
+        stop_event = threading.Event()
+        self._heartbeat_stop = stop_event
+
         def _loop():
-            while not self._heartbeat_stop.is_set():
+            while not stop_event.is_set():
                 payload = {
                     "running": self._running,
                     "uptime": self.get_uptime_seconds(),
@@ -223,7 +258,8 @@ class ElysiaRuntime:
                     else 0,
                 }
                 self.event_bus.emit("runtime", "heartbeat", payload)
-                self._heartbeat_stop.wait(timeout=60)
+                if stop_event.wait(timeout=60):
+                    break
 
         self._heartbeat_thread = threading.Thread(target=_loop, daemon=True)
         self._heartbeat_thread.start()

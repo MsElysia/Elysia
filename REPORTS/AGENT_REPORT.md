@@ -3577,3 +3577,51 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+
+---
+
+## Product workflow 2026-12-06 — repeat review decision
+
+**Status:** COMPLETED on this branch. Not on `main`. No PR.
+
+**Branch:** `cursor/bc-ce086460-9ae2-424d-93f4-752d25836583-aeee`
+
+**Base:** `722d8e4` (`origin/main`). Not based on earlier product branches, including the 2026-12-05 control-task branch `origin/cursor/bc-79b772ed-0080-4b07-8576-54f6683ea7fd-6685` (`e70f480`, handoff `6068b51`).
+
+**Implementation commit:** `7039e48918f6128591570a12ee7a9702d8a2c7ed`
+
+**Files:**
+- `project_guardian/review_queue.py`
+- `project_guardian/ui/app.py`
+- `tests/test_ui_review_decision.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md` (this handoff)
+
+**Behavior:**
+- `ReviewRequest.from_dict` ignores `approver`, `notes`, and `updated_at` written by `update_status`. The latest queue line stays readable.
+- `list_pending` uses that latest status. An approved or denied request is not pending. Malformed lines are skipped.
+- `POST /reviews/{id}/approve` and `/deny` let an in-handler `HTTPException` through. A repeat decision returns HTTP 400 with detail exactly `Request already approved/denied`.
+- The first decision still returns HTTP 200 and stores the approval or denial. A missing id still returns HTTP 404 `Review request not found`. An unexpected store exception still returns HTTP 500 `Error approving request: ...` or `Error denying request: ...`.
+- A deny of an already approved request returns the same HTTP 400 and leaves the queue status `approved`.
+
+**Evidence:**
+- Before: TestClient `POST /reviews/{id}/approve` for a fictional review returned HTTP 200. The second approve raised `TypeError: ReviewRequest.__init__() got an unexpected keyword argument 'approver'` at `get_request`, before the HTTP 400. The same unread line is what a later deny would hit. Stores were under `/tmp/elysia-before-review-repro`. Repo `REPORTS` was not written.
+- After: `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_review_decision.py -v --tb=short` — 2 passed. TestClient and live uvicorn HTTP on loopback. Fictional component, action, notes, and approver only. No external services and no `UnifiedElysiaSystem`.
+- The same live server returned HTTP 200 then HTTP 400 `Request already approved/denied` for approve, HTTP 400 for a later deny of that id, HTTP 200 then HTTP 400 for a separate deny, and HTTP 404 for `fictional-missing`. `get_request` stayed `approved` or `denied` and the approval file kept one record.
+- `tests/test_review_queue_smoke.py` and `tests/test_review_queue.py` — 13 passed, loaded without `project_guardian/__init__.py` because that import still requires missing `project_guardian.module_activity`.
+
+**Limitations:**
+- `GET /` still raises `TypeError: unhashable type: 'dict'` on Starlette 1.7.0 before the page renders. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- `GET /reviews` still reads `approval.status`. `ApprovalRecord` has `approved`, not `status`. Not changed this run. Confirm it with a fictional approval before editing. The reviews HTML route can still hit the Starlette template error after that attribute is fixed.
+- `POST /control/task` on this branch still wraps nothing new; the plain CONTROL.md error stays on `origin/cursor/bc-79b772ed-0080-4b07-8576-54f6683ea7fd-6685` (`e70f480`, handoff `6068b51`). Do not copy it.
+- Do not copy the task-create activation fix, the task-create overwrite fix, the `READ_ONLY_ANALYSIS` create fix, or the current-task type checks.
+- `tests/test_ui_smoke.py` still fails to import because `project_guardian/__init__.py` loads missing `project_guardian.module_activity`. This lane did not add that module.
+
+**Ownership:**
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 and PR #253 own it.
+- Did not edit `elysia/runtime.py`, `elysia/cli.py`, or `elysia/core/proposal_system.py`. Functional runtime safety today is `b714cce` on `origin/cursor/functional-runtime-safety-5cca` (`bc-11fed73b`) and changes only those runtime files plus `tests/test_elysia_runtime_lifecycle.py`.
+- No memory-workflow lane ran today. `review_queue.py` had no commits after the initial import and no other branch edits since 2026-11-01.
+- `CURRENT_TASK` remains `NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Reproduce `GET /reviews` against a fictional approval and stop it from reading `approval.status`. Do not copy the Starlette page-render fix or the earlier task and control-file checks.

@@ -104,16 +104,28 @@ class ElysiaRuntime:
                 "ProposalWatcher previous generation is still stopping"
             )
 
-        self._start_heartbeat()
+        watcher_started_here = False
+        try:
+            self._start_heartbeat()
 
-        if watcher:
-            watcher.start()
+            if watcher:
+                already_running = bool(watcher._running)
+                try:
+                    watcher.start()
+                finally:
+                    watcher_started_here = bool(watcher._running) and not already_running
 
-        if self.api_server:
-            self.api_server.start()
+            if self.api_server:
+                self.api_server.start()
 
-        if self.webscout:
-            self.webscout.start_background_loop()
+            if self.webscout:
+                self.webscout.start_background_loop()
+        except BaseException:
+            # Embedding start() has no finally. Roll back workers this attempt
+            # launched and keep the original exception. Do not set the Issue #254
+            # early running flag: a failed heartbeat start must leave running False.
+            self._rollback_partial_start(stop_watcher=watcher_started_here)
+            raise
 
         self._running = True
         logger.info("ElysiaRuntime started (mode=%s)", self.config.mode)
@@ -121,6 +133,36 @@ class ElysiaRuntime:
 
         # Keep the main thread alive when invoked via CLI.
         # Callers embedding the runtime can ignore this and manage their own loop.
+
+    def _rollback_partial_start(self, stop_watcher: bool = False) -> None:
+        """Stop workers launched by a failed start() without claiming a stop event."""
+        self._running = False
+
+        if self.webscout:
+            try:
+                self.webscout.stop()
+            except Exception:
+                logger.exception("Failed to stop WebScout during start rollback")
+
+        if self.api_server:
+            try:
+                self.api_server.stop()
+            except Exception:
+                logger.exception("Failed to stop API server during start rollback")
+
+        if stop_watcher and self.proposal_system:
+            watcher = getattr(self.proposal_system, "watcher", None)
+            if watcher and watcher._running:
+                try:
+                    watcher.stop()
+                except Exception:
+                    logger.exception(
+                        "Failed to stop proposal watcher during start rollback"
+                    )
+
+        self._heartbeat_stop.set()
+        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
+            self._heartbeat_thread.join(timeout=2)
 
     def stop(self) -> None:
         # Watcher/API/heartbeat can exist before _initialized and _running are set

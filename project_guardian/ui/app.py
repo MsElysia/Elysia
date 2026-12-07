@@ -694,16 +694,30 @@ async def status_dashboard(request: Request):
     })
 
 
-@app.get("/reviews", response_class=HTMLResponse)
-async def list_reviews(request: Request, status: str = "pending"):
-    """List review requests with optional status filter"""
-    if not FASTAPI_AVAILABLE:
-        return HTMLResponse("<h1>FastAPI not available</h1>")
-    
-    # Parse review queue to get all requests (latest per request_id)
+def _review_list_status(req_data: Dict[str, Any], approval: Optional[Any]) -> str:
+    """Status for one review line.
+
+    ApprovalRecord stores ``approved`` as a boolean. It has no ``status``
+    attribute. True is approved and False is denied. A missing or unreadable
+    record keeps the latest queue status.
+    """
+    if approval is not None:
+        approved = getattr(approval, "approved", None)
+        if approved is True:
+            return "approved"
+        if approved is False:
+            return "denied"
+    status = req_data.get("status")
+    if isinstance(status, str) and status.strip():
+        return status
+    return "pending"
+
+
+def _load_review_rows():
+    """Latest queue line per request, classified by the approval record."""
     all_requests = {}
     queue_file = project_root / "REPORTS" / "review_queue.jsonl"
-    
+
     if queue_file.exists():
         try:
             with open(queue_file, 'r', encoding='utf-8') as f:
@@ -721,55 +735,57 @@ async def list_reviews(request: Request, status: str = "pending"):
                         continue
         except IOError:
             pass
-    
-    # Filter by status
-    if status == "all":
-        filtered = list(all_requests.values())
-    else:
-        filtered = [req for req in all_requests.values() if req.get("status", "pending") == status]
-    
-    # Convert to ReviewRequest objects for display
-    reviews_display = []
-    for req_data in filtered:
-        # Check approval status
-        approval = None
-        try:
-            approval = approval_store.get_approval(req_data.get("request_id"))
-        except Exception:
-            pass
-        
-        # Determine final status
-        final_status = req_data.get("status", "pending")
-        if approval:
-            final_status = approval.status
-        
-        # Redact context
-        redacted_context = _redact_sensitive_context(req_data.get("context", {}).copy())
-        
-        reviews_display.append({
-            "request_id": req_data.get("request_id"),
-            "component": req_data.get("component", "unknown"),
-            "action": req_data.get("action", "unknown"),
-            "target": req_data.get("context", {}).get("target", "unknown"),
-            "created_at": req_data.get("created_at", "unknown"),
-            "status": final_status,
-            "context": redacted_context
-        })
-    
-    # Count by status
-    counts = {"pending": 0, "approved": 0, "denied": 0, "all": len(all_requests)}
+
+    rows = []
     for req_data in all_requests.values():
         approval = None
         try:
             approval = approval_store.get_approval(req_data.get("request_id"))
         except Exception:
-            pass
-        
-        if approval:
-            counts[approval.status] = counts.get(approval.status, 0) + 1
+            approval = None
+        rows.append((req_data, _review_list_status(req_data, approval)))
+    return rows
+
+
+def _review_display_row(req_data: Dict[str, Any], final_status: str) -> Dict[str, Any]:
+    context = req_data.get("context")
+    if not isinstance(context, dict):
+        context = {}
+    return {
+        "request_id": req_data.get("request_id"),
+        "component": req_data.get("component", "unknown"),
+        "action": req_data.get("action", "unknown"),
+        "target": context.get("target", "unknown"),
+        "created_at": req_data.get("created_at", "unknown"),
+        "status": final_status,
+        "context": _redact_sensitive_context(context.copy())
+    }
+
+
+@app.get("/reviews", response_class=HTMLResponse)
+async def list_reviews(request: Request, status: str = "pending"):
+    """List review requests with optional status filter"""
+    if not FASTAPI_AVAILABLE:
+        return HTMLResponse("<h1>FastAPI not available</h1>")
+
+    rows = _load_review_rows()
+    if status == "all":
+        filtered = rows
+    else:
+        filtered = [row for row in rows if row[1] == status]
+
+    reviews_display = [
+        _review_display_row(req_data, final_status)
+        for req_data, final_status in filtered
+    ]
+
+    counts = {"pending": 0, "approved": 0, "denied": 0, "all": len(rows)}
+    for _req_data, final_status in rows:
+        if final_status in ("pending", "approved", "denied"):
+            counts[final_status] += 1
         else:
-            counts["pending"] = counts.get("pending", 0) + 1
-    
+            counts["pending"] += 1
+
     return templates.TemplateResponse("reviews.html", {
         "request": request,
         "reviews": reviews_display,

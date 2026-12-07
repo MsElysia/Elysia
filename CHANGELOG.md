@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## Product workflow 2026-12-07
+
+- `GET /reviews` classifies each request from `ApprovalRecord.approved`.
+- `approved: true` is approved and `approved: false` is denied, including when the latest queue line still says pending.
+- A missing or unreadable approval record keeps the queue status. The list does not read `approval.status`.

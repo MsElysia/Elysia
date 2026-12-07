@@ -3577,3 +3577,48 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+
+---
+
+## Product workflow 2026-12-07 — review list approval boolean
+
+**Status:** COMPLETED on this branch. Not on `main`. No PR.
+
+**Branch:** `cursor/bc-9279528b-ca04-4a39-bc58-4c07bcd5f1fc-029d`
+
+**Base:** `722d8e4` (`origin/main`). Not based on earlier product branches, including the 2026-12-06 repeat-decision branch `origin/cursor/bc-ce086460-9ae2-424d-93f4-752d25836583-aeee` (`7039e48`, handoff `b4d6769`).
+
+**Implementation commit:** `fa0ee028c731a76d64f9a0aef368e47c3cefb459`
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_review_list_status.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md` (this handoff)
+
+**Behavior:**
+- `GET /reviews` classifies each latest queue line from `ApprovalRecord.approved`.
+- `approved: true` is `approved`. `approved: false` is `denied`. The Approved, Denied, and Pending filters and the counts use that decision, including when the queue line still says `pending`.
+- A missing record, or a store read that raises, keeps the latest queue status. An empty status stays `pending`.
+- The route does not read `approval.status`.
+
+**Evidence:**
+- Before: TestClient `GET /reviews?status=all` with fictional `fictional-approved` and `approved: true` raised `AttributeError: 'ApprovalRecord' object has no attribute 'status'` at `project_guardian/ui/app.py` line 744. The record fields were `request_id`, `approved`, `timestamp`, `approver`, `notes`, and `context_hash`. Store directory `/tmp/elysia-before-reviews-x7x9pznv`. Repo `REPORTS` was not written.
+- After: `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_review_list_status.py -v --tb=short` — 2 passed. The real route built approved, denied, and pending rows for fictional ids, redacted `password`, and then Starlette 1.7.0 raised `TypeError: unhashable type: 'dict'` inside `TemplateResponse`. The real `reviews.html` template, rendered from that context, contains `APPROVED`, `DENIED`, `PENDING`, and `Approved (1)`.
+- Live uvicorn on loopback returned HTTP 500 `Internal Server Error` for `GET /reviews?status=all`. The response body does not contain the fictional request id. The server traceback is the template `TypeError`, not `approval.status`. No `UnifiedElysiaSystem` and no external services.
+
+**Limitations:**
+- `GET /reviews` still returns HTTP 500 on Starlette 1.7.0 because `TemplateResponse` is called as `(name, context)`. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it. This branch's status classification is not visible in the browser until that call signature is integrated.
+- A repeat `POST /reviews/{id}/approve` or `/deny` still wraps the conflict on this branch. That fix stays on `origin/cursor/bc-ce086460-9ae2-424d-93f4-752d25836583-aeee` (`7039e48`, handoff `b4d6769`). Do not copy it.
+- `GET /api/status` still counts pending reviews with `review_queue.list_pending()`, which on this branch still treats an updated queue line with `approver` as unreadable. Do not copy the queue readability fix.
+- Do not copy the task-create activation fix, the task-create overwrite fix, the `READ_ONLY_ANALYSIS` create fix, or the current-task type checks.
+- `tests/test_ui_smoke.py` still fails to import because `project_guardian/__init__.py` loads missing `project_guardian.module_activity`. This lane did not add that module.
+
+**Ownership:**
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 (`fix/task039-ea02-canonical-reconcile`) and PR #253 (`fix/ea06b-r2-caller-boundary`) still own it.
+- Did not edit `elysia/runtime.py`, `elysia/cli.py`, or `elysia/core/proposal_system.py`. Functional runtime safety today is `96cd8a7b713658f7eaa0cc46e9ece78e6f6bc8cc` on `origin/cursor/bc-0d5093b2-b3d5-4ec4-8db3-302d72dc0b34-c42b` (`bc-0d5093b2`) and changes only those runtime files plus `tests/test_elysia_runtime_lifecycle.py`.
+- No memory-workflow lane ran today.
+- `CURRENT_TASK` remains `NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Reproduce `POST /control/run-acceptance` when the acceptance script exits non-zero. The handler returns HTTP 200 `status: completed` with `success: false`. Do not copy the Starlette page-render fix, the repeat-decision fix, or the earlier task and control-file checks. A branch commit is not integrated product readiness.

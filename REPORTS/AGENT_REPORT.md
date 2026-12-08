@@ -3577,3 +3577,47 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+
+---
+
+## Product workflow 2026-12-08 — acceptance failure status
+
+**Status:** COMPLETED on this branch. Not on `main`. No PR.
+
+**Branch:** `cursor/bc-9c121cde-3f8d-40d7-8035-a833882e4114-ea60`
+
+**Base:** `722d8e4` (`origin/main`). Not based on the 2026-12-07 review-list branch `origin/cursor/bc-9279528b-ca04-4a39-bc58-4c07bcd5f1fc-029d` (`fa0ee02`, handoff `f8720b2`).
+
+**Implementation commit:** `63f105c0c8109a6feb04598a215885ceea8e1537`
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_run_acceptance_status.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md` (this handoff)
+
+**Behavior:**
+- `POST /control/run-acceptance` returns HTTP 500 `status: failed` and `success: false` when `scripts/acceptance.ps1` exits non-zero. The body includes `exit_code`, redacted stdout, and stderr.
+- Exit code 0 still returns HTTP 200 `status: completed` and `success: true`.
+- A small `REPORTS/acceptance_last.log` is copied into `REPORTS/acceptance_history` and the temp file is replaced. The nested `import os` that ran after the first `os.replace` in this function is gone, so that copy no longer raises `UnboundLocalError`.
+- A missing script still returns HTTP 404 `acceptance.ps1 not found`. The source artifact files are not rewritten.
+
+**Evidence:**
+- Before, with fictional `acceptance_last.json` and a small `acceptance_last.log` at `/tmp/elysia-before-accept-8dmeemlp`, live HTTP was 500 `status: error`, message `cannot access local variable 'os' where it is not associated with a value`. The history directory kept `20261208_192535_fail_3.tmp` and the response had no `exit_code`. The same error happened for exit 0 with a log at `/tmp/elysia-before-oklog-igpn0hn2`. Without a log, exit 0 at `/tmp/elysia-before-nolog-tgw8bgpj` returned HTTP 200 `status: completed` `success: true`. That return used `success: result.returncode == 0` and the default HTTP 200, so a non-zero exit on the no-log path was `status: completed` with `success: false`.
+- After: `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_run_acceptance_status.py -v --tb=short` — 2 passed. TestClient and live uvicorn on loopback. Fictional script text only. A stub `powershell` on `PATH` ran through the real `subprocess.run`. Exit 3 returned HTTP 500 `status: failed`, redacted `api_key`, kept the original artifact bytes, and wrote history json and log with no `.tmp`. Exit 0 returned HTTP 200 `status: completed`. Exit 2 with no artifact returned HTTP 500 `status: failed`. A missing script returned HTTP 404.
+- This environment has no `powershell` or `pwsh`, so `scripts/acceptance.ps1` itself was not executed.
+
+**Limitations:**
+- `GET /` still raises `TypeError: unhashable type: 'dict'` on Starlette 1.7.0 at `templates.TemplateResponse("dashboard.html", ...)`. Reproduced on this branch. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it. The Run Acceptance button is not reachable until that call is integrated.
+- `runAcceptance` in `dashboard.html` still writes the same exit-code text when `data.success` is false as when it is true.
+- Do not copy the review-list status fix, the repeat-decision fix, the task-create activation fix, the task-create overwrite fix, the `READ_ONLY_ANALYSIS` create fix, or the current-task type checks.
+- `tests/test_ui_smoke.py` still fails to import because `project_guardian/__init__.py` loads missing `project_guardian.module_activity`. This lane did not add that module.
+
+**Ownership:**
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 (`fix/task039-ea02-canonical-reconcile`) and PR #253 (`fix/ea06b-r2-caller-boundary`) still own it. PR #228 also touches that file.
+- Did not edit `elysia/runtime.py`, `elysia/cli.py`, or `elysia/core/proposal_system.py`. Functional runtime safety today is `50aece902edfc5063961099ae1cdf87637e92c8f` on `origin/cursor/bc-5bb1131c-decd-4d8d-9355-4d9b1dcbadf4-90db` (`bc-5bb1131c`) and changes only those runtime files plus `tests/test_elysia_runtime_lifecycle.py`.
+- No memory-workflow lane ran today.
+- `CURRENT_TASK` remains `NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Label a failed acceptance run in `dashboard.html` `runAcceptance` when `success` is false, including the `message` for timeout and error responses. Do not copy the Starlette page-render fix. `GET /` still crashes, so the button is not visible in the browser until that fix is integrated. A branch commit is not integrated product readiness.

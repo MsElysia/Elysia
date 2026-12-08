@@ -65,8 +65,13 @@ class ElysiaRuntime:
         )
 
     def start(self) -> None:
+        # Watcher ownership: init() starts the proposal watcher before start()
+        # tracks workers. A cold start that later fails must stop that watcher.
+        # An explicit init() before start() keeps the deliberately created one.
+        initialized_here = False
         if not self._initialized:
             self.init()
+            initialized_here = True
 
         if self._running:
             logger.warning("Runtime already running")
@@ -122,9 +127,12 @@ class ElysiaRuntime:
                 self.webscout.start_background_loop()
         except BaseException:
             # Embedding start() has no finally. Roll back workers this attempt
-            # launched and keep the original exception. Do not set the Issue #254
-            # early running flag: a failed heartbeat start must leave running False.
-            self._rollback_partial_start(stop_watcher=watcher_started_here)
+            # launched, including a watcher created by init() inside this start(),
+            # and keep the original exception. Do not set the Issue #254 early
+            # running flag: a failed heartbeat start must leave running False.
+            self._rollback_partial_start(
+                stop_watcher=watcher_started_here or initialized_here
+            )
             raise
 
         self._running = True
@@ -135,7 +143,11 @@ class ElysiaRuntime:
         # Callers embedding the runtime can ignore this and manage their own loop.
 
     def _rollback_partial_start(self, stop_watcher: bool = False) -> None:
-        """Stop workers launched by a failed start() without claiming a stop event."""
+        """Stop workers launched by a failed start() without claiming a stop event.
+
+        stop_watcher covers a watcher this start() launched and a watcher that
+        init() started because this start() invoked init() (cold start).
+        """
         self._running = False
 
         if self.webscout:

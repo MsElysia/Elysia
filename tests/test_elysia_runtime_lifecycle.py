@@ -399,6 +399,60 @@ def test_failed_heartbeat_start_allows_retry(runtime_config, monkeypatch):
         runtime.stop()
 
 
+def test_cold_heartbeat_start_failure_stops_new_watcher(runtime_config, monkeypatch):
+    """Cold start must stop the init-created watcher if heartbeat then fails (Issue #243 Vega 2026-12-08)."""
+    runtime = ElysiaRuntime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+
+    def fail_heartbeat():
+        raise RuntimeError("synthetic heartbeat startup failure")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime, "_start_heartbeat", fail_heartbeat)
+            with pytest.raises(RuntimeError, match="synthetic heartbeat startup failure"):
+                runtime.start()
+        watcher = _watcher(runtime)
+        assert runtime.get_status()["running"] is False
+        assert watcher._thread is None or not watcher._thread.is_alive()
+        assert watcher._running is False
+
+        runtime.start()
+        assert runtime.get_status()["running"] is True
+        assert runtime._heartbeat_thread is not None
+        assert runtime._heartbeat_thread.is_alive()
+        assert watcher._running is True
+        assert _watcher_alive(runtime)
+    finally:
+        runtime.stop()
+
+
+def test_explicit_init_heartbeat_failure_leaves_initialized_watcher(
+    runtime_config, monkeypatch
+):
+    """Explicit init() owns the watcher; a later failed start() must not stop it."""
+    runtime = ElysiaRuntime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+    runtime.init()
+    watcher = _watcher(runtime)
+    assert watcher._running is True
+    assert _watcher_alive(runtime)
+
+    def fail_heartbeat():
+        raise RuntimeError("synthetic heartbeat startup failure")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime, "_start_heartbeat", fail_heartbeat)
+            with pytest.raises(RuntimeError, match="synthetic heartbeat startup failure"):
+                runtime.start()
+        assert runtime.get_status()["running"] is False
+        assert watcher._running is True
+        assert watcher._thread is not None and watcher._thread.is_alive()
+    finally:
+        runtime.stop()
+
+
 def test_stop_after_interrupted_start_stops_heartbeat_and_watcher(runtime_config):
     runtime = ElysiaRuntime(runtime_config)
     original_heartbeat = runtime._start_heartbeat
@@ -413,7 +467,8 @@ def test_stop_after_interrupted_start_stops_heartbeat_and_watcher(runtime_config
 
     assert runtime._running is False
     assert runtime._initialized is True
-    assert _watcher(runtime)._running is True
+    assert _watcher(runtime)._running is False
+    assert not _watcher_alive(runtime)
     assert runtime._heartbeat_thread is None or not runtime._heartbeat_thread.is_alive()
 
     runtime.stop()

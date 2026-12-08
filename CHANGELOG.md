@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## Product workflow 2026-12-08
+
+- `POST /control/run-acceptance` returns HTTP 500 `status: failed` when `scripts/acceptance.ps1` exits non-zero. The body keeps `exit_code`, redacted stdout, and stderr, with `success: false`.
+- A small `REPORTS/acceptance_last.log` is still copied into acceptance history. The route no longer hides that result behind `cannot access local variable 'os'`.
+- Exit code 0 still returns HTTP 200 `status: completed` with `success: true`.

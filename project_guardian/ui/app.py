@@ -1074,8 +1074,8 @@ async def run_acceptance():
                 elif log_copied:
                     acceptance_data["log_copied"] = True
                 
-                # Atomic write to history
-                import os
+                # Atomic write to history. os is the module import; a nested
+                # import would make the earlier os.replace in this function fail.
                 tmp_history = history_file.with_suffix('.tmp')
                 with open(tmp_history, 'w', encoding='utf-8') as f:
                     json.dump(acceptance_data, f, indent=2)
@@ -1087,13 +1087,14 @@ async def run_acceptance():
                 # History copy failed - continue without it
                 pass
         
+        failed = result.returncode != 0
         return JSONResponse({
-            "status": "completed",
+            "status": "failed" if failed else "completed",
             "exit_code": result.returncode,
             "stdout": stdout_redacted,
             "stderr": stderr_redacted,
-            "success": result.returncode == 0
-        })
+            "success": not failed
+        }, status_code=500 if failed else 200)
     except subprocess.TimeoutExpired:
         return JSONResponse({
             "status": "timeout",

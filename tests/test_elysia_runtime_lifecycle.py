@@ -98,11 +98,11 @@ def test_stop_after_interrupt_before_init_finishes(runtime_config, monkeypatch):
     try:
         assert runtime._initialized is False
         assert runtime._running is False
-        assert watcher._thread is not None
-        assert watcher._thread.is_alive()
+        assert watcher._running is False
+        assert watcher._thread is None or not watcher._thread.is_alive()
         runtime.stop()
         assert watcher._running is False
-        assert not watcher._thread.is_alive()
+        assert not (watcher._thread and watcher._thread.is_alive())
         types = [evt["type"] for evt in runtime.event_bus.get_recent_events(limit=50)]
         assert "stopped" in types
     finally:
@@ -422,6 +422,40 @@ def test_cold_heartbeat_start_failure_stops_new_watcher(runtime_config, monkeypa
         assert runtime._heartbeat_thread is not None
         assert runtime._heartbeat_thread.is_alive()
         assert watcher._running is True
+        assert _watcher_alive(runtime)
+    finally:
+        runtime.stop()
+
+
+def test_cold_init_error_stops_watcher_without_explicit_stop(
+    runtime_config, monkeypatch
+):
+    """Cold start must stop the init-created watcher if implicit init raises (Issue #243 Vega 2026-12-09)."""
+    runtime = ElysiaRuntime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+    init_proposals = runtime._init_proposal_system
+
+    def fail_after_proposals():
+        init_proposals()
+        raise RuntimeError("synthetic error during cold init")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime, "_init_proposal_system", fail_after_proposals)
+            with pytest.raises(RuntimeError, match="synthetic error during cold init"):
+                runtime.start()
+        watcher = _watcher(runtime)
+        assert runtime.get_status()["running"] is False
+        assert runtime._initialized is False
+        assert watcher._thread is None or not watcher._thread.is_alive()
+        assert watcher._running is False
+
+        runtime.start()
+        assert runtime.get_status()["running"] is True
+        assert runtime._initialized is True
+        assert runtime._heartbeat_thread is not None
+        assert runtime._heartbeat_thread.is_alive()
+        assert _watcher(runtime)._running is True
         assert _watcher_alive(runtime)
     finally:
         runtime.stop()

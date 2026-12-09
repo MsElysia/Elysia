@@ -66,12 +66,18 @@ class ElysiaRuntime:
 
     def start(self) -> None:
         # Watcher ownership: init() starts the proposal watcher before start()
-        # tracks workers. A cold start that later fails must stop that watcher.
+        # tracks workers. A cold start that later fails must stop that watcher,
+        # including when implicit init itself raises after launching it.
+        # Claim ownership before init() so a raise cannot skip rollback.
         # An explicit init() before start() keeps the deliberately created one.
         initialized_here = False
-        if not self._initialized:
-            self.init()
-            initialized_here = True
+        try:
+            if not self._initialized:
+                initialized_here = True
+                self.init()
+        except BaseException:
+            self._rollback_partial_start(stop_watcher=initialized_here)
+            raise
 
         if self._running:
             logger.warning("Runtime already running")
@@ -146,7 +152,8 @@ class ElysiaRuntime:
         """Stop workers launched by a failed start() without claiming a stop event.
 
         stop_watcher covers a watcher this start() launched and a watcher that
-        init() started because this start() invoked init() (cold start).
+        init() started because this start() invoked init() (cold start),
+        including when that implicit init raises before _initialized is set.
         """
         self._running = False
 

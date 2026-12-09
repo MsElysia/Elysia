@@ -807,25 +807,61 @@
 
         loadEaiScenario();
 
+        function acceptanceResultText(data) {
+            const body = data && typeof data === 'object' ? data : {};
+            if (body.success === true) {
+                return [
+                    'Acceptance completed',
+                    `Exit Code: ${body.exit_code}`,
+                    '',
+                    'STDOUT:',
+                    body.stdout ?? '',
+                    '',
+                    'STDERR:',
+                    body.stderr ?? ''
+                ].join('\n');
+            }
+            const lines = ['Acceptance failed'];
+            if (typeof body.message === 'string' && body.message) {
+                lines.push(body.message);
+            } else if (typeof body.detail === 'string' && body.detail) {
+                lines.push(body.detail);
+            }
+            if (body.exit_code !== undefined && body.exit_code !== null) {
+                lines.push(`Exit Code: ${body.exit_code}`);
+            }
+            if (body.stdout != null || body.stderr != null) {
+                lines.push('', 'STDOUT:', body.stdout ?? '', '', 'STDERR:', body.stderr ?? '');
+            }
+            return lines.join('\n');
+        }
+
         async function runAcceptance() {
             const outputDiv = document.getElementById('acceptance-output');
             const contentDiv = document.getElementById('output-content');
+            const heading = outputDiv.querySelector('h2');
             outputDiv.style.display = 'block';
+            if (heading) {
+                heading.textContent = 'Acceptance run';
+            }
             contentDiv.textContent = 'Running acceptance script...';
-            
+
             try {
                 const response = await fetch('/control/run-acceptance', {
                     method: 'POST'
                 });
                 const data = await response.json();
-                
-                if (data.success) {
-                    contentDiv.textContent = `Exit Code: ${data.exit_code}\n\nSTDOUT:\n${data.stdout}\n\nSTDERR:\n${data.stderr}`;
-                } else {
-                    contentDiv.textContent = `Exit Code: ${data.exit_code}\n\nSTDOUT:\n${data.stdout}\n\nSTDERR:\n${data.stderr}`;
+                contentDiv.textContent = acceptanceResultText(data);
+                if (heading) {
+                    heading.textContent = data && data.success === true
+                        ? 'Acceptance completed'
+                        : 'Acceptance failed';
                 }
             } catch (error) {
-                contentDiv.textContent = `Error: ${error.message}`;
+                contentDiv.textContent = `Acceptance failed\nError: ${error.message}`;
+                if (heading) {
+                    heading.textContent = 'Acceptance failed';
+                }
             }
         }
         

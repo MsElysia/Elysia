@@ -497,3 +497,13 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## Product workflow 2026-12-09
+
+- The dashboard `runAcceptance` action labels a run `Acceptance failed` when `success` is not true, including a non-zero exit that the API still returns as HTTP 200 `status: completed`.
+- A completed run is labeled `Acceptance completed`. Timeout, error, and missing-script responses keep their `message` or `detail` under the failure label.
+
+## Product workflow 2026-12-09
+
+- The dashboard `runAcceptance` action labels a run `Acceptance failed` when `success` is not true, including a non-zero exit that the API still returns as HTTP 200 `status: completed`.
+- A completed run is labeled `Acceptance completed`. Timeout, error, and missing-script responses keep their `message` or `detail` under the failure label.

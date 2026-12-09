@@ -3577,3 +3577,47 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+
+---
+
+## Product workflow 2026-12-09 — acceptance result label
+
+**Status:** COMPLETED on this branch. Not on `main`. No PR.
+
+**Branch:** `cursor/bc-62c494f8-b290-464f-a3f5-b10315ba7291-a243`
+
+**Base:** `722d8e4` (`origin/main`). Not based on the 2026-12-08 acceptance-status branch `origin/cursor/bc-9c121cde-3f8d-40d7-8035-a833882e4114-ea60` (`63f105c`, handoff `a48a4db`).
+
+**Implementation commit:** `e7fda32283df53602acec64f3326a8a627939c4c`
+
+**Files:**
+- `project_guardian/ui/templates/dashboard.html`
+- `tests/test_ui_acceptance_label.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md` (this handoff)
+
+**Behavior:**
+- `runAcceptance` labels the panel `Acceptance failed` when the response `success` is not true. The text includes the exit code and redacted streams when those fields are present.
+- `success: true` is labeled `Acceptance completed`.
+- A timeout or error body shows its `message` under the failure label. A missing script shows `detail`. A response that cannot be read shows `Acceptance failed` and the error text.
+- On this branch, a non-zero script still returns HTTP 200 `status: completed` with `success: false`. The panel uses `success`, so that body is labeled failed.
+
+**Evidence:**
+- Before, live HTTP at port 8766 was 200 `{"status":"completed","exit_code":3,"stdout":"","stderr":"fictional acceptance failed\n","success":false}`. Both branches of `runAcceptance` wrote the same exit-code text.
+- After: `ACCEPTANCE_LABEL_ARTIFACTS=/opt/cursor/artifacts PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_acceptance_label.py -v --tb=short` — 1 passed. TestClient confirmed HTTP 200 `success: false` for exit 3. Headless Chrome opened the rendered dashboard, clicked Run Acceptance, and the panel showed `Acceptance failed`, exit code 3, redacted `api_key`, and `fictional acceptance failed`. A second click after `exit 0` showed `Acceptance completed` and exit code 0. A click with `powershell` removed from `PATH` showed `Acceptance failed` and the runtime's missing-binary message. A click with the script removed showed `acceptance.ps1 not found`.
+- This environment has no `powershell` or `pwsh`. A stub `powershell` on `PATH` ran through the real `subprocess.run`. The 300 second timeout was not waited out. The page function was called with the route's timeout body and returned `Acceptance failed` plus `Acceptance script timed out after 5 minutes`.
+- `GET /` still raises `TypeError: unhashable type: 'dict'` on Starlette 1.7.0. Reproduced before the edit. The browser used a Jinja render of `dashboard.html` and forwarded `POST /control/run-acceptance` to live uvicorn. The app's own page route was not fixed.
+
+**Limitations:**
+- The Run Acceptance button is not served by `GET /` until the Starlette page-render fix on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`) is integrated. Do not copy it.
+- HTTP 500 `status: failed` for a non-zero exit stays on `origin/cursor/bc-9c121cde-3f8d-40d7-8035-a833882e4114-ea60` (`63f105c`, handoff `a48a4db`). Do not copy it. Curl on this branch still sees `status: completed` when `success` is false.
+- Do not copy the review-list status fix, the repeat-decision fix, the task-create activation fix, the task-create overwrite fix, the `READ_ONLY_ANALYSIS` create fix, or the current-task type checks.
+
+**Ownership:**
+- Did not edit `project_guardian/ui/app.py` or `project_guardian/ui_control_panel.py`. Open draft PR #235 and PR #253 still own the panel. PR #228 also touches it.
+- Did not edit `elysia/runtime.py`, `elysia/cli.py`, or `elysia/core/proposal_system.py`. Functional runtime safety today is `2b6e3e4` on `origin/cursor/bc-b116f2a7-9aff-4662-892e-0e8050826d2f-7eb4` (`bc-b116f2a7`) and changes only those runtime files plus `tests/test_elysia_runtime_lifecycle.py`.
+- No memory-workflow lane ran today.
+- `CURRENT_TASK` remains `NONE`. `TASK-0053` remains OPEN review-only on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Pick a different unclaimed API or dashboard error path. Do not copy this label, the HTTP 500 acceptance-status fix, or the Starlette page-render fix. A branch commit is not integrated product readiness.

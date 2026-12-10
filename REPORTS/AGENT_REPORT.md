@@ -3577,3 +3577,36 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## 2026-12-10 mutation blank path
+
+**Status:** COMPLETE on this branch. Not on `main`. No PR.
+
+**Implementation commit:** `d721ecd35a6c25106abade821bfd45a1482c43c5`
+
+**Base:** `722d8e4fe85d7e42ac34066c2d651849d15e734c` (`origin/main`). Not based on the 2026-12-09 acceptance-label branch.
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_mutation_blank_path.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `POST /mutations/create` returns HTTP 400 `At least one file change required` when every file path is empty after stripping. No `MUTATIONS/<name>.json` is written. A blank path mixed with a relative path is skipped, and the payload stores the relative path only. An empty file body is still a change.
+
+**Before:** TestClient `POST /mutations/create` for `fictional-blank.json` with path `   ` returned HTTP 200 `created` at `/tmp/elysia-before-mutation-blank`. The file contained `"touched_paths": []` and `"changes": []`.
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_mutation_blank_path.py -v --tb=short` — 2 passed. TestClient and live uvicorn on loopback. Fictional names only. No external service.
+
+**Limitations:**
+- `GET /mutations/new` still raises `TypeError: unhashable type: 'dict'` on Starlette 1.7.0, so the builder page is not served. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- An existing payload name is still replaced. That fix stays on `origin/cursor/bc-4b39d6fd-78c2-4e7f-b733-cfa9c6f3e8ba-602a` (`7f28626`, handoff `bc85615`).
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 still owns it. PR #253 is open and was not edited.
+- `project_guardian/__init__.py` still imports missing `project_guardian.module_activity`. Do not add that module here. `python -m uvicorn project_guardian.ui.app:app` still exits 1. The tests load `project_guardian.ui.app` without that package init.
+- Functional runtime safety today is `e602c48` on `origin/cursor/bc-639eea7e-4eb8-48b3-87ee-9bfecc93cabc-c805` (`elysia/cli.py`, `elysia/core/proposal_system.py`, `elysia/runtime.py`, `tests/test_elysia_runtime_lifecycle.py` only).
+
+**Queue:** `CURRENT_TASK: NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Pick a different unclaimed API or dashboard error path. Do not copy this blank-path check, the payload overwrite fix, or the Starlette page-render fix. Re-check PR #235 and PR #253 before editing `project_guardian/ui_control_panel.py`. A branch commit is not integrated product readiness.

@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-12-10 mutation blank path
+
+- `POST /mutations/create` returns HTTP 400 `At least one file change required` when every file path is empty after stripping. No mutation file is written.
+- A blank path mixed with a relative path is skipped. The payload stores the relative path only.
+- An empty file body is still a change. An existing payload name is still replaced on this branch.

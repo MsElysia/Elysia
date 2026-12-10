@@ -1576,6 +1576,9 @@ async def create_mutation(
             "path": path,
             "content": content
         })
+
+    if not changes:
+        raise HTTPException(status_code=400, detail="At least one file change required")
     
     # Validate touched_paths matches changes[].path set
     change_paths_set = set(ch["path"] for ch in changes)

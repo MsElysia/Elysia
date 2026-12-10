@@ -73,6 +73,13 @@ class ElysiaRuntime:
         initialized_here = False
         try:
             if not self._initialized:
+                # A previous failed implicit init may still own a stopping
+                # watcher. Refuse before init() can replace that ProposalSystem.
+                leftover_watcher = self._leftover_watcher()
+                if leftover_watcher:
+                    raise RuntimeError(
+                        "ProposalWatcher previous generation is still stopping"
+                    )
                 initialized_here = True
                 self.init()
         except BaseException:
@@ -88,16 +95,11 @@ class ElysiaRuntime:
         leftover_heartbeat = bool(
             self._heartbeat_thread and self._heartbeat_thread.is_alive()
         )
+        leftover_watcher = self._leftover_watcher()
         watcher = (
             getattr(self.proposal_system, "watcher", None)
             if self.proposal_system
             else None
-        )
-        leftover_watcher = bool(
-            watcher
-            and not watcher._running
-            and watcher._thread
-            and watcher._thread.is_alive()
         )
 
         # A timed join can return while a previous emit/scan is still in
@@ -147,6 +149,20 @@ class ElysiaRuntime:
 
         # Keep the main thread alive when invoked via CLI.
         # Callers embedding the runtime can ignore this and manage their own loop.
+
+    def _leftover_watcher(self) -> bool:
+        """True when a prior watcher generation is still joining after stop."""
+        watcher = (
+            getattr(self.proposal_system, "watcher", None)
+            if self.proposal_system
+            else None
+        )
+        return bool(
+            watcher
+            and not watcher._running
+            and watcher._thread
+            and watcher._thread.is_alive()
+        )
 
     def _rollback_partial_start(self, stop_watcher: bool = False) -> None:
         """Stop workers launched by a failed start() without claiming a stop event.

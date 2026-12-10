@@ -65,7 +65,8 @@ def _document_unit_key(memory: Any) -> Optional[str]:
     the same bytes a no-op.
     """
     try:
-        if memory.get("category") not in _DOCUMENT_UNIT_CATEGORIES:
+        category = memory.get("category")
+        if not isinstance(category, str) or category not in _DOCUMENT_UNIT_CATEGORIES:
             return None
         metadata = memory.get("metadata")
         source_id = metadata.get("source_id") if isinstance(metadata, dict) else None

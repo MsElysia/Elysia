@@ -842,3 +842,77 @@ def test_monitor_pressure_path_never_leaves_a_half_imported_document(tmp_path):
     kept_doc = _rows_for(disk, MILL_SOURCE)
     assert kept_doc == [] or len(kept_doc) == 33, "document is whole or gone, never partial"
     assert disk[-1]["metadata"]["fact_id"] == "fact_0000000000000001"
+
+
+@pytest.mark.parametrize("category", [["legacy"], {"legacy": True}], ids=["list", "object"])
+@pytest.mark.parametrize(
+    "days_ago,priority,legacy_wins",
+    [(2, 0.9, False), (2, 0.95, True), (0, 0.9, True)],
+    ids=["older-tie-loses", "higher-priority-wins", "newer-tie-wins"],
+)
+def test_legacy_nonstring_category_obeys_cap(tmp_path, category, days_ago, priority, legacy_wins):
+    path = tmp_path / "guardian_memory.json"
+    legacy = _ledger_entry(1, _recent_stamp(days_ago), priority=priority)
+    legacy["category"] = category
+    ordinary = _ledger_entry(2, _recent_stamp(1), priority=0.9)
+    entries = [legacy, ordinary]
+    _seed(path, entries)
+    memory = _open(path)
+    assert not memory.persistence_blocked
+    assert memory.memory_log == entries
+
+    result = memory.consolidate(max_memories=1, keep_recent_days=30)
+
+    expected = [legacy if legacy_wins else ordinary]
+    assert result["action"] == "consolidated", result
+    assert result["action_taken"] is True and result["persisted"] is True
+    assert result["original_count"] == 2 and result["final_count"] == 1
+    assert result["removed"] == 1 and result["documents_removed"] == []
+    assert memory.memory_log == _disk(path) == expected
+    reopened = _open(path)
+    assert not reopened.persistence_blocked
+    assert reopened.memory_log == expected
+
+
+@pytest.mark.parametrize(
+    "category", [["document_chunk"], {"category": "document_source"}],
+    ids=["list", "object"],
+)
+def test_legacy_category_does_not_join_document_unit(tmp_path, category):
+    path = tmp_path / "guardian_memory.json"
+    doc = _document_rows(MILL_SOURCE, chunks=3, start_days_ago=45)
+    legacy = _ledger_entry(1, _old_stamp(60), priority=0.75)
+    legacy["category"] = category
+    legacy["metadata"]["source_id"] = MILL_SOURCE
+    _seed(path, [legacy] + doc)
+    memory = _open(path)
+
+    result = memory.consolidate(max_memories=len(doc), keep_recent_days=30)
+
+    assert result["action"] == "consolidated", result
+    assert result["persisted"] is True and result["removed"] == 1
+    assert result["documents_removed"] == []
+    assert memory.memory_log == _disk(path) == doc
+    reopened = _open(path)
+    assert not reopened.persistence_blocked and reopened.memory_log == doc
+
+
+@pytest.mark.parametrize("category", [["legacy"], {"legacy": True}], ids=["list", "object"])
+def test_legacy_category_failed_save_preserves_rows(tmp_path, category, monkeypatch):
+    path = tmp_path / "guardian_memory.json"
+    legacy = _ledger_entry(1, _recent_stamp(2), priority=0.9)
+    legacy["category"] = category
+    ordinary = _ledger_entry(2, _recent_stamp(1), priority=0.9)
+    entries = [legacy, ordinary]
+    _seed(path, entries)
+    memory = _open(path)
+    before = path.read_bytes()
+    monkeypatch.setattr(memory, "_save", lambda: (_ for _ in ()).throw(RuntimeError("synthetic disk full")))
+
+    result = memory.consolidate(max_memories=1, keep_recent_days=30)
+
+    assert result["action"] == "error" and result["no_op_reason"] == "save_failed"
+    assert result["persisted"] is False and result["removed"] == 0
+    assert memory.memory_log == entries and path.read_bytes() == before
+    reopened = _open(path)
+    assert not reopened.persistence_blocked and reopened.memory_log == entries

@@ -7,11 +7,37 @@ Automatic memory cleanup and consolidation to reduce memory usage
 
 import logging
 import json
+import threading
 from datetime import datetime, timedelta
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+def _cleanup_failure(reason, error, count=None):
+    """Keep existing report keys while distinguishing failed persistence."""
+    return {
+        "action": "error", "attempted": True, "action_taken": False,
+        "no_op_reason": reason, "original_count": count, "final_count": count,
+        "removed": 0, "persisted": False, "error": str(error),
+        "metadata_before": 0, "metadata_after": 0,
+        "faiss_before": 0, "faiss_after": 0,
+        "rss_before_mb": 0.0, "rss_after_mb": 0.0,
+        "vector_rebuild_status": "not_attempted", "vector_rebuild_success": False,
+    }
+
+
+def _commit_selection(primary, selected):
+    """Call under the existing primary save lock; restore live rows on failure."""
+    previous = primary.memory_log
+    primary.memory_log = selected
+    try:
+        if primary._save() is not True:
+            raise RuntimeError("Primary cleanup save did not confirm persistence")
+    except Exception:
+        primary.memory_log = previous
+        raise
+
 
 class MemoryCleanup:
     """Memory cleanup and optimization utilities"""
@@ -25,7 +51,26 @@ class MemoryCleanup:
         """
         self.memory_core = memory_core
     
+    def _run_locked(self, operation, *args):
+        primary = getattr(self.memory_core, "json_memory", self.memory_core)
+        try:
+            # MemoryCore takes its load lock before its save lock.
+            if hasattr(primary, "load_if_needed"):
+                primary.load_if_needed()
+            lock = getattr(primary, "_save_file_lock", None)
+            if not isinstance(lock, type(threading.RLock())):
+                return _cleanup_failure("primary_lock_unavailable", "Cleanup requires a primary save lock")
+            with lock:
+                if getattr(primary, "persistence_blocked", False):
+                    return _cleanup_failure("persistence_blocked", "Primary memory writes are fenced")
+                return operation(*args)
+        except Exception as exc:
+            return _cleanup_failure("consolidation_error", exc)
+
     def consolidate_memories(self, max_memories: int = 4000, keep_recent_days: int = 30) -> Dict[str, Any]:
+        return self._run_locked(self._consolidate_memories_locked, max_memories, keep_recent_days)
+
+    def _consolidate_memories_locked(self, max_memories: int, keep_recent_days: int) -> Dict[str, Any]:
         """
         Authoritative cleanup for JSON + vector memory.
         Handles both MemoryCore and EnhancedMemoryCore without causing a second heavy spike.
@@ -35,11 +80,6 @@ class MemoryCleanup:
         is_enhanced = hasattr(mem, "json_memory") and hasattr(mem, "vector_memory")
         json_mem = mem.json_memory if is_enhanced else mem
         vector_mem = mem.vector_memory if is_enhanced else None
-
-        if hasattr(json_mem, "load_if_needed"):
-            json_mem.load_if_needed()
-        if vector_mem is not None and hasattr(vector_mem, "load_if_needed"):
-            vector_mem.load_if_needed()
 
         if not hasattr(json_mem, "memory_log"):
             return {
@@ -89,6 +129,7 @@ class MemoryCleanup:
                 "rss_after_mb": rss_before_mb,
                 "vector_rebuild_status": "not_applicable" if vector_mem is None else "deferred",
                 "vector_rebuild_success": vector_mem is None,
+                "persisted": None,
                 "error": None,
             }
         
@@ -130,93 +171,21 @@ class MemoryCleanup:
                 memories_to_keep.sort(key=lambda x: x.get("priority", 0.5), reverse=True)
                 memories_to_keep = memories_to_keep[:max_memories]
             
-            # Update JSON memory log
+            # Commit authoritative JSON before any derived vector work.
             removed_count = original_count - len(memories_to_keep)
-            json_mem.memory_log = memories_to_keep
+            try:
+                _commit_selection(json_mem, memories_to_keep)
+            except Exception as exc:
+                return _cleanup_failure("save_failed", exc, original_count)
 
-            # Vector reconciliation (EnhancedMemoryCore only)
-            from .memory_vector import VECTOR_REBUILD_SAFE_MAX
-            metadata_before = 0
-            metadata_after = 0
-            faiss_before = 0
-            faiss_after = 0
-            vector_rebuild_status = "not_applicable"
-            vector_rebuild_success = True
-            vector_error = None
-
-            if vector_mem is not None:
-                vector_rebuild_status = "deferred"
-                vector_rebuild_success = False
-                try:
-                    # Before metrics
-                    try:
-                        metadata_before = len(getattr(vector_mem, "metadata", []) or [])
-                    except Exception:
-                        metadata_before = 0
-                    try:
-                        idx = getattr(vector_mem, "index", None)
-                        faiss_before = int(idx.ntotal) if idx is not None and hasattr(idx, "ntotal") else 0
-                    except Exception:
-                        faiss_before = 0
-
-                    kept_count = len(memories_to_keep)
-                    if kept_count <= VECTOR_REBUILD_SAFE_MAX:
-                        from .memory_vector import VectorMemory  # type: ignore
-                        if isinstance(vector_mem, VectorMemory):
-                            vector_metrics = vector_mem._reconcile_with_memories(memories_to_keep, VECTOR_REBUILD_SAFE_MAX)
-                            metadata_after = vector_metrics.get("metadata_after", metadata_before)
-                            faiss_after = vector_metrics.get("faiss_after", faiss_before)
-                            vector_rebuild_status = vector_metrics.get("vector_rebuild_status", "rebuilt")
-                            vector_rebuild_success = vector_metrics.get("vector_rebuild_success", False)
-                            vector_error = vector_metrics.get("error")
-                        else:
-                            vector_error = "Unknown vector memory implementation; cannot reconcile safely"
-                            vector_rebuild_status = "failed"
-                            vector_rebuild_success = False
-                            try:
-                                setattr(vector_mem, "degraded", True)
-                                setattr(vector_mem, "rebuild_pending", False)
-                            except Exception:
-                                pass
-                            if hasattr(vector_mem, "record_rebuild_outcome"):
-                                vector_mem.record_rebuild_outcome("failed", "unknown vector impl", vector_error[:200])
-                    else:
-                        # Defer rebuild under pressure / large kept set
-                        vector_error = (
-                            f"kept set exceeded safe rebuild threshold "
-                            f"({kept_count}>{VECTOR_REBUILD_SAFE_MAX}); rebuild deferred"
-                        )
-                        vector_rebuild_status = "deferred"
-                        vector_rebuild_success = False
-                        metadata_after = metadata_before
-                        faiss_after = faiss_before
-                        try:
-                            setattr(vector_mem, "degraded", True)
-                            setattr(vector_mem, "rebuild_pending", True)
-                        except Exception:
-                            pass
-                        if hasattr(vector_mem, "record_rebuild_outcome"):
-                            vector_mem.record_rebuild_outcome(
-                                "skipped", f"kept set exceeded safe threshold ({kept_count}>{VECTOR_REBUILD_SAFE_MAX})", None
-                            )
-                except Exception as e:
-                    # Vector reconciliation failed; mark degraded but keep JSON cleanup
-                    vector_error = str(e)
-                    vector_rebuild_status = "failed"
-                    vector_rebuild_success = False
-                    metadata_after = metadata_before
-                    faiss_after = faiss_before
-                    try:
-                        setattr(vector_mem, "degraded", True)
-                        setattr(vector_mem, "rebuild_pending", False)
-                    except Exception:
-                        pass
-                    if hasattr(vector_mem, "record_rebuild_outcome"):
-                        vector_mem.record_rebuild_outcome("failed", "exception", str(e)[:200])
+            vector = self._reconcile_vector(vector_mem, memories_to_keep)
 
             # Force garbage collection to free memory
-            import gc
-            gc.collect()
+            try:
+                import gc
+                gc.collect()
+            except Exception:
+                pass
 
             # Capture RSS after cleanup
             rss_after_mb = rss_before_mb
@@ -226,10 +195,6 @@ class MemoryCleanup:
                 rss_after_mb = proc.memory_info().rss / (1024 * 1024)
             except Exception:
                 pass
-            
-            # Save consolidated memories
-            if hasattr(json_mem, '_save'):
-                json_mem._save()
             
             logger.info(f"Memory consolidation: {original_count} -> {len(memories_to_keep)} (removed {removed_count})")
             
@@ -241,15 +206,10 @@ class MemoryCleanup:
                 "original_count": original_count,
                 "final_count": len(memories_to_keep),
                 "removed": removed_count,
-                "metadata_before": metadata_before,
-                "metadata_after": metadata_after,
-                "faiss_before": faiss_before,
-                "faiss_after": faiss_after,
                 "rss_before_mb": rss_before_mb,
                 "rss_after_mb": rss_after_mb,
-                "vector_rebuild_status": vector_rebuild_status,
-                "vector_rebuild_success": vector_rebuild_success,
-                "error": vector_error,
+                "persisted": True,
+                **vector,
             }
             
         except Exception as e:
@@ -273,7 +233,110 @@ class MemoryCleanup:
                 "error": str(e),
             }
     
+    def _reconcile_vector(self, vector_mem, memories_to_keep):
+        """Reuse the existing optional vector reconciliation after primary commit."""
+        # Vector reconciliation (EnhancedMemoryCore only)
+        metadata_before = 0
+        metadata_after = 0
+        faiss_before = 0
+        faiss_after = 0
+        vector_rebuild_status = "not_applicable"
+        vector_rebuild_success = True
+        vector_error = None
+
+        if vector_mem is not None:
+            vector_rebuild_status = "deferred"
+            vector_rebuild_success = False
+            try:
+                from .memory_vector import VECTOR_REBUILD_SAFE_MAX
+                # Before metrics
+                try:
+                    metadata_before = len(getattr(vector_mem, "metadata", []) or [])
+                except Exception:
+                    metadata_before = 0
+                try:
+                    idx = getattr(vector_mem, "index", None)
+                    faiss_before = int(idx.ntotal) if idx is not None and hasattr(idx, "ntotal") else 0
+                except Exception:
+                    faiss_before = 0
+
+                kept_count = len(memories_to_keep)
+                if kept_count <= VECTOR_REBUILD_SAFE_MAX:
+                    from .memory_vector import VectorMemory  # type: ignore
+                    if isinstance(vector_mem, VectorMemory):
+                        vector_metrics = vector_mem._reconcile_with_memories(memories_to_keep, VECTOR_REBUILD_SAFE_MAX)
+                        metadata_after = vector_metrics.get("metadata_after", metadata_before)
+                        faiss_after = vector_metrics.get("faiss_after", faiss_before)
+                        vector_rebuild_status = vector_metrics.get("vector_rebuild_status", "rebuilt")
+                        vector_rebuild_success = vector_metrics.get("vector_rebuild_success") is True
+                        vector_error = vector_metrics.get("error")
+                    else:
+                        vector_error = "Unknown vector memory implementation; cannot reconcile safely"
+                        vector_rebuild_status = "failed"
+                        vector_rebuild_success = False
+                        try:
+                            setattr(vector_mem, "degraded", True)
+                            setattr(vector_mem, "rebuild_pending", False)
+                        except Exception:
+                            pass
+                        if hasattr(vector_mem, "record_rebuild_outcome"):
+                            vector_mem.record_rebuild_outcome("failed", "unknown vector impl", vector_error[:200])
+                else:
+                    # Defer rebuild under pressure / large kept set
+                    vector_error = (
+                        f"kept set exceeded safe rebuild threshold "
+                        f"({kept_count}>{VECTOR_REBUILD_SAFE_MAX}); rebuild deferred"
+                    )
+                    vector_rebuild_status = "deferred"
+                    vector_rebuild_success = False
+                    metadata_after = metadata_before
+                    faiss_after = faiss_before
+                    try:
+                        setattr(vector_mem, "degraded", True)
+                        setattr(vector_mem, "rebuild_pending", True)
+                    except Exception:
+                        pass
+                    if hasattr(vector_mem, "record_rebuild_outcome"):
+                        vector_mem.record_rebuild_outcome(
+                            "skipped", f"kept set exceeded safe threshold ({kept_count}>{VECTOR_REBUILD_SAFE_MAX})", None
+                        )
+            except Exception as e:
+                # Vector reconciliation failed; mark degraded but keep JSON cleanup
+                vector_error = str(e)
+                vector_rebuild_status = "failed"
+                vector_rebuild_success = False
+                metadata_after = metadata_before
+                faiss_after = faiss_before
+                try:
+                    setattr(vector_mem, "degraded", True)
+                    setattr(vector_mem, "rebuild_pending", False)
+                except Exception:
+                    pass
+                try:
+                    if hasattr(vector_mem, "record_rebuild_outcome"):
+                        vector_mem.record_rebuild_outcome("failed", "exception", str(e)[:200])
+                except Exception:
+                    pass
+
+        if vector_mem is not None and not vector_rebuild_success:
+            try:
+                vector_mem.degraded = True
+                if vector_rebuild_status == "deferred":
+                    vector_mem.rebuild_pending = True
+            except Exception:
+                pass
+        return {
+            "metadata_before": metadata_before, "metadata_after": metadata_after,
+            "faiss_before": faiss_before, "faiss_after": faiss_after,
+            "vector_rebuild_status": vector_rebuild_status,
+            "vector_rebuild_success": vector_rebuild_success,
+            "error": vector_error,
+        }
+
     def cleanup_old_memories(self, days: int = 90, min_priority: float = 0.3) -> Dict[str, Any]:
+        return self._run_locked(self._cleanup_old_memories_locked, days, min_priority)
+
+    def _cleanup_old_memories_locked(self, days: int, min_priority: float) -> Dict[str, Any]:
         """
         Remove old low-priority memories.
         
@@ -284,17 +347,19 @@ class MemoryCleanup:
         Returns:
             Dictionary with cleanup results
         """
-        if not hasattr(self.memory_core, 'memory_log'):
-            return {"error": "Memory core does not have memory_log"}
-        
-        original_count = len(self.memory_core.memory_log)
+        primary = getattr(self.memory_core, "json_memory", self.memory_core)
+        vector_mem = getattr(self.memory_core, "vector_memory", None)
+        if not hasattr(primary, "memory_log"):
+            return _cleanup_failure("memory_core_no_memory_log", "Memory core does not have memory_log")
+
+        original_count = len(primary.memory_log)
         cutoff_date = datetime.now() - timedelta(days=days)
         
         try:
             kept_memories = []
             removed_memories = []
             
-            for memory in self.memory_core.memory_log:
+            for memory in primary.memory_log:
                 memory_time = memory.get("time", "")
                 priority = memory.get("priority", 0.5)
                 
@@ -312,12 +377,26 @@ class MemoryCleanup:
                 else:
                     removed_memories.append(memory)
             
-            # Update memory log
-            self.memory_core.memory_log = kept_memories
-            
-            # Save
-            if hasattr(self.memory_core, '_save'):
-                self.memory_core._save()
+            try:
+                _commit_selection(primary, kept_memories)
+            except Exception as exc:
+                return _cleanup_failure("save_failed", exc, original_count)
+
+            # Age cleanup previously had no derived rebuild. Mark an attached
+            # index stale without initiating a new embedding/rebuild operation.
+            vector_status = "not_applicable"
+            vector_success = True
+            if vector_mem is not None and removed_memories:
+                vector_status = "deferred"
+                vector_success = False
+                try:
+                    vector_mem.degraded = True
+                    vector_mem.rebuild_pending = True
+                except Exception:
+                    vector_status = "failed"
+            elif vector_mem is not None:
+                vector_status = "unchanged"
+                vector_success = not getattr(vector_mem, "degraded", False)
             
             logger.info(f"Memory cleanup: {original_count} -> {len(kept_memories)} (removed {len(removed_memories)})")
             
@@ -325,12 +404,16 @@ class MemoryCleanup:
                 "action": "cleaned",
                 "original_count": original_count,
                 "final_count": len(kept_memories),
-                "removed": len(removed_memories)
+                "removed": len(removed_memories),
+                "persisted": True,
+                "action_taken": True,
+                "vector_rebuild_status": vector_status,
+                "vector_rebuild_success": vector_success,
             }
-            
+
         except Exception as e:
             logger.error(f"Error cleaning up memories: {e}")
-            return {"error": str(e)}
+            return _cleanup_failure("consolidation_error", e, original_count)
     
     def get_memory_size_estimate(self) -> Dict[str, Any]:
         """

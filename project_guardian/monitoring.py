@@ -973,6 +973,12 @@ class SystemMonitor:
                         result["rss_after_mb"] = consol_result.get("rss_after_mb", rss_before_mb)
                         result["vector_rebuild_status"] = consol_result.get("vector_rebuild_status", "not_applicable")
                         result["error"] = consol_result.get("error")
+                        if consol_result.get("action") == "error":
+                            result["action_taken"] = False
+                            _log_terminal(CLEANUP_OUTCOME_FAILED,
+                                          f"[Auto-Cleanup #{cleanup_id}] Emergency consolidation failed",
+                                          "warning")
+                            return result
                         if result["action_taken"]:
                             self._pressure_no_op_count = 0
                             _log_terminal(

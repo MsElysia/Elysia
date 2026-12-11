@@ -884,7 +884,6 @@ class EnhancedMemoryCore:
         """
         Consolidate both JSON and vector memory using the authoritative cleanup path.
         """
-        self.load_if_needed()
         from .memory_cleanup import MemoryCleanup
         cleanup = MemoryCleanup(self)
         return cleanup.consolidate_memories(max_memories=max_memories, keep_recent_days=keep_recent_days)
@@ -1033,5 +1032,6 @@ class EnhancedMemoryCore:
         Returns:
             Dictionary with cleanup statistics
         """
-        return self.json_memory.cleanup_old_memories(days=days, min_priority_to_keep=min_priority_to_keep)
+        from .memory_cleanup import MemoryCleanup
+        return MemoryCleanup(self).cleanup_old_memories(days=days, min_priority=min_priority_to_keep)
 

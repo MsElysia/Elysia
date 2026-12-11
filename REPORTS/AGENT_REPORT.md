@@ -3577,3 +3577,37 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## 2026-12-11 diff path scope
+
+**Status:** COMPLETE on this branch. Not on `main`. No PR.
+
+**Implementation commit:** `ea090ded52f534c4e0cc85c9a5e36631ff86928e`
+
+**Base:** `722d8e4fe85d7e42ac34066c2d651849d15e734c` (`origin/main`). Not based on the 2026-12-10 blank-path branch.
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_diff_path_scope.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `GET /diff` returns HTTP 400 `Invalid mutation filename` when the mutation query is absolute, contains `..`, or resolves outside `MUTATIONS/`, including a symlink. It returns HTTP 400 `Invalid path` when the compared path is absolute, contains `..`, or resolves outside the repository, including a symlink. Those files are not opened. A missing payload name returns HTTP 404 `Mutation file not found`. A relative path that is not in `touched_paths` still returns HTTP 400 `Path not in mutation touched_paths`. `mutation=fictional.json` and `mutation=MUTATIONS/fictional.json` for `notes/fictional.txt` still reach the renderer.
+
+**Before:** At `/tmp/elysia-before-diff-b62t_jxz`, with the outside files mode `000`, live-equivalent TestClient returned HTTP 500 `Error reading mutation file: [Errno 13] Permission denied` for absolute `/tmp/elysia-before-outside-8ll6jl8b/fictional-outside.json` and for symlink `fictional-link.json`. An absolute compared path returned HTTP 500 `Internal Server Error` after the handler continued into the renderer. An earlier readable probe at `/tmp/elysia-before-diff-9cpo88h_` reached `TemplateResponse` for the absolute mutation, which means the outside payload and secret were opened.
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_diff_path_scope.py -v --tb=short` — 2 passed. TestClient and live uvicorn on loopback. After probe at `/tmp/elysia-after-diff-kx2ny_aa` returned HTTP 400 for the absolute mutation, the symlink, and the absolute path, with no permission-denied path in the body. `notes/fictional.txt` and `MUTATIONS/fictional.json` returned HTTP 500 `Internal Server Error` from `TypeError: unhashable type: 'dict'` at `templates.TemplateResponse`. Fictional names only. No external service.
+
+**Limitations:**
+- A valid in-repo diff still does not render on Starlette 1.7.0. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- `GET /mutations/{filename}` still reads payload paths that leave the repository when it computes current hashes. Not changed.
+- Blank mutation paths and payload overwrite stay on their branches: `origin/cursor/bc-07ec7a51-092b-4660-85a3-c657a5befd36-1d14` (`d721ecd`, handoff `3d7562a`) and `origin/cursor/bc-4b39d6fd-78c2-4e7f-b733-cfa9c6f3e8ba-602a` (`7f28626`, handoff `bc85615`). Do not copy them.
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 and PR #253 still own it. PR #228 also touches that area and was not edited.
+- `project_guardian/__init__.py` still imports missing `project_guardian.module_activity`. Do not add that module here. `python -m uvicorn project_guardian.ui.app:app` still exits 1. The tests load `project_guardian.ui.app` without that package init.
+- Functional runtime safety today is `7c1519d` on `origin/cursor/bc-a6f96969-f805-449d-b182-7512260ea7bc-6d8f` (`elysia/cli.py`, `elysia/core/proposal_system.py`, `elysia/runtime.py`, `tests/test_elysia_runtime_lifecycle.py` only). No memory-workflow lane ran today.
+
+**Queue:** `CURRENT_TASK: NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Refuse `GET /mutations/{filename}` when a payload path resolves outside the repository, before it reads that file to hash it. Do not copy the Starlette page-render fix, the blank-path check, or the payload overwrite fix. Re-check PR #235 and PR #253 before editing `project_guardian/ui_control_panel.py`. A branch commit is not integrated product readiness.

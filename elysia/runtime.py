@@ -46,6 +46,14 @@ class ElysiaRuntime:
         if self._initialized:
             return
 
+        # Shared with start(): a leftover watcher from failed implicit init
+        # still owns proposal_system. Refuse before constructing a replacement.
+        leftover_watcher = self._leftover_watcher()
+        if leftover_watcher:
+            raise RuntimeError(
+                "ProposalWatcher previous generation is still stopping"
+            )
+
         setup_logging(level=self.config.log_level)
         self._wire_event_logging()
         self._load_api_keys()

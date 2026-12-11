@@ -567,6 +567,119 @@ def test_retry_after_failed_implicit_init_succeeds_once_leftover_exits(
             old.join(timeout=3)
 
 
+def test_explicit_init_after_failed_implicit_init_keeps_single_watcher(
+    runtime_config, monkeypatch
+):
+    """Public init() must not replace a leftover watcher (Issue #243 Vega 2026-12-11)."""
+    runtime = ElysiaRuntime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+    entered, release, second = (threading.Event() for _ in range(3))
+
+    def slow_scan(self):
+        if not entered.is_set():
+            entered.set()
+            release.wait(timeout=15)
+        else:
+            second.set()
+
+    monkeypatch.setattr(ProposalWatcher, "_scan_proposals", slow_scan)
+    init_proposals = runtime._init_proposal_system
+    old = None
+
+    def fail_once():
+        nonlocal old
+        init_proposals()
+        assert entered.wait(timeout=2)
+        old = _watcher(runtime)._thread
+        raise RuntimeError("synthetic cold init failure")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime, "_init_proposal_system", fail_once)
+            with pytest.raises(RuntimeError, match="synthetic cold init failure"):
+                runtime.start()
+        assert old.is_alive()
+        try:
+            runtime.init()
+        except RuntimeError:
+            assert _watcher(runtime)._thread is old
+            return
+        assert not (old.is_alive() and second.wait(timeout=2))
+    finally:
+        release.set()
+        runtime.stop()
+        if old is not None:
+            old.join(timeout=3)
+
+
+def test_explicit_init_after_failed_implicit_init_succeeds_once_leftover_exits(
+    runtime_config, monkeypatch
+):
+    """After leftover exit, both init() and start() may proceed with one new generation."""
+    runtime = ElysiaRuntime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+    entered, release, second = (threading.Event() for _ in range(3))
+
+    def slow_scan(self):
+        if not entered.is_set():
+            entered.set()
+            release.wait(timeout=15)
+        else:
+            second.set()
+
+    monkeypatch.setattr(ProposalWatcher, "_scan_proposals", slow_scan)
+    init_proposals = runtime._init_proposal_system
+    old = None
+
+    def fail_once():
+        nonlocal old
+        init_proposals()
+        assert entered.wait(timeout=2)
+        old = _watcher(runtime)._thread
+        raise RuntimeError("synthetic cold init failure")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime, "_init_proposal_system", fail_once)
+            with pytest.raises(RuntimeError, match="synthetic cold init failure"):
+                runtime.start()
+        assert runtime.get_status()["running"] is False
+        assert runtime._initialized is False
+        assert old is not None and old.is_alive()
+        with pytest.raises(RuntimeError, match="previous generation is still stopping"):
+            runtime.init()
+        assert _watcher(runtime)._thread is old
+        with pytest.raises(RuntimeError, match="previous generation is still stopping"):
+            runtime.start()
+        assert _watcher(runtime)._thread is old
+        assert runtime.get_status()["running"] is False
+        assert second.is_set() is False
+
+        release.set()
+        old.join(timeout=3)
+        assert not old.is_alive()
+
+        runtime.init()
+        watcher = _watcher(runtime)
+        assert runtime._initialized is True
+        assert runtime.get_status()["running"] is False
+        assert watcher._thread is not old
+        assert watcher._running is True
+        assert _watcher_alive(runtime)
+        assert not old.is_alive()
+        assert second.wait(timeout=2)
+
+        runtime.start()
+        assert runtime.get_status()["running"] is True
+        assert _watcher(runtime)._thread is watcher._thread
+        assert old not in threading.enumerate()
+    finally:
+        release.set()
+        runtime.stop()
+        if old is not None:
+            old.join(timeout=3)
+
+
 def test_explicit_init_heartbeat_failure_leaves_initialized_watcher(
     runtime_config, monkeypatch
 ):

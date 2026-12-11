@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-12-11 diff path scope
+
+- `GET /diff` returns HTTP 400 `Invalid mutation filename` when the mutation query is absolute, contains `..`, or resolves outside `MUTATIONS/` (including a symlink). The outside file is not opened.
+- `GET /diff` returns HTTP 400 `Invalid path` when the compared path is absolute, contains `..`, or resolves outside the repository. The outside file is not opened.
+- A relative file inside the repository still reaches the diff renderer. On Starlette 1.7.0 that renderer still raises `TypeError: unhashable type: 'dict'`.

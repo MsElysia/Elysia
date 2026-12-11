@@ -1893,27 +1893,51 @@ async def mutation_detail(request: Request, filename: str):
     })
 
 
+def _diff_mutation_file(mutation: str) -> Path:
+    """Resolve a mutation payload that stays inside MUTATIONS/."""
+    name = mutation[len("MUTATIONS/"):] if mutation.startswith("MUTATIONS/") else mutation
+    candidate = Path(name)
+    if (
+        not name
+        or candidate.is_absolute()
+        or ".." in candidate.parts
+        or not name.endswith(".json")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid mutation filename")
+
+    mutations_dir = (project_root / "MUTATIONS").resolve()
+    try:
+        resolved = (mutations_dir / candidate).resolve()
+        resolved.relative_to(mutations_dir)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid mutation filename")
+    if not resolved.is_file():
+        raise HTTPException(status_code=404, detail="Mutation file not found")
+    return resolved
+
+
+def _diff_repo_file(path: str) -> Path:
+    """Resolve a compared file that stays inside the repository."""
+    candidate = Path(path)
+    if not path or candidate.is_absolute() or ".." in candidate.parts:
+        raise HTTPException(status_code=400, detail="Invalid path")
+
+    root = project_root.resolve()
+    try:
+        resolved = (root / candidate).resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    return resolved
+
+
 @app.get("/diff", response_class=HTMLResponse)
 async def diff_viewer(request: Request, mutation: str, path: str):
     """View diff between mutation payload and current file"""
     if not FASTAPI_AVAILABLE:
         return HTMLResponse("<h1>FastAPI not available</h1>")
-    
-    # Validate mutation filename
-    if '..' in mutation or not mutation.endswith('.json'):
-        # Allow with or without MUTATIONS/ prefix
-        if not mutation.startswith('MUTATIONS/'):
-            mutation = f"MUTATIONS/{mutation}"
-        if '..' in mutation or not mutation.endswith('.json'):
-            raise HTTPException(status_code=400, detail="Invalid mutation filename")
-    
-    # Remove MUTATIONS/ prefix if present
-    if mutation.startswith("MUTATIONS/"):
-        mutation = mutation[10:]
-    
-    mutation_file = project_root / "MUTATIONS" / mutation
-    if not mutation_file.exists():
-        raise HTTPException(status_code=404, detail="Mutation file not found")
+
+    mutation_file = _diff_mutation_file(mutation)
     
     # Load mutation payload
     try:
@@ -1938,8 +1962,8 @@ async def diff_viewer(request: Request, mutation: str, path: str):
     if proposed_content is None:
         raise HTTPException(status_code=404, detail="Change not found in mutation")
     
-    # Get current file content and compute hash
-    current_file = project_root / path
+    # Refuse paths that leave the repository before reading file bytes.
+    current_file = _diff_repo_file(path)
     current_content = None
     current_hash = "MISSING"
     current_bytes = 0

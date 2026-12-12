@@ -127,6 +127,13 @@ class ElysiaRuntime:
 
         watcher_started_here = False
         try:
+            # Mark running before the heartbeat thread samples status. Starting
+            # the heartbeat first emitted {"running": false} after init, and that
+            # sample could surface after the "started" event. Rollback still
+            # clears _running, so a failed heartbeat start leaves running False
+            # and allows retry (Issue #254). Do not use 7a9e176's early flag
+            # without this except path.
+            self._running = True
             self._start_heartbeat()
 
             if watcher:
@@ -144,14 +151,13 @@ class ElysiaRuntime:
         except BaseException:
             # Embedding start() has no finally. Roll back workers this attempt
             # launched, including a watcher created by init() inside this start(),
-            # and keep the original exception. Do not set the Issue #254 early
-            # running flag: a failed heartbeat start must leave running False.
+            # and keep the original exception. _rollback_partial_start clears
+            # _running so a failed heartbeat start does not block retry.
             self._rollback_partial_start(
                 stop_watcher=watcher_started_here or initialized_here
             )
             raise
 
-        self._running = True
         logger.info("ElysiaRuntime started (mode=%s)", self.config.mode)
         self.event_bus.emit("runtime", "started", {"mode": self.config.mode})
 

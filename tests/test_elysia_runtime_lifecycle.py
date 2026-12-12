@@ -377,7 +377,7 @@ def test_failure_after_watcher_start_rolls_back_and_retries(runtime_config, monk
 
 
 def test_failed_heartbeat_start_allows_retry(runtime_config, monkeypatch):
-    """Issue #254 parent shape: heartbeat start exception leaves running False and retry works."""
+    """Issue #254: heartbeat start exception leaves running False and retry works."""
     runtime = ElysiaRuntime(runtime_config)
     monkeypatch.setattr(runtime, "_init_architect", lambda: None)
 

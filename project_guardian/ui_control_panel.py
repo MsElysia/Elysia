@@ -5949,9 +5949,10 @@ class UIControlPanel:
                     return jsonify({"error": "message is required"}), 400
                 use_local_model = data.get("use_local_model") is True
                 saved_facts_only = data.get("saved_facts_only") is True
-                if saved_facts_only:
-                    if use_local_model or not self._contained_startup_active():
-                        return jsonify({"success": False, "error": "saved-fact lookup requires contained startup without a model", "reply": None, "provider": "none"}), 400
+                contained_startup = self._contained_startup_active()
+                if saved_facts_only and (use_local_model or not contained_startup):
+                    return jsonify({"success": False, "error": "saved-fact lookup requires contained startup without a model", "reply": None, "provider": "none"}), 400
+                if contained_startup and not use_local_model:
                     if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
                         return jsonify({"success": False, "error": "saved-fact lookup requires loopback bind and peer", "reply": None, "provider": "none"}), 403
                     auth_failure = self._dashboard_operator_auth_failure()
@@ -5968,7 +5969,7 @@ class UIControlPanel:
                 task_update = data.get("task_update")
                 if task_update is not None and not isinstance(task_update, dict):
                     return jsonify({"success": False, "error": "invalid task_update"}), 400
-                if self._contained_startup_active():
+                if contained_startup:
                     if use_local_model:
                         return self._contained_local_model_chat(
                             message,
@@ -5994,9 +5995,6 @@ class UIControlPanel:
                         headers={
                             "X-Elysia-Identity": request.headers.get("X-Elysia-Identity", ""),
                             "X-Elysia-Token": request.headers.get("X-Elysia-Token", ""),
-                        } if saved_facts_only else {
-                            "X-Elysia-Identity": _DASHBOARD_OPERATOR_IDENTITY,
-                            "X-Elysia-Token": self._dashboard_operator_token(),
                         },
                         body={"query": message},
                     )

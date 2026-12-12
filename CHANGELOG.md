@@ -497,3 +497,8 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-12-12 mutation payload path scope
+
+- `GET /mutations/{filename}` returns HTTP 400 `Invalid path` when a payload path is absolute, contains `..`, or resolves outside the repository, including a symlink. Those files are not opened.
+- A relative file inside the repository still reaches the mutation detail renderer. On Starlette 1.7.0 that renderer still raises `TypeError: unhashable type: 'dict'`.

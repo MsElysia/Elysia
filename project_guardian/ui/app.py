@@ -1808,6 +1808,27 @@ async def list_mutations(request: Request):
     })
 
 
+def _mutation_payload_file(path: object) -> Path:
+    """Resolve a payload path that stays inside the repository.
+
+    Absolute paths, parent segments, and symlinks that leave the repository
+    are refused before the caller reads file bytes.
+    """
+    if not isinstance(path, str):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    candidate = Path(path)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise HTTPException(status_code=400, detail="Invalid path")
+
+    root = project_root.resolve()
+    try:
+        resolved = (root / candidate).resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    return resolved
+
+
 @app.get("/mutations/{filename}", response_class=HTMLResponse)
 async def mutation_detail(request: Request, filename: str):
     """View mutation payload detail"""
@@ -1830,18 +1851,21 @@ async def mutation_detail(request: Request, filename: str):
     
     # Compute current hashes and compare with base
     touched_paths = data.get("touched_paths", [])
+    if not isinstance(touched_paths, list):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    # Refuse every escaping path before hashing any file.
+    safe_paths = [(path, _mutation_payload_file(path)) for path in touched_paths]
     base_info = data.get("base", {})
     file_statuses = []
     
-    for path in touched_paths:
+    for path, current_file in safe_paths:
         # Get base info
-        base_file_info = base_info.get(path) if base_info else None
-        base_hash = base_file_info.get("sha256") if base_file_info else None
-        base_bytes = base_file_info.get("bytes", 0) if base_file_info else None
-        captured_at = base_file_info.get("captured_at") if base_file_info else None
+        base_file_info = base_info.get(path) if isinstance(base_info, dict) else None
+        base_hash = base_file_info.get("sha256") if isinstance(base_file_info, dict) else None
+        base_bytes = base_file_info.get("bytes", 0) if isinstance(base_file_info, dict) else None
+        captured_at = base_file_info.get("captured_at") if isinstance(base_file_info, dict) else None
         
-        # Compute current hash
-        current_file = project_root / path
+        # Compute current hash from the path already confined to the repository.
         current_hash = "MISSING"
         current_bytes = 0
         status = "MISSING"

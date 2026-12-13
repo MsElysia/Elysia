@@ -52,15 +52,19 @@ class ApprovalStore:
         self.store_file = Path(store_file)
         self.store_file.parent.mkdir(parents=True, exist_ok=True)
     
-    def _load_store(self) -> Dict[str, Dict[str, Any]]:
-        """Load approval store from file"""
-        if not self.store_file.exists():
-            return {}
-        
+    def _load_store(self, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
+        """Never replace an unreadable approval history with a new decision."""
         try:
             with open(self.store_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
+                store = json.load(f)
+            if not isinstance(store, dict):
+                raise ValueError("Invalid approval store")
+            return store
+        except FileNotFoundError:
+            return {}
+        except (ValueError, OSError):
+            if strict:
+                raise
             return {}
     
     def _save_store(self, store: Dict[str, Dict[str, Any]]) -> None:
@@ -108,7 +112,7 @@ class ApprovalStore:
         Returns:
             True if approved, False if already exists
         """
-        store = self._load_store()
+        store = self._load_store(strict=True)
         
         if request_id in store:
             # Already exists
@@ -147,7 +151,7 @@ class ApprovalStore:
         Returns:
             True if denied, False if already exists
         """
-        store = self._load_store()
+        store = self._load_store(strict=True)
         
         if request_id in store:
             return False
@@ -185,7 +189,7 @@ class ApprovalStore:
         record_data = store[request_id]
         record = ApprovalRecord.from_dict(record_data)
         
-        if not record.approved:
+        if record.request_id != request_id or record.approved is not True:
             return False
         
         # Verify context matches (prevent token reuse)

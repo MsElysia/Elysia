@@ -811,73 +811,59 @@ async def review_detail(request: Request, request_id: str):
     })
 
 
+def _record_review_decision(request_id: str, status: str, notes: str, approver: str):
+    """Publish a decision only after its queue transition is confirmed."""
+    approver = approver[:100] if approver else "human"
+    notes = notes[:1000] if notes else ""
+    try:
+        req = review_queue.get_request(request_id)
+        if req is None:
+            raise HTTPException(status_code=404, detail="Review request not found or fenced")
+        if req.status != "pending" or approval_store.get_approval(request_id) is not None:
+            raise HTTPException(status_code=409, detail="Review request already decided or inconsistent")
+        if not review_queue.update_status(request_id, status, approver=approver, notes=notes):
+            raise HTTPException(status_code=409, detail="Review queue transition rejected")
+        finalized = review_queue.get_request(request_id)
+        if (finalized is None or finalized.status != status
+                or finalized.context != req.context
+                or finalized.component != req.component or finalized.action != req.action
+                or finalized.created_at != req.created_at):
+            raise HTTPException(status_code=500, detail="Review queue transition could not be confirmed")
+
+        # Separate files are not a transaction. If publication fails, do not
+        # reverse the terminal queue decision or retry as a new approval.
+        if status == "approved":
+            published = approval_store.approve(request_id, context=req.context, approver=approver, notes=notes)
+        else:
+            published = approval_store.deny(request_id, approver=approver, notes=notes)
+        record = approval_store.get_approval(request_id) if published else None
+        if (record is None or record.request_id != request_id
+                or record.approved is not (status == "approved")
+                or (status == "approved" and not approval_store.is_approved(request_id, context=req.context))):
+            raise HTTPException(status_code=500, detail="Decision publication incomplete; review reconciliation required")
+        if review_queue.get_request(request_id) != finalized:
+            raise HTTPException(status_code=500, detail="Review queue changed; review reconciliation required")
+        return JSONResponse({
+            "status": status,
+            "request_id": request_id,
+            "message": f"Request {request_id} {status} by {approver}"
+        })
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Review decision failed; review reconciliation may be required") from exc
+
+
 @app.post("/reviews/{request_id}/approve")
 async def approve_review(request_id: str, notes: str = Form(""), approver: str = Form("human")):
-    """Approve a review request"""
-    # Sanitize inputs
-    approver = approver[:100] if approver else "human"  # Limit length
-    notes = notes[:1000] if notes else ""  # Limit length
-    
-    req = review_queue.get_request(request_id)
-    if not req:
-        raise HTTPException(status_code=404, detail="Review request not found")
-    
-    try:
-        # Approve with original context
-        approved = approval_store.approve(
-            request_id=request_id,
-            context=req.context,
-            approver=approver,
-            notes=notes
-        )
-        
-        if not approved:
-            raise HTTPException(status_code=400, detail="Request already approved/denied")
-        
-        # Update queue status
-        review_queue.update_status(request_id, "approved", approver=approver, notes=notes)
-        
-        return JSONResponse({
-            "status": "approved",
-            "request_id": request_id,
-            "message": f"Request {request_id} approved by {approver}"
-        })
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error approving request: {str(e)}")
+    """Approve a review request."""
+    return _record_review_decision(request_id, "approved", notes, approver)
 
 
 @app.post("/reviews/{request_id}/deny")
 async def deny_review(request_id: str, notes: str = Form(""), approver: str = Form("human")):
-    """Deny a review request"""
-    # Sanitize inputs
-    approver = approver[:100] if approver else "human"  # Limit length
-    notes = notes[:1000] if notes else ""  # Limit length
-    
-    req = review_queue.get_request(request_id)
-    if not req:
-        raise HTTPException(status_code=404, detail="Review request not found")
-    
-    try:
-        # Deny
-        denied = approval_store.deny(
-            request_id=request_id,
-            approver=approver,
-            notes=notes
-        )
-        
-        if not denied:
-            raise HTTPException(status_code=400, detail="Request already approved/denied")
-        
-        # Update queue status
-        review_queue.update_status(request_id, "denied", approver=approver, notes=notes)
-        
-        return JSONResponse({
-            "status": "denied",
-            "request_id": request_id,
-            "message": f"Request {request_id} denied by {approver}"
-        })
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error denying request: {str(e)}")
+    """Deny a review request."""
+    return _record_review_decision(request_id, "denied", notes, approver)
 
 
 @app.post("/control/task")

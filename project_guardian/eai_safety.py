@@ -1489,7 +1489,7 @@ class EAISafetyFramework:
 
         try:
             request = self.review_queue.get_request(approval_reference)
-            if request is None:
+            if request is None or getattr(request, "status", None) != "approved":
                 return False
             if getattr(request, "component", None) != "eai_safety":
                 return False

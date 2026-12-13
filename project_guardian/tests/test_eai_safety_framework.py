@@ -553,6 +553,7 @@ def test_eai_request_id_requires_matching_approved_review_context(tmp_path):
 
     request = review_queue.get_request(request_id)
     assert request is not None
+    assert review_queue.update_status(request_id, "approved")
     assert approval_store.approve(request_id, context=request.context)
 
     approved = framework.assess_action(
@@ -608,6 +609,7 @@ def test_master_slave_deploy_accepts_matching_approved_eai_review(tmp_path, monk
     request_id = review_queue.enqueue("eai_safety", "deploy_slave", context)
     request = review_queue.get_request(request_id)
     assert request is not None
+    assert review_queue.update_status(request_id, "approved")
     assert approval_store.approve(request_id, context=request.context)
 
     controller = MasterSlaveController(

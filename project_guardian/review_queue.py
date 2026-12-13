@@ -135,8 +135,16 @@ class ReviewQueue:
                     latest.pop(request_id, None)
                     continue
                 previous = latest.get(request_id)
-                if previous is not None and previous.status != "pending":
-                    continue
+                if previous is not None:
+                    if (previous.component != request.component or previous.action != request.action
+                            or previous.context != request.context or previous.created_at != request.created_at
+                            or (previous.status != "pending" and request.status != "pending"
+                                and previous.status != request.status)):
+                        fenced.add(request_id)
+                        latest.pop(request_id, None)
+                        continue
+                    if previous.status != "pending":
+                        continue
                 latest[request_id] = request
         return latest
 

@@ -3,6 +3,8 @@
 # Local-only web UI for status, review queue, and task control
 
 import subprocess
+import threading
+import uuid
 import json
 import re
 import hashlib
@@ -978,21 +980,112 @@ async def run_once():
         raise HTTPException(status_code=500, detail=f"Error running once: {str(e)}")
 
 
+_acceptance_run_lock = threading.Lock()
+
+
+def _acceptance_snapshot(path, limit):
+    """Capture bounded bytes, not just mtime; unreadable is not missing."""
+    try:
+        with path.open('rb') as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            return ('too_large', None)
+        return ('readable', data)
+    except FileNotFoundError:
+        return ('missing', None)
+    except OSError:
+        return ('unavailable', None)
+
+
+def _acceptance_fresh(before, after):
+    return (after[0] == 'readable' and bool(after[1])
+            and before[0] != 'unavailable' and before != after)
+
+
+def _archive_acceptance(reports, before_json, before_log, exit_code, redact_sensitive):
+    current_json = _acceptance_snapshot(reports / 'acceptance_last.json', MAX_LOG_BYTES)
+    if not _acceptance_fresh(before_json, current_json):
+        return 'no_fresh_artifact'
+    try:
+        data = json.loads(current_json[1].decode('utf-8-sig'))
+    except (ValueError, UnicodeError):
+        return 'invalid_artifact'
+    expected = 'pass' if exit_code == 0 else 'fail'
+    if (not isinstance(data, dict) or type(data.get('exit_code')) is not int
+            or data['exit_code'] != exit_code or data.get('status') != expected):
+        return 'inconsistent_artifact'
+
+    current_log = _acceptance_snapshot(reports / 'acceptance_last.log', MAX_LOG_BYTES)
+    history_dir = reports / 'acceptance_history'
+    _ensure_dir(history_dir)
+    # Unique stem even when multiple runs complete in the same second.
+    stem = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex}_{expected}_{exit_code}"
+    history_file = history_dir / (stem + '.json')
+    log_file = history_dir / (stem + '.log')
+    tmp_history = history_dir / (stem + '.json.tmp')
+    tmp_log = history_dir / (stem + '.log.tmp')
+    published_log = False
+    published_history = False
+    data.pop('log_too_large', None)
+    data.pop('log_size_bytes', None)
+    data['log_copied'] = False
+    data['log_status'] = 'not_fresh'
+    try:
+        if current_log[0] == 'too_large':
+            data['log_too_large'] = True
+            data['log_status'] = 'too_large'
+            try:
+                data['log_size_bytes'] = (reports / 'acceptance_last.log').stat().st_size
+            except OSError:
+                pass
+        elif _acceptance_fresh(before_log, current_log):
+            try:
+                content = redact_sensitive(current_log[1].decode('utf-8-sig', errors='replace'))
+                with tmp_log.open('x', encoding='utf-8') as stream:
+                    stream.write(content)
+                os.replace(tmp_log, log_file)
+                published_log = True
+                data['log_copied'] = True
+                data['log_status'] = 'copied'
+            except OSError:
+                data['log_status'] = 'copy_failed'
+        with tmp_history.open('x', encoding='utf-8') as stream:
+            json.dump(data, stream, indent=2)
+        os.replace(tmp_history, history_file)
+        published_history = True
+    except (OSError, ValueError, TypeError):
+        return 'archive_error'
+    finally:
+        for path in (tmp_log, tmp_history):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if published_log and not published_history:
+            try:
+                log_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+    _prune_history_dir(history_dir, MAX_ACCEPTANCE_HISTORY, max_days=MAX_HISTORY_DAYS, allowed_suffixes=('.json', '.log'))
+    return 'archived'
+
+
 @app.post("/control/run-acceptance")
 async def run_acceptance():
-    """Run acceptance script and return output"""
+    """Run acceptance script and distinguish process exit from archived evidence."""
     acceptance_script = project_root / "scripts" / "acceptance.ps1"
-    
     if not acceptance_script.exists():
         raise HTTPException(status_code=404, detail="acceptance.ps1 not found")
-    
     # Safety: only allow running the exact acceptance script
     script_path = str(acceptance_script.resolve())
     if not script_path.endswith("acceptance.ps1"):
         raise HTTPException(status_code=403, detail="Invalid script path")
-    
+    if not _acceptance_run_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Acceptance run already in progress")
     try:
-        # Run acceptance script (only this specific script)
+        reports = project_root / 'REPORTS'
+        before_json = _acceptance_snapshot(reports / 'acceptance_last.json', MAX_LOG_BYTES)
+        before_log = _acceptance_snapshot(reports / 'acceptance_last.log', MAX_LOG_BYTES)
         result = subprocess.run(
             ["powershell", "-ExecutionPolicy", "Bypass", "-File", script_path],
             capture_output=True,
@@ -1002,8 +1095,7 @@ async def run_acceptance():
             encoding='utf-8',
             errors='replace'  # Handle encoding errors gracefully
         )
-        
-        # Redact sensitive patterns from output
+        # Redact sensitive patterns from output and copied logs.
         def redact_sensitive(text: str) -> str:
             import re
             patterns = [
@@ -1016,83 +1108,18 @@ async def run_acceptance():
             for pattern, replacement in patterns:
                 redacted = re.sub(pattern, replacement, redacted)
             return redacted
-        
+
         stdout_redacted = redact_sensitive(result.stdout)
         stderr_redacted = redact_sensitive(result.stderr)
-        
-        # Copy acceptance artifacts to history (if they exist)
-        acceptance_json = project_root / "REPORTS" / "acceptance_last.json"
-        if acceptance_json.exists():
-            try:
-                # Read acceptance artifact
-                with open(acceptance_json, 'r', encoding='utf-8') as f:
-                    acceptance_data = json.load(f)
-                
-                # Write to history directory
-                history_dir = project_root / "REPORTS" / "acceptance_history"
-                _ensure_dir(history_dir)
-                
-                # Generate history filename: YYYYMMDD_HHMMSS_<status>_<exit_code>.json
-                now = datetime.now()
-                status = acceptance_data.get("status", "unknown")
-                exit_code = acceptance_data.get("exit_code", 0)
-                
-                history_filename = f"{now.strftime('%Y%m%d_%H%M%S')}_{status}_{exit_code}.json"
-                history_file = history_dir / history_filename
-                
-                # Optionally copy log file (if exists and not too large)
-                acceptance_log = project_root / "REPORTS" / "acceptance_last.log"
-                log_copied = False
-                log_too_large = False
-                
-                if acceptance_log.exists():
-                    try:
-                        log_size = acceptance_log.stat().st_size
-                        # Cap at MAX_LOG_BYTES (1MB)
-                        if log_size <= MAX_LOG_BYTES:
-                            log_history_filename = history_filename.replace('.json', '.log')
-                            log_history_file = history_dir / log_history_filename
-                            
-                            # Read and write log (atomic)
-                            log_content = acceptance_log.read_text(encoding='utf-8', errors='replace')
-                            tmp_log = log_history_file.with_suffix('.tmp')
-                            tmp_log.write_text(log_content, encoding='utf-8')
-                            os.replace(tmp_log, log_history_file)
-                            log_copied = True
-                        else:
-                            # Log too large - mark in JSON
-                            log_too_large = True
-                    except (IOError, OSError):
-                        # Log copy failed - continue without it
-                        pass
-                
-                # Add log copy status to JSON
-                if log_too_large:
-                    acceptance_data["log_copied"] = False
-                    acceptance_data["log_too_large"] = True
-                    acceptance_data["log_size_bytes"] = log_size
-                elif log_copied:
-                    acceptance_data["log_copied"] = True
-                
-                # Atomic write to history
-                import os
-                tmp_history = history_file.with_suffix('.tmp')
-                with open(tmp_history, 'w', encoding='utf-8') as f:
-                    json.dump(acceptance_data, f, indent=2)
-                os.replace(tmp_history, history_file)
-                
-                # Prune history directory (keep newest MAX_ACCEPTANCE_HISTORY)
-                _prune_history_dir(history_dir, MAX_ACCEPTANCE_HISTORY, max_days=MAX_HISTORY_DAYS, allowed_suffixes=('.json', '.log'))
-            except (json.JSONDecodeError, IOError, OSError):
-                # History copy failed - continue without it
-                pass
-        
+        history_status = _archive_acceptance(reports, before_json, before_log, result.returncode, redact_sensitive)
         return JSONResponse({
             "status": "completed",
             "exit_code": result.returncode,
             "stdout": stdout_redacted,
             "stderr": stderr_redacted,
-            "success": result.returncode == 0
+            "process_success": result.returncode == 0,
+            "history_status": history_status,
+            "success": result.returncode == 0 and history_status == 'archived'
         })
     except subprocess.TimeoutExpired:
         return JSONResponse({
@@ -1104,6 +1131,8 @@ async def run_acceptance():
             "status": "error",
             "message": str(e)
         }, status_code=500)
+    finally:
+        _acceptance_run_lock.release()
 
 
 @app.get("/api/status")

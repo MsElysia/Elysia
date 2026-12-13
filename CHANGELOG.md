@@ -497,3 +497,8 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-12-13 mutation file scope
+
+- `GET /mutations/{filename}` returns HTTP 400 `Invalid mutation filename` when the mutation file resolves outside `MUTATIONS/`, including a symlink, before that file is read.
+- A regular JSON file inside `MUTATIONS/`, and a symlink to another JSON file inside `MUTATIONS/`, still reach the mutation detail renderer. On Starlette 1.7.0 that renderer still raises `TypeError: unhashable type: 'dict'`.

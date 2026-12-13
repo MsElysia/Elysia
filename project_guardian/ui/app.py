@@ -1808,20 +1808,35 @@ async def list_mutations(request: Request):
     })
 
 
+def _mutation_record_file(filename: str) -> Path:
+    """Resolve a mutation JSON file that stays inside MUTATIONS/.
+
+    A symlink is followed. If the target leaves MUTATIONS/, the caller must
+    refuse it before reading the file.
+    """
+    if ".." in filename or not filename.endswith(".json") or Path(filename).is_absolute():
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    mutations_dir = (project_root / "MUTATIONS").resolve()
+    candidate = mutations_dir / filename
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(mutations_dir)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid mutation filename")
+    return resolved
+
+
 @app.get("/mutations/{filename}", response_class=HTMLResponse)
 async def mutation_detail(request: Request, filename: str):
     """View mutation payload detail"""
     if not FASTAPI_AVAILABLE:
         return HTMLResponse("<h1>FastAPI not available</h1>")
-    
-    # Validate filename (no .., ends with .json)
-    if '..' in filename or not filename.endswith('.json'):
-        raise HTTPException(status_code=400, detail="Invalid filename")
-    
-    mutation_file = project_root / "MUTATIONS" / filename
+
+    mutation_file = _mutation_record_file(filename)
     if not mutation_file.exists():
         raise HTTPException(status_code=404, detail="Mutation file not found")
-    
+
     try:
         with open(mutation_file, 'r', encoding='utf-8') as f:
             data = json.load(f)

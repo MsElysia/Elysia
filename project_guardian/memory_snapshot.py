@@ -5,6 +5,7 @@
 import os
 import json
 import tempfile
+import stat
 import shutil
 import logging
 from typing import Dict, Any, List, Optional
@@ -217,14 +218,22 @@ class MemorySnapshot:
         return str(snapshots[0])
         
     def get_latest_daily_snapshot(self) -> Optional[str]:
-        """Get path to latest daily snapshot."""
-        daily_snapshots = list(self.snapshot_dir.glob("daily_*.json"))
-        if not daily_snapshots:
-            return None
-            
-        # Sort by modification time
-        daily_snapshots.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        return str(daily_snapshots[0])
+        """Get the newest calendar-dated daily snapshot, regardless of mtime."""
+        for path in sorted(self.snapshot_dir.glob("daily_*.json"), reverse=True):
+            name = path.name
+            date = name[6:-5]
+            if name != f"daily_{date}.json" or len(date) != 8 or not date.isascii() or not date.isdigit():
+                continue
+            try:
+                datetime.strptime(date, "%Y%m%d")
+            except ValueError:
+                continue
+            try:
+                if stat.S_ISREG(path.lstat().st_mode):
+                    return str(path)
+            except FileNotFoundError:
+                continue
+        return None
         
     def list_snapshots(self, limit: int = 20) -> List[Dict[str, Any]]:
         """

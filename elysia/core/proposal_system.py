@@ -225,6 +225,7 @@ class ProposalWatcher:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._known_proposals: set[str] = set()
+        self._stop_event = threading.Event()
 
     def _scan_proposals(self):
         """Scan for new or updated proposals."""
@@ -257,6 +258,9 @@ class ProposalWatcher:
         if self._running:
             return
 
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("Previous proposal watcher is still stopping")
+        self._stop_event.clear()
         self._running = True
         self._known_proposals = set()
 
@@ -266,7 +270,7 @@ class ProposalWatcher:
                     self._scan_proposals()
                 except Exception as e:
                     logger.exception(f"Error scanning proposals: {e}")
-                time.sleep(self.check_interval)
+                self._stop_event.wait(self.check_interval)
 
         self._thread = threading.Thread(target=_watch_loop, daemon=True)
         self._thread.start()
@@ -275,7 +279,8 @@ class ProposalWatcher:
     def stop(self):
         """Stop watching for proposals."""
         self._running = False
-        if self._thread:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive() and self._thread is not threading.current_thread():
             self._thread.join(timeout=2)
 
 
@@ -287,6 +292,8 @@ class ProposalSystem:
         proposals_root: Path,
         event_bus: Optional[EventBus] = None,
         enable_watcher: bool = True,
+        *,
+        start_watcher: bool = True,
     ):
         self.proposals_root = Path(proposals_root).resolve()
         self.proposals_root.mkdir(parents=True, exist_ok=True)
@@ -298,7 +305,7 @@ class ProposalSystem:
             self.proposals_root, self.validator, self.lifecycle_manager, event_bus
         ) if enable_watcher else None
 
-        if self.watcher:
+        if self.watcher and start_watcher:
             self.watcher.start()
 
         if self.event_bus:

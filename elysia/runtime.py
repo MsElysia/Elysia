@@ -30,6 +30,8 @@ class ElysiaRuntime:
         self.event_bus = EventBus()
         self._initialized = False
         self._running = False
+        self._cleanup_pending = False
+        self._event_logging_wired = False
         self._start_time: Optional[datetime] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._heartbeat_stop = threading.Event()
@@ -43,9 +45,12 @@ class ElysiaRuntime:
     # Lifecycle
     # ------------------------------------------------------------------
     def init(self) -> None:
+        if self._cleanup_pending:
+            raise RuntimeError("Runtime cleanup required before initialization")
         if self._initialized:
             return
 
+        self._cleanup_pending = True
         setup_logging(level=self.config.log_level)
         self._wire_event_logging()
         self._load_api_keys()
@@ -59,12 +64,15 @@ class ElysiaRuntime:
         if self.config.enable_api:
             self._init_api_server()
 
-        self._initialized = True
         self.event_bus.emit(
             "runtime", "initialized", {"mode": self.config.mode, "env": self.config.env}
         )
+        self._initialized = True
+        self._cleanup_pending = False
 
     def start(self) -> None:
+        if self._cleanup_pending:
+            raise RuntimeError("Runtime cleanup required before restart")
         if not self._initialized:
             self.init()
 
@@ -72,6 +80,7 @@ class ElysiaRuntime:
             logger.warning("Runtime already running")
             return
 
+        self._cleanup_pending = True
         self._start_time = datetime.now(timezone.utc)
         self._heartbeat_stop.clear()
         self._start_heartbeat()
@@ -82,48 +91,74 @@ class ElysiaRuntime:
         if self.webscout:
             self.webscout.start_background_loop()
 
-        self._running = True
         logger.info("ElysiaRuntime started (mode=%s)", self.config.mode)
-        self.event_bus.emit("runtime", "started", {"mode": self.config.mode})
+        self._running = True
+        try:
+            self.event_bus.emit("runtime", "started", {"mode": self.config.mode})
+        except BaseException:
+            self._running = False
+            raise
+        self._cleanup_pending = False
 
         # Keep the main thread alive when invoked via CLI.
         # Callers embedding the runtime can ignore this and manage their own loop.
 
     def stop(self) -> None:
-        if not self._running:
+        if not (self._running or self._initialized or self._cleanup_pending):
             return
 
         logger.info("Stopping ElysiaRuntime...")
+        self._cleanup_pending = True
         self._running = False
-
-        if self.webscout:
-            self.webscout.stop()
-
-        if self.api_server:
-            self.api_server.stop()
-
-        if self.proposal_system:
-            try:
-                self.proposal_system.shutdown()
-            except Exception:  # pragma: no cover
-                logger.exception("Failed to shutdown proposal system")
-
+        self._initialized = False
+        self._start_time = None
         self._heartbeat_stop.set()
-        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
-            self._heartbeat_thread.join(timeout=2)
 
+        failed = False
+        for component, method in ((self.webscout, "stop"),
+                                  (self.api_server, "stop"),
+                                  (self.proposal_system, "shutdown")):
+            if component is not None:
+                try:
+                    getattr(component, method)()
+                except Exception:
+                    failed = True
+                    logger.exception("Failed to stop %s", type(component).__name__)
+
+        heartbeat = self._heartbeat_thread
+        if heartbeat and heartbeat.is_alive() and heartbeat is not threading.current_thread():
+            heartbeat.join(timeout=2)
+
+        watcher = self.proposal_system.watcher if self.proposal_system else None
+        workers = (heartbeat, getattr(watcher, "_thread", None),
+                   getattr(self.webscout, "_background_thread", None),
+                   getattr(self.api_server, "_thread", None))
+        if failed or any(worker is not None and worker.is_alive() for worker in workers):
+            logger.warning("Runtime cleanup incomplete; call stop again before restart")
+            return
+
+        # Recreate components on restart only after previous workers are gone.
+        self.proposal_system = None
+        self.webscout = None
+        self.api_server = None
+        self.architect = None
+        self._heartbeat_thread = None
+        self._cleanup_pending = False
         self.event_bus.emit("runtime", "stopped", {})
 
     # ------------------------------------------------------------------
     # Component initialization helpers
     # ------------------------------------------------------------------
     def _wire_event_logging(self) -> None:
+        if self._event_logging_wired:
+            return
         log = logging.getLogger("elysia.events")
 
         def _log_event(event):
             log.info("[%s] %s %s", event.source, event.type, json.dumps(event.payload))
 
         self.event_bus.subscribe(_log_event)
+        self._event_logging_wired = True
 
     def _load_api_keys(self) -> None:
         try:
@@ -153,7 +188,10 @@ class ElysiaRuntime:
                 proposals_root=Path(self.config.proposals_root),
                 event_bus=self.event_bus,
                 enable_watcher=True,
+                start_watcher=False,
             )
+            # Retain ownership before the worker can start or be interrupted.
+            self.proposal_system.watcher.start()
         except Exception as exc:
             logger.error("Failed to initialize proposal system: %s", exc)
             raise

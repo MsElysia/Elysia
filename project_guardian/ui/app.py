@@ -140,24 +140,8 @@ def _render_template(name: str, context: Dict[str, Any], status_code: int = 200)
 
 
 def is_loopback(host: str) -> bool:
-    """
-    Check if host is a loopback address.
-    
-    Allowed:
-    - 127.0.0.1 (IPv4 loopback)
-    - ::1 (IPv6 loopback)
-    
-    Args:
-        host: Client host string (IP address)
-    
-    Returns:
-        True if host is loopback, False otherwise
-    """
-    if not host:
-        return False
-    # Normalize host (remove port if present)
-    host = host.split(':')[0].strip()
-    return host in ('127.0.0.1', '::1', 'localhost')
+    """Accept only documented local host identities, without a port or normalization."""
+    return isinstance(host, str) and host in ('127.0.0.1', '::1', 'localhost')
 
 
 # Local-only enforcement middleware

@@ -23,17 +23,17 @@ class TestLoopbackGuard:
     def test_is_loopback_127_0_0_1(self):
         """Verify 127.0.0.1 is recognized as loopback"""
         assert is_loopback("127.0.0.1") == True
-        assert is_loopback("127.0.0.1:8000") == True  # With port
+        assert is_loopback("127.0.0.1:8000") == False  # ASGI host excludes port
     
     def test_is_loopback_ipv6(self):
         """Verify ::1 is recognized as loopback"""
         assert is_loopback("::1") == True
-        assert is_loopback("[::1]:8000") == True  # With port (bracketed)
+        assert is_loopback("[::1]:8000") == False  # ASGI host excludes brackets and port
     
     def test_is_loopback_localhost(self):
         """Verify localhost is recognized as loopback"""
         assert is_loopback("localhost") == True
-        assert is_loopback("localhost:8000") == True  # With port
+        assert is_loopback("localhost:8000") == False  # ASGI host excludes port
     
     def test_is_loopback_non_loopback_ipv4(self):
         """Verify non-loopback IPv4 addresses are rejected"""

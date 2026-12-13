@@ -109,8 +109,13 @@ def resolve_authorized_root(folder: str) -> Path:
             continue
         # Keep the explicit denial outside the ValueError handler and respect
         # the platform's case rules (Windows is case-insensitive).
-        if os.path.normcase(common) == os.path.normcase(prefix):
+        common_normalized = os.path.normcase(common)
+        if common_normalized == os.path.normcase(prefix):
             raise DocumentSearchError("protected system directories are not permitted")
+        if common_normalized == os.path.normcase(root_s):
+            raise DocumentSearchError(
+                "folder contains protected system directories; select a narrower folder"
+            )
     return root
 
 

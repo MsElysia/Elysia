@@ -103,10 +103,14 @@ def resolve_authorized_root(folder: str) -> Path:
     root_s = str(root)
     for prefix in denied_prefixes:
         try:
-            if os.path.commonpath([root_s, prefix]) == prefix:
-                raise DocumentSearchError("protected system directories are not permitted")
+            common = os.path.commonpath([root_s, prefix])
         except ValueError:
+            # Different Windows drives cannot share a protected prefix.
             continue
+        # Keep the explicit denial outside the ValueError handler and respect
+        # the platform's case rules (Windows is case-insensitive).
+        if os.path.normcase(common) == os.path.normcase(prefix):
+            raise DocumentSearchError("protected system directories are not permitted")
     return root
 
 

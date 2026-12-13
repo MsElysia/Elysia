@@ -166,3 +166,27 @@ def test_snapshot_retries_primary_and_shard_collisions(tmp_path, monkeypatch):
     assert not (tmp_path / 'shard_1' / primary.name).exists()
     assert (tmp_path / 'shard_1' / Path(result).name).read_bytes() == Path(result).read_bytes()
     assert not list(tmp_path.rglob('*.tmp'))
+
+
+def test_snapshot_pair_uses_one_serialization(tmp_path, monkeypatch):
+    from project_guardian import memory_snapshot as module
+    mgr = MemorySnapshot(str(tmp_path), backup_shards=1)
+    rows = [{'thought': 'fictional original'}]
+    real_dump = module.json.dump
+    calls = []
+    def mutate_after_dump(*args, **kwargs):
+        real_dump(*args, **kwargs)
+        calls.append(True)
+        rows[0]['thought'] = 'fictional changed'
+    monkeypatch.setattr(module.json, 'dump', mutate_after_dump)
+    result = mgr.create_snapshot(rows)
+    assert result
+    primary = Path(result)
+    shard = tmp_path / 'shard_1' / primary.name
+    assert primary.read_bytes() == shard.read_bytes()
+    assert len(calls) == 1
+    for path in (primary, shard):
+        data = mgr.load_snapshot(str(path))
+        assert data['memory_count'] == 1
+        assert data['memories'] == [{'thought': 'fictional original'}]
+    assert not list(tmp_path.rglob('*.tmp'))

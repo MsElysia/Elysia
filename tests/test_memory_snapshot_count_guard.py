@@ -190,3 +190,79 @@ def test_snapshot_pair_uses_one_serialization(tmp_path, monkeypatch):
         assert data['memory_count'] == 1
         assert data['memories'] == [{'thought': 'fictional original'}]
     assert not list(tmp_path.rglob('*.tmp'))
+
+
+@pytest.mark.parametrize('fault', ['serialize', 'flush', 'replace'])
+def test_daily_failure_preserves_previous_backups(tmp_path, monkeypatch, fault):
+    from project_guardian import memory_snapshot as module
+    from datetime import datetime
+    class Frozen(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 1, 2, 12)
+    monkeypatch.setattr(module, 'datetime', Frozen)
+    mgr = MemorySnapshot(str(tmp_path), backup_shards=1)
+    original = {'memories': [{'thought': 'fictional prior'}], 'memory_count': 1}
+    for name in ('daily_20260101.json', 'daily_20260102.json'):
+        (tmp_path / name).write_text(json.dumps(original), encoding='utf-8')
+    before = {p: p.read_bytes() for p in tmp_path.glob('daily_*.json')}
+    def fail(*args, **kwargs):
+        assert {p: p.read_bytes() for p in tmp_path.glob('daily_*.json')} == before
+        raise OSError('synthetic daily staging/publication failure')
+    if fault == 'serialize':
+        monkeypatch.setattr(module.json, 'dump', fail)
+    elif fault == 'flush':
+        monkeypatch.setattr(module.os, 'fsync', fail)
+    else:
+        monkeypatch.setattr(module.os, 'replace', fail)
+    assert mgr.create_daily_snapshot([{'thought': 'fictional next'}]) == ''
+    assert {p: p.read_bytes() for p in tmp_path.glob('daily_*.json')} == before
+    assert all(mgr.load_snapshot(str(p)) == original for p in before)
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+@pytest.mark.parametrize('day', [2, 3])
+def test_daily_success_retires_only_older_dates(tmp_path, monkeypatch, day):
+    from project_guardian import memory_snapshot as module
+    from datetime import datetime
+    class Frozen(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 1, day, 12)
+    monkeypatch.setattr(module, 'datetime', Frozen)
+    mgr = MemorySnapshot(str(tmp_path), backup_shards=1)
+    for date in (1, 2, 4):
+        (tmp_path / f'daily_2026010{date}.json').write_text('{"memories": []}', encoding='utf-8')
+    newer = tmp_path / 'daily_20260104.json'
+    original = newer.read_bytes()
+    result = mgr.create_daily_snapshot([{'thought': 'fictional next'}])
+    assert Path(result).name == f'daily_2026010{day}.json'
+    assert mgr.load_snapshot(result)['memories'] == [{'thought': 'fictional next'}]
+    assert newer.read_bytes() == original
+    assert set(p.name for p in tmp_path.glob('daily_*.json')) == {Path(result).name, newer.name}
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+def test_daily_retention_failure_reports_committed_backup(tmp_path, monkeypatch, caplog):
+    from project_guardian import memory_snapshot as module
+    from datetime import datetime
+    class Frozen(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 1, 2, 12)
+    monkeypatch.setattr(module, 'datetime', Frozen)
+    mgr = MemorySnapshot(str(tmp_path), backup_shards=1)
+    old = tmp_path / 'daily_20260101.json'
+    old.write_text('{"memories": []}', encoding='utf-8')
+    before = old.read_bytes()
+    unlink = Path.unlink
+    def fail_old(path, *args, **kwargs):
+        if path == old:
+            raise OSError('synthetic retention failure')
+        return unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'unlink', fail_old)
+    result = mgr.create_daily_snapshot([{'thought': 'fictional next'}])
+    assert result and mgr.load_snapshot(result)['memory_count'] == 1
+    assert old.read_bytes() == before
+    assert 'synthetic retention failure' in caplog.text
+    assert not list(tmp_path.glob('*.tmp'))

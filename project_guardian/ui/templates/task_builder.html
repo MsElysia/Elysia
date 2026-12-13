@@ -147,6 +147,7 @@
         async function submitTask(event) {
             event.preventDefault();
             const formData = new FormData(event.target);
+            const activationRequested = formData.get('activate_now') === 'true';
             
             try {
                 const response = await fetch('/tasks/create', {
@@ -156,7 +157,13 @@
                 const data = await response.json();
                 
                 if (response.ok) {
-                    alert(`Task created: ${data.task_id}`);
+                    if (!activationRequested) {
+                        alert(`Task created: ${data.task_id}`);
+                    } else if (data.activation_status === 'confirmed') {
+                        alert(`Task created and activation confirmed: ${data.task_id}`);
+                    } else {
+                        alert(`Task saved: ${data.task_id}. Activation not confirmed. Check the current task on the dashboard.`);
+                    }
                     window.location.href = '/';
                 } else {
                     alert(`Error: ${data.detail}`);

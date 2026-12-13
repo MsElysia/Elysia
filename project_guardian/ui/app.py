@@ -1496,27 +1496,56 @@ async def create_task(
     
     task_content = "\n".join(lines) + "\n"
     
-    # Write task file atomically
+    # Publish only a complete, closed file, without replacing an existing ID.
+    import logging
+    import tempfile
+
     tasks_dir = project_root / "TASKS"
-    tasks_dir.mkdir(exist_ok=True)
     task_file = tasks_dir / f"{task_id}.md"
-    
-    import os
-    tmp_file = task_file.with_suffix('.tmp')
+    tmp_file = None
     try:
-        tmp_file.write_text(task_content, encoding='utf-8')
-        os.replace(tmp_file, task_file)
-    except IOError as e:
+        tasks_dir.mkdir(exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode='w', encoding='utf-8', dir=tasks_dir,
+            prefix=f'.{task_id}-', suffix='.tmp', delete=False,
+        ) as stream:
+            tmp_file = Path(stream.name)
+            stream.write(task_content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            # Same-directory hard-link publication is atomic and no-clobber.
+            # Unsupported filesystems must fail closed, never fall back to replace.
+            os.link(tmp_file, task_file)
+        except FileExistsError:
+            raise HTTPException(status_code=409, detail=f"Task {task_id} already exists")
+    except OSError as e:
         raise HTTPException(status_code=500, detail=f"Error writing task file: {str(e)}")
-    
-    # Optionally activate task
+    finally:
+        if tmp_file is not None:
+            try:
+                tmp_file.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).warning("Could not remove task staging file", exc_info=True)
+
+    # Activation is a separate operation, never attempted after publication failure.
+    activation_status = "not_requested"
+    message = f"Task {task_id} created successfully"
     if activate_now.lower() == "true":
-        _write_control_md(task_id)
-    
+        try:
+            activated = _write_control_md(task_id) is True
+        except Exception:
+            activated = False
+            logging.getLogger(__name__).exception("Task created, activation unconfirmed")
+        activation_status = "confirmed" if activated else "unconfirmed"
+        if not activated:
+            message += "; activation not confirmed"
+
     return JSONResponse({
         "status": "created",
         "task_id": task_id,
-        "message": f"Task {task_id} created successfully"
+        "message": message,
+        "activation_status": activation_status,
     })
 
 

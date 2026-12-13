@@ -48,6 +48,7 @@ class RuntimeAPIServer:
         self._thread: Optional[threading.Thread] = None
         self._server: Optional[Any] = None
         self._running = False
+        self._stop_event = threading.Event()
         self._setup_routes()
 
     def _setup_routes(self) -> None:
@@ -267,41 +268,64 @@ class RuntimeAPIServer:
         if self._running:
             logger.warning("API server already running")
             return
+        if (self._thread and self._thread.is_alive()) or self._server is not None:
+            raise RuntimeError("Previous API server is still stopping")
+
+        # Give each worker its own cancellation signal before launching it.
+        stop_event = threading.Event()
+        self._stop_event = stop_event
 
         def _run_server():
-            logger.info("API server listening on http://%s:%s", self.host, self.port)
+            server = None
             try:
-                # Use Werkzeug's make_server for proper shutdown support
-                self._server = make_server(
-                    self.host, self.port, self._app, threaded=True
-                )
-                self._server.serve_forever()
+                if stop_event.is_set():
+                    return
+                server = make_server(self.host, self.port, self._app, threaded=True)
+                self._server = server
+                # Poll rather than calling shutdown() before serve_forever()
+                # has entered its loop. Stop can arrive even during make_server.
+                server.timeout = 0.2
+                if not stop_event.is_set():
+                    logger.info("API server listening on http://%s:%s", self.host, self.port)
+                while not stop_event.is_set():
+                    server.handle_request()
             except Exception as e:
                 logger.exception("Server error: %s", e)
-                self._running = False
+            finally:
+                if server is not None:
+                    try:
+                        server.server_close()
+                    except Exception:
+                        logger.exception("Failed to close API server")
+                    else:
+                        if self._server is server:
+                            self._server = None
+                if self._stop_event is stop_event:
+                    self._running = False
 
         self._thread = threading.Thread(target=_run_server, daemon=True)
-        self._thread.start()
         self._running = True
+        try:
+            self._thread.start()
+        except BaseException:
+            stop_event.set()
+            self._running = False
+            raise
 
     def stop(self) -> None:
-        if not self._running:
-            return
-        
-        logger.info("Stopping API server...")
+        self._stop_event.set()
         self._running = False
-        
-        if self._server:
-            try:
-                self._server.shutdown()
-                logger.info("API server stopped successfully")
-            except Exception as e:
-                logger.warning("Error stopping server: %s", e)
-        
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2)
-            if self._thread.is_alive():
+        worker = self._thread
+        if worker and worker.is_alive():
+            if worker is not threading.current_thread():
+                worker.join(timeout=2)
+            if worker.is_alive():
                 logger.warning("Server thread did not stop within timeout")
+                return
+        if self._server is not None:
+            # Retry a failed close; propagate errors so runtime keeps ownership.
+            self._server.server_close()
+            self._server = None
 
     @property
     def running(self) -> bool:

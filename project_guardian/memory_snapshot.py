@@ -5,6 +5,7 @@
 import os
 import json
 import tempfile
+import shutil
 import logging
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timedelta
@@ -71,14 +72,21 @@ class MemorySnapshot:
             # Stage independent copies outside the recovery glob before publishing.
             shard_idx = len(list(self.shard_dirs[0].glob("*.json"))) % self.backup_shards
             shard_dir = self.shard_dirs[shard_idx]
-            for directory in (self.snapshot_dir, shard_dir):
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                                 dir=directory, suffix=".tmp",
-                                                 delete=False) as f:
-                    staged.append(Path(f.name))
-                    json.dump(snapshot_data, f, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=self.snapshot_dir, suffix=".tmp",
+                                             delete=False) as f:
+                staged.append(Path(f.name))
+                json.dump(snapshot_data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            # Copy the serialized bytes, not the potentially mutable input.
+            with tempfile.NamedTemporaryFile(mode="wb", dir=shard_dir,
+                                             suffix=".tmp", delete=False) as f:
+                staged.append(Path(f.name))
+                with staged[0].open("rb") as source:
+                    shutil.copyfileobj(source, f)
+                f.flush()
+                os.fsync(f.fileno())
 
             for attempt in range(100):
                 suffix = f"_{attempt}" if attempt else ""

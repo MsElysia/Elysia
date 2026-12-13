@@ -193,3 +193,24 @@ def test_unknown_and_fenced_without_approval_cannot_publish(decision_system):
             decide('approve', request_id)
         assert s.get_approval(request_id) is None
         assert not verify(request_id)
+
+
+def test_failed_route_publication_cannot_authorize_replay(decision_system, monkeypatch):
+    q, s, c, rid, verify, decide = decision_system
+    pending = q.get_request(rid).to_dict()
+    original = s.approve
+    def conflict(*args, **kwargs):
+        result = original(*args, **kwargs)
+        row = {**pending, 'status': 'denied'}
+        with q.queue_file.open('a') as f:
+            f.write(json.dumps(row) + '\n')
+        return result
+    monkeypatch.setattr(s, 'approve', conflict)
+    with pytest.raises(HTTPException) as exc:
+        decide('approve')
+    assert exc.value.status_code == 500
+    assert q.get_request(rid) is None
+    assert s.is_approved(rid, context=c)  # Raw record exists, not replay authority.
+    assert not s.is_queue_approved(rid, review_queue=q, context=c,
+                                   component='eai_safety', action='read')
+    assert not verify()

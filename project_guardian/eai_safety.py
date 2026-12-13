@@ -1493,7 +1493,9 @@ class EAISafetyFramework:
                 return False
             if getattr(request, "component", None) != "eai_safety":
                 return False
-            if not self.approval_store.is_approved(approval_reference, context=request.context):
+            if not self.approval_store.is_queue_approved(
+                    approval_reference, review_queue=self.review_queue, context=request.context,
+                    component="eai_safety", action=action_type):
                 return False
             return self._approval_context_matches(
                 context=request.context,

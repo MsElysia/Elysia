@@ -201,6 +201,29 @@ class ApprovalStore:
         
         return True
     
+    def is_queue_approved(self, request_id: str, *, review_queue: Any,
+                          context: Dict[str, Any], component: str, action: str) -> bool:
+        """Authorize queue-bound replay, never a standalone store record.
+
+        Use the caller's actual queue; missing, ambiguous or unreadable evidence
+        denies. This is point-in-time validation, not a cross-process transaction.
+        """
+        if (review_queue is None or not isinstance(request_id, str)
+                or not request_id.strip() or not isinstance(context, dict)):
+            return False
+        try:
+            request = review_queue.get_request(request_id)
+            if (request is None or request.request_id != request_id
+                    or request.status != "approved" or request.component != component
+                    or request.action != action
+                    or json.dumps(request.context, sort_keys=True) != json.dumps(context, sort_keys=True)):
+                return False
+            if not self.is_approved(request_id, context=context):
+                return False
+            return review_queue.get_request(request_id) == request
+        except Exception:
+            return False
+
     def get_approval(self, request_id: str) -> Optional[ApprovalRecord]:
         """
         Get approval record for a request.

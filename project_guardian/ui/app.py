@@ -839,7 +839,9 @@ def _record_review_decision(request_id: str, status: str, notes: str, approver: 
         record = approval_store.get_approval(request_id) if published else None
         if (record is None or record.request_id != request_id
                 or record.approved is not (status == "approved")
-                or (status == "approved" and not approval_store.is_approved(request_id, context=req.context))):
+                or (status == "approved" and not approval_store.is_queue_approved(
+                    request_id, review_queue=review_queue, context=req.context,
+                    component=req.component, action=req.action))):
             raise HTTPException(status_code=500, detail="Decision publication incomplete; review reconciliation required")
         if review_queue.get_request(request_id) != finalized:
             raise HTTPException(status_code=500, detail="Review queue changed; review reconciliation required")

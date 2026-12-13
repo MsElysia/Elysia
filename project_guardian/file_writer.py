@@ -187,8 +187,10 @@ class FileWriter:
         
         # Check for replay: if request_id provided and approved, bypass review
         approved_replay = False
-        if request_id and self.approval_store:
-            if self.approval_store.is_approved(request_id, context=gate_context):
+        if request_id:
+            if (self.approval_store is not None and self.approval_store.is_queue_approved(
+                    request_id, review_queue=self.review_queue, context=gate_context,
+                    component="FileWriter", action=FILE_WRITE)):
                 # Approved request with matching context - proceed (skip gate check)
                 self.memory.remember(
                     f"[FileWriter] Using approved request {request_id} for {file_path}",

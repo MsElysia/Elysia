@@ -8,7 +8,7 @@ Automatic memory cleanup and consolidation to reduce memory usage
 import logging
 import json
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 
@@ -25,6 +25,13 @@ def _cleanup_failure(reason, error, count=None):
         "rss_before_mb": 0.0, "rss_after_mb": 0.0,
         "vector_rebuild_status": "not_attempted", "vector_rebuild_success": False,
     }
+
+
+def _is_recent(mem_date, cutoff_date):
+    """Compare explicit offsets to the local cutoff on the UTC timeline."""
+    if mem_date.utcoffset() is not None:
+        return mem_date.astimezone(timezone.utc) >= cutoff_date.astimezone(timezone.utc)
+    return mem_date >= cutoff_date
 
 
 def _commit_selection(primary, selected):
@@ -155,7 +162,7 @@ class MemoryCleanup:
                 priority = memory.get("priority", 0.5)
                 
                 # Keep recent memories (last N days)
-                if mem_date >= cutoff_date:
+                if _is_recent(mem_date, cutoff_date):
                     recent_memories.append(memory)
                 # Keep high priority memories (priority > 0.7)
                 elif priority > 0.7:
@@ -372,7 +379,7 @@ class MemoryCleanup:
                     mem_date = datetime.now()
                 
                 # Keep if recent OR high priority
-                if mem_date >= cutoff_date or priority >= min_priority:
+                if _is_recent(mem_date, cutoff_date) or priority >= min_priority:
                     kept_memories.append(memory)
                 else:
                     removed_memories.append(memory)

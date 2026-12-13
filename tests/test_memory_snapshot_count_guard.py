@@ -94,3 +94,75 @@ def test_invalid_restore_never_attempts_memory_mutation(tmp_path, fenced):
     assert reopened.memory_log == expected_records
     assert reopened._primary_digest == expected_digest
     assert primary.read_bytes() == original
+
+
+@pytest.mark.parametrize('concurrent', [False, True])
+def test_same_second_snapshots_preserve_both(tmp_path, monkeypatch, concurrent):
+    from datetime import datetime
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from project_guardian import memory_snapshot as module
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 1, 2, 3, 4, 5)
+
+    monkeypatch.setattr(module, 'datetime', Frozen)
+    managers = [MemorySnapshot(str(tmp_path), backup_shards=1) for _ in range(2)]
+    rows = [[{'thought': 'fictional A'}], [{'thought': 'fictional B'}]]
+    barrier = Barrier(2)
+    def create(i):
+        if concurrent:
+            barrier.wait(timeout=5)
+        return managers[i].create_snapshot(rows[i])
+    if concurrent:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            paths = list(pool.map(create, range(2)))
+    else:
+        paths = [create(i) for i in range(2)]
+    assert all(paths) and len(set(paths)) == 2
+    for path, expected in zip(paths, rows):
+        assert managers[0].load_snapshot(path)['memories'] == expected
+        assert (tmp_path / 'shard_1' / Path(path).name).read_bytes() == Path(path).read_bytes()
+    assert len(managers[0].list_snapshots()) == 2
+    assert managers[0].get_latest_snapshot() in paths
+
+
+def test_snapshot_publication_failure_preserves_existing(tmp_path, monkeypatch):
+    from project_guardian import memory_snapshot as module
+    mgr = MemorySnapshot(str(tmp_path), backup_shards=1)
+    existing = mgr.create_snapshot([{'thought': 'fictional original'}])
+    assert existing
+    before = {p: p.read_bytes() for p in tmp_path.rglob('*.json')}
+    real_link = module.os.link
+    def fail_primary(source, destination):
+        if Path(destination).parent == tmp_path:
+            raise OSError('synthetic publication error')
+        return real_link(source, destination)
+    monkeypatch.setattr(module.os, 'link', fail_primary)
+    assert mgr.create_snapshot([{'thought': 'fictional retry'}]) == ''
+    assert {p: p.read_bytes() for p in tmp_path.rglob('*.json')} == before
+    assert set(p for p in tmp_path.rglob('*') if p.is_file()) == set(before)
+
+
+def test_snapshot_retries_primary_and_shard_collisions(tmp_path, monkeypatch):
+    from datetime import datetime
+    from project_guardian import memory_snapshot as module
+    class Frozen(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 1, 2, 3, 4, 5)
+    monkeypatch.setattr(module, 'datetime', Frozen)
+    mgr = MemorySnapshot(str(tmp_path), backup_shards=1)
+    primary = tmp_path / 'snapshot_20260102_030405.json'
+    shard = tmp_path / 'shard_1' / 'snapshot_20260102_030405_1.json'
+    for path in (primary, shard):
+        path.write_text('{"memories": []}', encoding='utf-8')
+    before = {p: p.read_bytes() for p in (primary, shard)}
+    result = mgr.create_snapshot([{'thought': 'fictional new'}])
+    assert Path(result).name == 'snapshot_20260102_030405_2.json'
+    assert all(p.read_bytes() == data for p, data in before.items())
+    assert not (tmp_path / 'shard_1' / primary.name).exists()
+    assert (tmp_path / 'shard_1' / Path(result).name).read_bytes() == Path(result).read_bytes()
+    assert not list(tmp_path.rglob('*.tmp'))

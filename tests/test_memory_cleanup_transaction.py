@@ -215,3 +215,61 @@ def test_monitor_failed_save_does_not_force_trim(tmp_path, monkeypatch):
     assert result["action_taken"] is False and result["no_op_reason"] == "save_failed"
     assert core.dump_all() == rows and path.read_bytes() == before
     assert _open(path).dump_all() == rows
+
+
+@pytest.mark.parametrize("operation", ["consolidate", "age"])
+@pytest.mark.parametrize("fault", ["none", "save", "stale"])
+def test_mixed_timestamp_cleanup(tmp_path, monkeypatch, operation, fault):
+    from datetime import timezone
+    from project_guardian import memory_cleanup
+
+    now = datetime(2026, 1, 15, 12)
+    cutoff = now - timedelta(days=30)
+    instant = cutoff.astimezone(timezone.utc)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(memory_cleanup, "datetime", FrozenDatetime)
+    stamps = [
+        ((cutoff - timedelta(seconds=1)).isoformat(), 0.1, False),
+        ((instant - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"), 0.1, False),
+        ((instant - timedelta(seconds=1)).astimezone(timezone(timedelta(hours=14))).isoformat(), 0.1, False),
+        (instant.astimezone(timezone(timedelta(hours=-12))).isoformat(), 0.1, True),
+        (cutoff.isoformat(), 0.1, True),
+        ((instant + timedelta(seconds=1)).isoformat(), 0.1, True),
+        ((instant - timedelta(days=2)).isoformat(), 0.9, True),
+        ("invalid", 0.1, True),
+        ("", 0.1, True),
+    ]
+    rows = [{"time": stamp, "thought": f"Synthetic timezone row {i}",
+             "category": "ledger", "priority": priority, "metadata": {"row": i}}
+            for i, (stamp, priority, _) in enumerate(stamps)]
+    path = tmp_path / "mixed.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    core = _open(path)
+    if fault == "save":
+        monkeypatch.setattr(core, "_save", lambda: False)
+    elif fault == "stale":
+        peer = _open(path)
+        peer.remember("Synthetic peer write", priority=0.9)
+    before = path.read_bytes()
+    if operation == "consolidate":
+        result = core.consolidate(max_memories=6, keep_recent_days=30)
+    else:
+        result = core.cleanup_old_memories(days=30)
+    if fault != "none":
+        assert result["no_op_reason"] == "save_failed", result
+        assert result["persisted"] is False and result["removed"] == 0
+        assert core.memory_log == rows and path.read_bytes() == before
+        assert _open(path).dump_all() == json.loads(before)
+        if fault == "stale":
+            assert core.persistence_blocked
+    else:
+        assert result["persisted"] is True and result["removed"] == 3, result
+        expected = [row for row, (_, _, keep) in zip(rows, stamps) if keep]
+        if operation == "consolidate":
+            expected = [row for row in expected if row["priority"] == 0.1] + [rows[6]]
+        assert core.dump_all() == _open(path).dump_all() == expected

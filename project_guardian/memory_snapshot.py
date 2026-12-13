@@ -134,37 +134,53 @@ class MemorySnapshot:
         Returns:
             Snapshot file path
         """
-        # Remove old daily snapshot
-        daily_snapshots = list(self.snapshot_dir.glob("daily_*.json"))
-        for old_snapshot in daily_snapshots:
-            try:
-                old_snapshot.unlink()
-            except Exception:
-                pass
-                
-        # Create new daily snapshot
-        timestamp = datetime.now().strftime("%Y%m%d")
-        snapshot_file = self.snapshot_dir / f"daily_{timestamp}.json"
-        
-        snapshot_data = {
-            "timestamp": datetime.now().isoformat(),
-            "memory_count": len(memory_data),
-            "memories": memory_data,
-            "snapshot_type": "daily",
-            "vector_index_path": vector_index_path
-        }
-        
+        staged = None
         try:
-            with open(snapshot_file, 'w', encoding='utf-8') as f:
+            now = datetime.now()
+            timestamp = now.strftime("%Y%m%d")
+            snapshot_file = self.snapshot_dir / f"daily_{timestamp}.json"
+            snapshot_data = {
+                "timestamp": now.isoformat(),
+                "memory_count": len(memory_data),
+                "memories": memory_data,
+                "snapshot_type": "daily",
+                "vector_index_path": vector_index_path
+            }
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=self.snapshot_dir, suffix=".tmp",
+                                             delete=False) as f:
+                staged = Path(f.name)
                 json.dump(snapshot_data, f, indent=2)
-                
-            logger.info(f"Daily snapshot created: {snapshot_file}")
-            return str(snapshot_file)
-            
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(staged, snapshot_file)
+            staged = None
         except Exception as e:
             logger.error(f"Failed to create daily snapshot: {e}")
             return ""
-            
+        finally:
+            if staged is not None:
+                try:
+                    staged.unlink()
+                except OSError as e:
+                    logger.warning(f"Failed to remove daily staging file: {e}")
+
+        # Publication succeeded. Retention is best effort and must never
+        # remove the same-day destination or a newer writer's dated backup.
+        try:
+            for old_snapshot in self.snapshot_dir.glob("daily_*.json"):
+                date = old_snapshot.stem.removeprefix("daily_")
+                if len(date) != 8 or not date.isascii() or not date.isdigit() or date >= timestamp:
+                    continue
+                try:
+                    old_snapshot.unlink(missing_ok=True)
+                except OSError as e:
+                    logger.warning(f"Failed to retire daily snapshot {old_snapshot}: {e}")
+        except OSError as e:
+            logger.warning(f"Failed to enumerate old daily snapshots: {e}")
+        logger.info(f"Daily snapshot created: {snapshot_file}")
+        return str(snapshot_file)
+
     def load_snapshot(self, snapshot_path: str) -> Optional[Dict[str, Any]]:
         """
         Load a snapshot from file.

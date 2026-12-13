@@ -2051,13 +2051,20 @@ CONTROL_PANEL_TEMPLATE = """
                                + (data.document.char_count ? (' · ' + data.document.char_count + ' chars') : '')
                                + (data.document.elapsed_ms ? (' · ' + data.document.elapsed_ms + ' ms') : '')
                                + ' · ' + data.document.source_id);
+                        if (generation === window._documentPreviewGeneration) {
+                            var savedIndex = window._documentPreviewQueue.indexOf(item);
+                            if (savedIndex !== -1) window._documentPreviewQueue.splice(savedIndex, 1);
+                        }
                     } catch (err) { status.textContent += ' Failed: ' + err.message; }
                     window.refreshDocumentLibrary();
                 }
-                if (generation === window._documentPreviewGeneration) window._documentPreviewQueue = [];
             } finally {
                 window._documentImportBusy = false;
-                if (saveBtn) saveBtn.disabled = true;
+                if (saveBtn && generation === window._documentPreviewGeneration) {
+                    saveBtn.disabled = !window._documentPreviewQueue.some(function(item) {
+                        return item.generation === generation;
+                    });
+                }
                 if (fileInput) fileInput.disabled = false;
             }
         };

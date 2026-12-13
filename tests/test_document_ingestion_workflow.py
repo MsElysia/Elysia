@@ -326,3 +326,18 @@ def test_document_preview_selection_change_fences_stale_queue():
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PASS selection fence" in result.stdout
 
+
+def test_document_save_queue_retains_only_unsaved_current_selection():
+    """Run the standalone Node regression against the embedded browser code."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required for the embedded browser queue regression")
+    result = subprocess.run(
+        [node, str(_TESTS / "test_document_save_queue.js")],
+        cwd=_ROOT, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PASS save queue recovery" in result.stdout

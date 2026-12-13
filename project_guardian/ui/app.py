@@ -997,29 +997,48 @@ def _acceptance_snapshot(path, limit):
         return ('unavailable', None)
 
 
-def _acceptance_fresh(before, after):
-    return (after[0] == 'readable' and bool(after[1])
-            and before[0] != 'unavailable' and before != after)
+def _acceptance_log_evidence(path, limit):
+    """Hash the actual log bytes; retain only logs within the copy limit."""
+    try:
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            content = stream.read(limit + 1)
+            size = len(content)
+            digest.update(content)
+            if size > limit:
+                content = None
+                for chunk in iter(lambda: stream.read(65536), b''):
+                    size += len(chunk)
+                    digest.update(chunk)
+        return digest.hexdigest(), size, content
+    except OSError:
+        return None
 
 
-def _archive_acceptance(reports, before_json, before_log, exit_code, redact_sensitive):
-    current_json = _acceptance_snapshot(reports / 'acceptance_last.json', MAX_LOG_BYTES)
-    if not _acceptance_fresh(before_json, current_json):
+def _archive_acceptance(reports, run_dir, invocation_id, exit_code, redact_sensitive):
+    current_json = _acceptance_snapshot(run_dir / 'acceptance.json', MAX_LOG_BYTES)
+    if current_json[0] != 'readable' or not current_json[1]:
         return 'no_fresh_artifact'
     try:
         data = json.loads(current_json[1].decode('utf-8-sig'))
     except (ValueError, UnicodeError):
         return 'invalid_artifact'
     expected = 'pass' if exit_code == 0 else 'fail'
-    if (not isinstance(data, dict) or type(data.get('exit_code')) is not int
+    if (not isinstance(data, dict) or data.get('invocation_id') != invocation_id
+            or type(data.get('exit_code')) is not int
             or data['exit_code'] != exit_code or data.get('status') != expected):
         return 'inconsistent_artifact'
 
-    current_log = _acceptance_snapshot(reports / 'acceptance_last.log', MAX_LOG_BYTES)
+    log_evidence = _acceptance_log_evidence(run_dir / 'acceptance.log', MAX_LOG_BYTES)
+    if log_evidence is None or not log_evidence[1]:
+        return 'missing_log'
+    log_hash, log_size, log_content = log_evidence
+    if data.get('log_sha256') != log_hash:
+        return 'inconsistent_artifact'
     history_dir = reports / 'acceptance_history'
     _ensure_dir(history_dir)
     # Unique stem even when multiple runs complete in the same second.
-    stem = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex}_{expected}_{exit_code}"
+    stem = f"{datetime.now():%Y%m%d_%H%M%S}_{invocation_id}_{expected}_{exit_code}"
     history_file = history_dir / (stem + '.json')
     log_file = history_dir / (stem + '.log')
     tmp_history = history_dir / (stem + '.json.tmp')
@@ -1029,26 +1048,19 @@ def _archive_acceptance(reports, before_json, before_log, exit_code, redact_sens
     data.pop('log_too_large', None)
     data.pop('log_size_bytes', None)
     data['log_copied'] = False
-    data['log_status'] = 'not_fresh'
     try:
-        if current_log[0] == 'too_large':
+        if log_content is None:
             data['log_too_large'] = True
             data['log_status'] = 'too_large'
-            try:
-                data['log_size_bytes'] = (reports / 'acceptance_last.log').stat().st_size
-            except OSError:
-                pass
-        elif _acceptance_fresh(before_log, current_log):
-            try:
-                content = redact_sensitive(current_log[1].decode('utf-8-sig', errors='replace'))
-                with tmp_log.open('x', encoding='utf-8') as stream:
-                    stream.write(content)
-                os.replace(tmp_log, log_file)
-                published_log = True
-                data['log_copied'] = True
-                data['log_status'] = 'copied'
-            except OSError:
-                data['log_status'] = 'copy_failed'
+            data['log_size_bytes'] = log_size
+        else:
+            content = redact_sensitive(log_content.decode('utf-8-sig', errors='replace'))
+            with tmp_log.open('x', encoding='utf-8') as stream:
+                stream.write(content)
+            os.replace(tmp_log, log_file)
+            published_log = True
+            data['log_copied'] = True
+            data['log_status'] = 'copied'
         with tmp_history.open('x', encoding='utf-8') as stream:
             json.dump(data, stream, indent=2)
         os.replace(tmp_history, history_file)
@@ -1082,12 +1094,15 @@ async def run_acceptance():
         raise HTTPException(status_code=403, detail="Invalid script path")
     if not _acceptance_run_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Acceptance run already in progress")
+    run_dir = None
     try:
         reports = project_root / 'REPORTS'
-        before_json = _acceptance_snapshot(reports / 'acceptance_last.json', MAX_LOG_BYTES)
-        before_log = _acceptance_snapshot(reports / 'acceptance_last.log', MAX_LOG_BYTES)
+        invocation_id = uuid.uuid4().hex
+        new_dir = reports / 'acceptance_runs' / invocation_id
+        new_dir.mkdir(parents=True, exist_ok=False)
+        run_dir = new_dir
         result = subprocess.run(
-            ["powershell", "-ExecutionPolicy", "Bypass", "-File", script_path],
+            ["powershell", "-ExecutionPolicy", "Bypass", "-File", script_path, "-InvocationId", invocation_id],
             capture_output=True,
             text=True,
             timeout=300,  # 5 minute timeout
@@ -1111,7 +1126,7 @@ async def run_acceptance():
 
         stdout_redacted = redact_sensitive(result.stdout)
         stderr_redacted = redact_sensitive(result.stderr)
-        history_status = _archive_acceptance(reports, before_json, before_log, result.returncode, redact_sensitive)
+        history_status = _archive_acceptance(reports, run_dir, invocation_id, result.returncode, redact_sensitive)
         return JSONResponse({
             "status": "completed",
             "exit_code": result.returncode,
@@ -1132,6 +1147,16 @@ async def run_acceptance():
             "message": str(e)
         }, status_code=500)
     finally:
+        if run_dir is not None:
+            for name in ('acceptance.json', 'acceptance.log'):
+                try:
+                    (run_dir / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                run_dir.rmdir()
+            except OSError:
+                pass  # Never remove unrelated files or another run's directory.
         _acceptance_run_lock.release()
 
 

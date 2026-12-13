@@ -2,6 +2,12 @@
 # Runs basic repo checks (format/lint/tests) based on detected tooling
 # Exits 0 if no tooling is configured (non-failing pipeline)
 
+param(
+    [ValidateNotNullOrEmpty()]
+    [ValidatePattern('\A[0-9a-f]{32}\z')]
+    [string]$InvocationId
+)
+
 $ErrorActionPreference = "Continue"
 $checksRun = @()
 $checksSkipped = @()
@@ -19,6 +25,23 @@ Set-Location $projectRoot
 $reportsDir = Join-Path $projectRoot "REPORTS"
 if (-not (Test-Path $reportsDir)) {
     New-Item -ItemType Directory -Path $reportsDir -Force | Out-Null
+}
+
+# Reserve only the caller's fixed, validated invocation directory.
+# Direct invocations continue to use the legacy last-artifact filenames.
+$artifactDir = $reportsDir
+$jsonName = "acceptance_last.json"
+$logName = "acceptance_last.log"
+if ($InvocationId) {
+    $artifactDir = Join-Path (Join-Path $reportsDir "acceptance_runs") $InvocationId
+    $jsonName = "acceptance.json"
+    $logName = "acceptance.log"
+    if (-not (Test-Path -LiteralPath $artifactDir -PathType Container) -or
+        (Test-Path -LiteralPath (Join-Path $artifactDir $jsonName)) -or
+        (Test-Path -LiteralPath (Join-Path $artifactDir $logName))) {
+        Write-Error "Invocation directory missing or already contains artifacts"
+        exit 1
+    }
 }
 
 # Start time for duration calculation
@@ -326,8 +349,8 @@ function Redact-Sensitive {
     return $redacted
 }
 
-# Write JSON artifact
-$acceptanceJson = @{
+# Build JSON artifact
+$acceptanceData = @{
     timestamp = $endTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
     exit_code = $finalExitCode
     status = if ($finalExitCode -eq 0) { "pass" } else { "fail" }
@@ -336,23 +359,36 @@ $acceptanceJson = @{
     invariant_exit_code = $invariantExitCode
     checks_run = $checksRun.Count
     checks_skipped = $checksSkipped.Count
-} | ConvertTo-Json -Compress
+}
 
-$jsonPath = Join-Path $reportsDir "acceptance_last.json"
-$acceptanceJson | Out-File -FilePath $jsonPath -Encoding utf8 -NoNewline
-
-# Assert artifact was written (fail if missing)
-if (-not (Test-Path $jsonPath)) {
-    Write-Host "[CRITICAL] Acceptance artifact not written: $jsonPath" -ForegroundColor Red
-    Write-Host "Acceptance runner failed - artifact assertion failed"
+$jsonPath = Join-Path $artifactDir $jsonName
+$logPath = Join-Path $artifactDir $logName
+# Publish log before JSON so JSON binds the complete invocation log.
+$logContent = ($fullOutput -join "`n") + "`n`n[Note: Sensitive patterns have been redacted]"
+$redactedLog = Redact-Sensitive $logContent
+try {
+    $redactedLog | Out-File -LiteralPath $logPath -Encoding utf8 -ErrorAction Stop
+    if ($InvocationId) {
+        $acceptanceData.invocation_id = $InvocationId
+        $acceptanceData.log_sha256 = (Get-FileHash -LiteralPath $logPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    }
+    $acceptanceJson = $acceptanceData | ConvertTo-Json -Compress
+    $acceptanceJson | Out-File -LiteralPath $jsonPath -Encoding utf8 -NoNewline -ErrorAction Stop
+} catch {
+    Write-Error "Acceptance artifact publication failed: $_"
     exit 1
 }
 
-# Write log artifact (redacted)
-$logPath = Join-Path $reportsDir "acceptance_last.log"
-$logContent = ($fullOutput -join "`n") + "`n`n[Note: Sensitive patterns have been redacted]"
-$redactedLog = Redact-Sensitive $logContent
-$redactedLog | Out-File -FilePath $logPath -Encoding utf8
+# Maintain compatibility with existing last-artifact readers. Shared copies
+# are not used as evidence of a dashboard invocation.
+if ($InvocationId) {
+    try {
+        Copy-Item -LiteralPath $logPath -Destination (Join-Path $reportsDir "acceptance_last.log") -Force -ErrorAction Stop
+        Copy-Item -LiteralPath $jsonPath -Destination (Join-Path $reportsDir "acceptance_last.json") -Force -ErrorAction Stop
+    } catch {
+        Write-Warning "Could not update shared last acceptance artifacts: $_"
+    }
+}
 
 Write-Host ""
 Write-Host "Acceptance artifacts written:"

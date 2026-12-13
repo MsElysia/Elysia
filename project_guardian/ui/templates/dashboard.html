@@ -819,11 +819,9 @@
                 });
                 const data = await response.json();
                 
-                if (data.success) {
-                    contentDiv.textContent = `Exit Code: ${data.exit_code}\n\nSTDOUT:\n${data.stdout}\n\nSTDERR:\n${data.stderr}`;
-                } else {
-                    contentDiv.textContent = `Exit Code: ${data.exit_code}\n\nSTDOUT:\n${data.stdout}\n\nSTDERR:\n${data.stderr}`;
-                }
+                const verdict = data.success ? 'PASS' : (data.exit_code != null && data.exit_code !== 0 ? 'FAIL' : 'NOT VERIFIED');
+                const evidence = data.history_status || data.status || 'unavailable';
+                contentDiv.textContent = `Acceptance: ${verdict}\nEvidence: ${evidence}\nExit Code: ${data.exit_code ?? 'unavailable'}\n\nSTDOUT:\n${data.stdout ?? ''}\n\nSTDERR:\n${data.stderr ?? data.message ?? data.detail ?? ''}`;
             } catch (error) {
                 contentDiv.textContent = `Error: ${error.message}`;
             }

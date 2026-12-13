@@ -379,19 +379,25 @@ def search_local_documents(
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     receipt_id = "dsearch_" + uuid.uuid4().hex[:16]
-    # Verify excerpts still match source bytes for returned text matches (sample).
+    # Verify the captured source digest for every match, including filenames.
     verified_excerpts = 0
     for m in matches:
-        if m["match_kind"] not in {"text", "token_and"}:
-            verified_excerpts += 1
-            continue
         src = root / Path(m["relative_path"])
         if not _is_within_root(root, src) or _is_reparse_point(src):
             raise DocumentSearchError("result path escaped authorized root")
         try:
-            body = src.read_text(encoding="utf-8", errors="replace")
+            with src.open("rb") as stream:
+                data = stream.read(lim.max_file_bytes + 1)
         except OSError as exc:
             raise DocumentSearchError("could not verify match against source") from exc
+        if len(data) > lim.max_file_bytes:
+            raise DocumentSearchError("source exceeds file limit during verification")
+        if hashlib.sha256(data).hexdigest() != m["source_sha256"]:
+            raise DocumentSearchError("source changed between retrieval and verification; refusing stale result")
+        if m["match_kind"] not in {"text", "token_and"}:
+            verified_excerpts += 1
+            continue
+        body = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         core = m["excerpt"].replace("…", "").replace("...", "").strip()
         body_l = body.casefold()
         if core and core.casefold() not in body_l:

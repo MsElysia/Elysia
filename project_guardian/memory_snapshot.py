@@ -4,7 +4,7 @@
 
 import os
 import json
-import shutil
+import tempfile
 import logging
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timedelta
@@ -57,7 +57,6 @@ class MemorySnapshot:
             Snapshot file path
         """
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        snapshot_file = self.snapshot_dir / f"snapshot_{timestamp}.json"
         
         snapshot_data = {
             "timestamp": datetime.now().isoformat(),
@@ -67,22 +66,51 @@ class MemorySnapshot:
             "vector_index_path": vector_index_path
         }
         
+        staged = []
         try:
-            with open(snapshot_file, 'w', encoding='utf-8') as f:
-                json.dump(snapshot_data, f, indent=2)
-                
-            # Copy to one of the backup shards (round-robin)
+            # Stage independent copies outside the recovery glob before publishing.
             shard_idx = len(list(self.shard_dirs[0].glob("*.json"))) % self.backup_shards
-            shard_file = self.shard_dirs[shard_idx] / f"snapshot_{timestamp}.json"
-            shutil.copy2(snapshot_file, shard_file)
-            
-            logger.info(f"Snapshot created: {snapshot_file} (backed to shard {shard_idx+1})")
-            return str(snapshot_file)
-            
+            shard_dir = self.shard_dirs[shard_idx]
+            for directory in (self.snapshot_dir, shard_dir):
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                                 dir=directory, suffix=".tmp",
+                                                 delete=False) as f:
+                    staged.append(Path(f.name))
+                    json.dump(snapshot_data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+
+            for attempt in range(100):
+                suffix = f"_{attempt}" if attempt else ""
+                name = f"snapshot_{timestamp}{suffix}.json"
+                snapshot_file = self.snapshot_dir / name
+                shard_file = shard_dir / name
+                # A hard link publishes a complete file without replacing an
+                # existing destination. Each copy has its own staged inode.
+                try:
+                    os.link(staged[1], shard_file)
+                except FileExistsError:
+                    continue
+                try:
+                    os.link(staged[0], snapshot_file)
+                except Exception as exc:
+                    shard_file.unlink()
+                    if isinstance(exc, FileExistsError):
+                        continue
+                    raise
+                logger.info(f"Snapshot created: {snapshot_file} (backed to shard {shard_idx+1})")
+                return str(snapshot_file)
+            raise FileExistsError("Snapshot name retry limit reached")
         except Exception as e:
             logger.error(f"Failed to create snapshot: {e}")
             return ""
-            
+        finally:
+            for path in staged:
+                try:
+                    path.unlink()
+                except OSError as e:
+                    logger.warning(f"Failed to remove snapshot staging file: {e}")
+
     def create_daily_snapshot(
         self,
         memory_data: List[Dict[str, Any]],

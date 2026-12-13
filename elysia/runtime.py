@@ -133,7 +133,10 @@ class ElysiaRuntime:
         workers = (heartbeat, getattr(watcher, "_thread", None),
                    getattr(self.webscout, "_background_thread", None),
                    getattr(self.api_server, "_thread", None))
-        if failed or any(worker is not None and worker.is_alive() for worker in workers):
+        # A worker can exit during another component's shutdown yet retain an
+        # API server whose close failed. Check ownership after worker liveness.
+        if (failed or any(worker is not None and worker.is_alive() for worker in workers)
+                or getattr(self.api_server, "_server", None) is not None):
             logger.warning("Runtime cleanup incomplete; call stop again before restart")
             return
 

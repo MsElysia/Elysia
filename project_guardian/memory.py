@@ -672,7 +672,40 @@ class MemoryCore:
             self.last_load_error = reason[:200]
             raise RuntimeError(reason)
 
-    def _save(self) -> bool:
+    def restore_records(self, records: List[Dict[str, Any]]) -> bool:
+        """Explicitly replace healthy JSON history, without replay or secondary writes."""
+        if type(self) is not MemoryCore:
+            raise RuntimeError("snapshot restore requires a JSON-only MemoryCore")
+        if not isinstance(records, list):
+            raise ValueError("snapshot memories must be a list")
+        for record in records:
+            if not isinstance(record, dict) or not isinstance(record.get("thought"), str):
+                raise ValueError("snapshot record requires a string thought")
+            for field in ("time", "timestamp", "category"):
+                if field in record and not isinstance(record[field], str):
+                    raise ValueError(f"invalid snapshot record {field}")
+            if "metadata" in record and not isinstance(record["metadata"], dict):
+                raise ValueError("invalid snapshot record metadata")
+            if "priority" in record and type(record["priority"]) not in (int, float):
+                raise ValueError("invalid snapshot record priority")
+        # Validate JSON compatibility and detach nested values before touching state.
+        replacement = json.loads(json.dumps(records, allow_nan=False))
+        self.load_if_needed()
+        with self._save_file_lock:
+            if (self.timeline is not None or self.enable_timeline_logging
+                    or self.vector_search is not None or self._vector_search_enabled):
+                raise RuntimeError("snapshot restore requires detached timeline and vector stores")
+            if self.max_memories is not None and len(replacement) > self.max_memories:
+                raise ValueError("snapshot exceeds configured memory capacity")
+            if self._save(replacement_log=replacement) is not True:
+                raise RuntimeError("snapshot restore save not confirmed")
+            if self.memory_log is not replacement:
+                self.persistence_blocked = True
+                self.last_load_error = "MemoryCore snapshot publication unconfirmed; explicit reload required"
+                raise RuntimeError(self.last_load_error)
+            return True
+
+    def _save(self, *, replacement_log: Optional[List[Dict[str, Any]]] = None) -> bool:
         """
         Atomically save memories to JSON file.
 
@@ -703,7 +736,7 @@ class MemoryCore:
                             dir=directory,
                         )
                         with os.fdopen(fd, "w", encoding="utf-8") as f:
-                            json.dump(self.memory_log, f, indent=2)
+                            json.dump(self.memory_log if replacement_log is None else replacement_log, f, indent=2)
                             f.flush()
                             os.fsync(f.fileno())
                         # Bind the next observed generation to the exact staged bytes.
@@ -713,8 +746,19 @@ class MemoryCore:
                         # may have committed while our temp file was being written.
                         self._assert_primary_unchanged()
                         os.replace(tmp_path, self.filepath)
-                        self._primary_digest = staged_digest
                         tmp_path = None
+                        if replacement_log is not None:
+                            # Confirm the exact published generation under the same
+                            # process lock before exposing replacement records.
+                            try:
+                                if self._current_primary_digest() != staged_digest:
+                                    raise RuntimeError("snapshot primary readback mismatch")
+                            except Exception as exc:
+                                self.persistence_blocked = True
+                                self.last_load_error = "MemoryCore snapshot commit unconfirmed; explicit reload required"
+                                raise RuntimeError(self.last_load_error) from exc
+                            self.memory_log = replacement_log
+                        self._primary_digest = staged_digest
                         try:
                             from memory_storage_config import notify_usb_persist_mirror
                             notify_usb_persist_mirror(self.filepath)

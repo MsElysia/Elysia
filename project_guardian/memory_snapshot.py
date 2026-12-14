@@ -314,17 +314,16 @@ class MemorySnapshot:
         try:
             memories = snapshot_data.get("memories", [])
             
-            # Clear existing memory
-            target_memory.forget()
-            
-            # Restore memories
-            for memory in memories:
-                target_memory.remember(
-                    thought=memory.get("thought", ""),
-                    category=memory.get("category", "general"),
-                    priority=memory.get("priority", 0.5)
-                )
-                
+            # Only the existing healthy JSON commit boundary can certify restore.
+            if __package__:
+                from .memory import MemoryCore
+            else:
+                from memory import MemoryCore
+            if type(target_memory) is not MemoryCore:
+                raise RuntimeError("snapshot restore requires a JSON-only MemoryCore")
+            if target_memory.restore_records(memories) is not True:
+                return False
+
             logger.info(f"Restored {len(memories)} memories from snapshot")
             return True
             

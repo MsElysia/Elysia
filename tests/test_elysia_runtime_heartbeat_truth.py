@@ -1,13 +1,16 @@
 """First heartbeat after start must not report a live runtime as down.
 
-Issue #254: the early running flag must still roll back on heartbeat start
-failure so retry is allowed. Uses a disposable proposals directory and no
-live providers.
+Issue #254: the running flag is committed after local workers start and
+before the heartbeat thread, so the first sample is True and a later
+startup failure cannot publish running=true. A failed heartbeat start
+still rolls back so retry is allowed. Uses a disposable proposals
+directory and no live providers.
 """
 
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -15,6 +18,7 @@ import pytest
 
 from elysia.config import RuntimeConfig
 from elysia.runtime import ElysiaRuntime
+from tests.test_elysia_runtime_lifecycle import _watcher
 
 
 @pytest.fixture
@@ -195,5 +199,46 @@ def test_failed_heartbeat_start_allows_retry(runtime_config, monkeypatch):
             True,
         )
         assert runtime.get_status()["running"] is True
+    finally:
+        runtime.stop()
+
+
+def test_failed_start_does_not_publish_running_heartbeat(runtime_config, monkeypatch):
+    """Issue #254 Vega 2026-12-13: a failed start must not emit running=true."""
+    runtime = _runtime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+    runtime.init()
+    runtime.stop()
+    heard = threading.Event()
+
+    def observe(event):
+        if event.source == "runtime" and event.type == "heartbeat":
+            heard.set()
+
+    runtime.event_bus.subscribe(observe)
+
+    def fail_after_first_heartbeat():
+        # Old order started the heartbeat first; waiting here made a
+        # running=true sample deterministic. After the commit-boundary
+        # repair, watcher start runs first, so this must fail immediately
+        # without requiring a heartbeat that will never come.
+        raise RuntimeError("synthetic watcher start failure")
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(_watcher(runtime), "start", fail_after_first_heartbeat)
+            with pytest.raises(RuntimeError, match="synthetic watcher start failure"):
+                runtime.start()
+
+        observed = [
+            event
+            for event in runtime.event_bus.get_recent_events()
+            if event["type"] == "heartbeat"
+        ]
+        assert runtime.get_status()["running"] is False
+        assert runtime._heartbeat_thread is None or not runtime._heartbeat_thread.is_alive()
+        assert heard.is_set() is False
+        assert not any(event["payload"]["running"] is True for event in observed)
+        assert all(event["payload"]["running"] is False for event in observed)
     finally:
         runtime.stop()

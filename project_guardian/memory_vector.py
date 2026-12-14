@@ -864,25 +864,37 @@ class EnhancedMemoryCore:
         return self.json_memory.get_memory_count(load_if_needed)
 
     def get_memory_state(self, load_if_needed: bool = False) -> Dict[str, Any]:
-        """Combined JSON + vector load state for status APIs."""
+        """Separate primary authority, verified derived count and recall readiness."""
         st = dict(self.json_memory.get_memory_state(load_if_needed))
-        if self.vector_memory:
-            if load_if_needed:
-                self.vector_memory.load_if_needed()
-            st["vector_loaded"] = bool(self.vector_memory.loaded)
-            if self.vector_memory.loaded and self.vector_memory.index is not None:
-                try:
-                    st["vector_memory_count"] = int(self.vector_memory.index.ntotal)
-                except Exception:
-                    st["vector_memory_count"] = len(self.vector_memory.metadata or [])
+        vm = self.vector_memory
+        st.update(vector_loaded=vm is None, vector_memory_count=None,
+                  vector_count_authoritative=False, vector_memory_enabled=vm is not None,
+                  vector_recall_status="disabled" if vm is None else "unloaded")
+        if vm is None:
+            return st
+        try:
+            with vm._metadata_io_lock:
+                if load_if_needed:
+                    vm.load_if_needed()
+                st["vector_loaded"] = bool(vm.loaded)
+                if not vm.loaded:
+                    return st
+                if vm.degraded or vm.rebuild_pending or not vm._compatible_space():
+                    st["vector_recall_status"] = "unverified_generation"
+                    return st
+                st["vector_memory_count"] = int(vm.index.ntotal)
                 st["vector_count_authoritative"] = True
-            else:
-                st["vector_memory_count"] = None
-                st["vector_count_authoritative"] = False
-        else:
-            st["vector_loaded"] = True
-            st["vector_memory_count"] = None
-            st["vector_count_authoritative"] = True
+                if not st.get("memory_count_authoritative"):
+                    st["vector_recall_status"] = "primary_unavailable"
+                elif vm.embedding_status.get("available") is not True:
+                    st["vector_recall_status"] = "embedding_unavailable"
+                else:
+                    # A usable model and index do not certify a current primary match.
+                    st["vector_recall_status"] = "query_verification_required"
+        except Exception as exc:
+            st.update(vector_memory_count=None, vector_count_authoritative=False,
+                      vector_recall_status="unavailable")
+            logger.warning("Optional vector status unavailable: %s", type(exc).__name__)
         return st
 
     def consolidate(
@@ -1025,17 +1037,25 @@ class EnhancedMemoryCore:
         return self.json_memory.get_recent_memories(limit, category, load_if_needed)
 
     def get_memory_stats(self) -> Dict[str, Any]:
-        """Get combined memory statistics."""
-        json_stats = self.json_memory.get_memory_stats()
-        
-        if self.vector_memory:
-            vector_stats = self.vector_memory.get_stats()
-            json_stats.update(vector_stats)
-        else:
-            json_stats["vector_memory_enabled"] = False
+        """Keep primary totals/categories authoritative; report vector stats separately."""
+        json_stats = dict(self.json_memory.get_memory_stats())
+        if self.vector_memory is not None:
+            try:
+                vector_stats = self.vector_memory.get_stats()
+                for key, value in vector_stats.items():
+                    if key in ("total_memories", "categories"):
+                        json_stats["vector_" + key] = value
+                    else:
+                        json_stats.setdefault(key, value)
+            except Exception as exc:
+                logger.warning("Optional vector statistics unavailable: %s", type(exc).__name__)
         json_stats.update(self.get_memory_state(load_if_needed=False))
+        if not json_stats["vector_count_authoritative"]:
+            json_stats["vector_total_memories"] = None
+            json_stats["vector_categories"] = None
+            json_stats["index_size"] = None
         return json_stats
-        
+
     def dump_all(self) -> List[Dict[str, Any]]:
         """Get all memories."""
         self.json_memory.load_if_needed()

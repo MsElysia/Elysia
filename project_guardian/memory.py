@@ -480,10 +480,12 @@ class MemoryCore:
             self._build_vector_index()
         
         if not self.vector_search:
-            logger.warning("Vector search not enabled, falling back to keyword search")
             return self.search_memories(query, limit=limit)
         
         try:
+            if self.vector_search.get_statistics().get("embedding_degraded") is True:
+                logger.warning("Semantic provider unavailable, falling back to keyword search")
+                return self.search_memories(query, limit=limit)
             # Search using vector similarity
             similar_memories = self.vector_search.search_similar(
                 query,

@@ -30,7 +30,8 @@ def link(path, target, directory=False):
 
 def match(relative):
     return {'relative_path': relative, 'excerpt': BODY.decode(),
-            'source_sha256': hashlib.sha256(BODY).hexdigest()}
+            'source_sha256': hashlib.sha256(BODY).hexdigest(),
+            'excerpt_sha256': hashlib.sha256(BODY).hexdigest()}
 
 
 @pytest.mark.parametrize('ancestor', [False, True])

@@ -553,6 +553,17 @@ def verify_document_matches(
             raise DocumentSearchError("invalid relative_path in match")
         if not isinstance(excerpt, str):
             raise DocumentSearchError("invalid excerpt in match")
+        expected = raw.get("source_sha256")
+        expected_excerpt = raw.get("excerpt_sha256")
+        for field, value in (("source_sha256", expected), ("excerpt_sha256", expected_excerpt)):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise DocumentSearchError(f"invalid captured {field}")
+        try:
+            excerpt_digest = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError as exc:
+            raise DocumentSearchError("invalid UTF-8 excerpt in match") from exc
+        if excerpt_digest != expected_excerpt:
+            raise DocumentSearchError("excerpt_sha256 differs from captured excerpt")
         src = root / relative
         _require_source_path(root, src)
         if src.suffix.casefold() not in SUPPORTED_EXTENSIONS:
@@ -564,8 +575,7 @@ def verify_document_matches(
         if len(data) > DEFAULT_MAX_FILE_BYTES:
             raise DocumentSearchError("source exceeds file limit during verification")
         digest = hashlib.sha256(data).hexdigest()
-        expected = raw.get("source_sha256")
-        if isinstance(expected, str) and expected and expected != digest:
+        if expected != digest:
             raise DocumentSearchError(
                 "source changed between retrieval and verification; refusing stale result"
             )
@@ -593,7 +603,7 @@ def verify_document_matches(
                 "filename": src.name,
                 "line": raw.get("line"),
                 "match_kind": raw.get("match_kind"),
-                "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+                "excerpt_sha256": excerpt_digest,
                 "source_sha256": digest,
             }
         )

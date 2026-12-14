@@ -125,6 +125,7 @@ def test_standalone_verification_rejects_oversized_prefix(tmp_path, reads):
     (tmp_path / 'source.txt').write_bytes(prefix + b'extra')
     with pytest.raises(docs.DocumentSearchError, match='exceeds file limit'):
         docs.verify_document_matches(str(tmp_path), [{'relative_path': 'source.txt', 'excerpt': 'x',
+            'excerpt_sha256': hashlib.sha256(b'x').hexdigest(),
             'source_sha256': hashlib.sha256(prefix).hexdigest()}], authorize_search=True)
     assert reads == [('source.txt', docs.DEFAULT_MAX_FILE_BYTES + 1)]
 
@@ -133,6 +134,7 @@ def test_standalone_exact_default_limit(tmp_path, reads):
     body = b'x' * docs.DEFAULT_MAX_FILE_BYTES
     (tmp_path / 'source.txt').write_bytes(body)
     result = docs.verify_document_matches(str(tmp_path), [{'relative_path': 'source.txt', 'excerpt': 'x',
+        'excerpt_sha256': hashlib.sha256(b'x').hexdigest(),
         'source_sha256': hashlib.sha256(body).hexdigest()}], authorize_search=True)
     assert result['verified_count'] == 1
     assert reads == [('source.txt', docs.DEFAULT_MAX_FILE_BYTES + 1)]

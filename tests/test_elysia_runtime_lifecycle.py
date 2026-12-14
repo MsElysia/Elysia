@@ -361,10 +361,16 @@ def test_failure_after_watcher_start_rolls_back_and_retries(runtime_config, monk
             with pytest.raises(RuntimeError, match="synthetic failure after watcher start"):
                 runtime.start()
         heartbeat = runtime._heartbeat_thread
+        observed = [
+            event
+            for event in runtime.event_bus.get_recent_events()
+            if event["type"] == "heartbeat"
+        ]
         assert runtime.get_status()["running"] is False
         assert heartbeat is None or not heartbeat.is_alive()
         assert watcher._running is False
         assert not (watcher._thread and watcher._thread.is_alive())
+        assert not any(event["payload"]["running"] is True for event in observed)
 
         runtime.start()
         assert runtime.get_status()["running"] is True

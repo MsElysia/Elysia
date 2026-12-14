@@ -158,13 +158,13 @@ def test_fenced_target_preserves_unreadable_primary(tmp_path):
     assert path.read_bytes() == raw and target.persistence_blocked
 
 
-@pytest.mark.parametrize('mode', ['timeline', 'vector', 'configured_vector'])
-def test_attached_secondary_state_refused_without_calls(tmp_path, mode):
+@pytest.mark.parametrize('mode', ['unknown_timeline', 'vector', 'configured_vector'])
+def test_unsupported_secondary_state_refused_without_calls(tmp_path, mode):
     path, target, mgr, snapshot = setup(tmp_path)
     before = path.read_bytes()
     def forbidden(*args, **kwargs):
         pytest.fail('secondary state must not be mutated')
-    if mode == 'timeline':
+    if mode == 'unknown_timeline':
         target.timeline = types.SimpleNamespace(log_event=forbidden)
         target.enable_timeline_logging = True
     elif mode == 'vector':

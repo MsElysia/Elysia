@@ -321,7 +321,8 @@ class MemoryCore:
     ) -> List[Dict[str, Any]]:
         """
         Retrieve the most recent memories.
-        Enhanced with TimelineMemory query support.
+        Current JSON memory is authoritative by default; optional timeline results
+        represent historical events, not restored current facts.
         
         Args:
             count: Number of memories to retrieve
@@ -383,7 +384,8 @@ class MemoryCore:
     ) -> List[Dict[str, Any]]:
         """
         Search memories by keyword.
-        Enhanced with TimelineMemory search support.
+        Current JSON memory is authoritative by default; optional timeline results
+        represent historical events, not restored current facts.
         
         Args:
             keyword: Search term
@@ -692,9 +694,19 @@ class MemoryCore:
         replacement = json.loads(json.dumps(records, allow_nan=False))
         self.load_if_needed()
         with self._save_file_lock:
-            if (self.timeline is not None or self.enable_timeline_logging
-                    or self.vector_search is not None or self._vector_search_enabled):
-                raise RuntimeError("snapshot restore requires detached timeline and vector stores")
+            if self.vector_search is not None or self._vector_search_enabled:
+                raise RuntimeError("snapshot restore requires detached vector stores")
+            # The supported SQLite timeline is historical event/task evidence,
+            # not a replica of current JSON memory. Leave it entirely untouched.
+            if self.timeline is not None:
+                if __package__:
+                    from .timeline_memory import TimelineMemory as HistoricalTimeline
+                else:
+                    from timeline_memory import TimelineMemory as HistoricalTimeline
+                if type(self.timeline) is not HistoricalTimeline:
+                    raise RuntimeError("snapshot restore requires a supported historical timeline")
+            elif self.enable_timeline_logging:
+                raise RuntimeError("snapshot restore requires a consistent timeline attachment")
             if self.max_memories is not None and len(replacement) > self.max_memories:
                 raise ValueError("snapshot exceeds configured memory capacity")
             if self._save(replacement_log=replacement) is not True:
@@ -921,7 +933,7 @@ class MemoryCore:
         limit: int = 50
     ) -> List[Dict[str, Any]]:
         """
-        Query memories from TimelineMemory directly.
+        Query historical events from TimelineMemory, not current JSON facts.
         
         Args:
             event_type: Filter by event type (e.g., 'memory_conversation')

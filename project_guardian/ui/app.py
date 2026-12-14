@@ -1893,25 +1893,42 @@ async def mutation_detail(request: Request, filename: str):
     })
 
 
-@app.get("/diff", response_class=HTMLResponse)
-async def diff_viewer(request: Request, mutation: str, path: str):
-    """View diff between mutation payload and current file"""
-    if not FASTAPI_AVAILABLE:
-        return HTMLResponse("<h1>FastAPI not available</h1>")
-    
-    # Validate mutation filename
+def _diff_mutation_file(mutation: str):
+    """Resolve a diff mutation JSON that stays inside MUTATIONS/.
+
+    A symlink is followed. An absolute name is not joined under MUTATIONS/,
+    because pathlib drops the earlier segments. A target that leaves
+    MUTATIONS/ is refused before the file is read.
+    """
     if '..' in mutation or not mutation.endswith('.json'):
         # Allow with or without MUTATIONS/ prefix
         if not mutation.startswith('MUTATIONS/'):
             mutation = f"MUTATIONS/{mutation}"
         if '..' in mutation or not mutation.endswith('.json'):
             raise HTTPException(status_code=400, detail="Invalid mutation filename")
-    
-    # Remove MUTATIONS/ prefix if present
+
     if mutation.startswith("MUTATIONS/"):
         mutation = mutation[10:]
-    
-    mutation_file = project_root / "MUTATIONS" / mutation
+
+    if Path(mutation).is_absolute() or '..' in mutation or not mutation.endswith('.json'):
+        raise HTTPException(status_code=400, detail="Invalid mutation filename")
+
+    mutations_dir = (project_root / "MUTATIONS").resolve()
+    try:
+        resolved = (mutations_dir / mutation).resolve()
+        resolved.relative_to(mutations_dir)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid mutation filename")
+    return mutation, resolved
+
+
+@app.get("/diff", response_class=HTMLResponse)
+async def diff_viewer(request: Request, mutation: str, path: str):
+    """View diff between mutation payload and current file"""
+    if not FASTAPI_AVAILABLE:
+        return HTMLResponse("<h1>FastAPI not available</h1>")
+
+    mutation, mutation_file = _diff_mutation_file(mutation)
     if not mutation_file.exists():
         raise HTTPException(status_code=404, detail="Mutation file not found")
     

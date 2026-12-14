@@ -912,18 +912,23 @@ class EnhancedMemoryCore:
                 return
         except Exception:
             pass
-        # Store in JSON (existing functionality)
-        self.json_memory.remember(thought, category, priority)
-        
-        # Store in vector memory if available
+        # Only a confirmed commit from this exact call may publish derived memory.
+        if self.json_memory._remember_with_outcome(thought, category, priority, metadata) is not True:
+            return
+
         if self.vector_memory:
-            self.vector_memory.add_memory(
-                text=thought,
-                category=category,
-                priority=priority,
-                metadata=metadata
-            )
-            
+            try:
+                self.vector_memory.add_memory(
+                    text=thought,
+                    category=category,
+                    priority=priority,
+                    metadata=metadata
+                )
+            except Exception as exc:
+                # The authoritative primary already committed; do not turn an
+                # optional vector failure into a failed primary write.
+                logger.warning("Memory committed; optional vector add failed: %s", type(exc).__name__)
+
     def semantic_search(
         self,
         query: str,

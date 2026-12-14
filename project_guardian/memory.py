@@ -192,18 +192,22 @@ class MemoryCore:
             priority: Priority level (0.0 to 1.0)
             metadata: Optional additional metadata
         """
+        self._remember_with_outcome(thought, category, priority, metadata)
+
+    def _remember_with_outcome(self, thought, category, priority, metadata) -> bool:
+        """Return True only for this call's committed primary write; False for suppression."""
         self.load_if_needed()
         with self._save_file_lock:
             return self._remember_committed(thought, category, priority, metadata)
 
-    def _remember_committed(self, thought, category, priority, metadata):
+    def _remember_committed(self, thought, category, priority, metadata) -> bool:
         """Serialize eviction, primary save and secondary publication per instance."""
         try:
             from .startup_runtime_guard import should_skip_nonessential_remember
 
             if should_skip_nonessential_remember(category, float(priority or 0), thought or ""):
                 logger.debug("MemoryCore.remember skipped (startup memory-thin mode)")
-                return
+                return False
         except Exception:
             pass
         try:
@@ -211,7 +215,7 @@ class MemoryCore:
 
             if routine_autonomy_remember_suppressed(category, float(priority or 0), thought):
                 logger.debug("MemoryCore.remember skipped (host RAM pressure + routine duplicate)")
-                return
+                return False
         except Exception:
             pass
         try:
@@ -219,7 +223,7 @@ class MemoryCore:
 
             if is_low_value_memory_text(thought, min_chars_for_substantive=22) and float(priority or 0) < 0.52:
                 logger.debug("Memory remember skipped (noise text, low priority)")
-                return
+                return False
         except Exception:
             pass
         # Reject low-value writes under memory pressure to reduce junk growth
@@ -233,7 +237,7 @@ class MemoryCore:
                 count_thresh = pressure_cfg.get("low_value_write_reject_when_count_above", 1600)
                 priority_thresh = pressure_cfg.get("low_value_write_reject_priority_below", 0.25)
                 if len(self.memory_log) >= count_thresh and priority < priority_thresh:
-                    return
+                    return False
         except Exception:
             pass
         # Preserve the complete prior state, including any entry evicted to
@@ -254,7 +258,8 @@ class MemoryCore:
         }
         self.memory_log.append(entry)
         try:
-            self._save()
+            if self._save() is not True:
+                raise RuntimeError("MemoryCore remember save not confirmed")
         except Exception:
             # A failed write must not evict the oldest item or leave a phantom
             # new entry visible to retrieval and duplicate suppression.
@@ -321,9 +326,9 @@ class MemoryCore:
         
         logger.debug(f"[Guardian Memory] {timestamp}: {thought}")
         # Avoid flooding console with heartbeat pulses and startup lines
-        if "[Heartbeat]" in thought:
-            return
-        print(f"[Guardian Memory] {timestamp}: {thought}")
+        if "[Heartbeat]" not in thought:
+            print(f"[Guardian Memory] {timestamp}: {thought}")
+        return True
         
     def recall_last(
         self,

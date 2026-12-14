@@ -3577,3 +3577,38 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## 2026-12-14 diff mutation file scope
+
+**Status:** COMPLETE on this branch. Not on `main`. No PR.
+
+**Implementation commit:** `aff84814be1518722582587a90e62b1fad5ea956`
+
+**Base:** `722d8e4fe85d7e42ac34066c2d651849d15e734c` (`origin/main`). Not based on the 2026-12-13 mutation-file branch.
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_diff_mutation_file.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `GET /diff` returns HTTP 400 `Invalid mutation filename` when the mutation file resolves outside `MUTATIONS/`, including a symlink to a file, a directory, a missing target, a file elsewhere in the repository, the project parent, a symlink chain, a directory symlink, an absolute name, or a `MUTATIONS/` prefix of those names. The check runs before that file is read. The response does not include the target path. A missing name, and a symlink whose target is a missing file inside `MUTATIONS/`, still return HTTP 404 `Mutation file not found`. A filename containing `..` still returns HTTP 400 `Invalid mutation filename`. A regular JSON file inside `MUTATIONS/`, a symlink to another JSON file inside `MUTATIONS/`, and the `MUTATIONS/` prefix of that file still reach the renderer.
+
+**Before:** At `/tmp/elysia-before-diff-jhue72bc`, TestClient `GET /diff?mutation=linked.json&path=notes/fictional.txt` returned HTTP 500 `Error reading mutation file: Expecting value: line 1 column 1 (char 0)` after reading the outside file. `MUTATIONS/linked.json` and an absolute mutation name returned the same `Expecting value` error. `locked.json` returned HTTP 500 `[Errno 13] Permission denied`. `dirlink.json` returned HTTP 500 `[Errno 21] Is a directory`. `dangling.json` returned HTTP 404.
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_diff_mutation_file.py -v --tb=short` — 2 passed. TestClient and live uvicorn on loopback. After probe at `/tmp/elysia-after-diff-yg4na96t` on port 45541 returned HTTP 400 `{"detail":"Invalid mutation filename"}` for `linked.json`. The secret text, `Permission denied`, and `Expecting value` were absent. `GET /diff?mutation=inside.json&path=notes/fictional.txt` still raises `TypeError: unhashable type: 'dict'` after the in-directory JSON is accepted. Fictional names only. No external service.
+
+**Limitations:**
+- A valid in-repo diff still does not render on Starlette 1.7.0. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- `GET /mutations/{filename}` on this branch still reads a symlink outside `MUTATIONS/`. Reproduced `GET /mutations/linked.json` HTTP 500 `Expecting value`. That fix stays on `origin/cursor/bc-17e506a8-8e60-4e52-80ba-2aaa8451ac95-8579` (`df8bbea`, handoff `29886d4`). Do not copy it.
+- A compared path listed in the payload can still leave the repository. At `/tmp/elysia-after-diff-yg4na96t`, `GET /diff` for `inside.json` and an absolute path returned HTTP 500 `Internal Server Error` after the route attempted to open that file. The compared-path check stays on `origin/cursor/bc-2e19e771-d34d-4cf3-888b-9212688d1c7b-0787` (`ea090de`, handoff `7181c52`). Do not copy that branch's mutation-filename check; this branch now has its own.
+- Payload-path, blank-path, and payload-overwrite fixes stay on their branches: `origin/cursor/bc-d693305a-9072-4b3b-b407-fd19be787718-130a` (`273fcef`, handoff `d753349`), `origin/cursor/bc-07ec7a51-092b-4660-85a3-c657a5befd36-1d14` (`d721ecd`, handoff `3d7562a`), and `origin/cursor/bc-4b39d6fd-78c2-4e7f-b733-cfa9c6f3e8ba-602a` (`7f28626`, handoff `bc85615`). Do not copy them.
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 still owns that panel document-preview change. Open draft PR #253 is the caller-boundary regression and was not edited.
+- `project_guardian/__init__.py` still imports missing `project_guardian.module_activity`. Do not add that module here. `python -m uvicorn project_guardian.ui.app:app` still exits 1. The tests load `project_guardian.ui.app` without that package init.
+- Functional runtime safety today is `bc-b494dbb8` on `origin/cursor/functional-runtime-safety-engineering-5775` (`9834700`): `elysia/cli.py`, `elysia/core/proposal_system.py`, `elysia/runtime.py`, `tests/test_elysia_runtime_heartbeat_truth.py`, and `tests/test_elysia_runtime_lifecycle.py` only. It was idle and was not edited. No memory-workflow lane ran today.
+
+**Queue:** `CURRENT_TASK: NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb`. Do not implement live memory or vector writes.
+
+**Next action:** Refuse `GET /diff` when the compared `path` resolves outside the repository, before that file is opened. Do not copy the Starlette page-render fix, the mutation-detail file check, the payload-path check, the blank-path check, or the payload overwrite fix. Re-check PR #235 and PR #253 before editing `project_guardian/ui_control_panel.py`. A branch commit is not integrated product readiness.

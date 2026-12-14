@@ -127,15 +127,6 @@ class ElysiaRuntime:
 
         watcher_started_here = False
         try:
-            # Mark running before the heartbeat thread samples status. Starting
-            # the heartbeat first emitted {"running": false} after init, and that
-            # sample could surface after the "started" event. Rollback still
-            # clears _running, so a failed heartbeat start leaves running False
-            # and allows retry (Issue #254). Do not use 7a9e176's early flag
-            # without this except path.
-            self._running = True
-            self._start_heartbeat()
-
             if watcher:
                 already_running = bool(watcher._running)
                 try:
@@ -148,6 +139,16 @@ class ElysiaRuntime:
 
             if self.webscout:
                 self.webscout.start_background_loop()
+
+            # Commit running only after local workers start, then start the
+            # heartbeat so its first sample is True. Starting the heartbeat
+            # before watcher/api/webscout published running=true for attempts
+            # that later rolled back (Issue #254 Vega 2026-12-13). Setting the
+            # flag after the heartbeat thread starts would revive the first
+            # sample reporting False. Rollback still clears _running, so a
+            # failed heartbeat start leaves running False and allows retry.
+            self._running = True
+            self._start_heartbeat()
         except BaseException:
             # Embedding start() has no finally. Roll back workers this attempt
             # launched, including a watcher created by init() inside this start(),

@@ -938,6 +938,19 @@ class EnhancedMemoryCore:
                 # optional vector failure into a failed primary write.
                 logger.warning("Memory committed; optional vector add failed: %s", type(exc).__name__)
 
+    def _keyword_recall(self, query: str, limit: int, category: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Use only current authoritative JSON and filter before limiting."""
+        if limit <= 0:
+            return []
+        state = self.json_memory.get_memory_state(load_if_needed=True)
+        if not state.get("memory_count_authoritative"):
+            return []
+        search_limit = limit if category is None else state["memory_count"]
+        if not search_limit:
+            return []
+        rows = self.json_memory.search_memories(query, search_limit)
+        return [row for row in rows if category is None or row.get("category") == category][:limit]
+
     def semantic_search(
         self,
         query: str,
@@ -945,49 +958,53 @@ class EnhancedMemoryCore:
         threshold: float = 0.7,
         category: Optional[str] = None
     ) -> List[Dict[str, Any]]:
-        """
-        Semantic similarity search using vector embeddings.
-        
-        Args:
-            query: Search query
-            limit: Maximum results
-            threshold: Similarity threshold
-            category: Optional category filter
-            
-        Returns:
-            List of similar memories
-        """
-        self.load_if_needed()
-        if self.vector_memory:
-            return self.vector_memory.search(query, limit, threshold, category)
-        else:
-            # Fallback to keyword search
-            logger.warning("Vector memory not available, using keyword search")
-            return self.json_memory.search_memories(query, limit)
-            
+        """Return verified local matches or explicitly identified keyword recall."""
+        if limit <= 0:
+            return []
+        primary = self.json_memory
+        if not primary.get_memory_state(load_if_needed=True).get("memory_count_authoritative"):
+            return []
+        vm = self.vector_memory
+        if vm is not None:
+            try:
+                with vm._metadata_io_lock:
+                    vm.load_if_needed()
+                    if not vm.degraded and not vm.rebuild_pending and vm._compatible_space():
+                        rows = vm.search(query, limit, threshold, category)
+                        if (rows and not vm.degraded and not vm.rebuild_pending
+                                and vm._compatible_space() and vm.embedding_status.get("available") is True):
+                            # A verified index pair does not prove that its rows still belong
+                            # to the current primary. Require the original primary identity.
+                            # Incremental rows with independently generated timestamps are
+                            # not yet bound to a primary record and must use keyword recall.
+                            if not primary.get_memory_state().get("memory_count_authoritative"):
+                                return []
+                            current = primary.dump_all()
+                            if all(any(
+                                row.get("timestamp") is not None
+                                and row.get("timestamp") == record.get("time")
+                                and row.get("text") == record.get("thought")
+                                and row.get("category") == record.get("category", "general")
+                                and row.get("priority") == record.get("priority", 0.5)
+                                and row.get("metadata") == record.get("metadata", {})
+                                and (category is None or row.get("category") == category)
+                                for record in current) for row in rows):
+                                return rows[:limit]
+            except Exception as exc:
+                logger.warning("Optional vector recall unavailable: %s", type(exc).__name__)
+        return [dict(row, search_method="keyword") for row in self._keyword_recall(query, limit, category)]
+
     def search_memories(
         self,
         query: str,
         limit: int = 10,
         use_semantic: bool = True
     ) -> List[Dict[str, Any]]:
-        """
-        Search memories (semantic or keyword).
-        
-        Args:
-            query: Search query
-            limit: Maximum results
-            use_semantic: If True, use semantic search (if available)
-            
-        Returns:
-            List of matching memories
-        """
-        self.load_if_needed()
-        if use_semantic and self.vector_memory:
+        """Default to local semantic recall with authoritative lexical fallback."""
+        if use_semantic:
             return self.semantic_search(query, limit)
-        else:
-            return self.json_memory.search_memories(query, limit)
-            
+        return self._keyword_recall(query, limit)
+
     def recall_last(self, count: int = 1, category: Optional[str] = None) -> List[Dict[str, Any]]:
         """Retrieve most recent memories."""
         self.json_memory.load_if_needed()

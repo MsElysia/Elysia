@@ -43,7 +43,7 @@ def _shared_sentence_transformer(model_name: str):
     with _ST_LOCK:
         if _ST_SHARED is not None and _ST_SHARED_NAME == model_name:
             return _ST_SHARED
-        inst = SentenceTransformer(model_name)
+        inst = SentenceTransformer(model_name, local_files_only=True, trust_remote_code=False)
         _ST_SHARED = inst
         _ST_SHARED_NAME = model_name
         logger.info("Loaded shared SentenceTransformer: %s", model_name)
@@ -151,8 +151,8 @@ class MemoryVectorSearch:
                 self.embedder = _shared_sentence_transformer(model_name)
                 self.embedding_dimension = self.embedder.get_sentence_embedding_dimension()
                 logger.info(f"Using SentenceTransformer model: {model_name} (shared instance)")
-            except Exception as e:
-                logger.warning(f"Failed to load SentenceTransformer: {e}, using fallback")
+            except Exception:
+                logger.warning("Cached local SentenceTransformer unavailable; using degraded lexical fallback")
                 self.embedder = SimpleEmbedder()
         else:
             self.embedder = SimpleEmbedder()
@@ -333,29 +333,22 @@ class MemoryVectorSearch:
         if text_hash in self.embedding_cache:
             return self.embedding_cache[text_hash]
 
-        try:
-            from .memory_noise import is_low_value_memory_text
-
-            if is_low_value_memory_text(text, min_chars_for_substantive=22):
-                embedding = SimpleEmbedder().embed(text, self.embedding_dimension)
-                if HAS_NUMPY and hasattr(embedding, "tolist"):
-                    embedding = embedding.tolist()
-                elif HAS_NUMPY:
-                    embedding = list(embedding)
-                self.embedding_cache[text_hash] = embedding
-                return embedding
-        except Exception:
-            pass
-
-        # Generate embedding
-        if HAS_SENTENCE_TRANSFORMERS and not isinstance(self.embedder, SimpleEmbedder):
-            embedding = self.embedder.encode(text).tolist()
+        # Never mix fallback hashes into a semantic index, including low-value queries.
+        if not isinstance(self.embedder, SimpleEmbedder):
+            embedding = self.embedder.encode(text)
         else:
-            if HAS_NUMPY:
-                embedding = self.embedder.embed(text, self.embedding_dimension).tolist()
-            else:
-                embedding = self.embedder.embed(text, self.embedding_dimension)
-        
+            embedding = self.embedder.embed(text, self.embedding_dimension)
+        if HAS_NUMPY:
+            vector = np.asarray(embedding, dtype=np.float32)
+            if vector.shape != (self.embedding_dimension,) or not np.isfinite(vector).all():
+                raise ValueError("Invalid local embedding")
+            embedding = vector.tolist()
+        else:
+            import math
+            embedding = list(embedding)
+            if len(embedding) != self.embedding_dimension or not all(math.isfinite(x) for x in embedding):
+                raise ValueError("Invalid local embedding")
+
         # Cache
         self.embedding_cache[text_hash] = embedding
         
@@ -380,7 +373,8 @@ class MemoryVectorSearch:
             "embedding_dimension": self.embedding_dimension,
             "cache_size": len(self.embedding_cache),
             "using_faiss": self.use_faiss and HAS_FAISS,
-            "using_sentence_transformers": HAS_SENTENCE_TRANSFORMERS,
+            "using_sentence_transformers": not isinstance(self.embedder, SimpleEmbedder),
+            "embedding_degraded": isinstance(self.embedder, SimpleEmbedder),
             "has_numpy": HAS_NUMPY
         }
 

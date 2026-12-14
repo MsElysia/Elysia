@@ -4,6 +4,7 @@
 
 import os
 import json
+import hashlib
 import logging
 import threading
 import tempfile
@@ -20,22 +21,16 @@ except ImportError:
     logger.warning("FAISS not available. Install with: pip install faiss-cpu")
 
 try:
-    import openai
-    OPENAI_AVAILABLE = True
-except ImportError:
-    OPENAI_AVAILABLE = False
-    logger = logging.getLogger(__name__)
-    logger.warning("OpenAI not available. Embeddings will not work without API key.")
-
-try:
     from sentence_transformers import SentenceTransformer
     HAS_SENTENCE_TRANSFORMERS = True
 except ImportError:
     HAS_SENTENCE_TRANSFORMERS = False
+    SentenceTransformer = None
 
 logger = logging.getLogger(__name__)
 
 VECTOR_REBUILD_SAFE_MAX = 250
+LOCAL_EMBEDDING_SPACE = "sentence-transformers/all-MiniLM-L6-v2:exact-dimension:v1"
 
 
 class VectorMemory:
@@ -55,7 +50,10 @@ class VectorMemory:
         self.vector_dim = vector_dim
         self.index_path = index_path
         self.metadata_path = metadata_path
+        self.generation_path = metadata_path + ".generation.json"
+        self._generation_verified = False
         self.embedding_model = embedding_model
+        self.embedding_status = {"available": False, "reason": "not_attempted"}
         self._sentence_transformer_model = None  # Lazy-loaded for sentence-transformers
         # After load/encode failure, do not retry ST for every embed in this process
         self._st_local_model_broken: bool = False
@@ -71,7 +69,7 @@ class VectorMemory:
         self._lazy = lazy
         self.loaded: bool = False
         self._vector_load_lock = threading.Lock()
-        self._metadata_io_lock = threading.Lock()
+        self._metadata_io_lock = threading.RLock()
         
         # Ensure directory exists
         os.makedirs(os.path.dirname(index_path), exist_ok=True)
@@ -83,9 +81,7 @@ class VectorMemory:
                 self.loaded = False
                 logger.info("[Startup] VectorMemory FAISS/metadata load deferred (lazy=True)")
             else:
-                self.index = self._init_index()
-                self.metadata = []
-                self._load_metadata()
+                self._load_vector_pair()
                 self.loaded = True
         else:
             self.index = None
@@ -116,16 +112,15 @@ class VectorMemory:
 
     def load_if_needed(self) -> None:
         """Load FAISS index and metadata once (idempotent). Thread-safe."""
-        if self.loaded or not FAISS_AVAILABLE:
-            return
-        with self._vector_load_lock:
-            if self.loaded:
+        with self._metadata_io_lock:
+            if self.loaded or not FAISS_AVAILABLE:
                 return
-            logger.info("[Startup] VectorMemory: loading FAISS index and metadata (deferred)")
-            self.index = self._init_index()
-            self.metadata = []
-            self._load_metadata()
-            self.loaded = True
+            with self._vector_load_lock:
+                if self.loaded:
+                    return
+                logger.info("[Startup] VectorMemory: loading FAISS index and metadata (deferred)")
+                self._load_vector_pair()
+                self.loaded = True
 
     def _reconcile_with_memories(
         self,
@@ -136,115 +131,122 @@ class VectorMemory:
         Reconcile vector metadata and index with the kept JSON memories.
         Uses safe_max to avoid heavy rebuilds under pressure.
         """
-        self.load_if_needed()
-        metadata_before = len(self.metadata or [])
-        faiss_before = 0
-        if self.index is not None and hasattr(self.index, "ntotal"):
-            try:
-                faiss_before = int(self.index.ntotal)
-            except Exception:
-                faiss_before = 0
+        with self._metadata_io_lock:
+            self.load_if_needed()
+            metadata_before = len(self.metadata or [])
+            faiss_before = 0
+            if self.index is not None and hasattr(self.index, "ntotal"):
+                try:
+                    faiss_before = int(self.index.ntotal)
+                except Exception:
+                    faiss_before = 0
 
-        # If no index or metadata, nothing to do
-        if not FAISS_AVAILABLE or self.index is None:
-            self._set_rebuild_status("skipped", "FAISS unavailable or no index", None)
-            return {
-                "metadata_before": metadata_before,
-                "metadata_after": metadata_before,
-                "faiss_before": faiss_before,
-                "faiss_after": faiss_before,
-                "vector_rebuild_status": "not_applicable",
-                "vector_rebuild_success": True,
-                "error": None,
-            }
+            # If no index or metadata, nothing to do
+            if not FAISS_AVAILABLE or self.index is None:
+                self._set_rebuild_status("skipped", "FAISS unavailable or no index", None)
+                return {
+                    "metadata_before": metadata_before,
+                    "metadata_after": metadata_before,
+                    "faiss_before": faiss_before,
+                    "faiss_after": faiss_before,
+                    "vector_rebuild_status": "not_applicable",
+                    "vector_rebuild_success": True,
+                    "error": None,
+                }
 
-        kept_count = len(kept_memories)
-        if kept_count > safe_max:
-            # Defer rebuild: leave index/metadata unchanged
-            reason = f"kept set exceeded safe threshold ({kept_count}>{safe_max})"
-            self._set_rebuild_status("skipped", reason, None)
-            return {
-                "metadata_before": metadata_before,
-                "metadata_after": metadata_before,
-                "faiss_before": faiss_before,
-                "faiss_after": faiss_before,
-                "vector_rebuild_status": "deferred",
-                "vector_rebuild_success": False,
-                "error": (
-                    f"kept set exceeded safe rebuild threshold "
-                    f"({kept_count}>{safe_max}); rebuild deferred"
-                ),
-            }
+            kept_count = len(kept_memories)
+            if kept_count > safe_max:
+                # Defer rebuild: leave index/metadata unchanged
+                reason = f"kept set exceeded safe threshold ({kept_count}>{safe_max})"
+                self._set_rebuild_status("skipped", reason, None)
+                return {
+                    "metadata_before": metadata_before,
+                    "metadata_after": metadata_before,
+                    "faiss_before": faiss_before,
+                    "faiss_after": faiss_before,
+                    "vector_rebuild_status": "deferred",
+                    "vector_rebuild_success": False,
+                    "error": (
+                        f"kept set exceeded safe rebuild threshold "
+                        f"({kept_count}>{safe_max}); rebuild deferred"
+                    ),
+                }
 
-        # Safe to rebuild: use fresh metadata + index in temporary structures
-        new_metadata: List[Dict[str, Any]] = []
-        new_index = faiss.IndexFlatL2(self.vector_dim)
+            # Safe to rebuild: use fresh metadata + index in temporary structures
+            new_metadata: List[Dict[str, Any]] = []
+            new_index = faiss.IndexFlatL2(self.vector_dim)
 
-        for i, mem in enumerate(kept_memories):
-            text = mem.get("thought", "")
-            if not text:
-                continue
-            try:
-                emb = self.generate_embedding(text)
-                if emb is None:
+            for i, mem in enumerate(kept_memories):
+                text = mem.get("thought", "")
+                if not text:
                     continue
-                if emb.shape[0] != self.vector_dim:
-                    continue
-                emb = emb.reshape(1, -1)
-                new_index.add(emb)
-                new_metadata.append({
-                    "id": i,
-                    "text": text,
-                    "category": mem.get("category", "general"),
-                    "priority": mem.get("priority", 0.5),
-                    "timestamp": mem.get("time"),
-                    "metadata": mem.get("metadata", {}),
-                })
-            except Exception:
-                # Skip problematic entries; continue with others
-                continue
+                try:
+                    from .memory_noise import is_embedding_entirely_skipped, is_low_value_memory_text
+                    if is_embedding_entirely_skipped(text) or is_low_value_memory_text(text, min_chars_for_substantive=20):
+                        continue
+                    emb = self.generate_embedding(text)
+                    if not self._valid_embedding(emb):
+                        raise ValueError("Required local embedding unavailable")
+                    emb = emb.reshape(1, -1)
+                    new_index.add(emb)
+                    new_metadata.append({
+                        "id": i,
+                        "text": text,
+                        "category": mem.get("category", "general"),
+                        "priority": mem.get("priority", 0.5),
+                        "timestamp": mem.get("time"),
+                        "metadata": mem.get("metadata", {}),
+                        "embedding_space": LOCAL_EMBEDDING_SPACE,
+                    })
+                except Exception:
+                    self.degraded = True
+                    self.rebuild_pending = True
+                    self._set_rebuild_status("failed", "embedding_unavailable")
+                    return {
+                        "metadata_before": metadata_before, "metadata_after": metadata_before,
+                        "faiss_before": faiss_before, "faiss_after": faiss_before,
+                        "vector_rebuild_status": "failed", "vector_rebuild_success": False,
+                        "error": "Required local embedding unavailable or invalid",
+                    }
 
-        try:
-            # Persist using fsync-backed atomic writes to reduce torn-file risk.
-            self._atomic_write_json(self.metadata_path, new_metadata)
-            if FAISS_AVAILABLE:
-                self._atomic_write_faiss(self.index_path, new_index)
-            self.index = new_index
-            self.metadata = new_metadata
-            self.degraded = False
-            self.rebuild_pending = False
-
-            faiss_after = 0
             try:
-                faiss_after = int(self.index.ntotal)
-            except Exception:
+                self._publish_vector_pair(new_index, new_metadata)
+                self.index = new_index
+                self.metadata = new_metadata
+                self.degraded = False
+                self.rebuild_pending = False
+
                 faiss_after = 0
+                try:
+                    faiss_after = int(self.index.ntotal)
+                except Exception:
+                    faiss_after = 0
 
-            self._set_rebuild_status("success", f"rebuilt from {len(self.metadata)} memories", None)
-            return {
-                "metadata_before": metadata_before,
-                "metadata_after": len(self.metadata),
-                "faiss_before": faiss_before,
-                "faiss_after": faiss_after,
-                "vector_rebuild_status": "rebuilt",
-                "vector_rebuild_success": True,
-                "error": None,
-            }
-        except Exception as e:
-            self.degraded = True
-            self.rebuild_pending = False
+                self._set_rebuild_status("success", f"rebuilt from {len(self.metadata)} memories", None)
+                return {
+                    "metadata_before": metadata_before,
+                    "metadata_after": len(self.metadata),
+                    "faiss_before": faiss_before,
+                    "faiss_after": faiss_after,
+                    "vector_rebuild_status": "rebuilt",
+                    "vector_rebuild_success": True,
+                    "error": None,
+                }
+            except Exception as e:
+                self.degraded = True
+                self.rebuild_pending = True
 
-            err_msg = str(e)[:200] if str(e) else "unknown"
-            self._set_rebuild_status("failed", "persist failed", err_msg)
-            return {
-                "metadata_before": metadata_before,
-                "metadata_after": metadata_before,
-                "faiss_before": faiss_before,
-                "faiss_after": faiss_before,
-                "vector_rebuild_status": "failed",
-                "vector_rebuild_success": False,
-                "error": str(e),
-            }
+                err_msg = str(e)[:200] if str(e) else "unknown"
+                self._set_rebuild_status("failed", "persist failed", err_msg)
+                return {
+                    "metadata_before": metadata_before,
+                    "metadata_after": metadata_before,
+                    "faiss_before": faiss_before,
+                    "faiss_after": faiss_before,
+                    "vector_rebuild_status": "failed",
+                    "vector_rebuild_success": False,
+                    "error": str(e),
+                }
 
     def rebuild_from_memories(
         self,
@@ -391,163 +393,164 @@ class VectorMemory:
             except Exception as e:
                 logger.error(f"Failed to save FAISS index: {e}")
 
+    @staticmethod
+    def _file_sha256(path: str) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _pair_identity(self):
+        """Identify the exact persisted bytes, including the commit receipt."""
+        hashes = []
+        for path in (self.index_path, self.metadata_path, self.generation_path):
+            try:
+                hashes.append(self._file_sha256(path))
+            except FileNotFoundError:
+                hashes.append(None)
+        return tuple(hashes)
+
+    def _generation_failed(self):
+        self._generation_verified = False
+        self.degraded = True
+        self.rebuild_pending = True
+
+    def _load_vector_pair(self):
+        """Only a complete, unchanged, hash-bound pair may be used after restart."""
+        try:
+            before = self._pair_identity()
+        except OSError:
+            before = None
+        self.index = self._init_index()
+        self.metadata = []
+        self._load_metadata()
+        self._generation_verified = False
+        try:
+            after = self._pair_identity()
+            if before != after or after is None:
+                raise ValueError("Vector files changed during load")
+            if after == (None, None, None):
+                if self.index.ntotal == 0 and not self.metadata:
+                    self._generation_verified = True
+                    return
+                raise ValueError("Nonempty unpersisted vector generation")
+            if any(digest is None for digest in after):
+                raise ValueError("Unverified legacy or incomplete vector generation")
+            with open(self.generation_path, "r", encoding="utf-8") as stream:
+                receipt = json.load(stream)
+            if (receipt != self._generation_receipt(self.index, self.metadata, after[0], after[1])
+                    or self._pair_identity() != after):
+                raise ValueError("Vector generation checksum or shape mismatch")
+            self._generation_verified = True
+        except Exception:
+            self._generation_failed()
+            self._set_rebuild_status("failed", "vector_generation_unverified")
+
+    def _generation_receipt(self, index, metadata, index_hash, metadata_hash):
+        if (index.d != self.vector_dim or index.ntotal != len(metadata)):
+            raise ValueError("Vector generation dimension or row count mismatch")
+        return {"schema": "elysia.vector_generation.local.v1",
+                "vector_dim": self.vector_dim, "count": len(metadata),
+                "index_sha256": index_hash, "metadata_sha256": metadata_hash}
+
+    def _publish_vector_pair(self, index, metadata):
+        """Stage both files, then publish their exact-byte receipt last.
+
+        If any replacement is interrupted, the old receipt cannot certify a
+        mixed pair. No receipt is inferred from whatever files happen to exist.
+        """
+        self._generation_verified = False
+        staged = []
+        try:
+            for destination in (self.index_path, self.metadata_path):
+                fd, path = tempfile.mkstemp(prefix="vec-generation-", suffix=".tmp",
+                                            dir=os.path.dirname(destination) or ".")
+                staged.append(path)
+                os.close(fd)
+            index_stage, metadata_stage = staged
+            self._atomic_write_faiss(index_stage, index)
+            self._atomic_write_json(metadata_stage, metadata)
+            receipt = self._generation_receipt(index, metadata, self._file_sha256(index_stage),
+                                                self._file_sha256(metadata_stage))
+            os.replace(metadata_stage, self.metadata_path)
+            os.replace(index_stage, self.index_path)
+            self._atomic_write_json(self.generation_path, receipt)
+            # A successful call certifies only the exact staged generation.
+            with open(self.generation_path, "r", encoding="utf-8") as stream:
+                persisted = json.load(stream)
+            if (persisted != receipt or self._file_sha256(self.index_path) != receipt["index_sha256"]
+                    or self._file_sha256(self.metadata_path) != receipt["metadata_sha256"]):
+                raise RuntimeError("Vector generation publication unconfirmed")
+            self._generation_verified = True
+            self.degraded = False
+            self.rebuild_pending = False
+        except Exception:
+            self._generation_failed()
+            raise
+        finally:
+            for path in staged:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    logger.warning("Could not remove vector generation staging file")
+
     def _persist_vector_state(self) -> None:
-        """Persist metadata + index atomically-per-file in stable order."""
-        # Write metadata first, then index. If index write fails, metadata remains authoritative
-        # and startup rebuild logic can recover from mismatch.
-        self._atomic_write_json(self.metadata_path, self.metadata)
-        if FAISS_AVAILABLE and self.index is not None:
-            self._atomic_write_faiss(self.index_path, self.index)
-                
+        """Publish the current pair using the same durable receipt as rebuild."""
+        with self._metadata_io_lock:
+            self._publish_vector_pair(self.index, self.metadata)
+
+    def _embedding_unavailable(self, reason):
+        self.embedding_status = {"available": False, "reason": reason}
+        return None
+
+    def _valid_embedding(self, embedding):
+        return (isinstance(embedding, np.ndarray)
+                and embedding.shape == (self.vector_dim,)
+                and np.isfinite(embedding).all())
+
+    def _compatible_space(self):
+        # Legacy rows may contain cloud, padded or hash vectors. Dimension alone
+        # cannot establish their origin. Only a complete rebuild can replace them.
+        return (self._generation_verified and self.index is not None
+                and self.index.d == self.vector_dim and self.index.ntotal == len(self.metadata)
+                and all(isinstance(row, dict) and row.get("embedding_space") == LOCAL_EMBEDDING_SPACE
+                        for row in self.metadata))
+
     def generate_embedding(self, text: str) -> Optional[np.ndarray]:
-        """
-        Generate embedding for text using multi-provider fallback chain.
-        
-        Fallback order:
-        1. OpenAI API (if API key available)
-        2. Sentence-transformers (local, no API needed)
-        3. Hash-based fallback (last resort, degraded quality)
-        
-        Args:
-            text: Text to embed
-            
-        Returns:
-            Embedding vector or None if all providers fail
-        """
+        """Cached local model only. Environment credentials are not authorization."""
         try:
             from .memory_noise import is_embedding_entirely_skipped, is_low_value_memory_text
-
-            if is_embedding_entirely_skipped(text):
-                logger.debug("Embedding: skipped (non-vectorizable bookkeeping fragment)")
-                return None
-            if is_low_value_memory_text(text, min_chars_for_substantive=20):
-                logger.debug("Embedding: low-value text skipped OpenAI/ST; using hash vector")
-                return self._generate_hash_embedding(text)
+            from .startup_runtime_guard import defer_sentence_transformers_for_embed
+            if is_embedding_entirely_skipped(text) or is_low_value_memory_text(text, min_chars_for_substantive=20):
+                return self._embedding_unavailable("non_vectorizable_text")
+            if defer_sentence_transformers_for_embed():
+                return self._embedding_unavailable("local_model_deferred")
         except Exception:
-            pass
+            return self._embedding_unavailable("local_policy_unavailable")
+        if not HAS_SENTENCE_TRANSFORMERS or self._st_local_model_broken:
+            return self._embedding_unavailable("local_model_unavailable")
         try:
-            from .openai_degraded import note_openai_transport_failure, skip_openai_embeddings
-        except Exception:
-            def skip_openai_embeddings() -> bool:
-                return False
-
-            def note_openai_transport_failure(_e, _c=""):
-                return
-
-        # Try OpenAI API first (highest quality)
-        if OPENAI_AVAILABLE:
-            try:
-                api_key = os.getenv("OPENAI_API_KEY")
-                if api_key and not skip_openai_embeddings():
-                    client = openai.OpenAI(api_key=api_key)
-                    response = client.embeddings.create(
-                        model=self.embedding_model,
-                        input=text
-                    )
-                    embedding = np.array(response.data[0].embedding, dtype=np.float32)
-                    logger.debug(f"Generated embedding using OpenAI API")
-                    try:
-                        from .openai_degraded import note_openai_embedding_success_clear_streak
-
-                        note_openai_embedding_success_clear_streak()
-                    except Exception:
-                        pass
-                    return embedding
-            except Exception as e:
-                note_openai_transport_failure(e, "vector_openai_embed")
-                logger.debug("OpenAI embedding failed (fallback=reason:openai_error): %s", e)
-        
-        # Fallback to sentence-transformers (local, no API needed)
-        if HAS_SENTENCE_TRANSFORMERS and not self._st_local_model_broken:
-            try:
-                try:
-                    from .startup_runtime_guard import defer_sentence_transformers_for_embed
-
-                    if defer_sentence_transformers_for_embed():
-                        return self._generate_hash_embedding(text)
-                except Exception:
-                    pass
-                # Lazy-load model (only load once; deferred until after boot / first real need)
-                if self._sentence_transformer_model is None:
-                    # Use a lightweight model that doesn't require GPU
-                    logger.info("Loading sentence-transformers model for embedding fallback...")
-                    try:
-                        self._sentence_transformer_model = SentenceTransformer('all-MiniLM-L6-v2')  # 384 dimensions
-                    except Exception as load_e:
-                        self._st_local_model_broken = True
-                        if not self._st_load_failure_logged:
-                            self._st_load_failure_logged = True
-                            logger.warning(
-                                "Sentence-transformers load failed; local ST disabled for this process: %s",
-                                load_e,
-                            )
-                        return self._generate_hash_embedding(text)
-
-                model = self._sentence_transformer_model
-                try:
-                    embedding = model.encode(text)
-                except Exception as enc_e:
-                    self._st_local_model_broken = True
-                    if not self._st_load_failure_logged:
-                        self._st_load_failure_logged = True
-                        logger.warning(
-                            "Sentence-transformers encode failed; local ST disabled for this process: %s",
-                            enc_e,
-                        )
-                    else:
-                        logger.debug("ST encode skipped (local model disabled): %s", enc_e)
-                    return self._generate_hash_embedding(text)
-                # Resize to match expected dimension if needed
-                if len(embedding) != self.vector_dim:
-                    # Simple truncation or padding (not ideal, but works)
-                    if len(embedding) > self.vector_dim:
-                        embedding = embedding[:self.vector_dim]
-                    else:
-                        padding = np.zeros(self.vector_dim - len(embedding))
-                        embedding = np.concatenate([embedding, padding])
-                embedding = np.array(embedding, dtype=np.float32)
-                logger.info("Embedding fallback: method=sentence_transformers reason=openai_failed_or_unavailable")
-                return embedding
-            except Exception as e:
-                self._st_local_model_broken = True
-                if not self._st_load_failure_logged:
-                    self._st_load_failure_logged = True
-                    logger.warning(
-                        "Sentence-transformers path failed; local ST disabled for this process: %s",
-                        e,
-                    )
-                logger.debug("Sentence-transformers failed (fallback=reason:local_model_error): %s", e)
-        
-        # Last resort: hash-based fallback (degraded quality, but always works)
-        try:
-            embedding = self._generate_hash_embedding(text)
-            try:
-                from .memory_noise import is_low_value_memory_text
-
-                _quiet = is_low_value_memory_text(text, min_chars_for_substantive=20)
-            except Exception:
-                _quiet = False
-            _sample = (text[:50] + "...") if len(text) > 50 else text
-            if _quiet or self._st_local_model_broken:
-                logger.debug(
-                    "Embedding fallback: method=hash_based reason=degraded_or_low_value text_sample=%s",
-                    _sample,
-                )
-            else:
-                logger.warning(
-                    "Embedding fallback: method=hash_based reason=openai_unavailable_and_local_model_failed text_sample=%s",
-                    _sample,
-                )
+            if self._sentence_transformer_model is None:
+                self._sentence_transformer_model = SentenceTransformer(
+                    "all-MiniLM-L6-v2", local_files_only=True, trust_remote_code=False)
+            embedding = np.asarray(self._sentence_transformer_model.encode(text), dtype=np.float32)
+            if not self._valid_embedding(embedding):
+                return self._embedding_unavailable("invalid_local_embedding")
+            self.embedding_status = {"available": True, "reason": "local_model_ready"}
             return embedding
-        except Exception as e:
-            logger.error(f"All embedding providers failed, including hash fallback: {e}")
-            return None
-    
+        except Exception:
+            self._st_local_model_broken = True
+            logger.warning("Cached local embedding unavailable; no automatic fallback")
+            return self._embedding_unavailable("local_model_unavailable")
+
     def _generate_hash_embedding(self, text: str) -> np.ndarray:
         """
-        Generate a simple hash-based embedding as last resort.
+        Explicit hash utility; never an automatic semantic fallback.
         
-        This provides degraded quality but ensures embeddings are always available.
+        Hash vectors are not compatible with local semantic vectors.
         
         Args:
             text: Text to embed
@@ -602,72 +605,65 @@ class VectorMemory:
         Returns:
             Memory ID or None if failed
         """
-        try:
-            from .memory_noise import is_embedding_entirely_skipped
-            from .startup_runtime_guard import should_defer_vector_add_during_startup
+        with self._metadata_io_lock:
+            try:
+                from .memory_noise import is_embedding_entirely_skipped
+                from .startup_runtime_guard import should_defer_vector_add_during_startup
 
-            if is_embedding_entirely_skipped(text):
-                logger.debug("Vector add skipped (non-vectorizable fragment)")
-                return None
-            if should_defer_vector_add_during_startup(category, float(priority or 0), text or ""):
-                logger.debug("Vector add deferred (startup / pre-operational)")
-                return None
-        except Exception:
-            pass
+                if is_embedding_entirely_skipped(text):
+                    logger.debug("Vector add skipped (non-vectorizable fragment)")
+                    return None
+                if should_defer_vector_add_during_startup(category, float(priority or 0), text or ""):
+                    logger.debug("Vector add deferred (startup / pre-operational)")
+                    return None
+            except Exception:
+                pass
 
-        self.load_if_needed()
-        if self.index is None:
-            logger.warning("FAISS index not available")
-            return None
+            self.load_if_needed()
+            if self.index is None:
+                logger.warning("FAISS index not available")
+                return None
             
-        # Generate embedding if not provided
-        if embedding is None:
+            if not self._compatible_space():
+                return self._embedding_unavailable("legacy_or_inconsistent_vector_space")
+            # The old optional precomputed argument supplies no model provenance.
+            if embedding is not None:
+                return self._embedding_unavailable("unverified_precomputed_embedding")
             embedding = self.generate_embedding(text)
-            if embedding is None:
-                try:
-                    from .memory_noise import is_embedding_entirely_skipped
-
-                    if is_embedding_entirely_skipped(text):
-                        logger.debug("No vector row (embedding intentionally skipped for fragment)")
-                        return None
-                except Exception:
-                    pass
-                logger.warning("Failed to generate embedding, memory not stored")
+            if not self._valid_embedding(embedding):
                 return None
-                
-        # Ensure embedding is correct dimension
-        if embedding.shape[0] != self.vector_dim:
-            logger.error(f"Embedding dimension mismatch: {embedding.shape[0]} != {self.vector_dim}")
-            return None
-            
-        # Reshape for FAISS (needs to be 2D)
-        embedding = embedding.reshape(1, -1)
+
+            # Reshape for FAISS (needs to be 2D)
+            embedding = embedding.reshape(1, -1)
         
-        # Add to index
-        try:
-            self.index.add(embedding)
-            memory_id = len(self.metadata)
+            # Add to index
+            try:
+                self._generation_verified = False
+                self.index.add(embedding)
+                memory_id = len(self.metadata)
             
-            # Store metadata
-            memory_entry = {
-                "id": memory_id,
-                "text": text,
-                "category": category,
-                "priority": priority,
-                "timestamp": datetime.now().isoformat(),
-                "metadata": metadata or {}
-            }
-            self.metadata.append(memory_entry)
+                # Store metadata
+                memory_entry = {
+                    "id": memory_id,
+                    "text": text,
+                    "category": category,
+                    "priority": priority,
+                    "timestamp": datetime.now().isoformat(),
+                    "metadata": metadata or {},
+                    "embedding_space": LOCAL_EMBEDDING_SPACE
+                }
+                self.metadata.append(memory_entry)
             
-            # Save (atomic writes to reduce startup corruption risk)
-            self._persist_vector_state()
+                # Save (atomic writes to reduce startup corruption risk)
+                self._persist_vector_state()
             
-            logger.debug(f"Added memory {memory_id} to vector store")
-            return memory_id
+                logger.debug(f"Added memory {memory_id} to vector store")
+                return memory_id
             
-        except Exception as e:
-            logger.error(f"Failed to add memory to index: {e}")
-            return None
+            except Exception as e:
+                self._generation_failed()
+                logger.error(f"Failed to add memory to index: {e}")
+                return None
             
     def search(
         self,
@@ -688,114 +684,127 @@ class VectorMemory:
         Returns:
             List of matching memories with similarity scores
         """
-        try:
-            from .memory_noise import is_embedding_entirely_skipped
+        with self._metadata_io_lock:
+            try:
+                from .memory_noise import is_embedding_entirely_skipped
 
-            if is_embedding_entirely_skipped(query):
+                if is_embedding_entirely_skipped(query):
+                    return []
+            except Exception:
+                pass
+
+            self.load_if_needed()
+            if self.index is None or len(self.metadata) == 0:
                 return []
-        except Exception:
-            pass
-
-        self.load_if_needed()
-        if self.index is None or len(self.metadata) == 0:
-            return []
             
-        # Generate query embedding
-        query_embedding = self.generate_embedding(query)
-        if query_embedding is None:
-            logger.warning("Failed to generate query embedding")
-            return []
+            if not self._compatible_space():
+                self._embedding_unavailable("legacy_or_inconsistent_vector_space")
+                return []
+            # Generate query embedding
+            query_embedding = self.generate_embedding(query)
+            if not self._valid_embedding(query_embedding):
+                logger.warning("Failed to generate query embedding")
+                return []
             
-        # Reshape for FAISS
-        query_embedding = query_embedding.reshape(1, -1)
+            # Reshape for FAISS
+            query_embedding = query_embedding.reshape(1, -1)
         
-        # Search
-        try:
-            k = min(limit * 2, len(self.metadata))  # Get more results for filtering
-            distances, indices = self.index.search(query_embedding, k)
+            # Search
+            try:
+                k = min(limit * 2, len(self.metadata))  # Get more results for filtering
+                distances, indices = self.index.search(query_embedding, k)
             
-            results = []
-            for i, (distance, idx) in enumerate(zip(distances[0], indices[0])):
-                if idx < 0 or idx >= len(self.metadata):
-                    continue
+                results = []
+                for i, (distance, idx) in enumerate(zip(distances[0], indices[0])):
+                    if idx < 0 or idx >= len(self.metadata):
+                        continue
                     
-                memory = self.metadata[idx]
+                    memory = self.metadata[idx]
                 
-                # Filter by category if specified
-                if category and memory.get("category") != category:
-                    continue
+                    # Filter by category if specified
+                    if category and memory.get("category") != category:
+                        continue
                     
-                # Convert distance to similarity (L2 distance, lower is better)
-                # Normalize to 0-1 similarity score
-                similarity = 1.0 / (1.0 + distance)
+                    # Convert distance to similarity (L2 distance, lower is better)
+                    # Normalize to 0-1 similarity score
+                    similarity = 1.0 / (1.0 + distance)
                 
-                if similarity >= threshold:
-                    result = memory.copy()
-                    result["similarity"] = float(similarity)
-                    result["distance"] = float(distance)
-                    results.append(result)
+                    if similarity >= threshold:
+                        result = memory.copy()
+                        result["similarity"] = float(similarity)
+                        result["distance"] = float(distance)
+                        results.append(result)
                     
-                if len(results) >= limit:
-                    break
+                    if len(results) >= limit:
+                        break
                     
-            # Sort by similarity (highest first)
-            results.sort(key=lambda x: x["similarity"], reverse=True)
+                # Sort by similarity (highest first)
+                results.sort(key=lambda x: x["similarity"], reverse=True)
             
-            return results
+                return results
             
-        except Exception as e:
-            logger.error(f"Vector search failed: {e}")
-            return []
+            except Exception as e:
+                logger.error(f"Vector search failed: {e}")
+                return []
             
     def get_by_id(self, memory_id: int) -> Optional[Dict[str, Any]]:
         """Get memory by ID."""
-        self.load_if_needed()
-        if 0 <= memory_id < len(self.metadata):
-            return self.metadata[memory_id].copy()
-        return None
+        with self._metadata_io_lock:
+            self.load_if_needed()
+            if self._compatible_space() and 0 <= memory_id < len(self.metadata):
+                return self.metadata[memory_id].copy()
+            return None
         
     def get_stats(self) -> Dict[str, Any]:
         """Get vector memory statistics."""
-        if not self.loaded and FAISS_AVAILABLE and self._lazy:
+        with self._metadata_io_lock:
+            if not self.loaded and FAISS_AVAILABLE and self._lazy:
+                return {
+                    "embedding_status": dict(self.embedding_status),
+                    "vector_generation_verified": self._generation_verified,
+                    "vector_memory_enabled": True,
+                    "vector_loaded": False,
+                    "total_memories": 0,
+                    "index_size": 0,
+                }
+            if self.index is None:
+                return {
+                    "embedding_status": dict(self.embedding_status),
+                    "vector_generation_verified": self._generation_verified,
+                    "vector_memory_enabled": False,
+                    "vector_loaded": True,
+                    "total_memories": 0,
+                    "index_size": 0
+                }
+            
+            categories = {}
+            for memory in self.metadata:
+                cat = memory.get("category", "unknown")
+                categories[cat] = categories.get(cat, 0) + 1
+            
             return {
+                "embedding_status": dict(self.embedding_status),
+                "vector_generation_verified": self._generation_verified,
                 "vector_memory_enabled": True,
-                "vector_loaded": False,
-                "total_memories": 0,
-                "index_size": 0,
-            }
-        if self.index is None:
-            return {
-                "vector_memory_enabled": False,
                 "vector_loaded": True,
-                "total_memories": 0,
-                "index_size": 0
+                "total_memories": len(self.metadata),
+                "index_size": self.index.ntotal,
+                "vector_dimension": self.vector_dim,
+                "categories": categories,
+                "embedding_model": self.embedding_model
             }
-            
-        categories = {}
-        for memory in self.metadata:
-            cat = memory.get("category", "unknown")
-            categories[cat] = categories.get(cat, 0) + 1
-            
-        return {
-            "vector_memory_enabled": True,
-            "vector_loaded": True,
-            "total_memories": len(self.metadata),
-            "index_size": self.index.ntotal,
-            "vector_dimension": self.vector_dim,
-            "categories": categories,
-            "embedding_model": self.embedding_model
-        }
         
     def clear(self):
-        """Clear all vector memories."""
-        self.load_if_needed()
-        if FAISS_AVAILABLE and self.index is not None:
-            # Create new empty index
-            self.index = faiss.IndexFlatL2(self.vector_dim)
-        self.metadata = []
-        self._save_metadata()
-        self._save_index()
-        logger.info("Vector memory cleared")
+        """Clear derived memories through the same verified generation boundary."""
+        with self._metadata_io_lock:
+            self.load_if_needed()
+            if not FAISS_AVAILABLE or self.index is None:
+                return
+            replacement = faiss.IndexFlatL2(self.vector_dim)
+            self._publish_vector_pair(replacement, [])
+            self.index = replacement
+            self.metadata = []
+            logger.info("Vector memory cleared")
 
 
 class EnhancedMemoryCore:

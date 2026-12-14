@@ -128,11 +128,38 @@ def _is_within_root(root: Path, candidate: Path) -> bool:
         return False
 
 
+def _source_path_issue(root: Path, candidate: Path) -> Optional[str]:
+    """Check lexical components before resolving or reading a source path."""
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError:
+        return "outside_root"
+    if ".." in relative.parts:
+        return "outside_root"
+    current = root
+    if _is_reparse_point(current):
+        return "reparse_point"
+    for part in relative.parts:
+        current = current / part
+        if _is_reparse_point(current):
+            return "reparse_point"
+    if not _is_within_root(root, candidate):
+        return "outside_root"
+    return None
+
+
+def _require_source_path(root: Path, candidate: Path) -> None:
+    issue = _source_path_issue(root, candidate)
+    if issue == "reparse_point":
+        raise DocumentSearchError("source became a reparse point; refusing certification")
+    if issue:
+        raise DocumentSearchError("result path escaped authorized root")
+
+
 def _safe_relative(root: Path, path: Path) -> str:
     try:
-        rel = path.resolve(strict=False).relative_to(root.resolve(strict=False))
-        return rel.as_posix()
-    except Exception:
+        return path.relative_to(root).as_posix()
+    except ValueError:
         return path.name
 
 
@@ -200,11 +227,9 @@ def search_local_documents(
         if timed_out():
             break
         current = stack.pop()
-        if not _is_within_root(root, current):
-            skipped.append({"path": _safe_relative(root, current), "reason": "outside_root"})
-            continue
-        if _is_reparse_point(current) and current != root:
-            skipped.append({"path": _safe_relative(root, current), "reason": "reparse_point"})
+        issue = _source_path_issue(root, current)
+        if issue:
+            skipped.append({"path": _safe_relative(root, current), "reason": issue})
             continue
         try:
             with os.scandir(current) as it:
@@ -221,11 +246,9 @@ def search_local_documents(
                 entry_path = Path(entry.path)
             except OSError:
                 continue
-            if not _is_within_root(root, entry_path):
-                skipped.append({"path": entry.name, "reason": "outside_root"})
-                continue
-            if entry.is_symlink() or _is_reparse_point(entry_path):
-                skipped.append({"path": _safe_relative(root, entry_path), "reason": "reparse_point"})
+            issue = _source_path_issue(root, entry_path)
+            if issue or entry.is_symlink():
+                skipped.append({"path": _safe_relative(root, entry_path), "reason": issue or "reparse_point"})
                 continue
             if entry.is_dir(follow_symlinks=False):
                 stack.append(entry_path)
@@ -247,6 +270,10 @@ def search_local_documents(
             remaining = lim.max_total_bytes - bytes_read
             if size > remaining:
                 skipped.append({"path": _safe_relative(root, entry_path), "reason": "total_byte_cap"})
+                continue
+            issue = _source_path_issue(root, entry_path)
+            if issue:
+                skipped.append({"path": _safe_relative(root, entry_path), "reason": issue})
                 continue
             files_examined += 1
             read_limit = min(lim.max_file_bytes, remaining)
@@ -396,8 +423,7 @@ def search_local_documents(
     verified_excerpts = 0
     for m in matches:
         src = root / Path(m["relative_path"])
-        if not _is_within_root(root, src) or _is_reparse_point(src):
-            raise DocumentSearchError("result path escaped authorized root")
+        _require_source_path(root, src)
         try:
             data = _read_bounded(src, lim.max_file_bytes)
         except OSError as exc:
@@ -520,15 +546,15 @@ def verify_document_matches(
             raise DocumentSearchError("invalid match entry")
         rel = raw.get("relative_path")
         excerpt = raw.get("excerpt")
-        if not isinstance(rel, str) or not rel.strip() or ".." in Path(rel).parts:
+        if not isinstance(rel, str) or not rel.strip() or "\x00" in rel:
+            raise DocumentSearchError("invalid relative_path in match")
+        relative = Path(rel)
+        if relative.anchor or not relative.parts or ".." in relative.parts:
             raise DocumentSearchError("invalid relative_path in match")
         if not isinstance(excerpt, str):
             raise DocumentSearchError("invalid excerpt in match")
-        src = (root / Path(rel)).resolve(strict=False)
-        if not _is_within_root(root, src):
-            raise DocumentSearchError("result path escaped authorized root")
-        if _is_reparse_point(src):
-            raise DocumentSearchError("source became a reparse point; refusing certification")
+        src = root / relative
+        _require_source_path(root, src)
         if src.suffix.casefold() not in SUPPORTED_EXTENSIONS:
             raise DocumentSearchError("unsupported source type during verification")
         try:

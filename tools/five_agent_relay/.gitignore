@@ -9,3 +9,6 @@ __pycache__/
 *.pyw.1
 relay_stable_working.pyw
 relay_before_autorenew.pyw
+browser-profile/
+*.lnk
+.pytest_cache/

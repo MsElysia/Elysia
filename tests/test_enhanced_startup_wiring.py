@@ -67,6 +67,8 @@ def startup(tmp_path, monkeypatch):
                   "rebuild_vector_memory_if_pending")], namespace)
         owner = SimpleNamespace(memory=memory, _defer_heavy_startup=True,
                     _deferred_init_lock=threading.Lock(), config={"memory_cleanup_threshold": 0},
+                    deferred_init_running=False, deferred_init_complete=False,
+                    deferred_init_failed=False,
                     _ensure_resource_monitor_started_after_deferred=lambda: None)
         owner._check_and_cleanup_memory = lambda: namespace["_check_and_cleanup_memory"](owner)
         owner.rebuild_vector_memory_if_pending = lambda: namespace["rebuild_vector_memory_if_pending"](owner)

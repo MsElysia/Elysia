@@ -140,15 +140,13 @@ class ElysiaRuntime:
             if self.webscout:
                 self.webscout.start_background_loop()
 
-            # Commit running only after local workers start, then start the
-            # heartbeat so its first sample is True. Starting the heartbeat
-            # before watcher/api/webscout published running=true for attempts
-            # that later rolled back (Issue #254 Vega 2026-12-13). Setting the
-            # flag after the heartbeat thread starts would revive the first
-            # sample reporting False. Rollback still clears _running, so a
-            # failed heartbeat start leaves running False and allows retry.
-            self._running = True
+            # Launch heartbeat while public status is still False, then commit
+            # _running only after Thread.start returns. Setting the flag first
+            # made GET /api/status report running=true during a launch that
+            # then failed (Issue #254 Vega 2026-12-15). The heartbeat loop
+            # waits for this commit so the first sample is still True.
             self._start_heartbeat()
+            self._running = True
         except BaseException:
             # Embedding start() has no finally. Roll back workers this attempt
             # launched, including a watcher created by init() inside this start(),
@@ -339,6 +337,13 @@ class ElysiaRuntime:
         self._heartbeat_stop = stop_event
 
         def _loop():
+            # Do not emit until start() commits _running after this thread
+            # actually launched. Emitting earlier sampled False (original
+            # #254 first-heartbeat FAIL) or published running=true while
+            # launch was still pending (Vega 2026-12-15 HTTP probe).
+            while not self._running and not stop_event.is_set():
+                if stop_event.wait(timeout=0.05):
+                    return
             while not stop_event.is_set():
                 payload = {
                     "running": self._running,

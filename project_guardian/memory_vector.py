@@ -270,6 +270,7 @@ class VectorMemory:
             except Exception as e:
                 # Loading is not authorization to move or replace persisted data.
                 logger.warning("Failed to load FAISS index; preserving original: %s", e)
+                self._pair_decode_failed = True
                 self.degraded = True
                 self.rebuild_pending = True
                 self._set_rebuild_status("failed", "faiss_index_corrupt_or_unreadable", str(e))
@@ -294,6 +295,7 @@ class VectorMemory:
             except Exception as e:
                 # Preserve the exact original bytes and fence the derived store.
                 logger.warning("Failed to load metadata; preserving original: %s", e)
+                self._pair_decode_failed = True
                 self.metadata = []
                 self.degraded = True
                 self.rebuild_pending = True
@@ -401,10 +403,16 @@ class VectorMemory:
             before = self._pair_identity()
         except OSError:
             before = None
+        # Hashes prove byte identity, not that either decoder succeeded.
+        # Never certify a fallback empty placeholder against an empty receipt.
+        self._generation_verified = False
+        self._pair_decode_failed = False
         self.index = self._init_index()
         self.metadata = []
         self._load_metadata()
-        self._generation_verified = False
+        if self._pair_decode_failed:
+            self._generation_failed()
+            return
         try:
             after = self._pair_identity()
             if before != after or after is None:

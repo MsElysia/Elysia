@@ -76,6 +76,7 @@ def main():
     test_durable_pause()
     test_delivery_identity()
     test_protected_role_identity()
+    test_cancelled_full_approval_recovery()
 
     # Soft rotate: write a tiny log then force size check path exists
     with open(relay.LOG_FILE, "w", encoding="utf-8") as f:
@@ -352,6 +353,73 @@ def test_protected_role_identity():
     check("duplicate tabs rejected", "TEST" not in relay.load_state()["urls"])
     w.bind("TEST", page(new))
     check("distinct tabs accepted", relay.load_state()["urls"]["TEST"] == new)
+
+
+
+def test_cancelled_full_approval_recovery():
+    old = "https://chatgpt.com/c/full-fix"
+    new = "https://chatgpt.com/c/new-fix"
+    def page(url):
+        return SimpleNamespace(url=url, is_closed=lambda: False)
+    for previously_uncertain in (False, True):
+        s = relay.default_state()
+        s["run_enabled"] = True
+        s["urls"]["FIX"] = old
+        s["stage"].update(active="FIX", baseline="approval-reply")
+        pending = relay.new_pending("FIX", "FIX", "approval-reply")
+        pending.update(approval=True, text=relay.APPROVE_TEXT, source_chat=old, dest_chat=old)
+        if previously_uncertain:
+            pending["own_draft_ok"] = True
+        s["stage"]["pending"] = pending
+        relay.save_state(s)
+        w = relay.Worker(queue.Queue())
+        w.pages = {"FIX": page(old)}
+        w.page_for = lambda role: w.pages[role]
+        w.check_flags = lambda *a: None
+        w._step = w.deliver
+        w.type_and_send = lambda *a: (_ for _ in ()).throw(AssertionError("unexpected send"))
+        with patch.object(relay, "snapshot", return_value={"full": True, "loading": False, "generating": False}), \
+             patch.object(relay, "stop_visible", return_value=False):
+            w.step_guarded()
+        w = relay.Worker(queue.Queue())
+        fresh = page(new)
+        w.tabs = {"fresh": fresh}
+        w.choose("FIX", "fresh")
+        if previously_uncertain:
+            check("uncertain approval cannot be replaced",
+                  w.state["stage"]["pending"] == pending and w.state["urls"]["FIX"] == old
+                  and not w.staged and w.paused.kind == "delivery")
+            continue
+        check("cancelled full approval persisted",
+              w.state["stage"]["pending"] is None and w.cancelled_full_for("FIX")
+              and w.state["urls"]["FIX"] == old and w.staged == {"FIX": "fresh"})
+        w.refresh_tabs = lambda: None
+        w.begin(1)
+        check("Start alone cannot transfer cancelled approval", w.state["urls"]["FIX"] == old
+              and w.state["stage"]["pending"] is None and not w.running)
+        w.page_ready = lambda p: (True, "")
+        with patch.object(relay, "last_message", return_value=("setup-reply", "setup")), \
+             patch.object(relay, "is_generating", return_value=False):
+            w.replace()
+        w = relay.Worker(queue.Queue())
+        check("explicit replacement retains cancelled evidence and remains stopped",
+              w.state["urls"]["FIX"] == new and w.state["stage"]["pending"] is None
+              and w.state["last_cancelled_approval"]["chat"] == old
+              and w.state["last_cancelled_approval"]["reply_id"] == "approval-reply"
+              and w.state["attention"]["chat"] == new and not w.state["run_enabled"])
+        w.pages = {r: page(new if r == "FIX" else "https://chatgpt.com/c/" + r.lower())
+                   for r in relay.ROLES}
+        w.refresh_tabs = lambda: None
+        with patch.object(relay, "is_generating", return_value=False), \
+             patch.object(relay, "last_message", return_value=("setup-reply", "setup")):
+            w.begin(1)
+        check("setup reply alone cannot resume", w.paused is not None and w.state["stage"]["pending"] is None)
+        with patch.object(relay, "is_generating", return_value=False), \
+             patch.object(relay, "last_message", return_value=("manual-reply", "continue")):
+            w.begin(1)
+        check("fresh manual reply resumes without approval or extra N",
+              w.running and w.paused is None and w.state["stage"]["pending"] is None
+              and w.state["stage"]["baseline"] == "setup-reply")
 
 
 if __name__ == "__main__":

@@ -1893,6 +1893,26 @@ async def mutation_detail(request: Request, filename: str):
     })
 
 
+def _diff_compared_file(path: str) -> Path:
+    """Resolve a compared file that stays inside the repository.
+
+    Absolute paths, empty paths, and any path containing ``..`` are refused
+    before the file is opened. A relative path whose resolved target leaves
+    the repository, including a symlink, is refused the same way.
+    """
+    candidate = Path(path)
+    if not path or candidate.is_absolute() or ".." in candidate.parts:
+        raise HTTPException(status_code=400, detail="Invalid path")
+
+    root = project_root.resolve()
+    try:
+        resolved = (root / candidate).resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    return resolved
+
+
 @app.get("/diff", response_class=HTMLResponse)
 async def diff_viewer(request: Request, mutation: str, path: str):
     """View diff between mutation payload and current file"""
@@ -1937,9 +1957,9 @@ async def diff_viewer(request: Request, mutation: str, path: str):
     
     if proposed_content is None:
         raise HTTPException(status_code=404, detail="Change not found in mutation")
-    
-    # Get current file content and compute hash
-    current_file = project_root / path
+
+    # Refuse a compared path that leaves the repository before reading it.
+    current_file = _diff_compared_file(path)
     current_content = None
     current_hash = "MISSING"
     current_bytes = 0

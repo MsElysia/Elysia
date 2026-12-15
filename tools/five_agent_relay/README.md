@@ -30,3 +30,7 @@ python test_relay.py
 ## Runtime files (local only)
 
 Ignored by git: `relay_state.json`, `relay.log`, lock files. Browser profile lives under `%LOCALAPPDATA%\FiveAgentRelay\`.
+
+### Full chat while approving
+
+If an explicit approval has **never been attempted** and the destination is full, the relay cancels it and stops. Set up a fresh chat for the same role, select it, and click **Replace Chat**. This records the old cancelled request and binds the new chat without sending anything. Give the replacement chat your instructions manually, wait for a new reply, then press **Start**. This exception does not apply to ordinary STOP, outstanding approval requests, or uncertain deliveries. Previously cancelled requests without a recorded cancellation cannot safely be inferred from a legacy STOP.

@@ -1076,9 +1076,34 @@ class Worker(threading.Thread):
         else:
             self.save()
 
+    def cancelled_full_for(self, role):
+        """Only a never-attempted explicit approval canceled on a full chat qualifies."""
+        att = self.state.get("attention") or {}
+        record = att.get("cancelled_approval")
+        chat, rid = self.protected_identity(role)
+        if (not self.paused or self.paused.kind != "stop" or att.get("kind") != "stop"
+                or not isinstance(record, dict) or not chat or not rid
+                or self.state["stage"].get("pending") is not None):
+            return None
+        if (record.get("outcome") != "cancelled_before_send_full"
+                or record.get("role") != role or record.get("reply_id") != rid
+                or not same_chat(record.get("chat"), chat)):
+            return None
+        return record
+
     def choose(self, role, label):
         page = self.tabs.get(label)
         if page is None:
+            return
+        cancelled = self.cancelled_full_for(role)
+        if cancelled and not same_chat(page.url, cancelled["chat"]):
+            # This only stages a selection. No bind or transfer of approval occurs.
+            if (not is_chatgpt(page.url) or not conv_id(page.url)
+                    or self.identity_conflict(role, page.url)):
+                self.status("Choose a separate saved conversation for the replacement.", "warn")
+                return
+            self.staged[role] = label
+            self.status("Press Replace Chat to recover from the cancelled approval; no approval will be sent.", "warn")
             return
         try:
             self.require_binding(role, page.url)
@@ -1118,6 +1143,9 @@ class Worker(threading.Thread):
             self.staged.clear()
             self.status("That window is gone. Refresh windows and pick again.", "warn")
             return
+        if self.cancelled_full_for(role):
+            self.replace_cancelled_approval(role, page)
+            return
         if self.state.get("run_enabled") is not True:
             self.status("Press Start before replacing an active chat.", "warn")
             return
@@ -1130,6 +1158,52 @@ class Worker(threading.Thread):
             return
         self.bind(role, page)
         self.staged.clear()
+
+    def replace_cancelled_approval(self, role, page):
+        """Explicitly recover a cancelled approval, never transfer or send it."""
+        record = self.cancelled_full_for(role)
+        if not record:
+            return
+        url = strip_url(page.url)
+        cid = conv_id(url)
+        if (page.is_closed() or not is_chatgpt(url) or not cid
+                or same_chat(url, record["chat"]) or self.identity_conflict(role, url)
+                or cid in self.state["retired"].get(role, [])):
+            self.status("Choose a fresh, distinct saved conversation.", "warn")
+            return
+        ready, why = self.page_ready(page)
+        rid = last_message(page)[0] if ready else None
+        if (not ready or not rid or str(rid).startswith("p-") or page.is_closed()
+                or not same_chat(page.url, url) or self.identity_conflict(role, page.url)
+                or is_generating(page)):
+            self.status("Finish the new role chat's setup first. " + why, "warn")
+            return
+        # Persist retirement, new binding, cancelled request evidence and stopped
+        # continuation in one journal write. A failed save leaves old state intact.
+        next_state = json.loads(json.dumps(self.state))
+        old_cid = conv_id(record["chat"])
+        retired = next_state["retired"].setdefault(role, [])
+        if old_cid not in retired:
+            retired.append(old_cid)
+        next_state["urls"][role] = url
+        next_state["last_cancelled_approval"] = dict(record, replacement_chat=url)
+        next_state["stage"]["baseline"] = rid
+        next_state["run_enabled"] = False
+        reason = "Replacement assigned. The old approval was cancelled, not transferred."
+        resume = "Give the new role chat your instructions manually, wait for its reply, then press Start."
+        next_state["attention"] = {"kind": "stop", "reason": reason, "resume": resume,
+                                   "role": role, "chat": url, "reply_id": rid}
+        save_state(next_state)
+        self.state = next_state
+        self.pages[role] = page
+        self.staged.clear()
+        self.running = False
+        self.paused = Attention("stop", reason, resume, role)
+        self.push_tabs()
+        self.push_stage()
+        self.ui.put(("attention", reason + "\\n" + resume, "stop", role))
+        self.ui.put(("running", False))
+        self.status(reason + " " + resume, "warn")
 
     def after_bind(self, role, page):
         """A new chat now belongs to this role: carry the pending stage over to it."""
@@ -1754,6 +1828,9 @@ class Worker(threading.Thread):
         self.refresh_tabs()
         # Start is the only operation that restores operator run intent. A saved
         # approval/STOP needs a new reply in its original chat, not just a button click.
+        if self.paused and (self.state.get("attention") or {}).get("cancelled_approval"):
+            self.status("Select a fresh role chat and press Replace Chat first.", "warn")
+            return
         if self.paused and self.paused.kind in ("approval", "stop", "none", "format", "delivery"):
             a = self.paused
             st = self.state["stage"]
@@ -1855,6 +1932,11 @@ class Worker(threading.Thread):
         self.state["attention"] = {"kind": att.kind, "reason": att.reason,
                                   "resume": att.resume, "role": att.role}
         normalize_attention_identity(self.state)
+        cancelled = getattr(att, "cancelled_approval", None)
+        if cancelled is not None:
+            self.state["attention"]["cancelled_approval"] = cancelled
+            self.state["run_enabled"] = False
+            self.running = False
         self.save()
         log(f"PAUSE {att.kind} {att.role or ''}")
         if att.kind == "full" and AUTO_REPLACE:
@@ -2193,11 +2275,27 @@ class Worker(threading.Thread):
                 self.waiting(f"{role_label(target)} is busy; {NUDGE_TEXT} waits until it is ready.")
                 return
         if snap["full"] and p.get("approval"):
+            # Only a never-attempted, explicit approval can be cancelled for replacement.
+            # A previously uncertain retry must retain its original journal.
+            chat = p.get("dest_chat")
+            rid = p.get("source_reply_id")
+            if (p.get("state") != "queued" or p.get("own_draft_ok") or p.get("dest_before")
+                    or p.get("auto") or p.get("text") != APPROVE_TEXT
+                    or p.get("source_role") != target or not rid or not chat
+                    or not conv_id(chat) or not same_chat(chat, p.get("source_chat"))
+                    or not same_chat(chat, self.state["urls"].get(target))
+                    or st["active"] != target or st["baseline"] != rid):
+                raise Attention("delivery", "Approval cannot be sent in this full chat.",
+                                "Inspect the original delivery; do not replace an uncertain send.", target)
             st["pending"] = None
+            att = Attention("stop", f"{role_label(target)}'s conversation is full. "
+                            "The approval was cancelled before sending.",
+                            "Set up a fresh role chat, select it, press Replace Chat, then "
+                            "give it instructions manually and press Start after its reply.", target)
+            att.cancelled_approval = {"outcome": "cancelled_before_send_full",
+                                      "role": target, "chat": chat, "reply_id": rid}
             # pause() persists the cancellation and its attention together.
-            raise Attention("stop", f"{role_label(target)}'s conversation is full, so "
-                            f"'{p['text']}' was not sent.", "Answer in a fresh chat yourself "
-                            "(paste its agent prompt, then Replace Chat).", target)
+            raise att
         if snap["full"]:
             raise Attention("full", f"{role_label(target)}'s conversation has reached its limit.",
                             full_resume(target), target)

@@ -236,6 +236,12 @@ class Heartbeat:
                     needs_full_cleanup = memory_count > self._high_water
                 system_only_pressure = system_memory_high and not needs_full_cleanup
 
+                from .memory_cleanup import automatic_consolidation_allowed
+                if needs_full_cleanup and not automatic_consolidation_allowed(self.memory):
+                    self._cleanup_active = False
+                    needs_full_cleanup = False
+                    system_only_pressure = system_memory_high
+                    logger.warning("[Auto-Cleanup] Enhanced memory exceeds threshold; explicit cleanup required")
                 if needs_full_cleanup:
                     self._cleanup_active = True
                     if self.system_monitor:
@@ -823,6 +829,21 @@ class SystemMonitor:
         
         Returns structured result: attempted, action_taken, no_op_reason, memory_before/after, etc.
         """
+        # Check the original wrapper before any state change or primary unwrapping.
+        # Resource pressure (or a caller-supplied reason) is not repair authority.
+        from .memory_cleanup import automatic_consolidation_allowed
+        if not automatic_consolidation_allowed(self.memory):
+            count = self.memory.get_memory_count(load_if_needed=False)
+            logger.warning("[Auto-Cleanup] Enhanced memory consolidation skipped; explicit cleanup required")
+            return {
+                "cleanup_id": 0, "reason": reason, "outcome": "skipped_explicit_cleanup_required",
+                "attempted": False, "action_taken": False,
+                "no_op_reason": "explicit_cleanup_required", "cooldown_active": False,
+                "memory_before": count, "memory_after": count,
+                "rss_before_mb": None, "rss_after_mb": None, "gc_ran": False,
+                "caches_cleared": False, "vector_rebuild_status": "not_attempted",
+                "error": None, "cleanup_path": None, "trim_policy": None,
+            }
         # Re-entrancy guard - must check before any state change
         if self._cleanup_in_progress:
             early_result = {

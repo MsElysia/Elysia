@@ -919,6 +919,9 @@ class Worker(threading.Thread):
         used = set()
         for role in ROLES:                      # match by conversation id (path prefix may change)
             saved = self.state["urls"].get(role)
+            locked = self.locked_chat(role)
+            if locked is not None and (not saved or not same_chat(saved, locked)):
+                continue
             for label, p in labels.items():
                 if label in used:
                     continue
@@ -970,7 +973,7 @@ class Worker(threading.Thread):
     def bind(self, role, page):
         url = strip_url(page.url)
         self.require_binding(role, url)
-        if "/c/" not in url:
+        if not is_chatgpt(url) or not conv_id(url):
             raise Attention("setup", f"That window is not a saved conversation yet (no /c/ in its "
                                      f"address). Send one message in it first, then pick it for {role}.")
         for other, p in self.pages.items():
@@ -978,6 +981,9 @@ class Worker(threading.Thread):
                 raise Attention("setup", f"That chat is already assigned to {other}.")
         old = self.state["urls"].get(role)
         changed = bool(old and not same_chat(old, url))
+        if changed and self.locked_chat(role) is not None:
+            raise Attention("delivery", "Saved binding conflicts with the handoff identity.",
+                            "Inspect the original journal before changing the role chat.", role)
         if changed:
             p = self.state["stage"].get("pending")
             if p and p.get("source_role") == role and p.get("source_reply_id"):

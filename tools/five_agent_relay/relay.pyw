@@ -2,8 +2,8 @@
 Five-chat relay for the Elysia agents.
 
 It reads the last finished reply of the active ChatGPT chat, and if that reply ends
-with a valid "NEXT: <ROLE>" line it sends N to that role's chat. It never sends
-"Approved", never calls a model or GitHub, and keeps everything on this PC.
+with a valid "NEXT: <ROLE>" line it sends N to that role's chat. Approval text
+requires operator confirmation. It never calls model or GitHub APIs itself.
 
 It talks only to a local Edge started by open_relay_browser.bat (DevTools port 9222).
 Edit the SETTINGS block if ChatGPT's page changes.
@@ -36,13 +36,11 @@ except ImportError:
 # ======================= SETTINGS =======================
 ROLES = ["FIX", "TEST", "INTEGRATE", "VERIFY", "ORCHESTRATOR"]   # numbered 1-5 in this order
 NUDGE_TEXT = "N"                 # the message sent to the next chat
-APPROVE_TEXT = "Approved"        # sent by the Approve button, or automatically (see below)
-AUTO_APPROVE_DEFAULT = True      # tick box in the window; remembered between runs
-AUTO_APPROVE_ROLES = ["ORCHESTRATOR"]   # only these roles' approval requests are auto-approved
-MAX_AUTO_APPROVALS = 3           # then it stops and asks you (resets after any handoff)
+APPROVE_TEXT = "Approved"        # sent only by the operator-confirmed Approve button
+AUTO_APPROVE_DEFAULT = False     # retained for legacy state compatibility; never auto-approve
 START_ROLE = "ORCHESTRATOR"      # a fresh Start sends one N here
 AUTO_REPLACE = True              # when a chat is full, follow a fresh pin or that role's refreshed window
-AUTO_RENEW = True                # if no fresh pin, create one: delete full chat, paste prompt, rename, pin
+AUTO_RENEW = True                # if no fresh pin, preserve old chat, create/prompt/pin new one
 CDP_URL = "http://127.0.0.1:9222"
 DEFAULT_INTERVAL_MIN = 20
 FULL_RETRY_INTERVAL_MIN = 10     # how often to refresh/re-check pins while a chat is full
@@ -349,6 +347,7 @@ def load_state():
         s["stage"]["handled"] = normalize_handled(s["stage"].get("handled"))
         s["retired"] = prune_retired(s.get("retired"))
         s["version"] = STATE_VERSION
+        s["auto_approve"] = False  # never restore legacy blanket approval authority
         if s.get("attention") is not None and not isinstance(s.get("attention"), dict):
             s["attention"] = None
     except Exception as e:
@@ -365,6 +364,7 @@ def save_state(state):
     """Write to a temp file, flush to disk, then swap it in (never a half-written file)."""
     state = dict(state)
     state["version"] = STATE_VERSION
+    state["auto_approve"] = False
     st = dict(state.get("stage") or {})
     st["handled"] = normalize_handled(st.get("handled"))
     state["stage"] = st
@@ -432,16 +432,19 @@ def classify(text):
     """What the newest finished reply asks for. Only the LAST nonblank line can hand off."""
     cleaned = [clean_line(l) for l in text.splitlines() if l.strip()]
     stop = None
+    approval = None
     for c in cleaned:
         m = STATUS_RE.match(c)
         if m and m.group(1) == "NEED YOUR APPROVAL":
-            return {"kind": "approval", "detail": c}
-        if m:
+            approval = c
+        elif m:
             stop = c
-    if soft_approval_request(text):
-        return {"kind": "approval", "detail": "it asks for operator approval"}
     if stop:
         return {"kind": "stop", "detail": stop}
+    if approval:
+        return {"kind": "approval", "detail": approval}
+    if soft_approval_request(text):
+        return {"kind": "approval", "detail": "it asks for operator approval"}
     if not cleaned:
         return {"kind": "unrecognized", "detail": "(empty reply)", "last": ""}
     last = cleaned[-1]
@@ -629,7 +632,7 @@ def load_agent_prompt(role):
 
 def full_resume(role):
     if AUTO_RENEW:
-        return (f"The relay will try to delete the full '{role}' chat, open a new one in Elysia, "
+        return (f"The relay will preserve the full '{role}' chat, open a new one in Elysia, "
                 f"paste agent_instructions\\{AGENT_PROMPT_FILES.get(role, '?')}, rename it to "
                 f"'{role_label(role)}', pin it, and continue. If that fails, pin a fresh chat "
                 f"named '{role}' yourself.")
@@ -818,10 +821,11 @@ class Worker(threading.Thread):
             elif name == "approve":
                 self.approve()
             elif name == "auto":
-                self.state["auto_approve"] = bool(cmd[1])
+                # Older UI/state callers must not enable blanket approval.
+                self.state["auto_approve"] = False
                 self.save()
-                log(f"auto-approve set to {self.state['auto_approve']}")
-                self.status("Automatic approval is " + ("ON" if cmd[1] else "OFF") + ".")
+                self.ui.put(("auto", False))
+                self.status("Approval requests require operator confirmation.")
         except Attention as a:
             self.pause(a)
         except Exception as e:
@@ -1202,7 +1206,7 @@ class Worker(threading.Thread):
         return False, last_why
 
     def renew_full_chat(self, role):
-        """Delete the full chat, paste the agent prompt into a new one, rename, pin, adopt."""
+        """Preserve the full chat; create, prompt, rename, pin and adopt a fresh chat."""
         if not AUTO_RENEW:
             return False
         prompt = load_agent_prompt(role)
@@ -1221,45 +1225,43 @@ class Worker(threading.Thread):
             return False
 
         old = strip_url(page.url)
-        self.mark_retired(role, old)
         self.status(f"Auto-renewing full {role_label(role)} chat…")
         log(f"{role}: auto-renew begin old={conv_id(old)}")
 
-        # 1) Delete the full conversation (best-effort).
-        try:
-            self.delete_current_chat(page)
-        except Exception as e:
-            log(f"{role}: delete full chat failed ({type(e).__name__}: {e}); continuing with New chat")
-            try:
-                page.keyboard.press("Escape")
-            except Exception:
-                pass
-
-        # 2) Ensure a fresh composer (new chat in Elysia when possible).
-        if composer(page) is None or same_chat(page.url, old):
-            if not self.start_new_chat(page):
-                self.sidebar_note = " (Auto-renew: could not open a new chat composer.)"
-                return False
-        if composer(page) is None:
-            self.sidebar_note = " (Auto-renew: new chat has no composer yet.)"
-            return False
+        # Preserve the old conversation. Never delete history to make room.
+        # Do not paste into an existing chat, an unsent draft, or a stale composer.
+        if not conv_id(old) or not is_chatgpt(old) or not snapshot(page)["full"]:
+            raise Attention("setup", "Cannot verify the old full chat identity.",
+                            "Inspect the role window and replace it manually.", role)
+        if not self.start_new_chat(page):
+            raise Attention("setup", "Could not open a fresh chat.",
+                            "The old chat was preserved. Replace the role chat manually.", role)
+        fresh = snapshot(page)
+        if (not is_chatgpt(page.url) or same_chat(page.url, old) or conv_id(page.url)
+                or not fresh["composer"] or fresh["draft"] or fresh["id"] is not None
+                or fresh["signed_out"] or fresh["full"] or fresh["generating"]
+                or count_user(page) != 0):
+            raise Attention("setup", "Fresh chat could not be verified; no prompt was sent.",
+                            "Inspect the role window and replace it manually.", role)
 
         # 3) Paste agent prompt and send.
         try:
             self.type_and_send(page, prompt, enter_only=False)
-        except Attention:
-            raise
         except Exception as e:
             log(traceback.format_exc())
-            self.sidebar_note = f" (Auto-renew: failed to paste prompt: {type(e).__name__}: {e})"
-            return False
+            raise Attention("setup", f"Renewal prompt delivery uncertain: {type(e).__name__}.",
+                            "Inspect the new chat before replacing; no automatic retry.", role)
         log(f"{role}: agent prompt sent ({len(prompt)} chars)")
 
         # 4) Wait for the prompt reply to finish.
         ok, why = self.wait_prompt_answered(page, role)
         if not ok:
-            self.sidebar_note = f" (Auto-renew: prompt reply not ready — {why}.)"
-            return False
+            raise Attention("setup", f"Renewal prompt reply not confirmed: {why}.",
+                            "Inspect the new chat before replacing; no automatic retry.", role)
+        if (not is_chatgpt(page.url) or not conv_id(page.url) or same_chat(page.url, old)
+                or last_user_text(page) != prompt):
+            raise Attention("setup", "New conversation identity or prompt not confirmed.",
+                            "Inspect the new chat before replacing.", role)
 
         # 5) Rename to "N ROLE" and pin.
         name = role_label(role)
@@ -1275,9 +1277,10 @@ class Worker(threading.Thread):
             log(f"{role}: pin failed: {type(e).__name__}: {e}")
 
         # 6) Adopt and continue.
-        if "/c/" not in (page.url or ""):
-            self.sidebar_note = " (Auto-renew: chat never got a /c/ id.)"
-            return False
+        if not is_chatgpt(page.url) or not conv_id(page.url) or same_chat(page.url, old):
+            raise Attention("setup", "Renewed conversation identity changed.",
+                            "Inspect the role window and replace manually.", role)
+        self.mark_retired(role, old)
         return self.adopt_page(role, page, "auto-renew")
 
     def page_ready(self, page):
@@ -1930,25 +1933,12 @@ class Worker(threading.Thread):
         st["handled"] = normalize_handled((st.get("handled") or []) + [key])
         st["baseline"] = rid
         self.save()
-        limit_note = ""
-        if (c["kind"] == "approval" and self.state.get("auto_approve")
-                and role in AUTO_APPROVE_ROLES):
-            if st.get("auto_approvals", 0) < MAX_AUTO_APPROVALS:
-                st["auto_approvals"] = st.get("auto_approvals", 0) + 1
-                p = new_pending(role, role, rid)
-                p["text"], p["approval"], p["auto"] = APPROVE_TEXT, True, True
-                st["pending"] = p
-                self.save()
-                log(f"automatic approval #{st['auto_approvals']} for {role}")
-                self.deliver()
-                return
-            limit_note = (f" Automatic approval stopped after {MAX_AUTO_APPROVALS} requests in a "
-                          "row without a handoff.")
+        # Routine NEXT handoffs remain automatic; genuine approval requests do not.
         resume = (f"Answer in the {role_label(role)} chat, then press Start. The relay continues "
                   "from its next reply and sends no extra N.")
         if c["kind"] == "approval":
             raise Attention("approval", f"{role_label(role)} needs you ({c['detail']}). "
-                            f"{explain(text)}{limit_note}", resume + " Or click Approve.", role)
+                            f"{explain(text)}", resume + " Or click Approve.", role)
         if c["kind"] == "stop":
             raise Attention("stop", f"{role_label(role)} says {c['detail']}. {explain(text)}",
                             resume, role)
@@ -1965,6 +1955,15 @@ class Worker(threading.Thread):
         st = self.state["stage"]
         p = st["pending"]
         target = p["target"]
+        if p.get("approval") and p.get("auto"):
+            # A legacy journal may contain a blanket automatic approval. Never
+            # retry it, even if a previous send is uncertain.
+            st["active"] = target
+            st["baseline"] = p.get("source_reply_id")
+            st["pending"] = None
+            self.save()
+            raise Attention("stop", "Legacy automatic approval halted; no approval was sent by this attempt.",
+                            "Inspect the chat for a prior send. Respond manually before resuming.", target)
         page = self.page_for(target)
         snap = snapshot(page)
         self.check_flags(target, snap)
@@ -2208,10 +2207,8 @@ class App:
         iv.grid(row=r + 1, column=1, sticky="w", **pad)
         self.interval_entry = ttk.Entry(iv, textvariable=self.interval_var, width=8)
         self.interval_entry.grid(row=0, column=0)
-        self.auto_var = tk.BooleanVar(value=AUTO_APPROVE_DEFAULT)
-        ttk.Checkbutton(iv, text="Auto-approve Orchestrator requests", variable=self.auto_var,
-                        command=lambda: self.worker.cmds.put(("auto", self.auto_var.get()))
-                        ).grid(row=0, column=1, padx=(14, 0))
+        self.auto_var = tk.BooleanVar(value=False)
+        ttk.Label(iv, text="Approval requests require confirmation").grid(row=0, column=1, padx=(14, 0))
         ttk.Label(frm, text="Status", width=15).grid(row=r + 2, column=0, sticky="nw", **pad)
         self.status = ttk.Label(frm, text="Starting...", wraplength=440, justify="left")
         self.status.grid(row=r + 2, column=1, columnspan=2, sticky="w", **pad)

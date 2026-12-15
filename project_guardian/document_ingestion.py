@@ -495,6 +495,11 @@ class DocumentLibrary:
             managed = meta.get('managed_copy')
             if (meta.get('source_id') == source or meta.get('sha256') == source[4:]
                     or (isinstance(managed, str) and managed in managed_names)):
+                # A completion journal entry cannot be treated as an interrupted
+                # retry even if its completion-only metadata was stripped.
+                if (entry.get('thought') == 'Document chunks persisted and verified'
+                        and meta.get('status') != 'completed'):
+                    raise ImportFailure('Saved document receipt inconsistent; recovery needed')
                 latest = meta
         return latest
 
@@ -512,6 +517,25 @@ class DocumentLibrary:
             raise ImportFailure('Managed original inconsistent; recovery needed')
         return original
 
+    _COMPLETION_FIELDS = ('chunk_count', 'page_count', 'char_count',
+                          'elapsed_ms', 'completed_at')
+
+    @staticmethod
+    def _receipt_timestamp(value):
+        # now() writes a canonical timezone-aware UTC ISO timestamp.
+        if type(value) is not str:
+            return False
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return (parsed.tzinfo is not None
+                and parsed.utcoffset() == timezone.utc.utcoffset(None)
+                and parsed.isoformat() == value)
+
+    def _has_completion_fields(self, receipt):
+        return any(key in receipt for key in self._COMPLETION_FIELDS)
+
     def _receipt_identity(self, previous, source, raw):
         extension = previous.get('file_type')
         filename = previous.get('filename')
@@ -524,6 +548,13 @@ class DocumentLibrary:
                 or Path(filename).suffix.lower() != extension
                 or previous.get('status') not in ('processing', 'failed', 'completed')
                 or type(previous.get('attempt')) is not int or previous['attempt'] < 1):
+            raise ImportFailure('Saved document receipt inconsistent; recovery needed')
+        status = previous['status']
+        if ((status == 'processing' and self._has_completion_fields(previous))
+                or (status == 'failed' and (
+                    not self._receipt_timestamp(previous.get('failed_at'))
+                    or type(previous.get('error')) is not str))
+                or (status != 'failed' and ('failed_at' in previous or 'error' in previous))):
             raise ImportFailure('Saved document receipt inconsistent; recovery needed')
         return self._managed_original(source, extension, raw)
 
@@ -570,10 +601,17 @@ class DocumentLibrary:
         if self._source_receipt(saved, source) != previous:
             raise ImportFailure('Saved document receipt changed; recovery needed')
         self._receipt_identity(previous, source, raw)
+        if previous.get('status') != 'completed':
+            raise ImportFailure('Saved document receipt inconsistent; recovery needed')
+        self._verify_completion_evidence(saved, previous, source, payload, rows)
+
+    def _verify_completion_evidence(self, saved, previous, source, payload, rows):
         counts = {'chunk_count': len(rows), 'chunks_written': len(rows),
                   'page_count': payload.get('page_count', 1),
                   'char_count': payload.get('char_count', 0), 'progress_pct': 100}
-        if (previous.get('status') != 'completed' or not previous.get('completed_at')
+        if (not self._receipt_timestamp(previous.get('completed_at'))
+                or type(previous.get('elapsed_ms')) is not int
+                or previous['elapsed_ms'] < 0
                 or any(type(previous.get(key)) is not int or previous[key] != value
                        for key, value in counts.items())):
             raise ImportFailure('Saved document receipt inconsistent; recovery needed')
@@ -609,17 +647,21 @@ class DocumentLibrary:
             )
         source = 'doc_' + digest(raw)
         previous = self._source_receipt(self._durable_records(), source)
+        if previous is not None:
+            self._receipt_identity(previous, source, raw)
         payload = self._extract_upload(raw, extension)
         rows = [(c['t'], c['m']) for c in payload['chunks']]
         completed = previous is not None and previous.get('status') == 'completed'
         if completed:
             self._verify_completed(previous, source, raw, payload, rows)
         elif previous is not None:
-            self._receipt_identity(previous, source, raw)
             saved = self._durable_records()
             if self._source_receipt(saved, source) != previous:
                 raise ImportFailure('Saved document receipt changed; recovery needed')
-            self._verify_saved_chunks(saved, source, rows, previous['filename'], complete=False)
+            if self._has_completion_fields(previous):
+                self._verify_completion_evidence(saved, previous, source, payload, rows)
+            else:
+                self._verify_saved_chunks(saved, source, rows, previous['filename'], complete=False)
         elif any(self._source_chunk(entry, source) for entry in self._durable_records()):
             raise ImportFailure('Saved document chunks lack a receipt; recovery needed')
         # Preview only: first ~4000 chars from early chunks (not a truncation of the import).
@@ -698,6 +740,16 @@ class DocumentLibrary:
                 raise ImportFailure('Saved document chunks lack a receipt; recovery needed')
             if previous and previous.get('attempt', 0) >= 3:
                 raise ImportFailure('Import retry limit reached (3 attempts)')
+            retry_payload = None
+            if previous and self._has_completion_fields(previous):
+                # The completion save may have failed after all chunks were
+                # verified. Retry only that genuine full-evidence state; never
+                # reconstruct a later-missing chunk from a completed-shaped
+                # failed receipt. Reuse the bounded extraction on retry.
+                retry_payload = self._extract_upload(raw, previous['file_type'])
+                retry_rows = [(c['t'], c['m']) for c in retry_payload['chunks']]
+                self._verify_completion_evidence(saved_before, previous, source,
+                                                 retry_payload, retry_rows)
             physical(self.root)
             self.root.mkdir(parents=True, exist_ok=True)
             # Best-effort free-space check before preserving source.
@@ -754,6 +806,8 @@ class DocumentLibrary:
             try:
                 if approved_payload is not None:
                     payload = approved_payload
+                elif retry_payload is not None:
+                    payload = retry_payload
                 else:
                     with TemporaryDirectory(prefix='.extract-', dir=self.root) as directory:
                         output = Path(directory) / 'output.json'

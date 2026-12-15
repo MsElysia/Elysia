@@ -360,6 +360,14 @@ def create_guardian_health_checks(guardian_core) -> Dict[str, Callable[[], Healt
                 memory_threshold = getattr(guardian_core, 'config', {}).get("memory_cleanup_threshold", 3500)
 
                 if memory_count > memory_threshold:
+                    from .memory_cleanup import automatic_consolidation_allowed
+                    if not automatic_consolidation_allowed(gmem):
+                        return HealthCheck(
+                            "memory_count", HealthStatus.WARNING,
+                            f"High memory count: {memory_count}; automatic cleanup skipped, explicit cleanup required",
+                            details={"count": memory_count, "threshold": memory_threshold,
+                                     "action_taken": False, "no_op_reason": "explicit_cleanup_required"},
+                        )
                     # Trigger automatic cleanup
                     try:
                         if hasattr(guardian_core.memory, 'consolidate'):

@@ -1,0 +1,221 @@
+{
+  "version": 1,
+  "roadmap": 232,
+  "milestone": 234,
+  "authority": 11,
+  "lanes": {
+    "manual": {
+      "relay": 212,
+      "branch": "integration/windows-canonical"
+    },
+    "auto": {
+      "relay": 233,
+      "branch": "auto/staging"
+    }
+  },
+  "roles": {
+    "1": "FIX",
+    "2": "TEST",
+    "3": "INTEGRATE",
+    "4": "VERIFY",
+    "5": "ORCHESTRATOR"
+  },
+  "scope": "Navigation only. Check the live relay for ownership, current SHA, next role and authorization. Related PRs are review leads. Check current behavior before porting.",
+  "capabilities": {
+    "recovery": {
+      "issues": [
+        242,
+        245,
+        248,
+        250,
+        252
+      ],
+      "prs": [
+        257,
+        174,
+        193,
+        198,
+        205
+      ],
+      "source": [
+        "project_guardian/memory_snapshot.py",
+        "project_guardian/memory.py"
+      ],
+      "tests": [],
+      "requires": [],
+      "acceptance": "Recover from a conflicting record count without replacing a newer healthy store. Restart and check source identity.",
+      "review": "Check #257 against current behavior before porting. Reproduce concurrent writer and interrupted recovery cases independently.",
+      "lane_tests": {
+        "manual": [
+          "tests/test_memory_snapshot_count_guard.py"
+        ]
+      },
+      "gap": "On staging locate equivalent coverage or supply a synthetic regression before claiming a pass."
+    },
+    "intake": {
+      "issues": [
+        232,
+        139
+      ],
+      "prs": [
+        235,
+        207,
+        208
+      ],
+      "source": [
+        "project_guardian/ui_control_panel.py",
+        "project_guardian/document_ingestion.py"
+      ],
+      "tests": [
+        "tests/test_document_ingestion_workflow.py"
+      ],
+      "requires": [],
+      "acceptance": "Select B after previewing A. Save only B. Retry failed files without duplicating completed imports. Verify receipts after restart.",
+      "review": "Compare staging queue recovery with canonical preview handling. #208 contains the reviewed #207 head. Separate its additional changes.",
+      "lane_tests": {
+        "auto": [
+          "tests/test_document_save_queue.js"
+        ]
+      }
+    },
+    "recall": {
+      "issues": [
+        234,
+        95,
+        189,
+        201,
+        202
+      ],
+      "prs": [
+        188,
+        190,
+        200,
+        203,
+        204,
+        209
+      ],
+      "source": [
+        "project_guardian/document_ingestion.py",
+        "project_guardian/local_memory_chat.py",
+        "project_guardian/restricted_runtime_adapter.py"
+      ],
+      "tests": [
+        "tests/test_retrieval_evidence_ranking.py",
+        "tests/test_conversation_memory_precedence.py"
+      ],
+      "requires": [
+        "intake"
+      ],
+      "acceptance": "Retrieve an authorized source in a new chat. Preserve opposing evidence, resolve explicit corrections and abstain when unsupported.",
+      "review": "Compare the shared ranking path once. Keep separate tests for repeated terms and diagnostic labels. Check the final citation under byte limits."
+    },
+    "resume": {
+      "issues": [
+        226,
+        150,
+        232
+      ],
+      "prs": [
+        227,
+        228,
+        260
+      ],
+      "source": [
+        "project_guardian/conversation_continuity.py",
+        "project_guardian/capability_composition.py",
+        "project_guardian/local_documents_search.py",
+        "project_guardian/ui_control_panel.py"
+      ],
+      "tests": [
+        "tests/test_conversation_continuity.py",
+        "tests/test_operator_task_state.py",
+        "tests/test_document_task_execution.py"
+      ],
+      "requires": [
+        "intake"
+      ],
+      "acceptance": "After a correction and restart, invalidate dependent work through the final draft. Preserve unrelated results and return the first unmet prerequisite.",
+      "review": "Compare divergent #227 and #228. Test interrupted writes without repeating effects. Use the #260 offline diagnostic as a reproduction only."
+    },
+    "chat": {
+      "issues": [
+        234,
+        232,
+        139
+      ],
+      "prs": [
+        253,
+        155,
+        156,
+        163,
+        164
+      ],
+      "source": [
+        "project_guardian/ui_control_panel.py",
+        "project_guardian/local_memory_chat.py",
+        "project_guardian/restricted_runtime_adapter.py"
+      ],
+      "tests": [
+        "tests/test_control_panel_restricted_runtime.py",
+        "tests/test_restricted_runtime_adapter.py"
+      ],
+      "requires": [
+        "recall",
+        "resume"
+      ],
+      "acceptance": "Switch conversations during a delayed reply. Keep each task and source in its own conversation. Check absent-provider fallback with no external calls.",
+      "review": "Check #253 as a regression lead. Use a fake adapter for parity and verify current permissions for each request."
+    },
+    "verification": {
+      "issues": [
+        112,
+        171,
+        180,
+        258
+      ],
+      "prs": [
+        169,
+        170,
+        172,
+        173
+      ],
+      "source": [
+        "project_guardian/capability_composition.py",
+        "project_guardian/conversation_continuity.py"
+      ],
+      "tests": [
+        "tests/test_authorized_step_execution.py",
+        "tests/test_capability_composition.py"
+      ],
+      "requires": [],
+      "acceptance": "Reject unrelated or stale evidence. Bind completion to the actual execution and report a failed run independently of earlier successes.",
+      "review": "Verify provenance at the actual caller. Check the scope of the historical host verification PRs before reuse."
+    },
+    "feedback": {
+      "issues": [
+        88,
+        152,
+        191,
+        234
+      ],
+      "prs": [
+        93,
+        94,
+        102
+      ],
+      "source": [
+        "project_guardian/composition_outcome_feedback.py",
+        "project_guardian/conversation_continuity.py"
+      ],
+      "tests": [
+        "tests/test_composition_outcome_feedback.py"
+      ],
+      "requires": [
+        "verification",
+        "chat"
+      ],
+      "acceptance": "Preserve distinct acknowledged observations across two writers and restart. Credit the same verified outcome once. Keep abstention separate from a tool error.",
+      "review": "Compare method quality and execution success separately. Keep prior rankings advisory until independently evaluated."
+    }
+  }
+}

@@ -4,6 +4,9 @@ Fast pure-logic checks (no Chromium). Run: python test_logic.py
 import json
 import os
 import tempfile
+import queue
+import sys
+from contextlib import nullcontext
 from importlib.machinery import SourceFileLoader
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -70,6 +73,7 @@ def main():
     check("default auto-approval disabled", relay.default_state()["auto_approve"] is False)
     test_safe_renewal()
     test_legacy_pending()
+    test_durable_pause()
 
     # Soft rotate: write a tiny log then force size check path exists
     with open(relay.LOG_FILE, "w", encoding="utf-8") as f:
@@ -142,6 +146,101 @@ def test_legacy_pending():
                   exc.kind == "stop" and worker.state["stage"]["pending"] is None)
         else:
             raise AssertionError("legacy approval was not halted")
+
+
+
+def test_durable_pause():
+    def restart():
+        w = relay.Worker(queue.Queue())
+        w.refresh_tabs = lambda: None
+        w.cmds.put(("refresh",))
+        w.cmds.put(("quit",))
+        observed = []
+        w.tick = lambda: observed.append(w.running and w.paused is None)
+        api = SimpleNamespace(sync_playwright=lambda: nullcontext(None))
+        with patch.dict(sys.modules, {"playwright": SimpleNamespace(sync_api=api),
+                                      "playwright.sync_api": api}):
+            w.run()
+        return w, observed
+
+    for pending_state in (None, "queued", "sending", "unconfirmed"):
+        for attention in (None, "approval", "stop", "delivery", "full"):
+            s = relay.default_state()
+            s["run_enabled"] = True
+            st = s["stage"]
+            st["active"] = "FIX"
+            st["baseline"] = "r1"
+            st["handled"] = ["old|r1"]
+            if pending_state:
+                st["pending"] = relay.new_pending("TEST", "FIX", "r1")
+                st["pending"]["state"] = pending_state
+            if attention:
+                s["attention"] = {"kind": attention, "reason": "needs attention",
+                                  "resume": "resolve", "role": "FIX"}
+            relay.save_state(s)
+            w = relay.Worker(queue.Queue())
+            w.pause_by_user()
+            w2, observed = restart()
+            check("pause restart " + str((pending_state, attention)),
+                  w2.state["run_enabled"] is False and observed == [False] and not w2.running
+                  and w2.state["attention"] == s["attention"]
+                  and w2.state["stage"] == st)
+            with patch.object(w2, "step_guarded", side_effect=AssertionError("unexpected send")), \
+                 patch.object(w2, "auto_replace", side_effect=AssertionError("unexpected renewal")):
+                w2.check_now(1)
+                w2.approve()
+                w2.resolve_delivery(False)
+                w2.retry_full()
+            check("paused actions preserve journal " + str((pending_state, attention)),
+                  w2.state["stage"] == st and w2.state["attention"] == s["attention"]
+                  and not w2.running)
+
+    s = relay.default_state()
+    s["stage"]["active"] = "FIX"
+    s["stage"]["pending"] = relay.new_pending("TEST", "FIX", "r1")
+    s["run_enabled"] = True
+    relay.save_state(s)
+    w, observed = restart()
+    check("running crash resumes", observed == [True] and w.running)
+    w.pause_by_user()
+    w, observed = restart()
+    w.pages = {role: object() for role in relay.ROLES}
+    w.begin(1)
+    check("explicit Start resumes existing journal", w.running and w.state["run_enabled"]
+          and w.state["stage"]["pending"] == s["stage"]["pending"])
+    w, observed = restart()
+    check("explicit Start persists across crash", observed == [True])
+    legacy = dict(s)
+    legacy.pop("run_enabled")
+    with open(relay.STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(legacy, f)
+    w, observed = restart()
+    check("legacy ambiguous intent stays stopped", observed == [False] and not w.running)
+    relay.save_state(relay.default_state())
+    w, observed = restart()
+    check("fresh relay stays stopped", observed == [False] and not w.running)
+
+    # Explicit Start alone must not erase a still-unanswered approval or STOP.
+    for kind in ("approval", "stop"):
+        s = relay.default_state()
+        s["stage"]["active"] = "FIX"
+        s["stage"]["baseline"] = "r1"
+        s["urls"]["FIX"] = "https://chatgpt.com/c/old"
+        s["attention"] = {"kind": kind, "reason": "needs attention",
+                          "resume": "resolve", "role": "FIX"}
+        relay.save_state(s)
+        w, _ = restart()
+        w.pages = {role: SimpleNamespace(url="https://chatgpt.com/c/old") for role in relay.ROLES}
+        with patch.object(relay, "is_generating", return_value=False), \
+             patch.object(relay, "last_message", return_value=("r1", "old")):
+            w.begin(1)
+        check("Start preserves unanswered " + kind, w.paused.kind == kind
+              and w.state["attention"] == s["attention"] and w.state["run_enabled"])
+        with patch.object(relay, "is_generating", return_value=False), \
+             patch.object(relay, "last_message", return_value=("r2", "new")):
+            w.begin(1)
+        check("Start after fresh reply clears " + kind, w.paused is None
+              and w.state["attention"] is None and w.running)
 
 
 if __name__ == "__main__":

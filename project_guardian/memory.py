@@ -201,13 +201,23 @@ class MemoryCore:
             return self._remember_committed(thought, category, priority, metadata)
 
     def _remember_committed(self, thought, category, priority, metadata) -> bool:
+        """Preserve the existing boolean outcome contract."""
+        return self._remember_record_committed(thought, category, priority, metadata) is not None
+
+    def _remember_with_receipt(self, thought, category, priority, metadata) -> Optional[Dict[str, Any]]:
+        """Return a detached record for this exact successful primary write."""
+        self.load_if_needed()
+        with self._save_file_lock:
+            return self._remember_record_committed(thought, category, priority, metadata)
+
+    def _remember_record_committed(self, thought, category, priority, metadata) -> Optional[Dict[str, Any]]:
         """Serialize eviction, primary save and secondary publication per instance."""
         try:
             from .startup_runtime_guard import should_skip_nonessential_remember
 
             if should_skip_nonessential_remember(category, float(priority or 0), thought or ""):
                 logger.debug("MemoryCore.remember skipped (startup memory-thin mode)")
-                return False
+                return None
         except Exception:
             pass
         try:
@@ -215,7 +225,7 @@ class MemoryCore:
 
             if routine_autonomy_remember_suppressed(category, float(priority or 0), thought):
                 logger.debug("MemoryCore.remember skipped (host RAM pressure + routine duplicate)")
-                return False
+                return None
         except Exception:
             pass
         try:
@@ -223,7 +233,7 @@ class MemoryCore:
 
             if is_low_value_memory_text(thought, min_chars_for_substantive=22) and float(priority or 0) < 0.52:
                 logger.debug("Memory remember skipped (noise text, low priority)")
-                return False
+                return None
         except Exception:
             pass
         # Reject low-value writes under memory pressure to reduce junk growth
@@ -237,17 +247,11 @@ class MemoryCore:
                 count_thresh = pressure_cfg.get("low_value_write_reject_when_count_above", 1600)
                 priority_thresh = pressure_cfg.get("low_value_write_reject_priority_below", 0.25)
                 if len(self.memory_log) >= count_thresh and priority < priority_thresh:
-                    return False
+                    return None
         except Exception:
             pass
-        # Preserve the complete prior state, including any entry evicted to
-        # enforce capacity, until the primary JSON commit actually succeeds.
-        previous_log = list(self.memory_log)
-        # Enforce max_memories limit if set
-        if self.max_memories is not None and len(self.memory_log) >= self.max_memories:
-            # Remove oldest memory to make room
-            self.memory_log.pop(0)
-        
+        # Snapshot caller-owned metadata and prepare the receipt before any
+        # primary mutation. A failed serialization cannot evict an old record.
         timestamp = datetime.datetime.now().isoformat()
         entry = {
             "time": timestamp,
@@ -256,6 +260,20 @@ class MemoryCore:
             "priority": priority,
             "metadata": metadata or {}
         }
+        # Match the durable JSON representation (including nested containers).
+        # Retain the existing RuntimeError contract for unserializable records.
+        try:
+            entry = json.loads(json.dumps(entry))
+            receipt = json.loads(json.dumps(entry))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError("MemoryCore remember record not serializable") from exc
+        # Preserve the complete prior state, including any entry evicted to
+        # enforce capacity, until the primary JSON commit actually succeeds.
+        previous_log = list(self.memory_log)
+        # Enforce max_memories limit if set
+        if self.max_memories is not None and len(self.memory_log) >= self.max_memories:
+            self.memory_log.pop(0)
+
         self.memory_log.append(entry)
         try:
             if self._save() is not True:
@@ -328,7 +346,7 @@ class MemoryCore:
         # Avoid flooding console with heartbeat pulses and startup lines
         if "[Heartbeat]" not in thought:
             print(f"[Guardian Memory] {timestamp}: {thought}")
-        return True
+        return receipt
         
     def recall_last(
         self,

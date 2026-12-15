@@ -590,7 +590,9 @@ class VectorMemory:
         category: str = "general",
         priority: float = 0.5,
         metadata: Optional[Dict[str, Any]] = None,
-        embedding: Optional[np.ndarray] = None
+        embedding: Optional[np.ndarray] = None,
+        *,
+        primary_time: Optional[str] = None
     ) -> Optional[int]:
         """
         Add a memory with vector embedding.
@@ -601,6 +603,7 @@ class VectorMemory:
             priority: Priority level
             metadata: Additional metadata
             embedding: Optional pre-computed embedding
+            primary_time: Exact committed primary timestamp, when supplied by enhanced memory
             
         Returns:
             Memory ID or None if failed
@@ -638,6 +641,8 @@ class VectorMemory:
         
             # Add to index
             try:
+                from copy import deepcopy
+                detached_metadata = deepcopy(metadata or {})
                 self._generation_verified = False
                 self.index.add(embedding)
                 memory_id = len(self.metadata)
@@ -648,8 +653,8 @@ class VectorMemory:
                     "text": text,
                     "category": category,
                     "priority": priority,
-                    "timestamp": datetime.now().isoformat(),
-                    "metadata": metadata or {},
+                    "timestamp": primary_time if primary_time is not None else datetime.now().isoformat(),
+                    "metadata": detached_metadata,
                     "embedding_space": LOCAL_EMBEDDING_SPACE
                 }
                 self.metadata.append(memory_entry)
@@ -934,16 +939,18 @@ class EnhancedMemoryCore:
         except Exception:
             pass
         # Only a confirmed commit from this exact call may publish derived memory.
-        if self.json_memory._remember_with_outcome(thought, category, priority, metadata) is not True:
+        receipt = self.json_memory._remember_with_receipt(thought, category, priority, metadata)
+        if receipt is None:
             return
 
         if self.vector_memory:
             try:
                 self.vector_memory.add_memory(
-                    text=thought,
-                    category=category,
-                    priority=priority,
-                    metadata=metadata
+                    text=receipt["thought"],
+                    category=receipt["category"],
+                    priority=receipt["priority"],
+                    metadata=receipt["metadata"],
+                    primary_time=receipt["time"]
                 )
             except Exception as exc:
                 # The authoritative primary already committed; do not turn an
@@ -988,8 +995,8 @@ class EnhancedMemoryCore:
                                 and vm._compatible_space() and vm.embedding_status.get("available") is True):
                             # A verified index pair does not prove that its rows still belong
                             # to the current primary. Require the original primary identity.
-                            # Incremental rows with independently generated timestamps are
-                            # not yet bound to a primary record and must use keyword recall.
+                            # Legacy/standalone rows with independent timestamps are
+                            # not bound to a primary record and must use keyword recall.
                             if not primary.get_memory_state().get("memory_count_authoritative"):
                                 return []
                             current = primary.dump_all()

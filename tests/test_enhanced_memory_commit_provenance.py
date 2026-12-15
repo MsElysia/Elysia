@@ -48,7 +48,8 @@ def test_provenance_reopen_snapshot_and_single_secondary(store, tmp_path):
     records = reopened.dump_all()
     assert len(records) == 1 and records[0]['metadata'] == META
     assert records == core.dump_all()
-    assert calls == [{'text': TEXT, 'category': 'fact', 'priority': 0.9, 'metadata': META}]
+    assert calls == [{'text': TEXT, 'category': 'fact', 'priority': 0.9, 'metadata': META,
+                      'primary_time': records[0]['time']}]
     assert timeline.query_events(event_type='memory_fact')[0]['payload']['metadata'] == META
     snapshots = MemorySnapshot(str(tmp_path / 'snapshots'))
     snapshot = snapshots.create_snapshot(records)

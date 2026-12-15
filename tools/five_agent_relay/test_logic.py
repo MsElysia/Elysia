@@ -75,6 +75,7 @@ def main():
     test_legacy_pending()
     test_durable_pause()
     test_delivery_identity()
+    test_protected_role_identity()
 
     # Soft rotate: write a tiny log then force size check path exists
     with open(relay.LOG_FILE, "w", encoding="utf-8") as f:
@@ -180,11 +181,12 @@ def test_durable_pause():
                                   "resume": "resolve", "role": "FIX"}
             relay.save_state(s)
             w = relay.Worker(queue.Queue())
+            expected_attention = w.state["attention"]
             w.pause_by_user()
             w2, observed = restart()
             check("pause restart " + str((pending_state, attention)),
                   w2.state["run_enabled"] is False and observed == [False] and not w2.running
-                  and w2.state["attention"] == s["attention"]
+                  and w2.state["attention"] == expected_attention
                   and w2.state["stage"] == st)
             with patch.object(w2, "step_guarded", side_effect=AssertionError("unexpected send")), \
                  patch.object(w2, "auto_replace", side_effect=AssertionError("unexpected renewal")):
@@ -193,7 +195,7 @@ def test_durable_pause():
                 w2.resolve_delivery(False)
                 w2.retry_full()
             check("paused actions preserve journal " + str((pending_state, attention)),
-                  w2.state["stage"] == st and w2.state["attention"] == s["attention"]
+                  w2.state["stage"] == st and w2.state["attention"] == expected_attention
                   and not w2.running)
 
     s = relay.default_state()
@@ -231,12 +233,13 @@ def test_durable_pause():
                           "resume": "resolve", "role": "FIX"}
         relay.save_state(s)
         w, _ = restart()
-        w.pages = {role: SimpleNamespace(url="https://chatgpt.com/c/old") for role in relay.ROLES}
+        w.pages = {role: SimpleNamespace(url="https://chatgpt.com/c/" + ("old" if role == "FIX" else role.lower()),
+                                         is_closed=lambda: False) for role in relay.ROLES}
         with patch.object(relay, "is_generating", return_value=False), \
              patch.object(relay, "last_message", return_value=("r1", "old")):
             w.begin(1)
         check("Start preserves unanswered " + kind, w.paused.kind == kind
-              and w.state["attention"] == s["attention"] and w.state["run_enabled"])
+              and w.state["attention"]["chat"] == s["urls"]["FIX"] and w.state["run_enabled"])
         with patch.object(relay, "is_generating", return_value=False), \
              patch.object(relay, "last_message", return_value=("r2", "new")):
             w.begin(1)
@@ -298,6 +301,57 @@ def test_delivery_identity():
             check("same conversation rematches " + phase, w2.page_for("TEST") is original_page)
             check("source lock retained " + phase, w2.locked_chat("FIX") == source)
             check("journal still unchanged " + phase, relay.load_state()["stage"]["pending"] == p)
+
+
+
+def test_protected_role_identity():
+    old = "https://chatgpt.com/c/fix-old"
+    new = "https://chatgpt.com/c/unrelated"
+    original_reply = "approval-old"
+    def page(url):
+        return SimpleNamespace(url=url, is_closed=lambda: False)
+    for kind in relay.PROTECTED_ATTENTION:
+        s = relay.default_state()
+        s["run_enabled"] = True
+        s["urls"]["FIX"] = old
+        s["stage"].update(active="FIX", baseline=original_reply)
+        s["stage"]["handled"] = ["fix-old|" + original_reply]
+        s["attention"] = {"kind": kind, "reason": "protected", "resume": "answer", "role": "FIX"}
+        relay.save_state(s)
+        w = relay.Worker(queue.Queue())
+        w.tabs = {"unrelated": page(new)}
+        w.choose("FIX", "unrelated")
+        saved = relay.load_state()
+        check("protected missing role cannot rebind " + kind,
+              saved["urls"]["FIX"] == old and saved["stage"]["baseline"] == original_reply
+              and saved["attention"]["chat"] == old and not saved["retired"])
+        w.approve()
+        check("missing chat cannot queue approval " + kind, w.state["stage"]["pending"] is None)
+        same = page("https://chatgpt.com/g/project/c/fix-old")
+        w.tabs["original"] = same
+        w.choose("FIX", "original")
+        check("same ID rematch preserves attention " + kind, w.pages["FIX"] is same
+              and w.state["attention"]["reply_id"] == original_reply)
+        if kind == "approval":
+            w.step_guarded = lambda: None
+            with patch.object(relay, "is_generating", return_value=False), \
+                 patch.object(relay, "last_message", return_value=(original_reply, "approval")):
+                w.approve()
+            pending = relay.load_state()["stage"]["pending"]
+            check("valid approval keeps original identity", pending["source_reply_id"] == original_reply
+                  and pending["dest_chat"] == old and pending["source_chat"] == old)
+    relay.save_state(relay.default_state())
+    w = relay.Worker(queue.Queue())
+    w.bind("FIX", page(old))
+    try:
+        w.bind("TEST", page("https://chatgpt.com/g/project/c/fix-old"))
+    except relay.Attention:
+        pass
+    else:
+        raise AssertionError("duplicate conversation accepted")
+    check("duplicate tabs rejected", "TEST" not in relay.load_state()["urls"])
+    w.bind("TEST", page(new))
+    check("distinct tabs accepted", relay.load_state()["urls"]["TEST"] == new)
 
 
 if __name__ == "__main__":

@@ -646,13 +646,13 @@ CONTROL_PANEL_TEMPLATE = """
                                     <p id="plan-progress-status" style="font-size: 12px; color: var(--text-secondary); margin: 0;"></p>
                                 </div>
                                 <div id="estimate-bundle-panel" style="display: none; margin-top: 10px; padding: 8px; background: var(--bg-dark); border-radius: 6px; font-size: 12px;">
-                                    <strong>Verified estimate values</strong>
+                                    <strong id="estimate-bundle-title">Estimate values unavailable</strong>
                                     <pre id="estimate-bundle-view" style="white-space: pre-wrap; margin: 6px 0 0 0; font-size: 11px;"></pre>
                                 </div>
                                 <div id="estimate-draft-panel" style="display: none; margin-top: 10px; padding: 8px; background: var(--bg-dark); border-radius: 6px; font-size: 12px;">
                                     <strong>Estimate draft (local only — not approved for customer delivery)</strong>
                                     <pre id="estimate-draft-view" style="white-space: pre-wrap; margin: 6px 0 0 0; font-size: 11px; max-height: 220px; overflow: auto;"></pre>
-                                    <button type="button" onclick="copyEstimateDraft()" style="margin-top: 6px;">Copy draft</button>
+                                    <button id="estimate-draft-copy" type="button" onclick="copyEstimateDraft()" style="margin-top: 6px;" disabled>Copy draft</button>
                                 </div>
                                 <p id="task-state-review-note" style="font-size: 12px; margin-top: 6px; color: var(--text-secondary);"></p>
                                 <p id="task-state-save-status" style="font-size: 12px; margin-top: 6px; color: var(--text-secondary);"></p>
@@ -2171,22 +2171,120 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window._taskStateSnapshot = null;
+        window._taskStateLoadGeneration = 0;
+        window._estimateReopenPending = new Set();
+        window._estimateDraftText = '';
+        window._estimateDraftConversationId = null;
+
+        window._currentTaskConversation = function() {
+            return window._activeConversationId || ((document.getElementById('conversation-select') || {}).value) || '';
+        };
+
+        window._clearEstimatePresentation = function() {
+            window._estimateDraftText = '';
+            window._estimateDraftConversationId = null;
+            var copy = document.getElementById('estimate-draft-copy');
+            if (copy) copy.disabled = true;
+            ['bundle', 'draft'].forEach(function(kind) {
+                var panel = document.getElementById('estimate-' + kind + '-panel');
+                var view = document.getElementById('estimate-' + kind + '-view');
+                if (view) view.textContent = '';
+                if (panel) panel.style.display = 'none';
+            });
+            var title = document.getElementById('estimate-bundle-title');
+            if (title) title.textContent = 'Estimate values unavailable';
+        };
+
+        window._validEstimateSummary = function(summary, kind) {
+            if (!summary || typeof summary !== 'object' || Array.isArray(summary) ||
+                (summary.stale !== undefined && summary.stale !== null && summary.stale !== false) ||
+                summary.stale_reason || summary.approved !== false ||
+                typeof summary.execution_id !== 'string' || !/^exec_[a-f0-9]{16}$/.test(summary.execution_id)) {
+                return false;
+            }
+            if (kind === 'bundle') {
+                var money = function(value) {
+                    return typeof value === 'string' && /^-?[0-9]+(?:[.][0-9]{1,2})?$/.test(value);
+                };
+                return ['elysia.estimate-bundle.v1', 'elysia.compose-bundle.v1'].includes(summary.schema) &&
+                    money(summary.subtotal_usd) && summary.components &&
+                    typeof summary.components === 'object' && !Array.isArray(summary.components) &&
+                    Object.keys(summary.components).length > 0 &&
+                    Object.values(summary.components).every(money);
+            }
+            return ['elysia.estimate-draft.v1', 'elysia.compose-synthesis.v1'].includes(summary.schema) &&
+                typeof summary.text === 'string' && !!summary.text.trim() &&
+                typeof summary.draft_sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(summary.draft_sha256);
+        };
+
+        window._renderEstimatePresentation = function(conv, conversationId) {
+            window._clearEstimatePresentation();
+            var bundle = conv.estimate_bundle;
+            var draft = conv.estimate_draft;
+            var bundlePanel = document.getElementById('estimate-bundle-panel');
+            var bundleView = document.getElementById('estimate-bundle-view');
+            var bundleTitle = document.getElementById('estimate-bundle-title');
+            var draftPanel = document.getElementById('estimate-draft-panel');
+            var draftView = document.getElementById('estimate-draft-view');
+            var copy = document.getElementById('estimate-draft-copy');
+            var unavailable = function(summary) {
+                return summary && summary.stale === true
+                    ? 'Result invalidated. Recompute the affected task before use.'
+                    : 'Result unavailable. Verify or recompute the affected task before use.';
+            };
+            if (bundle != null && bundlePanel && bundleView) {
+                bundlePanel.style.display = 'block';
+                if (window._validEstimateSummary(bundle, 'bundle')) {
+                    if (bundleTitle) bundleTitle.textContent = 'Verified estimate values';
+                    bundleView.textContent = JSON.stringify(bundle, null, 2);
+                } else {
+                    bundleView.textContent = unavailable(bundle);
+                }
+            }
+            if (draft != null && draftPanel && draftView) {
+                draftPanel.style.display = 'block';
+                if (window._validEstimateSummary(draft, 'draft')) {
+                    draftView.textContent = draft.text;
+                    window._estimateDraftText = draft.text;
+                    window._estimateDraftConversationId = conversationId;
+                    if (copy) copy.disabled = false;
+                } else {
+                    draftView.textContent = unavailable(draft);
+                }
+            }
+        };
 
         window.loadTaskStatePanel = function(conversationId) {
             var panel = document.getElementById('task-state-panel');
             var saveStatus = document.getElementById('task-state-save-status');
+            // A late mutation callback for a different conversation cannot clear or restore this one.
+            if (conversationId && conversationId !== window._currentTaskConversation()) return;
+            var generation = ++window._taskStateLoadGeneration;
+            window._clearEstimatePresentation();
             if (!conversationId) {
                 if (panel) panel.style.display = 'none';
                 return;
             }
-            fetch('/api/conversations/' + encodeURIComponent(conversationId))
-                .then(function(r) { return r.json(); })
+            if (window._estimateReopenPending.has(conversationId)) return;
+            var current = function() {
+                return generation === window._taskStateLoadGeneration &&
+                    conversationId === window._currentTaskConversation() &&
+                    !window._estimateReopenPending.has(conversationId);
+            };
+            if (saveStatus) saveStatus.textContent = 'Refreshing task state...';
+            return fetch('/api/conversations/' + encodeURIComponent(conversationId))
+                .then(function(r) {
+                    if (r.ok === false) throw new Error('Task state request failed');
+                    return r.json();
+                })
                 .then(function(data) {
-                    if (!data || !data.success) {
-                        if (saveStatus) saveStatus.textContent = (data && data.error) || 'Could not load task state';
+                    if (!current()) return;
+                    if (!data || data.success !== true || !data.conversation ||
+                        data.conversation.conversation_id !== conversationId) {
+                        if (saveStatus) saveStatus.textContent = 'Could not load current task state';
                         return;
                     }
-                    var conv = data.conversation || {};
+                    var conv = data.conversation;
                     var ckpt = data.checkpoint || {};
                     var rev = conv.checkpoint_revision || (ckpt.revision || 0) || 0;
                     var steps = conv.outstanding_steps || [];
@@ -2291,30 +2389,7 @@ CONTROL_PANEL_TEMPLATE = """
                             listEl.innerHTML = html;
                         }
                     }
-                    var bundlePanel = document.getElementById('estimate-bundle-panel');
-                    var bundleView = document.getElementById('estimate-bundle-view');
-                    var draftPanel = document.getElementById('estimate-draft-panel');
-                    var draftView = document.getElementById('estimate-draft-view');
-                    if (bundlePanel && bundleView) {
-                        if (conv.estimate_bundle) {
-                            bundlePanel.style.display = 'block';
-                            bundleView.textContent = JSON.stringify(conv.estimate_bundle, null, 2);
-                        } else {
-                            bundlePanel.style.display = 'none';
-                            bundleView.textContent = '';
-                        }
-                    }
-                    if (draftPanel && draftView) {
-                        if (conv.estimate_draft && conv.estimate_draft.text) {
-                            draftPanel.style.display = 'block';
-                            draftView.textContent = conv.estimate_draft.text;
-                            window._estimateDraftText = conv.estimate_draft.text;
-                        } else {
-                            draftPanel.style.display = 'none';
-                            draftView.textContent = '';
-                            window._estimateDraftText = '';
-                        }
-                    }
+                    window._renderEstimatePresentation(conv, conversationId);
                     var calcAuth = document.getElementById('authorize-step-calculator');
                     var docsAuth = document.getElementById('authorize-step-documents');
                     var assembleAuth = document.getElementById('authorize-step-assemble');
@@ -2336,19 +2411,29 @@ CONTROL_PANEL_TEMPLATE = """
                     if (saveStatus) saveStatus.textContent = '';
                 })
                 .catch(function(err) {
-                    if (saveStatus) saveStatus.textContent = 'Load error: ' + err;
+                    if (!current()) return;
+                    window._clearEstimatePresentation();
+                    if (saveStatus) saveStatus.textContent = 'Could not load current task state';
                 });
         };
 
         window.copyEstimateDraft = function() {
             var text = window._estimateDraftText || '';
             var saveStatus = document.getElementById('task-state-save-status');
-            if (!text) { if (saveStatus) saveStatus.textContent = 'No draft to copy.'; return; }
+            var id = window._currentTaskConversation();
+            var generation = window._taskStateLoadGeneration;
+            if (!text || !id || window._estimateDraftConversationId !== id ||
+                window._estimateReopenPending.has(id)) {
+                if (saveStatus) saveStatus.textContent = 'No current draft to copy.';
+                return;
+            }
             if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(text).then(function() {
-                    if (saveStatus) saveStatus.textContent = 'Draft copied locally (not sent externally).';
+                return navigator.clipboard.writeText(text).then(function() {
+                    if (generation === window._taskStateLoadGeneration && id === window._currentTaskConversation() && saveStatus)
+                        saveStatus.textContent = 'Draft copied locally (not sent externally).';
                 }).catch(function() {
-                    if (saveStatus) saveStatus.textContent = 'Could not copy draft.';
+                    if (generation === window._taskStateLoadGeneration && id === window._currentTaskConversation() && saveStatus)
+                        saveStatus.textContent = 'Could not copy draft.';
                 });
             } else if (saveStatus) {
                 saveStatus.textContent = 'Clipboard unavailable; select draft text manually.';
@@ -2674,23 +2759,33 @@ CONTROL_PANEL_TEMPLATE = """
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
+            if (window._estimateReopenPending.has(id)) return;
+            window._estimateReopenPending.add(id);
+            ++window._taskStateLoadGeneration;
+            window._clearEstimatePresentation();
             if (saveStatus) saveStatus.textContent = 'Reopening step...';
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/reopen', {
+            return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/reopen', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ expected_revision: expected })
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    window._estimateReopenPending.delete(id);
+                    if (id !== window._currentTaskConversation()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
-                        if (saveStatus) saveStatus.textContent = 'Reopen rejected: ' + (data.error || res.status);
+                        if (saveStatus) saveStatus.textContent = 'Reopen rejected; refresh task state before use.';
                         return;
                     }
                     if (saveStatus) saveStatus.textContent = 'Step reopened · r' + ((data.checkpoint || {}).revision || '?') + ' (prior receipt preserved).';
-                    window.loadTaskStatePanel(id);
+                    return window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Reopen failed: ' + err; });
+                .catch(function(err) {
+                    window._estimateReopenPending.delete(id);
+                    if (id !== window._currentTaskConversation()) return;
+                    if (saveStatus) saveStatus.textContent = 'Reopen failed; refresh task state before use.';
+                });
         };
 
         window.completeTaskStep = function(stepId) {
@@ -3192,8 +3287,10 @@ CONTROL_PANEL_TEMPLATE = """
                 .then(function(res) {
                     var data = res.data || {};
                     if (data.conversation_id) {
+                        var changedConversation = data.conversation_id !== window._activeConversationId;
                         window._activeConversationId = data.conversation_id;
                         if (sel) sel.value = data.conversation_id;
+                        if (changedConversation) window.loadTaskStatePanel(data.conversation_id);
                     }
                     var text = data.reply || data.error || JSON.stringify(data);
                     if (data.rolled_over) text += '\\n\\n[context rollover used continuity checkpoint]';

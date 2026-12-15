@@ -118,3 +118,62 @@ def test_optional_embedding_failure_preserves_previous_generation(recovery, monk
     result = recovery.run(memory)
     assert result["attempted"] and not result["success"]
     assert state(vm) == before
+
+
+@pytest.mark.parametrize("target", ["index", "metadata"])
+def test_empty_receipt_does_not_certify_decoder_failure(recovery, monkeypatch, target):
+    import builtins
+    import os
+
+    vm = recovery.memory.vector_memory
+    vm.clear()
+    assert vm._compatible_space() and vm.index.ntotal == 0
+    before = state(vm)
+
+    def fail(*args, **kwargs):
+        raise OSError("synthetic decoder failure")
+
+    real_open = builtins.open
+
+    def selective_open(path, mode="r", *args, **kwargs):
+        if os.fspath(path) == vm.metadata_path and mode == "r":
+            fail()
+        return real_open(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if target == "index":
+            patch.setattr(mv.faiss, "read_index", fail)
+        else:
+            # Allow binary hashing of the exact same bytes but fail JSON loading.
+            patch.setattr(mv, "open", selective_open, raising=False)
+        reopened = recovery.reopen()
+
+    failed = reopened.vector_memory
+    assert failed.degraded and failed.rebuild_pending
+    assert not failed._generation_verified
+    assert not failed._compatible_space()
+    assert not failed._automatic_rebuild_generation_eligible()
+    assert failed.search(TEXT) == []
+    assert failed.get_by_id(0) is None
+    assert failed.add_memory(TEXT, priority=0.9) is None
+    result = recovery.run(reopened)
+    assert not result["attempted"] and not result["success"]
+    assert state(failed) == before
+
+    # Deliberate repair, unlike automatic startup recovery, remains possible.
+    assert failed.rebuild_from_memories(reopened.memory_log)["vector_rebuild_success"]
+    repaired = recovery.reopen().vector_memory
+    assert repaired._compatible_space() and repaired.index.ntotal == 1
+
+
+def test_healthy_empty_receipt_remains_eligible(recovery):
+    vm = recovery.memory.vector_memory
+    vm.clear()
+    reopened = recovery.reopen()
+    vm = reopened.vector_memory
+    assert vm._compatible_space() and vm.index.ntotal == 0
+    assert vm._automatic_rebuild_generation_eligible()
+    vm.rebuild_pending = True
+    outcome = recovery.run(reopened)
+    assert outcome["attempted"] and outcome["success"]
+    assert recovery.reopen().vector_memory.index.ntotal == 1

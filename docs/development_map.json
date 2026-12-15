@@ -91,7 +91,7 @@
         "probe": "tools/astra_restart_probe.py in #260",
         "canonical": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
         "finding": "A completed receipt survived missing, repeated and altered passages. Altered text reached chat evidence even with the correct number of passages.",
-        "next": "Run the probe with --integrity against canonical. Compare expected passages from the authorized original with the saved set. Hold mismatches before duplicate acknowledgement and chat. See ASTRA 41."
+        "next": "Run --integrity and --freshness on canonical. Compare original, current receipt and both loaded and persisted passages before reuse. See ASTRA 41–42."
       }
     },
     "recall": {
@@ -145,17 +145,24 @@
       "tests": [
         "tests/test_conversation_continuity.py",
         "tests/test_operator_task_state.py",
-        "tests/test_document_task_execution.py"
+        "tests/test_document_task_execution.py",
+        "tests/test_stale_model_context.py",
+        "tests/test_stale_estimate_display.js"
       ],
       "requires": [
         "intake"
       ],
       "acceptance": "After a correction and restart, invalidate dependent work through the final draft. Preserve unrelated results and return the first unmet prerequisite.",
-      "review": "On canonical 95c83d5b the direct and indirect scheduling regressions passed. Check stale previews and externally changed files separately. #227 and #228 concern persistence boundaries. Do not reimplement scheduling from #260.",
+      "review": "Retain the correction scheduler and stale display filters. Verify upstream file matches with current permission before reuse. Trace through subtotal, draft and chat. See ASTRA 42. #227 and #228 concern persistence boundaries.",
       "canonical_observation": {
         "ref": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
         "regression": "tests/test_correction_resume_canonical.py",
         "result": "Two offline tests passed. Seven of eleven synthetic chat checkpoints still included a stale draft preview."
+      },
+      "freshness": {
+        "ref": "296894f6db0929b2a05d65953f9ab568443934ce",
+        "probe": "tools/astra_restart_probe.py --freshness in #260",
+        "result": "Seven marked stale previews now suppressed in the offline replay. A silent edit still left the previous preview visible. The existing file verifier detected a same-length edit when explicitly invoked."
       }
     },
     "chat": {

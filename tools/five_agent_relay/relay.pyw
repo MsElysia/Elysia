@@ -48,7 +48,8 @@ STABLE_GAP = 2.0                 # seconds between the two "reply is stable" rea
 CONFIRM_FIRST = 6.0              # seconds to wait for Enter to take effect
 CONFIRM_SECOND = 20.0            # extra seconds after trying the Send button
 PAGE_URL_PATTERN = r"^https://(chatgpt\.com|chat\.openai\.com)/"
-STATE_VERSION = 3
+STATE_VERSION = 4
+PROTECTED_ATTENTION = ("approval", "stop", "none", "format")
 LOG_MAX_BYTES = 1_500_000        # rotate relay.log past this size
 RELOAD_BACKOFF_SEC = 120         # after a pin-reload timeout, wait before reloading again
 CDP_RETRY_BASE_SEC = 5           # first CDP reconnect wait; doubles up to 60s
@@ -331,6 +332,19 @@ def default_state():
                       "auto_approvals": 0}}
 
 
+def normalize_attention_identity(state):
+    """Capture original protected attention identity; never replace an existing capture."""
+    att = state.get("attention")
+    if not isinstance(att, dict) or att.get("kind") not in PROTECTED_ATTENTION:
+        return
+    role = att.get("role")
+    stage = state.get("stage") or {}
+    saved = (state.get("urls") or {}).get(role) or ""
+    # Legacy state can only recover the identity still present in its journal.
+    att.setdefault("chat", saved if role in ROLES and conv_id(saved) else "")
+    att.setdefault("reply_id", stage.get("baseline") if stage.get("active") == role else None)
+
+
 def load_state():
     s = default_state()
     if not os.path.isfile(STATE_FILE):
@@ -352,6 +366,7 @@ def load_state():
         s["run_enabled"] = loaded.get("run_enabled") is True
         if s.get("attention") is not None and not isinstance(s.get("attention"), dict):
             s["attention"] = None
+        normalize_attention_identity(s)
     except Exception as e:
         try:
             bak = STATE_FILE + ".corrupt.bak"
@@ -925,7 +940,7 @@ class Worker(threading.Thread):
             for label, p in labels.items():
                 if label in used:
                     continue
-                if saved and same_chat(p.url, saved):
+                if saved and same_chat(p.url, saved) and not self.identity_conflict(role, p.url, pages):
                     pages[role] = p
                     used.add(label)
                     # keep saved URL in sync if ChatGPT dropped the project prefix
@@ -943,7 +958,8 @@ class Worker(threading.Thread):
                     title = p.title() or ""
                 except Exception:
                     title = ""
-                if name_matches_role(title, role, strict=True):
+                if (name_matches_role(title, role, strict=True) and conv_id(p.url)
+                        and not self.identity_conflict(role, p.url, pages)):
                     pages[role] = p
                     used.add(label)
                     break
@@ -953,6 +969,9 @@ class Worker(threading.Thread):
 
     def locked_chat(self, role):
         """None means replaceable; empty means a locked but unidentified chat."""
+        att = self.state.get("attention") or {}
+        if att.get("kind") in PROTECTED_ATTENTION and att.get("role") == role:
+            return att.get("chat") or ""
         p = (self.state.get("stage") or {}).get("pending") or {}
         saved = self.state["urls"].get(role) or ""
         if p.get("target") == role and (p.get("state") in ("sending", "unconfirmed")
@@ -962,13 +981,42 @@ class Worker(threading.Thread):
             return p.get("source_chat") or saved
         return None
 
-    def require_binding(self, role, url):
+    def identity_conflict(self, role, url, pages=None):
+        """A role cannot share a conversation with any other saved or live role."""
+        cid = conv_id(url)
+        if not cid:
+            return None
+        for other, saved in self.state["urls"].items():
+            if other != role and conv_id(saved) == cid:
+                return other
+        for other, page in (self.pages if pages is None else pages).items():
+            if other != role and not page.is_closed() and conv_id(page.url) == cid:
+                return other
+        return None
+
+    def require_binding(self, role, url, pages=None):
         locked = self.locked_chat(role)
         if locked is not None and (not conv_id(locked) or not same_chat(locked, url)):
-            p = self.state["stage"]["pending"]
-            kind = "delivery" if p["target"] == role and p["state"] in ("sending", "unconfirmed") else "window"
-            raise Attention(kind, f"{role_label(role)} must keep the original handoff conversation.",
-                            "Reopen the original chat; resolve uncertain delivery before replacing it.", role)
+            p = self.state["stage"].get("pending") or {}
+            kind = "delivery" if p.get("target") == role and p.get("state") in ("sending", "unconfirmed") else "window"
+            raise Attention(kind, f"{role_label(role)} must keep its original conversation.",
+                            "Reopen the original chat; resolve the outstanding attention or delivery.", role)
+        other = self.identity_conflict(role, url, pages)
+        if other:
+            raise Attention("setup", f"Conversation already belongs to {role_label(other)}.",
+                            "Assign a different conversation to each role.", role)
+
+    def protected_identity(self, role):
+        att = self.state.get("attention") or {}
+        st = self.state["stage"]
+        chat, rid = att.get("chat"), att.get("reply_id")
+        if (att.get("kind") not in PROTECTED_ATTENTION or att.get("role") != role
+                or not chat or not conv_id(chat) or not rid
+                or st["active"] != role or st["baseline"] != rid
+                or not same_chat(chat, self.state["urls"].get(role))
+                or self.identity_conflict(role, chat)):
+            return None, None
+        return chat, rid
 
     def bind(self, role, page):
         url = strip_url(page.url)
@@ -1004,6 +1052,12 @@ class Worker(threading.Thread):
     def choose(self, role, label):
         page = self.tabs.get(label)
         if page is None:
+            return
+        try:
+            self.require_binding(role, page.url)
+        except Attention as a:
+            self.status(a.reason, "warn")
+            self.push_tabs()
             return
         if role in self.pages:
             if self.pages[role] is page:
@@ -1611,6 +1665,7 @@ class Worker(threading.Thread):
         href = next(iter(found.values()))
         base = page.url if "chatgpt.com" in (page.url or "") else "https://chatgpt.com/"
         url = urljoin(base, href)
+        self.require_binding(role, url)
         ok, why = self.inspect_candidate(page, url)
         if not ok:
             self.sidebar_note = f" (A fresh '{role}' chat exists, but {why}.)"
@@ -1679,11 +1734,12 @@ class Worker(threading.Thread):
                 resolved = st.get("pending") is None
             else:
                 page = self.pages.get(a.role)
-                saved = self.state["urls"].get(a.role)
+                saved, original_reply = self.protected_identity(a.role)
                 rid = None
-                if page is not None and saved and same_chat(page.url, saved) and not is_generating(page):
+                if (page is not None and saved and not page.is_closed() and is_chatgpt(page.url)
+                        and same_chat(page.url, saved) and not is_generating(page)):
                     rid, _ = last_message(page)
-                resolved = bool(rid and not str(rid).startswith("p-") and rid != st["baseline"]
+                resolved = bool(rid and not str(rid).startswith("p-") and rid != original_reply
                                 and handled_key(saved, rid) not in st["handled"] and not st["pending"])
             if not resolved:
                 self.state["run_enabled"] = True
@@ -1763,10 +1819,15 @@ class Worker(threading.Thread):
             self.next_check = time.time() + self.interval
 
     def pause(self, att):
+        previous = self.state.get("attention") or {}
+        if previous.get("kind") in PROTECTED_ATTENTION and self.paused is not None:
+            self.status(att.reason + " Original attention remains unresolved.", "warn")
+            return
         self.paused = att
         self.next_beep = 0.0
         self.state["attention"] = {"kind": att.kind, "reason": att.reason,
                                   "resume": att.resume, "role": att.role}
+        normalize_attention_identity(self.state)
         self.save()
         log(f"PAUSE {att.kind} {att.role or ''}")
         if att.kind == "full" and AUTO_REPLACE:
@@ -1795,6 +1856,7 @@ class Worker(threading.Thread):
         saved = self.state["urls"].get(role)
         for p in self.chatgpt_pages():
             if saved and same_chat(p.url, saved):
+                self.require_binding(role, p.url)
                 self.pages[role] = p
                 if strip_url(p.url) != strip_url(saved):
                     self.state["urls"][role] = strip_url(p.url)
@@ -1819,6 +1881,7 @@ class Worker(threading.Thread):
                 self.require_binding(role, "")
             if not is_chatgpt(page.url):
                 self.require_binding(role, "")
+            self.require_binding(role, page.url)
             return page
         if page is None or not saved:
             if AUTO_REPLACE:
@@ -1870,6 +1933,7 @@ class Worker(threading.Thread):
         if not is_chatgpt(page.url):
             raise Attention("signedout", f"{role_label(role)}'s window left ChatGPT (signed out?).",
                             "Sign in there, then press Start.", role)
+        self.require_binding(role, page.url)
         return page
 
     def check_flags(self, role, snap):
@@ -2068,6 +2132,7 @@ class Worker(threading.Thread):
             raise Attention("stop", "Legacy automatic approval halted; no approval was sent by this attempt.",
                             "Inspect the chat for a prior send. Respond manually before resuming.", target)
         page = self.page_for(target)
+        self.require_binding(target, page.url)
         if p["state"] in ("sending", "unconfirmed"):         # a send may already have happened
             # Legacy journals used the saved role URL. Pin it before inspecting receipt evidence.
             if not p.get("dest_chat"):
@@ -2155,6 +2220,7 @@ class Worker(threading.Thread):
         p["dest_before"] = {"reply_id": last_message(page)[0], "user_count": count_user(page),
                             "turn_key": turn_key}
         p["dest_chat"] = self.state["urls"][target]
+        self.require_binding(target, page.url)
         if not same_chat(page.url, p["dest_chat"]):
             raise Attention("changed", "Destination changed before sending.", "Reopen its original chat.", target)
         p["state"] = "sending"
@@ -2196,6 +2262,7 @@ class Worker(threading.Thread):
             time.sleep(0.3)
         if p.get("dest_chat") and not same_chat(page.url, p["dest_chat"]):
             return False
+        self.require_binding(p["target"], page.url)
         box = composer(page)                    # Enter did not send: use the Send button, once
         if box is not None and composer_text(box) == p["text"]:
             for fr in page.frames:
@@ -2253,9 +2320,15 @@ class Worker(threading.Thread):
         if not a or a.kind != "approval" or not a.role or st["pending"]:
             self.status("Nothing is waiting for your approval.", "warn")
             return
-        p = new_pending(a.role, a.role, st["baseline"])
+        chat, rid = self.protected_identity(a.role)
+        page = self.pages.get(a.role)
+        if (not chat or page is None or page.is_closed() or not is_chatgpt(page.url)
+                or not same_chat(page.url, chat) or is_generating(page) or last_message(page)[0] != rid):
+            self.status("Original approval request is not visible and unchanged. Reopen it or answer manually.", "warn")
+            return
+        p = new_pending(a.role, a.role, rid)
         p["text"], p["approval"] = APPROVE_TEXT, True
-        p["source_chat"] = p["dest_chat"] = self.state["urls"].get(a.role)
+        p["source_chat"] = p["dest_chat"] = chat
         st["pending"] = p
         self.state["attention"] = None
         self.save()

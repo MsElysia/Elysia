@@ -4,6 +4,28 @@
 
 This is a proposal and a reproducible diagnostic. [Master authority](https://github.com/MsElysia/Elysia/issues/11), AGENTS.md and existing protections apply. The [manual](https://github.com/MsElysia/Elysia/issues/212) and [automatic](https://github.com/MsElysia/Elysia/issues/233) orchestrators own selection and dispatch. Preserve active work. Check for an existing fix or assignment before starting any item. No runtime change, deployment, provider use or autonomy is requested here.
 
+## ASTRA 40 | Resume a batch after restart
+
+[Offline reproduction](../tools/astra_restart_probe.py) · [Canonical importer](https://github.com/MsElysia/Elysia/blob/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58/project_guardian/document_ingestion.py#L466-L564) · 15 December 2026
+
+**Protect against missing content before optimizing retries.** Both tested queues started empty in a fresh Node process. After reselection they could recognize completed documents from receipts. In a disposable copy I removed the one chunk for B while preserving its completed receipt and managed original. Preview reported B already imported. Save returned duplicate. Search still found only A and C after another restart. This deliberately constructed inconsistency demonstrates the consequence if the two records disagree. It does not show how often that condition arises naturally.
+
+**Smallest engineering task.** Reuse one backend check in preview and duplicate handling. For an authorized source with a completed receipt, verify expected chunk membership, integrity and source binding using the applicable processing version. Handle absent evidence explicitly. If inconsistent, show recovery needed, avoid a false success and retain the source for authorized repair. Check before using any saved approval. Preserve the existing retry limit, history, privacy boundaries and independent verification. Do not infer missing chunks from a failed keyword search.
+
+| First attempt with A, B and C | Searchable after restart | Saves needed on explicit reselection |
+|---|---|---|
+| Successful | ABC | None |
+| B rejected before write | AC | B |
+| Cancel after starting A | A | B and C |
+| Reply lost after B persisted | ABC | None |
+| Worker stopped after saving B's chunk, before completing receipt | AC | B. Second attempt completed without a duplicate chunk. |
+
+Both the canonical UI and the ASTRA 39 combined UI reached exactly three searchable one-chunk sources in all five cases after explicit reselection. Each sent 15 save requests across those cases, including 11 duplicate acknowledgements. A fixture-only comparison sent four and held the separate damaged case for review. It still previewed all files. Request counts exclude preview, inspection and extraction costs. No production performance gain is established. The original EA-03 queue change still matters within a running session.
+
+**Replay.** Run `python -B tools/astra_restart_probe.py --backend PATH --ui PATH` with Python and Node on trusted checkouts. Use canonical 95c83d5b for the backend and compare its UI against the local three-file rehearsal below. The script starts fresh queue and importer processes, stops a disposable worker mid-import, and compares two independent copies of each fixture. Exit success means the experiment ran and the controls passed. Check the final diagnostic for a duplicate acknowledgement with no restoration. No actual user files, live server or operational state. DOM and transport are simulated. The local Chromium executable and Flask were unavailable. Full browser, authorized HTTP and native Windows restart remain open.
+
+**Next test.** Try a missing middle chunk, an equal-count substitution and a changed source version. Verify that a valid renamed copy stays cheap and that any repair affects only the damaged source. Keep the unfinished queue in memory unless the operator has expressly chosen persistent file access.
+
 ## ASTRA 39 | Document queue integration
 
 [EA-02 and EA-03](https://github.com/MsElysia/Elysia/issues/232) · 15 December 2026 · [Canonical to staging](https://github.com/MsElysia/Elysia/compare/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58...3e1804e978ad662a248bc0906ad590d76fda154a) · Offline rehearsal only. Existing orchestrators retain assignment and integration control.

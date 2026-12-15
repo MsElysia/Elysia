@@ -18,6 +18,7 @@ def engine():
     scope = {"logger": logging.getLogger(__name__)}
     exec(compile(ast.fix_missing_locations(ast.Module(body=[future, cls], type_ignores=[])), str(source), "exec"), scope)
     obj = scope["EnhancedMemoryCore"]()
+    obj.embeddings_deferred = False
     primary = {"memory_count": 7, "memory_count_authoritative": True}
     obj.json_memory = SimpleNamespace(
         get_memory_state=lambda load_if_needed=False: dict(primary),

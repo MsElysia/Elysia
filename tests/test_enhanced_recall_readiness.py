@@ -150,3 +150,12 @@ def test_default_and_explicit_keyword_and_nonpositive_limits(engine):
     assert engine.obj.semantic_search("lantern", limit=0) == []
     assert engine.obj.search_memories("lantern", limit=-1, use_semantic=False) == []
     assert engine.vm.calls == 0
+
+
+def test_deferred_recall_does_not_load_vector(engine):
+    engine.obj.embeddings_deferred = True
+    engine.vm.fail_load = True
+    engine.obj.load_if_needed()
+    result = engine.obj.semantic_search("lantern")
+    assert result and all(row["search_method"] == "keyword" for row in result)
+    assert engine.vm.calls == 0

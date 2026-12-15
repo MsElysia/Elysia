@@ -14,6 +14,15 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+def automatic_consolidation_allowed(memory_core) -> bool:
+    """Do not infer authority to delete enhanced history from a resource threshold.
+
+    Explicit cleanup APIs remain separate; callers must check the wrapper before
+    unwrapping it for automatic cleanup, even when FAISS is unavailable.
+    """
+    return not (hasattr(memory_core, "json_memory") and hasattr(memory_core, "vector_memory"))
+
+
 def _cleanup_failure(reason, error, count=None):
     """Keep existing report keys while distinguishing failed persistence."""
     return {

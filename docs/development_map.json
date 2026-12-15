@@ -71,7 +71,7 @@
       ],
       "requires": [],
       "acceptance": "Select B after previewing A. Save only B. Retry failed files without duplicating completed imports. Verify receipts after restart.",
-      "review": "Compare the staging queue path first. At 3e1804e9 it retained failed and cancelled items and rejected an obsolete preview. #235 alone missed retry cases. Test a narrow port against current canonical.",
+      "review": "EA-02/03 rehearsed together. Preserve canonical UI, append only the two staging tests to the canonical ingestion suite and include the JS regression. See ASTRA 39 in docs/ASTRA.md for exact inputs and remaining checks.",
       "lane_tests": {
         "auto": [
           "tests/test_document_save_queue.js"
@@ -85,7 +85,7 @@
           "tests/test_document_ingestion_workflow.py",
           "tests/test_document_save_queue.js"
         ],
-        "test": "Simulated JS requests. Verify real disposable receipts separately."
+        "test": "tools/astra_queue_probe.py in PR #260. Simulated DOM and transport with actual TXT importer and fresh backend processes. Canonical UI passed 3/7 and combined UI passed 7/7. Real HTTP, page reload and Windows still need verification."
       }
     },
     "recall": {

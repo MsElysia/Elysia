@@ -2,7 +2,9 @@
 
 Operator tooling for the Elysia manual development cycle (FIX / TEST / INTEGRATE / VERIFY / ORCHESTRATOR).
 
-It attaches to a local Edge profile over CDP (`127.0.0.1:9222`), reads finished ChatGPT replies, and sends `N` (or approved text) to the next role. When a conversation hits ChatGPT’s length limit it can auto-renew: open a new Elysia-project chat, paste the matching file from `agent_instructions/`, rename, pin, and continue.
+It attaches to a local Edge profile over CDP (`127.0.0.1:9222`), reads finished ChatGPT replies, and sends `N` (or approved text) to the next role. When a conversation hits ChatGPT’s length limit it can auto-renew: open a new Elysia-project chat, paste the matching file from `agent_instructions/`, rename, pin, and continue. The old conversation is retained. If the project-specific New Chat control, fresh composer, or prompt delivery cannot be verified, renewal pauses without overwriting an existing chat.
+
+Ordinary NEXT handoffs run automatically under #11. Actual approval requests and STOP require operator attention; the Approve button sends text only after confirmation. A saved automatic-approval setting from an older build is ignored.
 
 This is **not** part of the Elysia runtime. It does not call models or GitHub APIs itself.
 
@@ -11,6 +13,8 @@ This is **not** part of the Elysia runtime. It does not call models or GitHub AP
 1. Run `install.bat` once (Playwright Python package + desktop shortcuts).
 2. Start **Relay Browser**, sign into ChatGPT, open/pin the five role chats.
 3. Start **Five-Agent Relay**, assign windows, press **Start**.
+
+The DevTools endpoint is not an authentication boundary: keep it on loopback and use the dedicated profile only on a trusted PC. Close the relay browser when finished. Do not expose port 9222 through a proxy, tunnel, or firewall exception. The browser profile, state and logs can contain private chat identifiers or diagnostics; never commit them. The installer may need network access for Playwright; tests below use synthetic data only.
 
 ## Tests
 

@@ -4,6 +4,16 @@
 
 This is a proposal and a reproducible diagnostic. [Master authority](https://github.com/MsElysia/Elysia/issues/11), AGENTS.md and existing protections apply. The [manual](https://github.com/MsElysia/Elysia/issues/212) and [automatic](https://github.com/MsElysia/Elysia/issues/233) orchestrators own selection and dispatch. Preserve active work. Check for an existing fix or assignment before starting any item. No runtime change, deployment, provider use or autonomy is requested here.
 
+## Find a capability without replaying the relay history
+
+Use [the JSON map](development_map.json) for code, test locations, related issues, prior PRs, acceptance checks and shared files. It is a selected guide to the first product milestone. The open-work index below covers more topics. Dependencies describe the combined behavior to verify. They do not impose a new dispatch order.
+
+From a checkout containing this proposal, run `python -B tools/development_map.py manual 2 260` or `python -B tools/development_map.py auto 5 intake`. Role numbers 1–5 match both teams. Omit the last argument for the whole lane. Use `--check-root PATH` to check path presence against a separate checkout of that lane. Confirm the checkout SHA yourself. Run `python -B tools/test_development_map.py` for isolated lookup tests. No Python is needed to read the JSON directly on GitHub.
+
+FIX starts at the source paths. TEST selects cases from the acceptance condition and supplies independent failure controls. INTEGRATE checks shared paths, existing PRs and exact revisions. VERIFY repeats the user path on the resulting branch. ORCHESTRATOR checks dependencies and both live assignments before choosing work. Shared paths prompt a scope check. They do not establish a conflict.
+
+Only the live relay establishes task, stage and ownership. Preserve manual handoffs and AUTO tokens as issued. A lookup never grants permissions, runs the listed tests or establishes readiness. If it is missing or outdated, continue using the existing relay and current source. Update paths alongside the change that moves them. Keep transient state and secrets out of this map.
+
 ## Find existing work before opening another issue
 
 [Product roadmap](https://github.com/MsElysia/Elysia/issues/232) → [first complete local intelligence circuit](https://github.com/MsElysia/Elysia/issues/234) → ordinary Chat. Verify the first incomplete milestone on the current branch. Where the risks below block that milestone, reproduce the specific blocker first. The live relays own active assignments.

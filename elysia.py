@@ -948,10 +948,10 @@ class UnifiedElysiaSystem:
         if self.guardian and not getattr(self.guardian, "_defer_heavy_startup", False):
             mem = self.guardian.memory
             root = mem.json_memory if hasattr(mem, "json_memory") else mem
-            if hasattr(root, "enable_embeddings"):
-                root.enable_embeddings()
-            elif hasattr(mem, "enable_embeddings"):
+            if hasattr(mem, "enable_embeddings"):
                 mem.enable_embeddings()
+            elif hasattr(root, "enable_embeddings"):
+                root.enable_embeddings()
 
         # Phase B after dashboard ready (does not block this path)
         if self.guardian and getattr(self.guardian, "_defer_heavy_startup", False):

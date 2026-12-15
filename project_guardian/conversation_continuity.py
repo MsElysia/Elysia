@@ -550,13 +550,20 @@ def _sync_lists_from_task_steps(record: Dict[str, Any]) -> None:
         s["description"] for s in steps if s.get("status") == "pending"
     ]
     completed = [s["description"] for s in steps if s.get("status") == "completed"]
+    step_descriptions = {s["description"] for s in steps}
     # Preserve any non-step completed_work notes while preferring structured completions.
     prior = [
         c
         for c in (record.get("completed_work") or [])
-        if isinstance(c, str) and c.strip() and c.strip() not in completed
+        if isinstance(c, str) and c.strip() and c.strip() not in step_descriptions
     ]
     record["completed_work"] = (completed + prior)[:20]
+
+
+def _first_ready_pending_step(steps: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
+    from project_guardian.capability_composition import first_ready_pending_step
+
+    return first_ready_pending_step(steps)
 
 
 def _rebuild_pending_steps(
@@ -1276,14 +1283,16 @@ class ConversationStore:
             advanced = False
             needs_review = False
             if linked:
-                if pending:
-                    record["next_safe_action"] = pending[0]["description"]
+                ready = _first_ready_pending_step(steps)
+                if ready is not None:
+                    record["next_safe_action"] = ready["description"]
                     advanced = True
-                    needs_review = False
-                else:
+                elif not pending:
                     record["next_safe_action"] = NO_OUTSTANDING_STEPS
                     advanced = True
-                    needs_review = False
+                else:
+                    record["next_safe_action"] = "Review blocked task prerequisites"
+                    needs_review = True
             else:
                 # Preserve unrelated operator next action.
                 needs_review = True
@@ -2859,10 +2868,16 @@ class ConversationStore:
             advanced = False
             needs_review = False
             if linked:
-                record["next_safe_action"] = (
-                    pending[0]["description"] if pending else NO_OUTSTANDING_STEPS
-                )
-                advanced = True
+                ready = _first_ready_pending_step(steps)
+                if ready is not None:
+                    record["next_safe_action"] = ready["description"]
+                    advanced = True
+                elif not pending:
+                    record["next_safe_action"] = NO_OUTSTANDING_STEPS
+                    advanced = True
+                else:
+                    record["next_safe_action"] = "Review blocked task prerequisites"
+                    needs_review = True
             else:
                 needs_review = True
             record["advancement_needs_review"] = needs_review
@@ -3032,30 +3047,30 @@ class ConversationStore:
                     steps[idx] = target
                     break
             from project_guardian.capability_composition import (
+                CompositionError,
                 mark_dependent_steps_stale,
             )
 
-            stale_ids = mark_dependent_steps_stale(steps, changed_step_id=step_id)
-            if stale_ids and isinstance(record.get("estimate_draft"), dict):
-                draft = dict(record["estimate_draft"])
-                draft["stale"] = True
-                draft["stale_reason"] = f"upstream reopened: {step_id}"
-                record["estimate_draft"] = draft
-            if stale_ids and isinstance(record.get("estimate_bundle"), dict):
-                bundle = dict(record["estimate_bundle"])
-                bundle["stale"] = True
-                bundle["stale_reason"] = f"upstream reopened: {step_id}"
-                record["estimate_bundle"] = bundle
-            if stale_ids and isinstance(record.get("extracted_fields"), dict):
-                extracted = dict(record["extracted_fields"])
-                extracted["stale"] = True
-                extracted["stale_reason"] = f"upstream reopened: {step_id}"
-                record["extracted_fields"] = extracted
-            if stale_ids and isinstance(record.get("extracted_records"), dict):
-                extracted_r = dict(record["extracted_records"])
-                extracted_r["stale"] = True
-                extracted_r["stale_reason"] = f"upstream reopened: {step_id}"
-                record["extracted_records"] = extracted_r
+            try:
+                stale_ids = mark_dependent_steps_stale(steps, changed_step_id=step_id)
+            except CompositionError as exc:
+                raise ContinuityError(str(exc)) from exc
+
+            # Summary slots belong to the execution that produced them, not
+            # to every composition in this conversation.
+            affected = {step_id, *stale_ids}
+            receipts = {
+                s.get("execution_receipt_id") for s in steps
+                if s["step_id"] in affected and s.get("execution_receipt_id")
+            }
+            for key in ("estimate_draft", "estimate_bundle", "extracted_fields", "extracted_records"):
+                summary = record.get(key)
+                if isinstance(summary, dict) and summary.get("execution_id") in receipts:
+                    record[key] = {
+                        **summary,
+                        "stale": True,
+                        "stale_reason": f"upstream reopened: {step_id}",
+                    }
             record["task_steps"] = steps
             _sync_lists_from_task_steps(record)
 
@@ -3069,15 +3084,18 @@ class ConversationStore:
                 in {
                     s["description"]
                     for s in steps
-                    if s.get("status") == "completed"
+                    if s.get("status") == "completed" or s["step_id"] in stale_ids
                 }
                 or current_next == target["description"]
             )
             needs_review = False
             if linked and pending:
-                # Prefer reopened step as next when it is first pending; else first pending.
-                record["next_safe_action"] = pending[0]["description"]
-                needs_review = False
+                ready = _first_ready_pending_step(steps)
+                if ready is not None:
+                    record["next_safe_action"] = ready["description"]
+                else:
+                    record["next_safe_action"] = "Review blocked task prerequisites"
+                    needs_review = True
             elif linked and not pending:
                 record["next_safe_action"] = NO_OUTSTANDING_STEPS
             else:

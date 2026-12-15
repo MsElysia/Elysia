@@ -902,14 +902,16 @@ class GuardianCore:
                 mem.load_if_needed()
             if hasattr(mem, "json_memory") and hasattr(mem.json_memory, "load_if_needed"):
                 mem.json_memory.load_if_needed()
-            if getattr(mem, "vector_memory", None) and hasattr(mem.vector_memory, "load_if_needed"):
+            if (not getattr(mem, "embeddings_deferred", False)
+                    and getattr(mem, "vector_memory", None)
+                    and hasattr(mem.vector_memory, "load_if_needed")):
                 mem.vector_memory.load_if_needed()
             self._check_and_cleanup_memory()
             root = mem.json_memory if hasattr(mem, "json_memory") else mem
-            if hasattr(root, "enable_embeddings"):
-                root.enable_embeddings()
-            elif hasattr(mem, "enable_embeddings"):
+            if hasattr(mem, "enable_embeddings"):
                 mem.enable_embeddings()
+            elif hasattr(root, "enable_embeddings"):
+                root.enable_embeddings()
             with self._deferred_init_lock:
                 self.deferred_init_running = False
                 self.deferred_init_complete = True
@@ -7708,6 +7710,8 @@ class GuardianCore:
             return skip("deferred init running")
         if not isinstance(vm, VectorMemory):
             return skip("no vector memory")
+        if getattr(mem, "embeddings_deferred", False):
+            return skip("local embedding deferred during startup")
         if not vm.rebuild_pending and not vm.degraded:
             return skip("no rebuild pending or degraded")
         primary = getattr(mem, "json_memory", mem)
@@ -7774,6 +7778,11 @@ class GuardianCore:
             memory_threshold = self.config.get("memory_cleanup_threshold", 3500)
             
             if memory_count > memory_threshold:
+                # Enhanced cleanup can delete primary history and replace a derived
+                # generation. A startup threshold is not deliberate repair authority.
+                if getattr(self.memory, "vector_memory", None) is not None:
+                    logger.warning("[Auto-Cleanup] Enhanced memory exceeds threshold; explicit cleanup required")
+                    return
                 logger.warning(f"[Auto-Cleanup] Memory count ({memory_count}) exceeds threshold ({memory_threshold}), performing cleanup...")
                 print(f"[Auto-Cleanup] Starting memory cleanup: {memory_count} memories -> target: {memory_threshold}")
                 

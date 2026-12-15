@@ -20,3 +20,14 @@ python tools\windows_sync\sync_integrate.py
 python tools\windows_sync\promote_release.py
 python scripts\run_windows_intel_rc_tests.py
 ```
+
+## Manual five-agent ChatGPT relay (operator tooling)
+
+The FIX / TEST / INTEGRATE / VERIFY / ORCHESTRATOR ChatGPT cycle is driven by a **local operator tool**, not by the Windows runtime:
+
+- Path: [`tools/five_agent_relay/`](tools/five_agent_relay/)
+- Install: `tools\five_agent_relay\install.bat`
+- Prompts pasted on full-chat renew: `tools/five_agent_relay/agent_instructions/`
+- Assignment notes for #212: `tools/five_agent_relay/ASSIGNMENT_FOR_212.md`
+
+Do not fold this into `elysia/agents/` or the packaged Windows app. It attaches to a local Edge DevTools port and only runs on the operator machine.

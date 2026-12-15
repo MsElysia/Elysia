@@ -1,0 +1,11 @@
+relay_state.json
+relay_state.json.tmp
+relay_state.json.corrupt.bak
+relay.log
+relay.log.1
+relay.lock
+__pycache__/
+*.pyc
+*.pyw.1
+relay_stable_working.pyw
+relay_before_autorenew.pyw

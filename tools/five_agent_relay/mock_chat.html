@@ -1,0 +1,139 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Mock chat</title>
+<style>
+  body { font-family: sans-serif; }
+  .sr-only { position: absolute; left: -9999px; }
+  [hidden] { display: none !important; }
+  #editor { border: 1px solid #888; min-height: 30px; padding: 4px; }
+</style>
+</head>
+<body>
+<nav id="nav"><a href="/c/other">sidebar link</a></nav>
+<main>
+  <div data-rail-chat-transcript="true" id="transcript"></div>
+  <div id="login" hidden><a href="/auth/login" data-testid="login-button">Log in</a></div>
+  <div id="notice" hidden>You've reached the conversation limit.</div>
+  <div id="composer">
+    <div class="ProseMirror" id="editor" contenteditable="true" role="textbox" aria-label="Ask ChatGPT"></div>
+    <button id="send" data-testid="send-button" aria-label="Send prompt">Send</button>
+    <button id="stop" data-testid="stop-button" aria-label="Stop streaming" hidden>Stop</button>
+  </div>
+</main>
+<script>
+(function () {
+  const T = document.getElementById('transcript');
+  const ed = document.getElementById('editor');
+  const stop = document.getElementById('stop');
+  let turns = 0, replies = 0;
+
+  const mock = window.mock = {
+    script: [],            // replies for the next submissions (string or {text, streamMs, stuck})
+    submitted: [],         // every message sent from the composer
+    pending: 0,            // replies not finished yet
+    enterSends: true,
+    showStop: true,
+    streamMs: 600,
+    replyDelayMs: 80,
+    seed(list) { for (const t of list) { addUser(t.user); addAssistant(t.assistant, 'complete'); } },
+    setFull(v) { document.getElementById('notice').hidden = !v; document.getElementById('composer').hidden = v; },
+    setSignedOut(v) { document.getElementById('login').hidden = !v; },
+    type(txt) { ed.innerText = txt; },
+    userSays(txt) { submit(txt); },
+    draft() { return ed.innerText.trim(); },
+    setPinned(items, showHeading) {
+      const payload = {items: items || [], showHeading: showHeading !== false};
+      try { sessionStorage.setItem('mockPinned', JSON.stringify(payload)); } catch (e) {}
+      renderPinned(payload);
+    }
+  };
+
+  function renderPinned(payload) {
+    const nav = document.getElementById('nav');
+    nav.innerHTML = '';
+    if (payload.showHeading !== false) {
+      const h = document.createElement('div');
+      h.textContent = 'Pinned';
+      nav.appendChild(h);
+    }
+    for (const it of payload.items || []) {
+      const a = document.createElement('a');
+      a.href = it.href;
+      a.textContent = it.title;
+      nav.appendChild(a);
+    }
+  }
+  try {
+    const raw = sessionStorage.getItem('mockPinned');
+    if (raw) renderPinned(JSON.parse(raw));
+  } catch (e) {}
+
+  function turn(state) {
+    const d = document.createElement('div');
+    d.className = 'turn';
+    d.setAttribute('data-turn-key', 't' + (++turns));
+    d.setAttribute('data-talvt-turn-state', state);
+    T.appendChild(d);
+    return d;
+  }
+  function setText(body, text) {
+    body.innerHTML = '';
+    text.split('\n').forEach(l => { const p = document.createElement('p'); p.textContent = l; body.appendChild(p); });
+  }
+  function addUser(text) {
+    const d = turn('complete');
+    d.innerHTML = '<h4 class="sr-only">You said:</h4>';
+    const b = document.createElement('div');
+    b.setAttribute('data-user-message-bubble', 'true');
+    b.textContent = text;
+    d.appendChild(b);
+  }
+  function addAssistant(text, state) {
+    const d = turn(state);
+    const id = 'r' + (++replies);
+    d.innerHTML = '<div data-chatgpt-assistant-response="true" data-final-response="true">' +
+      '<h4 class="sr-only">ChatGPT said:</h4><div data-response-body="' + id + '"></div></div>';
+    const body = d.querySelector('[data-response-body]');
+    setText(body, text);
+    return { d, body, id };
+  }
+  function reply(entry) {
+    const spec = typeof entry === 'string' ? { text: entry } : entry;
+    const ms = spec.streamMs !== undefined ? spec.streamMs : mock.streamMs;
+    const a = addAssistant('', 'streaming');
+    if (mock.showStop) stop.hidden = false;
+    const words = spec.text.split(' ');
+    let i = 0;
+    const iv = setInterval(() => {
+      i++;
+      setText(a.body, words.slice(0, i).join(' '));
+      if (i >= words.length) {
+        clearInterval(iv);
+        if (!spec.stuck) {
+          a.d.setAttribute('data-talvt-turn-state', 'complete');
+          stop.hidden = true;
+          mock.pending--;
+        }
+      }
+    }, Math.max(1, ms / words.length));
+  }
+  function submit(text) {
+    text = (text || '').trim();
+    if (!text) return;
+    mock.submitted.push(text);
+    ed.innerText = '';
+    addUser(text);
+    mock.pending++;
+    const entry = mock.script.length ? mock.script.shift() : 'Acknowledged.\nNEXT: NONE';
+    setTimeout(() => reply(entry), mock.replyDelayMs);
+  }
+  ed.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && mock.enterSends) { e.preventDefault(); submit(ed.innerText); }
+  });
+  document.getElementById('send').addEventListener('click', () => submit(ed.innerText));
+})();
+</script>
+</body>
+</html>

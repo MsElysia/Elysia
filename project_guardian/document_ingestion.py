@@ -463,6 +463,129 @@ class DocumentLibrary:
             raise ImportFailure(payload['error'])
         return payload
 
+    def _durable_records(self):
+        """Read the existing authoritative JSON store, never a path from a receipt."""
+        self.memory.load_if_needed()
+        if getattr(self.memory, 'persistence_blocked', False):
+            raise ImportFailure('Saved document evidence unavailable; recovery needed')
+        try:
+            with Path(self.memory.filepath).open('r', encoding='utf-8') as handle:
+                saved = json.load(handle)
+        except FileNotFoundError as exc:
+            if not self.memory.memory_log and getattr(self.memory, '_primary_digest', None) is None:
+                return []
+            raise ImportFailure('Saved document evidence unavailable; recovery needed') from exc
+        except (OSError, ValueError) as exc:
+            raise ImportFailure('Saved document evidence unavailable; recovery needed') from exc
+        if type(saved) is not list or any(type(entry) is not dict for entry in saved):
+            raise ImportFailure('Saved document evidence unavailable; recovery needed')
+        return saved
+
+    def _source_receipt(self, saved, source):
+        latest = None
+        for entry in saved:
+            if entry.get('category') != 'document_source':
+                continue
+            meta = entry.get('metadata')
+            if not isinstance(meta, dict):
+                continue
+            # Include alternate identity fields so a damaged source_id cannot
+            # turn a known original into a supposedly new import.
+            managed = meta.get('managed_copy')
+            if (meta.get('source_id') == source or meta.get('sha256') == source[4:]
+                    or (isinstance(managed, str) and managed in {source + ext for ext in SUPPORTED})):
+                latest = meta
+        return latest
+
+    def _managed_original(self, source, extension, raw):
+        """Verify bounded bytes at the deterministic managed path, not receipt input."""
+        original = physical(self.root / (source + extension))
+        try:
+            if not original.is_file():
+                raise ImportFailure('Managed original unavailable; recovery needed')
+            with original.open('rb') as handle:
+                preserved = handle.read(MAX_BYTES + 1)
+        except OSError as exc:
+            raise ImportFailure('Managed original unavailable; recovery needed') from exc
+        if preserved != raw:
+            raise ImportFailure('Managed original inconsistent; recovery needed')
+        return original
+
+    def _receipt_identity(self, previous, source, raw):
+        extension = previous.get('file_type')
+        filename = previous.get('filename')
+        if (previous.get('source_id') != source or previous.get('sha256') != digest(raw)
+                or previous.get('processing_version') != VERSION
+                or not isinstance(extension, str) or extension not in SUPPORTED
+                or previous.get('managed_copy') != source + extension
+                or not isinstance(filename, str) or not filename or len(filename) > 180
+                or '/' in filename or '\\' in filename or ':' in filename
+                or Path(filename).suffix.lower() != extension
+                or previous.get('status') not in {'processing', 'failed', 'completed'}
+                or type(previous.get('attempt')) is not int or previous['attempt'] < 1):
+            raise ImportFailure('Saved document receipt inconsistent; recovery needed')
+        return self._managed_original(source, extension, raw)
+
+    def _verify_saved_chunks(self, saved, source, rows, filename, *, complete):
+        """Compare actual text and exact provenance with freshly extracted rows."""
+        expected = {
+            meta['chunk_id']: (text, dict(meta, filename=filename))
+            for text, meta in rows
+        }
+        if not rows or len(expected) != len(rows):
+            raise ImportFailure('Extracted document chunk identity inconsistent; recovery needed')
+        seen = set()
+        for entry in saved:
+            meta = entry.get('metadata')
+            if not isinstance(meta, dict):
+                continue
+            chunk_id = meta.get('chunk_id')
+            belongs = (isinstance(chunk_id, str) and chunk_id.startswith(source + ':'))
+            belongs = belongs or (entry.get('category') == 'document_chunk'
+                                  and meta.get('source_id') == source)
+            if not belongs:
+                continue
+            if (entry.get('category') != 'document_chunk'
+                    or not isinstance(chunk_id, str)
+                    or chunk_id not in expected or chunk_id in seen):
+                raise ImportFailure('Saved document chunks inconsistent; recovery needed')
+            text, wanted = expected[chunk_id]
+            if (meta != wanted
+                    or any(type(meta.get(key)) is not type(value) for key, value in wanted.items())
+                    or entry.get('thought') != text
+                    or digest(text.encode('utf-8')) != wanted['content_sha256']):
+                raise ImportFailure('Saved document chunks inconsistent; recovery needed')
+            seen.add(chunk_id)
+        if complete and seen != set(expected):
+            raise ImportFailure('Saved document chunks inconsistent; recovery needed')
+        return seen
+
+    def _verify_completed(self, previous, source, raw, payload, rows):
+        saved = self._durable_records()
+        if self._source_receipt(saved, source) != previous:
+            raise ImportFailure('Saved document receipt changed; recovery needed')
+        self._receipt_identity(previous, source, raw)
+        counts = {'chunk_count': len(rows), 'chunks_written': len(rows),
+                  'page_count': payload.get('page_count', 1),
+                  'char_count': payload.get('char_count', 0), 'progress_pct': 100}
+        if (previous.get('status') != 'completed' or not previous.get('completed_at')
+                or any(type(previous.get(key)) is not int or previous[key] != value
+                       for key, value in counts.items())):
+            raise ImportFailure('Saved document receipt inconsistent; recovery needed')
+        self._verify_saved_chunks(saved, source, rows, previous['filename'], complete=True)
+
+    def _extract_upload(self, raw, extension):
+        physical(self.root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix='.extract-', dir=self.root) as directory:
+            staging = Path(directory) / ('input' + extension)
+            with staging.open('xb') as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            output = Path(directory) / 'output.json'
+            return self._run_extract_worker(staging, extension, output, len(raw))
+
     def preview_bytes(self, filename, raw):
         with _LOCK:
             return self._preview_bytes(filename, raw)
@@ -480,18 +603,14 @@ class DocumentLibrary:
                 f'({MAX_BYTES // (1024 * 1024)} MiB)'
             )
         source = 'doc_' + digest(raw)
-        previous = next((r for r in self.receipts() if r['source_id'] == source and r['status'] == 'completed'), None)
-        physical(self.root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix='.extract-', dir=self.root) as directory:
-            staging = Path(directory) / ('input' + extension)
-            with staging.open('xb') as handle:
-                handle.write(raw)
-                handle.flush()
-                os.fsync(handle.fileno())
-            output = Path(directory) / 'output.json'
-            payload = self._run_extract_worker(staging, extension, output, len(raw))
+        previous = self._source_receipt(self._durable_records(), source)
+        payload = self._extract_upload(raw, extension)
         rows = [(c['t'], c['m']) for c in payload['chunks']]
+        completed = previous is not None and previous.get('status') == 'completed'
+        if previous is not None:
+            self._receipt_identity(previous, source, raw)
+        if completed:
+            self._verify_completed(previous, source, raw, payload, rows)
         # Preview only: first ~4000 chars from early chunks (not a truncation of the import).
         preview_parts = []
         size = 0
@@ -516,7 +635,7 @@ class DocumentLibrary:
                 'processing_version': VERSION,
             },
             'preview_text': preview,
-            'already_imported': bool(previous),
+            'already_imported': completed,
             'limits': {
                 'max_source_bytes': MAX_BYTES,
                 'max_extracted_chars': MAX_EXTRACTED_CHARS,
@@ -541,7 +660,8 @@ class DocumentLibrary:
             )
         source = 'doc_' + digest(raw)
         with _LOCK:
-            previous = next((r for r in self.receipts() if r['source_id'] == source), None)
+            saved_before = self._durable_records()
+            previous = self._source_receipt(saved_before, source)
             approved_links = None
             if approval is not None or approving_actor is not None:
                 if (approving_actor != _DOCUMENT_APPROVING_ACTOR or type(approval) is not dict
@@ -556,7 +676,12 @@ class DocumentLibrary:
                                and e.get('metadata', {}).get('source_id') == source
                                for e in self.memory.memory_log)):
                     raise ImportFailure('Document approval requires a new source; duplicate or interrupted imports cannot be retagged')
+            if previous is not None:
+                self._receipt_identity(previous, source, raw)
             if previous and previous['status'] == 'completed':
+                payload = self._extract_upload(raw, extension)
+                rows = [(c['t'], c['m']) for c in payload['chunks']]
+                self._verify_completed(previous, source, raw, payload, rows)
                 return dict(previous, duplicate=True)
             if previous and previous.get('attempt', 0) >= 3:
                 raise ImportFailure('Import retry limit reached (3 attempts)')
@@ -575,6 +700,11 @@ class DocumentLibrary:
                 raise
             except Exception:
                 pass
+            if previous:
+                # Resume under the original receipt identity, including filename
+                # and extraction format; a rename cannot retag existing chunks.
+                filename = previous['filename']
+                extension = previous['file_type']
             original = physical(self.root / (source + extension))
             approved_payload = None
             association = None
@@ -584,14 +714,7 @@ class DocumentLibrary:
                 # Extract before committing original bytes, chunks or receipts.
                 # Reuse this exact worker payload; no second extraction or
                 # association write outside the completed source receipt.
-                with TemporaryDirectory(prefix='.extract-', dir=self.root) as directory:
-                    staging = Path(directory) / ('input' + extension)
-                    with staging.open('xb') as handle:
-                        handle.write(raw)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    output = Path(directory) / 'output.json'
-                    approved_payload = self._run_extract_worker(staging, extension, output, len(raw))
+                approved_payload = self._extract_upload(raw, extension)
                 if len(approved_payload['chunks']) != 1:
                     raise ImportFailure('Document approval requires exactly one extracted chunk')
                 only = approved_payload['chunks'][0]
@@ -599,8 +722,7 @@ class DocumentLibrary:
                     digest(raw), source, only['t'], only['m'], approved_links,
                 )
             if original.exists():
-                if digest(original.read_bytes()) != digest(raw):
-                    raise ImportFailure('Preserved source hash mismatch')
+                self._managed_original(source, extension, raw)
             else:
                 with original.open('xb') as handle:
                     handle.write(raw)
@@ -624,11 +746,11 @@ class DocumentLibrary:
                         output = Path(directory) / 'output.json'
                         payload = self._run_extract_worker(original, extension, output, len(raw))
                 rows = [(c['t'], c['m']) for c in payload['chunks']]
-                existing = {
-                    e.get('metadata', {}).get('chunk_id')
-                    for e in self.memory.memory_log
-                    if e.get('category') == 'document_chunk'
-                }
+                existing = self._verify_saved_chunks(
+                    saved_before, source, rows, filename, complete=False,
+                )
+                if existing and previous is None:
+                    raise ImportFailure('Saved document chunks lack a receipt; recovery needed')
                 total = len(rows)
                 for index, (text, meta) in enumerate(rows, 1):
                     if meta['chunk_id'] not in existing:
@@ -648,10 +770,9 @@ class DocumentLibrary:
                             receipt.copy(),
                         )
                 # Check durable bytes, not merely the in-process list.
-                saved = json.loads(Path(self.memory.filepath).read_text(encoding='utf-8'))
-                ids = {e.get('metadata', {}).get('chunk_id') for e in saved if e.get('category') == 'document_chunk'}
-                if not rows or not all(meta['chunk_id'] in ids for _, meta in rows):
-                    raise ImportFailure('Durable chunk verification failed')
+                saved = self._durable_records()
+                self._managed_original(source, extension, raw)
+                self._verify_saved_chunks(saved, source, rows, filename, complete=True)
                 receipt.update(
                     status='completed',
                     chunk_count=len(rows),

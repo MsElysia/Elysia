@@ -1,10 +1,11 @@
 """First heartbeat after start must not report a live runtime as down.
 
-Issue #254: the running flag is committed after local workers start and
-before the heartbeat thread, so the first sample is True and a later
-startup failure cannot publish running=true. A failed heartbeat start
-still rolls back so retry is allowed. Uses a disposable proposals
-directory and no live providers.
+Issue #254: the heartbeat thread launches after local workers start, and
+the running flag is committed only after that thread's start() returns,
+so GET /api/status stays false during a failed launch while the first
+successful sample is still True. A failed heartbeat start still rolls
+back so retry is allowed. Uses a disposable proposals directory and no
+live providers.
 """
 
 from __future__ import annotations
@@ -240,5 +241,37 @@ def test_failed_start_does_not_publish_running_heartbeat(runtime_config, monkeyp
         assert heard.is_set() is False
         assert not any(event["payload"]["running"] is True for event in observed)
         assert all(event["payload"]["running"] is False for event in observed)
+    finally:
+        runtime.stop()
+
+
+def test_status_stays_false_until_heartbeat_launch(runtime_config, monkeypatch):
+    """Issue #254 Vega 2026-12-15: public status stays false during launch."""
+    runtime = _runtime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+    runtime.init()
+    runtime._init_api_server()
+    api = runtime.api_server
+    client = api._app.test_client()
+    observed = []
+    original_start = threading.Thread.start
+
+    def fail_heartbeat_launch(thread):
+        if thread is runtime._heartbeat_thread:
+            observed.append(client.get("/api/status").get_json()["running"])
+            raise RuntimeError("synthetic heartbeat thread start failure")
+        return original_start(thread)
+
+    try:
+        monkeypatch.setattr(api, "start", lambda: None)
+        with monkeypatch.context() as fault:
+            fault.setattr(threading.Thread, "start", fail_heartbeat_launch)
+            with pytest.raises(RuntimeError, match="synthetic heartbeat thread start failure"):
+                runtime.start()
+        assert client.get("/api/status").get_json()["running"] is False
+        assert _wait_for_heartbeat(runtime, 0.1) is None
+        runtime.start()
+        assert _wait_for_heartbeat(runtime)["payload"]["running"] is True
+        assert observed == [False]
     finally:
         runtime.stop()

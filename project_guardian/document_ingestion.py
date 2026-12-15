@@ -483,6 +483,7 @@ class DocumentLibrary:
 
     def _source_receipt(self, saved, source):
         latest = None
+        managed_names = {source + ext for ext in SUPPORTED}
         for entry in saved:
             if entry.get('category') != 'document_source':
                 continue
@@ -493,7 +494,7 @@ class DocumentLibrary:
             # turn a known original into a supposedly new import.
             managed = meta.get('managed_copy')
             if (meta.get('source_id') == source or meta.get('sha256') == source[4:]
-                    or (isinstance(managed, str) and managed in {source + ext for ext in SUPPORTED})):
+                    or (isinstance(managed, str) and managed in managed_names)):
                 latest = meta
         return latest
 
@@ -521,10 +522,19 @@ class DocumentLibrary:
                 or not isinstance(filename, str) or not filename or len(filename) > 180
                 or '/' in filename or '\\' in filename or ':' in filename
                 or Path(filename).suffix.lower() != extension
-                or previous.get('status') not in {'processing', 'failed', 'completed'}
+                or previous.get('status') not in ('processing', 'failed', 'completed')
                 or type(previous.get('attempt')) is not int or previous['attempt'] < 1):
             raise ImportFailure('Saved document receipt inconsistent; recovery needed')
         return self._managed_original(source, extension, raw)
+
+    @staticmethod
+    def _source_chunk(entry, source):
+        meta = entry.get('metadata')
+        if not isinstance(meta, dict):
+            return False
+        chunk_id = meta.get('chunk_id')
+        return ((isinstance(chunk_id, str) and chunk_id.startswith(source + ':'))
+                or (entry.get('category') == 'document_chunk' and meta.get('source_id') == source))
 
     def _verify_saved_chunks(self, saved, source, rows, filename, *, complete):
         """Compare actual text and exact provenance with freshly extracted rows."""
@@ -536,15 +546,10 @@ class DocumentLibrary:
             raise ImportFailure('Extracted document chunk identity inconsistent; recovery needed')
         seen = set()
         for entry in saved:
-            meta = entry.get('metadata')
-            if not isinstance(meta, dict):
+            if not self._source_chunk(entry, source):
                 continue
+            meta = entry['metadata']
             chunk_id = meta.get('chunk_id')
-            belongs = (isinstance(chunk_id, str) and chunk_id.startswith(source + ':'))
-            belongs = belongs or (entry.get('category') == 'document_chunk'
-                                  and meta.get('source_id') == source)
-            if not belongs:
-                continue
             if (entry.get('category') != 'document_chunk'
                     or not isinstance(chunk_id, str)
                     or chunk_id not in expected or chunk_id in seen):
@@ -607,10 +612,16 @@ class DocumentLibrary:
         payload = self._extract_upload(raw, extension)
         rows = [(c['t'], c['m']) for c in payload['chunks']]
         completed = previous is not None and previous.get('status') == 'completed'
-        if previous is not None:
-            self._receipt_identity(previous, source, raw)
         if completed:
             self._verify_completed(previous, source, raw, payload, rows)
+        elif previous is not None:
+            self._receipt_identity(previous, source, raw)
+            saved = self._durable_records()
+            if self._source_receipt(saved, source) != previous:
+                raise ImportFailure('Saved document receipt changed; recovery needed')
+            self._verify_saved_chunks(saved, source, rows, previous['filename'], complete=False)
+        elif any(self._source_chunk(entry, source) for entry in self._durable_records()):
+            raise ImportFailure('Saved document chunks lack a receipt; recovery needed')
         # Preview only: first ~4000 chars from early chunks (not a truncation of the import).
         preview_parts = []
         size = 0
@@ -683,6 +694,8 @@ class DocumentLibrary:
                 rows = [(c['t'], c['m']) for c in payload['chunks']]
                 self._verify_completed(previous, source, raw, payload, rows)
                 return dict(previous, duplicate=True)
+            if previous is None and any(self._source_chunk(entry, source) for entry in saved_before):
+                raise ImportFailure('Saved document chunks lack a receipt; recovery needed')
             if previous and previous.get('attempt', 0) >= 3:
                 raise ImportFailure('Import retry limit reached (3 attempts)')
             physical(self.root)
@@ -749,8 +762,6 @@ class DocumentLibrary:
                 existing = self._verify_saved_chunks(
                     saved_before, source, rows, filename, complete=False,
                 )
-                if existing and previous is None:
-                    raise ImportFailure('Saved document chunks lack a receipt; recovery needed')
                 total = len(rows)
                 for index, (text, meta) in enumerate(rows, 1):
                     if meta['chunk_id'] not in existing:

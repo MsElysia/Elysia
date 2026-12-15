@@ -90,8 +90,8 @@
       "restart": {
         "probe": "tools/astra_restart_probe.py in #260",
         "canonical": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
-        "finding": "Receipt survived synthetic loss of a chunk. Duplicate acknowledgement did not restore search. Check backend integrity before skipping saves.",
-        "next": "Missing middle chunk, equal-count substitution, legitimate renamed duplicate and denied access. Verify held sources remain distinguishable from completion."
+        "finding": "A completed receipt survived missing, repeated and altered passages. Altered text reached chat evidence even with the correct number of passages.",
+        "next": "Run the probe with --integrity against canonical. Compare expected passages from the authorized original with the saved set. Hold mismatches before duplicate acknowledgement and chat. See ASTRA 41."
       }
     },
     "recall": {
@@ -123,7 +123,7 @@
         "intake"
       ],
       "acceptance": "Retrieve an authorized source in a new chat. Preserve opposing evidence, resolve explicit corrections and abstain when unsupported.",
-      "review": "Compare the shared ranking path once. Keep separate tests for repeated terms and diagnostic labels. Check the final citation under byte limits."
+      "review": "Compare the shared ranking path once. Keep separate tests for repeated terms and diagnostic labels. Check the final citation under byte limits. Reuse intake integrity evidence before including any document excerpt (ASTRA 41)."
     },
     "resume": {
       "issues": [

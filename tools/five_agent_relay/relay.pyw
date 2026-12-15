@@ -164,9 +164,9 @@ JS_LAST_USER = """() => {
     const nodes = [...document.querySelectorAll(sel)];
     if (!nodes.length) continue;
     const el = nodes[nodes.length - 1];
-    return {count: nodes.length, text: (el.innerText || '').trim()};
+    return {count: nodes.length, text: (el.innerText || '').trim(), selector: sel};
   }
-  return {count: 0, text: null};
+  return {count: 0, text: null, selector: null};
 }"""
 JS_LAST_ASSISTANT = """() => {
   const sels = ['[data-final-response] [data-response-body]', '[data-response-body]',
@@ -617,23 +617,50 @@ def snapshot(page):
     return s
 
 
-def landed(page, pending):
-    """True only if our N is visibly the newest user message and the chat advanced."""
-    before = pending.get("dest_before")
-    if pending.get("dest_chat") and not same_chat(page.url, pending["dest_chat"]):
-        return False
-    if not before:
-        return False
+def user_receipt(page):
+    """Read count and newest text together; failure is not an empty conversation."""
     try:
-        if last_user_text(page) != pending["text"]:
-            return False
-        try:
-            key = page.evaluate(JS_TURN_META).get("turnKey")
-        except Exception:
-            key = last_attr(page, "[data-turn-key]", "data-turn-key")
-        return count_user(page) > before["user_count"] or key != before["turn_key"]
+        info = page.evaluate(JS_LAST_USER)
+        count = info["count"]
+        selector = info["selector"]
+        text = info["text"]
+        if type(count) is not int or count < 0:
+            return None
+        if count == 0:
+            if selector is not None or text is not None:
+                return None
+        elif selector not in USER_SELECTORS or not isinstance(text, str):
+            return None
+        return info
     except Exception:
+        return None
+
+
+def comparable_receipt(before, current):
+    if not isinstance(before, dict) or not current:
         return False
+    count = before.get("user_count")
+    if type(count) is not int or count < 0:
+        return False
+    # Older journals had no selector and could report zero on a failed DOM read.
+    # Positive legacy counts are usable; ambiguous legacy zero requires review.
+    if "user_selector" not in before:
+        return count > 0
+    selector = before["user_selector"]
+    return (count == 0 and selector is None) or (
+        count > 0 and selector in USER_SELECTORS and current["selector"] == selector)
+
+
+def landed(page, pending):
+    """Confirm only positive new-user evidence in the original destination."""
+    before = pending.get("dest_before")
+    dest = pending.get("dest_chat")
+    if not dest or not conv_id(dest) or not same_chat(page.url, dest):
+        return False
+    current = user_receipt(page)
+    if not comparable_receipt(before, current):
+        return False
+    return current["text"] == pending["text"] and current["count"] > before["user_count"]
 
 
 def load_agent_prompt(role):
@@ -2146,37 +2173,11 @@ class Worker(threading.Thread):
 
         snap = snapshot(page)
         self.check_flags(target, snap)
-        # If N is already the newest user message:
-        # - Stop visible / text still changing => wait (do not double-type)
-        # - New unhandled reply after that N => finalize (delivery already happened)
-        # - Completed turn or stuck in_progress on an old handled reply => stale; send again
-        if last_user_text(page) == p["text"]:
-            if snap["loading"] or stop_visible(page):
-                self.waiting(f"{role_label(target)} is answering {NUDGE_TEXT}; waiting.")
-                return
-            if p.get("dest_before") and landed(page, p):
-                self.finalize(p)
-                return
-            turn = last_turn_state(page)
-            if turn and turn != "complete":
-                before = (snap["id"], snap["text"])
-                time.sleep(STABLE_GAP)
-                snap = snapshot(page)
-                if stop_visible(page) or snap["loading"] or (snap["id"], snap["text"]) != before:
-                    self.waiting(f"{role_label(target)} is answering {NUDGE_TEXT}; waiting.")
-                    return
-                mid_now = snap["id"]
-                key_now = handled_key(self.state["urls"].get(target), mid_now) if mid_now else ""
-                fresh_reply = (mid_now and key_now not in set(st.get("handled") or [])
-                               and mid_now != st.get("baseline"))
-                if fresh_reply:
-                    if not p.get("dest_before"):
-                        p["dest_before"] = {"reply_id": None,
-                                            "user_count": max(0, count_user(page) - 1),
-                                            "turn_key": None}
-                    self.finalize(p)
-                    return
-            # Stale answered N (or stuck old in_progress) — fall through and send a new one.
+        # A queued handoff has no send evidence. An older N or assistant reply
+        # cannot acknowledge it; wait for a busy chat, then journal a new send.
+        if stop_visible(page):
+            self.waiting(f"{role_label(target)} is answering; waiting.")
+            return
 
         if snap["loading"] or snap["generating"]:
             if snap["generating"] and not stop_visible(page):
@@ -2193,7 +2194,7 @@ class Worker(threading.Thread):
                 return
         if snap["full"] and p.get("approval"):
             st["pending"] = None
-            self.save()
+            # pause() persists the cancellation and its attention together.
             raise Attention("stop", f"{role_label(target)}'s conversation is full, so "
                             f"'{p['text']}' was not sent.", "Answer in a fresh chat yourself "
                             "(paste its agent prompt, then Replace Chat).", target)
@@ -2213,12 +2214,12 @@ class Worker(threading.Thread):
                                 "It was left untouched.", "Send or clear the draft yourself, then "
                                 "press Start.", target)
 
-        try:
-            turn_key = page.evaluate(JS_TURN_META).get("turnKey")
-        except Exception:
-            turn_key = last_attr(page, "[data-turn-key]", "data-turn-key")
-        p["dest_before"] = {"reply_id": last_message(page)[0], "user_count": count_user(page),
-                            "turn_key": turn_key}
+        before = user_receipt(page)
+        if before is None:
+            raise Attention("controls", "Cannot establish the delivery receipt baseline.",
+                            "Wait for the original chat to load, then press Start.", target)
+        p["dest_before"] = {"reply_id": last_message(page)[0], "user_count": before["count"],
+                            "user_selector": before["selector"]}
         p["dest_chat"] = self.state["urls"][target]
         self.require_binding(target, page.url)
         if not same_chat(page.url, p["dest_chat"]):
@@ -2263,6 +2264,10 @@ class Worker(threading.Thread):
         if p.get("dest_chat") and not same_chat(page.url, p["dest_chat"]):
             return False
         self.require_binding(p["target"], page.url)
+        current = user_receipt(page)
+        before = p.get("dest_before")
+        if not comparable_receipt(before, current) or current["count"] != before["user_count"]:
+            return False  # uncertain observation: do not attempt a second send
         box = composer(page)                    # Enter did not send: use the Send button, once
         if box is not None and composer_text(box) == p["text"]:
             for fr in page.frames:

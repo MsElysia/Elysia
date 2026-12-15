@@ -4,6 +4,35 @@
 
 This is a proposal and a reproducible diagnostic. [Master authority](https://github.com/MsElysia/Elysia/issues/11), AGENTS.md and existing protections apply. The [manual](https://github.com/MsElysia/Elysia/issues/212) and [automatic](https://github.com/MsElysia/Elysia/issues/233) orchestrators own selection and dispatch. Preserve active work. Check for an existing fix or assignment before starting any item. No runtime change, deployment, provider use or autonomy is requested here.
 
+## ASTRA 41 | Document integrity
+
+15 December 2026 · [Import and duplicate handling](https://github.com/MsElysia/Elysia/blob/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58/project_guardian/document_ingestion.py#L519-L560) · [Search](https://github.com/MsElysia/Elysia/blob/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58/project_guardian/document_ingestion.py#L721-L763) · [Chat context](https://github.com/MsElysia/Elysia/blob/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58/project_guardian/local_memory_chat.py#L571-L598) · [Diagnostic](../tools/astra_restart_probe.py)
+
+**One integrity decision should protect both retries and recall.** A receipt records a past import. The stored passages can subsequently disagree with the source. Topical relevance still lets a passage enter chat without an approved recall reason. Keep the existing untrusted-document designation even for matching passages.
+
+From this draft run `python -B tools/astra_restart_probe.py --integrity --backend /path/to/canonical` against trusted canonical revision `95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58`. Read the nine JSON rows as observations. Exit zero means the experiment ran. The diagnostic creates temporary TXT files, compares the saved set after retry and reopen to a fresh extraction captured before perturbation, and inspects chat evidence highlights. A separate Juniper document remained searchable in all eight document cases.
+
+| Fixture | Preview / save | Original source after retry | Chat highlight colors |
+|---|---|---|---|
+| Clean or renamed identical bytes | Known / duplicate | All three match | Violet |
+| Middle absent | Known / duplicate | Two remain | None |
+| Middle replaced by repeated first | Known / duplicate | Three, wrong identities | None |
+| Changed middle, old digest | Known / duplicate | Three, local digest mismatch | Orange |
+| Changed middle, consistent local digest | Known / duplicate | Three, local digests pass, original disagrees | Orange |
+| Managed original absent | Known / duplicate | Passages match baseline, copy still absent | Violet |
+| Same name, new bytes | New / saved | Old source intact, separate new source | Violet and yellow |
+
+The separate restricted facts retrieval control returned 403 without retrieval permission. That checks only the facts endpoint. Host authorization for document routes still needs an independent test. This offline run exercised canonical Python modules in isolation, without a browser, model, live data or native Windows. Deliberately inconsistent fixtures establish consequences. Their frequency and real-world causes remain unknown.
+
+**Handoff for EA-02/03 and recall, subject to the existing orchestrators.**
+
+1. Check current access first. Within DocumentLibrary reuse the extractor and source identity. Compare the complete expected set including multiplicity, processing version, position, page, IDs and freshly computed text digests. A row count caught only one of four passage discrepancies here. Checking local text digests alone also caught only one. Comparing with the original extraction caught all four.
+2. Distinguish verified, inconsistent and unavailable. Keep mismatches out of ranking, chat evidence and successful duplicate acknowledgements. Surface a recoverable status. Preserve records for review. An unavailable original alone does not prove bad text. Require independent evidence or authorized reselection before claiming a match. Keep changed versions distinct until supersession is explicit.
+3. Start with a direct comparison as the test oracle. Measure restart and chat latency before adding caching. Reuse results only with reliable change detection for both original and stored rows, bound to source, extractor version and snapshot. Recheck access and snapshot at use. Avoid re-extracting every file per question.
+4. Independent TEST should exercise real preview, import, search and chat routes across restart, including denied access and a change between lookup and use. Require zero altered highlights, no false success, unchanged unrelated results, and no duplicate writes for a verified rename. VERIFY repeats on the integrated revision. Keep queue improvements independent of any shortcut that trusts receipts.
+
+**Resume** by tracing the smallest existing change signal that invalidates both saved-document and chat decisions. Compare it with the direct oracle under same-count changes, missing originals and source replacement. No runtime patch or lane dispatch in this checkpoint.
+
 ## ASTRA 40 | Resume a batch after restart
 
 [Offline reproduction](../tools/astra_restart_probe.py) · [Canonical importer](https://github.com/MsElysia/Elysia/blob/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58/project_guardian/document_ingestion.py#L466-L564) · 15 December 2026

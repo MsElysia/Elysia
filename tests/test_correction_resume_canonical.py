@@ -88,7 +88,7 @@ def observe(root, phase):
                 draft_model=OfflineDraft(),
             )
         except ValueError as exc:
-            assert "upstream" in str(exc), str(exc)
+            assert "aggregate step is not completed" in str(exc), str(exc)
         else:
             raise AssertionError("premature draft was accepted")
         store.execute_verified_bound_step(
@@ -160,8 +160,69 @@ def test_correction_resume():
         assert final["lodging_receipt"] == initial["lodging_receipt"]
 
 
+def test_dependency_graph():
+    # Load the exact stdlib-only composition module, not GuardianCore.
+    import importlib.util
+    from copy import deepcopy
+
+    path = Path(__file__).resolve().parents[1] / "project_guardian" / "capability_composition.py"
+    spec = importlib.util.spec_from_file_location("foa_composition", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def step(sid, cap, args, status="completed"):
+        return {
+            "step_id": sid, "capability": cap, "arguments": args,
+            "status": status, "verification_status": "verified",
+            "result_reference": {"stale": False, "execution_id": sid},
+            "execution_receipt_id": sid,
+            "execution_history": [{"execution_id": sid, "verified": True}],
+        }
+
+    travel = step("travel", "local.documents.search", {}, "pending")
+    lodging = step("lodging", "local.documents.search", {})
+    total = step("total", "compose.aggregate_usd", {
+        "source_step_ids": ["travel", "lodging", "travel"],
+    })
+    draft = step("draft", "compose.synthesize", {
+        "evidence_step_ids": ["lodging"], "aggregate_step_id": "total",
+    })
+    steps = [draft, total, lodging, travel]  # deliberately non-topological
+    old = deepcopy(steps)
+    assert module.mark_dependent_steps_stale(steps, changed_step_id="travel") == ["total", "draft"]
+    assert all(s["status"] == "pending" and s["result_reference"]["stale"] for s in steps[:2])
+    assert steps[2] == old[2]
+    for current, prior in zip(steps, old):
+        assert current["execution_receipt_id"] == prior["execution_receipt_id"]
+        assert current["execution_history"][0] == prior["execution_history"][0]
+    for name, item in (("travel", travel), ("total", total), ("draft", draft)):
+        assert module.first_ready_pending_step(steps)["step_id"] == name
+        item.update(status="completed", verification_status="verified",
+                    result_reference={"stale": False})
+    assert module.first_ready_pending_step(steps) is None
+    # Unknown or stale prerequisites cannot be presented as ready.
+    for reference in (None, {"stale": True}):
+        lodging["result_reference"] = reference
+        draft["status"] = "pending"
+        assert module.first_ready_pending_step(steps) is None
+    for invalid in (
+        [step("a", "compose.aggregate_usd", {"source_step_ids": ["b"]}),
+         step("b", "compose.aggregate_usd", {"source_step_ids": ["a"]})],
+        [step("a", "calculator.labor", {}), step("a", "calculator.labor", {})],
+    ):
+        before = deepcopy(invalid)
+        try:
+            module.mark_dependent_steps_stale(invalid, changed_step_id="a")
+        except module.CompositionError:
+            pass
+        else:
+            raise AssertionError("invalid graph accepted")
+        assert invalid == before
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3:
         observe(Path(sys.argv[1]), sys.argv[2])
     else:
+        test_dependency_graph()
         test_correction_resume()

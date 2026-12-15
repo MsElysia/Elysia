@@ -73,6 +73,7 @@ def engine(tmp_path):
             return [dict(r) for r in self.rows]
 
     obj = scope["EnhancedMemoryCore"]()
+    obj.embeddings_deferred = False
     obj.json_memory = Primary()
     obj.vector_memory = Vector()
     return SimpleNamespace(obj=obj, rows=rows, path=path, vm=obj.vector_memory)

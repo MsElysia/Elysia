@@ -268,17 +268,8 @@ class VectorMemory:
                 logger.info(f"Loaded existing FAISS index from {self.index_path}")
                 return index
             except Exception as e:
-                try:
-                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                    corrupt_copy = f"{self.index_path}.corrupt.{stamp}"
-                    os.replace(self.index_path, corrupt_copy)
-                    logger.warning(
-                        "Failed to load FAISS index: %s; moved corrupt index to %s. Creating new index.",
-                        e,
-                        corrupt_copy,
-                    )
-                except Exception:
-                    logger.warning(f"Failed to load FAISS index: {e}. Creating new index.")
+                # Loading is not authorization to move or replace persisted data.
+                logger.warning("Failed to load FAISS index; preserving original: %s", e)
                 self.degraded = True
                 self.rebuild_pending = True
                 self._set_rebuild_status("failed", "faiss_index_corrupt_or_unreadable", str(e))
@@ -301,24 +292,12 @@ class VectorMemory:
                     raise ValueError(f"metadata payload must be a list, got {type(self.metadata).__name__}")
                 logger.info(f"Loaded {len(self.metadata)} metadata entries")
             except Exception as e:
-                # Preserve the corrupt file for forensics, then continue with clean metadata.
-                try:
-                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                    corrupt_copy = f"{self.metadata_path}.corrupt.{stamp}"
-                    os.replace(self.metadata_path, corrupt_copy)
-                    logger.warning(
-                        "Failed to load metadata: %s; moved corrupt file to %s",
-                        e,
-                        corrupt_copy,
-                    )
-                except Exception:
-                    logger.warning(f"Failed to load metadata: {e}")
+                # Preserve the exact original bytes and fence the derived store.
+                logger.warning("Failed to load metadata; preserving original: %s", e)
                 self.metadata = []
                 self.degraded = True
                 self.rebuild_pending = True
                 self._set_rebuild_status("failed", "metadata_corrupt_or_unreadable", str(e))
-                # Persist an empty metadata list so next startup can proceed cleanly.
-                self._save_metadata()
         else:
             self.metadata = []
 
@@ -501,6 +480,31 @@ class VectorMemory:
         """Publish the current pair using the same durable receipt as rebuild."""
         with self._metadata_io_lock:
             self._publish_vector_pair(self.index, self.metadata)
+
+    def _automatic_rebuild_generation_eligible(self) -> bool:
+        """Automatic recovery may only replace an intact, verified local generation.
+
+        The caller holds the vector lock. Legacy, torn, corrupt or unreadable
+        persisted generations need deliberate repair, not startup migration.
+        """
+        if not FAISS_AVAILABLE or not self._compatible_space():
+            return False
+        try:
+            identity = self._pair_identity()
+            if identity == (None, None, None):
+                return self.index.ntotal == 0 and not self.metadata
+            if any(digest is None for digest in identity):
+                return False
+            with open(self.generation_path, "r", encoding="utf-8") as stream:
+                receipt = json.load(stream)
+            with open(self.metadata_path, "r", encoding="utf-8") as stream:
+                persisted_metadata = json.load(stream)
+            return (persisted_metadata == self.metadata
+                    and receipt == self._generation_receipt(
+                        self.index, self.metadata, identity[0], identity[1])
+                    and self._pair_identity() == identity)
+        except Exception:
+            return False
 
     def _embedding_unavailable(self, reason):
         self.embedding_status = {"available": False, "reason": reason}

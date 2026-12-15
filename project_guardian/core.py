@@ -7677,72 +7677,82 @@ class GuardianCore:
         return self.runtime_health.get_health()
     
     def rebuild_vector_memory_if_pending(self) -> Dict[str, Any]:
-        """
-        Safe recovery for deferred vector rebuilds. Call when vector_degraded or vector_rebuild_pending.
-        Returns structured result: attempted, skipped, success, reason, error, memory_count.
-        """
+        """Bounded automatic recovery; never infer empty or migrate unverified history."""
+        from copy import deepcopy
+        from .memory import MemoryCore
         from .memory_vector import VectorMemory, VECTOR_REBUILD_SAFE_MAX
+        from .startup_runtime_guard import (
+            startup_memory_thin_mode_active, defer_sentence_transformers_for_embed,
+        )
+
         result: Dict[str, Any] = {
-            "attempted": False,
-            "skipped": False,
-            "success": False,
-            "reason": None,
-            "error": None,
-            "memory_count": None,
+            "attempted": False, "skipped": False, "success": False,
+            "reason": None, "error": None, "memory_count": None,
         }
         mem = getattr(self, "memory", None)
-        if mem is None:
-            result["skipped"] = True
-            result["reason"] = "memory not initialized"
-            return result
-        if not getattr(self, "deferred_init_complete", True):
-            result["skipped"] = True
-            result["reason"] = "deferred init not complete"
-            return result
-        if getattr(self, "deferred_init_failed", False):
-            result["skipped"] = True
-            result["reason"] = "deferred init failed"
-            return result
         vm = getattr(mem, "vector_memory", None)
-        if vm is None or not isinstance(vm, VectorMemory):
-            result["skipped"] = True
-            result["reason"] = "no vector memory"
+
+        def skip(reason):
+            result.update(skipped=True, reason=reason)
+            if isinstance(vm, VectorMemory):
+                vm.record_rebuild_outcome("skipped", reason, None)
             return result
-        if not getattr(vm, "rebuild_pending", False) and not getattr(vm, "degraded", False):
-            result["skipped"] = True
-            result["reason"] = "no rebuild pending or degraded"
-            if hasattr(vm, "record_rebuild_outcome"):
-                vm.record_rebuild_outcome("skipped", result["reason"], None)
-            return result
-        json_mem = getattr(mem, "json_memory", mem) if hasattr(mem, "json_memory") else mem
-        if hasattr(json_mem, "load_if_needed"):
-            json_mem.load_if_needed()
-        kept = getattr(json_mem, "memory_log", None) or []
-        memory_count = len(kept)
-        result["memory_count"] = memory_count
-        if memory_count > VECTOR_REBUILD_SAFE_MAX:
-            result["skipped"] = True
-            result["reason"] = f"memory count ({memory_count}) exceeds safe threshold ({VECTOR_REBUILD_SAFE_MAX})"
-            if hasattr(vm, "record_rebuild_outcome"):
-                vm.record_rebuild_outcome("skipped", result["reason"], None)
-            return result
-        result["attempted"] = True
+
+        if mem is None:
+            return skip("memory not initialized")
+        if not getattr(self, "deferred_init_complete", True):
+            return skip("deferred init not complete")
+        if getattr(self, "deferred_init_failed", False):
+            return skip("deferred init failed")
+        if getattr(self, "deferred_init_running", False):
+            return skip("deferred init running")
+        if not isinstance(vm, VectorMemory):
+            return skip("no vector memory")
+        if not vm.rebuild_pending and not vm.degraded:
+            return skip("no rebuild pending or degraded")
+        primary = getattr(mem, "json_memory", mem)
+        if not isinstance(primary, MemoryCore):
+            return skip("primary authority unavailable")
+
         try:
-            metrics = vm.rebuild_from_memories(kept, VECTOR_REBUILD_SAFE_MAX)
-            success = bool(metrics.get("vector_rebuild_success", False))
-            result["success"] = success
-            if success:
-                result["error"] = None
-                result["reason"] = "rebuilt"
-            else:
-                result["error"] = metrics.get("error") or "rebuild failed"
-                result["reason"] = metrics.get("vector_rebuild_status", "failed")
-        except Exception as e:
-            result["success"] = False
-            result["error"] = str(e).strip()[:300]
-            result["reason"] = "exception"
-            if hasattr(vm, "record_rebuild_outcome"):
-                vm.record_rebuild_outcome("failed", "exception", str(e)[:200])
+            primary.load_if_needed()
+            # Same lock ordering as cleanup: primary before vector. Keep the
+            # bounded recovery snapshot stable against same-instance writers.
+            with primary._save_file_lock:
+                state = primary.get_memory_state(load_if_needed=False)
+                if state.get("memory_count_authoritative") is not True:
+                    return skip("primary authority unavailable")
+                primary._assert_primary_unchanged()
+                kept = deepcopy(primary.dump_all())
+                if state.get("memory_count") != len(kept):
+                    return skip("primary snapshot inconsistent")
+                result["memory_count"] = len(kept)
+                if len(kept) > VECTOR_REBUILD_SAFE_MAX:
+                    return skip(f"memory count ({len(kept)}) exceeds safe threshold ({VECTOR_REBUILD_SAFE_MAX})")
+                if startup_memory_thin_mode_active(self) or defer_sentence_transformers_for_embed():
+                    return skip("local embedding deferred during startup")
+                with vm._metadata_io_lock:
+                    vm.load_if_needed()
+                    if vm.index is None:
+                        return skip("FAISS unavailable or no index")
+                    if not vm._automatic_rebuild_generation_eligible():
+                        return skip("unverified or legacy vector generation; explicit repair required")
+                    result["attempted"] = True
+                    metrics = vm.rebuild_from_memories(kept, VECTOR_REBUILD_SAFE_MAX)
+                    if (metrics.get("vector_rebuild_success") is True
+                            and metrics.get("vector_rebuild_status") == "rebuilt"
+                            and vm._automatic_rebuild_generation_eligible()
+                            and not vm.degraded and not vm.rebuild_pending):
+                        result.update(success=True, reason="rebuilt")
+                    else:
+                        result.update(reason=metrics.get("vector_rebuild_status") or "failed",
+                                      error=metrics.get("error") or "rebuild not confirmed")
+                        if result["reason"] == "rebuilt":
+                            result["reason"] = "rebuild not confirmed"
+                        vm.record_rebuild_outcome("failed", result["reason"], result["error"])
+        except Exception as exc:
+            result.update(reason="exception", error=str(exc).strip()[:300])
+            vm.record_rebuild_outcome("failed", "exception", str(exc)[:200])
         return result
 
     def _check_and_cleanup_memory(self) -> None:

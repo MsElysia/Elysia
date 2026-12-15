@@ -1086,44 +1086,14 @@ class Worker(threading.Thread):
         item.first.click(timeout=8000)
         time.sleep(0.4)
 
-    def delete_current_chat(self, page):
-        """Delete the chat currently open in page (best-effort; confirms the dialog)."""
-        self._click_title_menu(page)
-        texts = self._menu_item_texts(page)
-        # Prefer Delete; some builds only offer Archive for certain chats.
-        if any(re.search(r"\bdelete\b", t, re.I) for t in texts):
-            self._click_menu_item(page, r"delete")
-        elif any(re.search(r"\barchive\b", t, re.I) for t in texts):
-            self._click_menu_item(page, r"archive")
-            log("archived current chat (Delete was not in the menu)")
-            time.sleep(1.0)
-            return
-        else:
-            page.keyboard.press("Escape")
-            raise RuntimeError(f"no Delete/Archive in menu: {texts!r}")
-        time.sleep(0.4)
-        # Confirmation dialog
-        confirm = page.get_by_role("button", name=re.compile(r"^Delete$", re.I))
-        if confirm.count() == 0:
-            confirm = page.locator('[role="dialog"] button').filter(
-                has_text=re.compile(r"^(Delete|Confirm|Archive)$", re.I))
-        if confirm.count() == 0:
-            page.keyboard.press("Escape")
-            raise RuntimeError("delete confirmation button not found")
-        confirm.first.click(timeout=8000)
-        time.sleep(1.2)
-        log("deleted current chat via title menu")
-
     def start_new_chat(self, page):
-        """Open a fresh chat, preferring the Elysia project new-chat control."""
+        """Open a fresh chat using the Elysia project new-chat control."""
         page.bring_to_front()
         page.keyboard.press("Escape")
         time.sleep(0.2)
         clicked = False
         for sel in (f'button[aria-label="{NEW_CHAT_IN_PROJECT}"]',
-                    f'button[aria-label*="{NEW_CHAT_IN_PROJECT}" i]',
-                    'button[aria-label="New chat"]',
-                    'button[aria-label*="New chat" i]'):
+                    f'button[aria-label*="{NEW_CHAT_IN_PROJECT}" i]'):
             loc = page.locator(sel)
             for i in range(min(loc.count(), 6)):
                 try:
@@ -1138,14 +1108,17 @@ class Worker(threading.Thread):
             if clicked:
                 break
         if not clicked:
-            # Last resort: go to chatgpt home in this tab.
-            page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=60000)
+            return False
         end = time.time() + 45
         while time.time() < end:
-            if composer(page) is not None:
-                return True
+            if is_chatgpt(page.url) and not conv_id(page.url):
+                fresh = snapshot(page)
+                if (fresh["composer"] and not fresh["loading"] and not fresh["draft"]
+                        and not fresh["signed_out"] and not fresh["full"] and not fresh["generating"]
+                        and fresh["id"] is None and count_user(page) == 0):
+                    return True
             time.sleep(0.5)
-        return composer(page) is not None
+        return False
 
     def rename_chat(self, page, name):
         self._click_title_menu(page)
@@ -1230,7 +1203,9 @@ class Worker(threading.Thread):
 
         # Preserve the old conversation. Never delete history to make room.
         # Do not paste into an existing chat, an unsent draft, or a stale composer.
-        if not conv_id(old) or not is_chatgpt(old) or not snapshot(page)["full"]:
+        saved = self.state["urls"].get(role)
+        if (not conv_id(old) or not is_chatgpt(old) or not saved or not same_chat(old, saved)
+                or not snapshot(page)["full"]):
             raise Attention("setup", "Cannot verify the old full chat identity.",
                             "Inspect the role window and replace it manually.", role)
         if not self.start_new_chat(page):
@@ -1239,7 +1214,7 @@ class Worker(threading.Thread):
         fresh = snapshot(page)
         if (not is_chatgpt(page.url) or same_chat(page.url, old) or conv_id(page.url)
                 or not fresh["composer"] or fresh["draft"] or fresh["id"] is not None
-                or fresh["signed_out"] or fresh["full"] or fresh["generating"]
+                or fresh["signed_out"] or fresh["full"] or fresh["generating"] or fresh["loading"]
                 or count_user(page) != 0):
             raise Attention("setup", "Fresh chat could not be verified; no prompt was sent.",
                             "Inspect the role window and replace it manually.", role)

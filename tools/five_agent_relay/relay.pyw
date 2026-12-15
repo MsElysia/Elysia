@@ -48,7 +48,7 @@ STABLE_GAP = 2.0                 # seconds between the two "reply is stable" rea
 CONFIRM_FIRST = 6.0              # seconds to wait for Enter to take effect
 CONFIRM_SECOND = 20.0            # extra seconds after trying the Send button
 PAGE_URL_PATTERN = r"^https://(chatgpt\.com|chat\.openai\.com)/"
-STATE_VERSION = 2
+STATE_VERSION = 3
 LOG_MAX_BYTES = 1_500_000        # rotate relay.log past this size
 RELOAD_BACKOFF_SEC = 120         # after a pin-reload timeout, wait before reloading again
 CDP_RETRY_BASE_SEC = 5           # first CDP reconnect wait; doubles up to 60s
@@ -325,7 +325,7 @@ def new_pending(target, source_role, source_reply_id):
 def default_state():
     return {"version": STATE_VERSION, "urls": {}, "retired": {},
             "interval": DEFAULT_INTERVAL_MIN, "last_handoff": "None yet",
-            "auto_approve": AUTO_APPROVE_DEFAULT, "attention": None,
+            "auto_approve": AUTO_APPROVE_DEFAULT, "attention": None, "run_enabled": False,
             "stage": {"active": None, "baseline": None, "source_role": None,
                       "source_reply_id": None, "pending": None, "handled": [],
                       "auto_approvals": 0}}
@@ -348,6 +348,8 @@ def load_state():
         s["retired"] = prune_retired(s.get("retired"))
         s["version"] = STATE_VERSION
         s["auto_approve"] = False  # never restore legacy blanket approval authority
+        # Old states cannot distinguish a deliberate Pause from a crash. Require Start once.
+        s["run_enabled"] = loaded.get("run_enabled") is True
         if s.get("attention") is not None and not isinstance(s.get("attention"), dict):
             s["attention"] = None
     except Exception as e:
@@ -357,6 +359,7 @@ def load_state():
             log(f"state load failed ({type(e).__name__}: {e}); kept backup at {bak}")
         except Exception:
             log(f"state load failed ({type(e).__name__}: {e}); using defaults")
+        s["run_enabled"] = False  # any load failure must not enable sends
     return s
 
 
@@ -365,6 +368,7 @@ def save_state(state):
     state = dict(state)
     state["version"] = STATE_VERSION
     state["auto_approve"] = False
+    state["run_enabled"] = state.get("run_enabled") is True
     st = dict(state.get("stage") or {})
     st["handled"] = normalize_handled(st.get("handled"))
     state["stage"] = st
@@ -717,7 +721,7 @@ class Worker(threading.Thread):
             parts.append("Pending: none")
         if self.running and not self.paused and self.next_check:
             parts.append("Next check ~" + time.strftime("%H:%M", time.localtime(self.next_check)))
-        elif self.paused and self.paused.kind == "full" and AUTO_REPLACE:
+        elif self.running and self.paused and self.paused.kind == "full" and AUTO_REPLACE:
             when = self.full_retry_at or (time.time() + FULL_RETRY_INTERVAL_MIN * 60)
             parts.append("Pin check ~" + time.strftime("%H:%M", time.localtime(when)))
         cdp = "CDP ok" if (self.browser and self.browser.is_connected()) else "CDP down"
@@ -762,7 +766,10 @@ class Worker(threading.Thread):
                 pend = st0.get("pending")
                 full_watch = (self.paused is not None and self.paused.kind == "full"
                               and AUTO_REPLACE)
-                if full_watch or (self.paused is None and (
+                if self.state.get("run_enabled") is not True:
+                    self.ui.put(("running", False))
+                    self.status("Paused. Press Start to continue.")
+                elif full_watch or (self.paused is None and (
                         (pend and pend.get("target")
                          and pend.get("state") in ("queued", "sending", "unconfirmed"))
                         or st0.get("active"))):
@@ -839,12 +846,12 @@ class Worker(threading.Thread):
             if (not (self.browser and self.browser.is_connected())
                     and now >= self._cdp_retry_at):
                 self.ensure_browser(quiet=True)
-            if self.running and not self.paused and now >= self.next_check:
+            if self.state.get("run_enabled") is True and self.running and not self.paused and now >= self.next_check:
                 self.step_guarded()
                 self.next_check = time.time() + self.interval
             waiting_for_fresh = (self.paused is not None and self.paused.kind == "full"
                                  and AUTO_REPLACE)
-            if self.running and waiting_for_fresh and now >= self.full_retry_at:
+            if self.state.get("run_enabled") is True and self.running and waiting_for_fresh and now >= self.full_retry_at:
                 self.retry_full()
             elif self.paused and not waiting_for_fresh and now >= self.next_beep:
                 beep()
@@ -987,6 +994,16 @@ class Worker(threading.Thread):
             self.staged.clear()
             self.status("That window is gone. Refresh windows and pick again.", "warn")
             return
+        if self.state.get("run_enabled") is not True:
+            self.status("Press Start before replacing an active chat.", "warn")
+            return
+        if self.paused and self.paused.kind in ("approval", "stop", "none", "format", "delivery"):
+            self.status("Resolve the current attention before replacing a chat.", "warn")
+            return
+        pending = self.state["stage"].get("pending")
+        if pending and pending.get("target") == role and pending.get("state") in ("sending", "unconfirmed"):
+            self.status("Resolve the uncertain delivery before replacing its chat.", "warn")
+            return
         self.bind(role, page)
         self.staged.clear()
         self.after_bind(role, page)
@@ -1014,7 +1031,8 @@ class Worker(threading.Thread):
         self.push_tabs()
         log(f"replace {role}")
         self.status(f"{role_label(role)} now uses the new chat.")
-        if self.paused and self.paused.role == role:
+        if (self.state.get("run_enabled") is True and self.paused and self.paused.role == role
+                and kind not in ("approval", "stop", "none", "format", "delivery")):
             self.paused = None
             self._clear_attention_state()
             self.running = True
@@ -1558,6 +1576,8 @@ class Worker(threading.Thread):
         return self.adopt_page(role, page, "pinned-goto")
 
     def retry_full(self):
+        if self.state.get("run_enabled") is not True:
+            return
         a = self.paused
         if not a or a.kind != "full" or not a.role:
             return
@@ -1603,6 +1623,36 @@ class Worker(threading.Thread):
     def begin(self, minutes):
         self.set_interval(minutes)
         self.refresh_tabs()
+        # Start is the only operation that restores operator run intent. A saved
+        # approval/STOP needs a new reply in its original chat, not just a button click.
+        if self.paused and self.paused.kind in ("approval", "stop", "none", "format", "delivery"):
+            a = self.paused
+            st = self.state["stage"]
+            if a.kind == "delivery":
+                resolved = st.get("pending") is None
+            else:
+                page = self.pages.get(a.role)
+                saved = self.state["urls"].get(a.role)
+                rid = None
+                if page is not None and saved and same_chat(page.url, saved) and not is_generating(page):
+                    rid, _ = last_message(page)
+                resolved = bool(rid and not str(rid).startswith("p-") and rid != st["baseline"]
+                                and handled_key(saved, rid) not in st["handled"] and not st["pending"])
+            if not resolved:
+                self.state["run_enabled"] = True
+                self.save()
+                self.running = True  # attention still prevents sends and auto-renew
+                self.ui.put(("running", False))
+                self.status(a.reason + " " + a.resume, "warn")
+                return
+        if self.paused and self.paused.kind == "full" and AUTO_REPLACE:
+            self.state["run_enabled"] = True
+            self.save()
+            self.running = True
+            self.full_retry_at = 0.0
+            self.ui.put(("running", False))
+            self.status("Resuming full-chat recovery.")
+            return
         missing = [r for r in ROLES if r not in self.pages]
         if missing and AUTO_REPLACE:
             for role in list(missing):
@@ -1621,9 +1671,10 @@ class Worker(threading.Thread):
         st = self.state["stage"]
         if st["active"] is None and not st["pending"]:           # fresh start
             st["pending"] = new_pending(START_ROLE, None, None)
+        self.state["run_enabled"] = True
+        self.state["attention"] = None
         self.save()
         self.paused = None
-        self._clear_attention_state()
         self.running = True
         self.next_check = 0.0
         self.ui.put(("attention", "", "", None))
@@ -1632,13 +1683,19 @@ class Worker(threading.Thread):
 
     def pause_by_user(self):
         self.running = False
-        self.paused = None
-        self._clear_attention_state()
-        self.ui.put(("attention", "", "", None))
+        self.state["run_enabled"] = False
+        # Keep attention, handled identities and the delivery journal intact.
+        self.save()
         self.ui.put(("running", False))
         self.status("Paused. Press Start to continue.")
 
     def check_now(self, minutes):
+        if self.state.get("run_enabled") is not True:
+            self.status("Paused. Press Start to continue.", "warn")
+            return
+        if self.paused and self.paused.kind in ("approval", "stop", "none", "format", "delivery", "full"):
+            self.status("Resolve the current attention before checking.", "warn")
+            return
         self.set_interval(minutes)
         st = self.state["stage"]
         if st["active"] is None and not st["pending"]:
@@ -1669,6 +1726,8 @@ class Worker(threading.Thread):
 
     # ---- one pass of the relay
     def step_guarded(self):
+        if self.state.get("run_enabled") is not True or self.paused is not None:
+            return
         try:
             self._step()
         except Attention as a:
@@ -1907,7 +1966,7 @@ class Worker(threading.Thread):
         # in the same chat (after the operator answers) is what continues the relay.
         st["handled"] = normalize_handled((st.get("handled") or []) + [key])
         st["baseline"] = rid
-        self.save()
+        # pause() saves the consumed reply and its attention in the same journal write.
         # Routine NEXT handoffs remain automatic; genuine approval requests do not.
         resume = (f"Answer in the {role_label(role)} chat, then press Start. The relay continues "
                   "from its next reply and sends no extra N.")
@@ -1936,7 +1995,7 @@ class Worker(threading.Thread):
             st["active"] = target
             st["baseline"] = p.get("source_reply_id")
             st["pending"] = None
-            self.save()
+            # pause() persists the stopped journal and its attention atomically.
             raise Attention("stop", "Legacy automatic approval halted; no approval was sent by this attempt.",
                             "Inspect the chat for a prior send. Respond manually before resuming.", target)
         page = self.page_for(target)
@@ -2109,6 +2168,9 @@ class Worker(threading.Thread):
     def approve(self):
         """Send APPROVE_TEXT to the chat that asked. Only after the operator clicked Approve and
         confirmed. It goes through the same journaled, confirmed send as N, so it cannot double."""
+        if self.state.get("run_enabled") is not True:
+            self.status("Paused. Press Start before approving.", "warn")
+            return
         a = self.paused
         st = self.state["stage"]
         if not a or a.kind != "approval" or not a.role or st["pending"]:
@@ -2117,10 +2179,10 @@ class Worker(threading.Thread):
         p = new_pending(a.role, a.role, st["baseline"])
         p["text"], p["approval"] = APPROVE_TEXT, True
         st["pending"] = p
+        self.state["attention"] = None
         self.save()
         log(f"approval requested by operator for {a.role}")
         self.paused = None
-        self._clear_attention_state()
         self.running = True
         self.ui.put(("attention", "", "", None))
         self.ui.put(("running", True))
@@ -2129,6 +2191,12 @@ class Worker(threading.Thread):
             self.next_check = time.time() + self.interval
 
     def resolve_delivery(self, arrived):
+        if self.state.get("run_enabled") is not True:
+            self.status("Paused. Press Start before resolving delivery.", "warn")
+            return
+        if not self.paused or self.paused.kind != "delivery":
+            self.status("No uncertain delivery is waiting for confirmation.", "warn")
+            return
         p = self.state["stage"]["pending"]
         if not p:
             return
@@ -2136,9 +2204,9 @@ class Worker(threading.Thread):
             self.finalize(p)
         else:
             p["state"], p["dest_before"], p["own_draft_ok"] = "queued", None, True
-            self.save()
+        self.state["attention"] = None
+        self.save()
         self.paused = None
-        self._clear_attention_state()
         self.running = True
         self.next_check = 0.0
         self.ui.put(("attention", "", "", None))

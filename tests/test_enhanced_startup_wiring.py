@@ -153,3 +153,89 @@ def test_explicit_dimensions_and_standalone_behavior(startup):
     assert not memory.embeddings_deferred and memory.vector_memory.loaded
     assert memory.vector_memory.vector_dim == 8
     assert memory.vector_memory.embedding_model == "explicit-label"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("faiss_available", [False, True])
+def test_automatic_health_and_pressure_cleanup_preserve_history(
+        startup, monkeypatch, enabled, faiss_available):
+    from project_guardian.runtime_health import create_guardian_health_checks, HealthStatus
+    from project_guardian.monitoring import SystemMonitor, CLEANUP_REASON_SYSTEM_MEMORY_PRESSURE
+    monkeypatch.setattr(mv, "FAISS_AVAILABLE", faiss_available)
+    index = Path(startup.config["index_path"])
+    metadata = Path(startup.config["metadata_path"])
+    receipt = Path(str(metadata) + ".generation.json")
+    index.write_text(json.dumps({"dim": 384, "rows": [[9.] * 384]}))
+    metadata.write_text(json.dumps([{"text": "legacy row"}]))
+    memory = startup.compose()
+    memory.remember(TEXT, priority=0.9)
+    memory.remember(TEXT + " second", priority=0.9)
+    if enabled:
+        startup.immediate(memory)
+    paths = [Path(startup.filepath), index, metadata, receipt]
+    def disk():
+        return [p.read_bytes() if p.exists() else None for p in paths]
+    before = disk()
+    owner = SimpleNamespace(memory=memory, config={"memory_cleanup_threshold": 1})
+    result = create_guardian_health_checks(owner)["memory_count"]()
+    assert result.status == HealthStatus.WARNING
+    assert result.details["no_op_reason"] == "explicit_cleanup_required"
+    assert result.details["action_taken"] is False
+    monitor = SystemMonitor(memory, owner)
+    for reason in ("memory_count_threshold", CLEANUP_REASON_SYSTEM_MEMORY_PRESSURE):
+        result = monitor._perform_cleanup(1, reason=reason, system_memory_percent=0.99)
+        assert result["outcome"] == "skipped_explicit_cleanup_required"
+        assert not result["attempted"] and not result["action_taken"]
+        assert result["memory_before"] == result["memory_after"] == 2
+        assert result["vector_rebuild_status"] == "not_attempted"
+    assert disk() == before and not startup.calls
+    if not enabled and faiss_available:
+        assert not memory.vector_memory.loaded
+
+
+@pytest.mark.parametrize("with_monitor", [False, True])
+def test_heartbeat_never_unwraps_enhanced_for_automatic_trim(startup, monkeypatch, with_monitor):
+    import sys
+    from project_guardian import monitoring
+    memory = startup.compose()
+    memory.remember(TEXT, priority=0.9)
+    memory.remember(TEXT + " second", priority=0.9)
+    before = Path(startup.filepath).read_bytes()
+    # Isolate cleanup behavior from the unrelated heartbeat pulse write.
+    monkeypatch.setattr(memory, "remember", lambda *a, **k: None)
+    owner = SimpleNamespace(memory=memory, config={})
+    monitor = monitoring.SystemMonitor(memory, owner) if with_monitor else None
+    heartbeat = monitoring.Heartbeat(memory, system_monitor=monitor)
+    if monitor:
+        monkeypatch.setattr(monitor, "_queue_or_write_memory", lambda *a, **k: None)
+    heartbeat._high_water = 1
+    heartbeat._low_water = 0
+    heartbeat.running = True
+    monkeypatch.setattr(heartbeat, "_update_health_metrics", lambda: None)
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(percent=1)))
+    monkeypatch.setattr(monitoring.time, "sleep", lambda *a: setattr(heartbeat, "running", False))
+    heartbeat._beat()
+    assert not heartbeat._cleanup_active
+    assert Path(startup.filepath).read_bytes() == before
+    assert memory.get_memory_count() == 2 and not startup.calls
+    assert not memory.vector_memory.loaded
+
+
+def test_shared_cleanup_policy_preserves_basic_and_explicit_enhanced(startup):
+    from project_guardian.memory import MemoryCore
+    from project_guardian.memory_cleanup import automatic_consolidation_allowed
+    from project_guardian.runtime_health import create_guardian_health_checks
+    basic = MemoryCore(startup.filepath)
+    assert automatic_consolidation_allowed(basic)
+    basic.remember(TEXT, priority=0.9)
+    basic.remember(TEXT + " second", priority=0.9)
+    owner = SimpleNamespace(memory=basic, config={"memory_cleanup_threshold": 1})
+    create_guardian_health_checks(owner)["memory_count"]()
+    assert basic.get_memory_count() == 1
+    enhanced = startup.reopen()
+    assert not automatic_consolidation_allowed(enhanced)
+    enhanced.remember(TEXT + " third", priority=0.9)
+    result = enhanced.consolidate(max_memories=1)
+    assert result["final_count"] == 1
+    assert enhanced.get_memory_count() == 1

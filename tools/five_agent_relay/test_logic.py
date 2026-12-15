@@ -65,6 +65,10 @@ def main():
     relay.log("hello")
     check("log appends", os.path.getsize(relay.LOG_FILE) > 10)
 
+    text, path, digest = relay.resolve_agent_prompt("FIX")
+    check("resolve FIX prompt", bool(text) and path and digest)
+    check("load FIX prompt", relay.load_agent_prompt("FIX") == text)
+
     print("\nAll logic checks passed.")
 
 

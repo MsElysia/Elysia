@@ -57,6 +57,8 @@ CDP_RETRY_BASE_SEC = 5           # first CDP reconnect wait; doubles up to 60s
 MAX_RETIRED_PER_ROLE = 40
 RENEW_REPLY_WAIT_SEC = 600       # wait for the pasted agent prompt to finish answering
 NEW_CHAT_IN_PROJECT = "New chat in Elysia"  # aria-label; falls back to plain New chat
+# Default bundled prompts (shipped with the tool). At runtime, load_agent_prompt() prefers
+# an Elysia-managed copy when present so the project can evolve prompts via PRs.
 AGENT_PROMPT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_instructions")
 AGENT_PROMPT_FILES = {
     "FIX": "1 FIX.txt",
@@ -65,6 +67,13 @@ AGENT_PROMPT_FILES = {
     "VERIFY": "4 VERIFY.txt",
     "ORCHESTRATOR": "5 ORCHESTRATOR.txt",
 }
+# Extra roots to search (env wins). Evolved prompts live in the Elysia tree and are not frozen.
+ELYSIA_PROMPT_HINTS = [
+    os.environ.get("ELYSIA_RELAY_PROMPTS", "").strip(),
+    r"C:\Users\Owner\Elysia-Windows-Release\tools\five_agent_relay\agent_instructions",
+    r"C:\Users\Owner\Elysia-FiveAgentRelay-Packet\tools\five_agent_relay\agent_instructions",
+    r"C:\Users\Owner\Elysia\tools\five_agent_relay\agent_instructions",
+]
 
 # ChatGPT page elements (CSS). Each list is tried in order.
 STOP_BUTTON = ('[data-testid="stop-button"], button[aria-label="Stop generating"], '
@@ -612,25 +621,62 @@ def landed(page, pending):
         return False
 
 
-def load_agent_prompt(role):
-    """Read the on-disk agent prompt for this role (agent_instructions/)."""
+def prompt_search_dirs():
+    """Dirs to try for role prompts, newest/project-managed first, bundled last."""
+    out, seen = [], set()
+    for d in ELYSIA_PROMPT_HINTS + [AGENT_PROMPT_DIR, os.path.join(BASE, "agent_instructions")]:
+        if not d:
+            continue
+        path = os.path.normpath(d)
+        key = path.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.isdir(path):
+            out.append(path)
+    return out
+
+
+def resolve_agent_prompt(role):
+    """Locate the prompt file Elysia currently wants for this role.
+
+    Returns (text, path, sha12) or (None, None, None). Project-managed copies win over the
+    bundled fallback so ORCHESTRATOR/FIX can evolve prompts through normal PRs.
+    """
     name = AGENT_PROMPT_FILES.get(role)
     if not name:
-        return None
-    path = os.path.join(AGENT_PROMPT_DIR, name)
-    try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read().strip()
-        return text or None
-    except OSError as e:
-        log(f"prompt load failed for {role}: {e}")
-        return None
+        return None, None, None
+    last_err = None
+    for folder in prompt_search_dirs():
+        path = os.path.join(folder, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read().strip()
+            if not text:
+                continue
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+            return text, path, digest
+        except OSError as e:
+            last_err = e
+            continue
+    if last_err:
+        log(f"prompt load failed for {role}: {last_err}")
+    return None, None, None
+
+
+def load_agent_prompt(role):
+    """Read the current agent prompt text for this role (Elysia-evolved copy preferred)."""
+    text, path, digest = resolve_agent_prompt(role)
+    if text and path:
+        log(f"prompt {role}: {path} sha256={digest}")
+    return text
 
 
 def full_resume(role):
     if AUTO_RENEW:
         return (f"The relay will try to delete the full '{role}' chat, open a new one in Elysia, "
-                f"paste agent_instructions\\{AGENT_PROMPT_FILES.get(role, '?')}, rename it to "
+                f"paste the current agent prompt for '{role}' (from Elysia's "
+                f"tools/five_agent_relay/agent_instructions when present), rename it to "
                 f"'{role_label(role)}', pin it, and continue. If that fails, pin a fresh chat "
                 f"named '{role}' yourself.")
     if AUTO_REPLACE:
@@ -1205,14 +1251,15 @@ class Worker(threading.Thread):
         """Delete the full chat, paste the agent prompt into a new one, rename, pin, adopt."""
         if not AUTO_RENEW:
             return False
-        prompt = load_agent_prompt(role)
+        prompt, prompt_path, prompt_digest = resolve_agent_prompt(role)
         if not prompt:
             raise Attention(
                 "setup",
                 f"No agent prompt file for {role_label(role)}.",
-                f"Add {AGENT_PROMPT_FILES.get(role, role + '.txt')} under agent_instructions\\, "
-                "then press Start.",
+                f"Add {AGENT_PROMPT_FILES.get(role, role + '.txt')} under agent_instructions\\ "
+                "(or set ELYSIA_RELAY_PROMPTS), then press Start.",
                 role)
+        log(f"{role}: using prompt {prompt_path} sha256={prompt_digest}")
         page = self.pages.get(role)
         if page is None or page.is_closed():
             page = self.claim_role_window(role)
@@ -1253,7 +1300,7 @@ class Worker(threading.Thread):
             log(traceback.format_exc())
             self.sidebar_note = f" (Auto-renew: failed to paste prompt: {type(e).__name__}: {e})"
             return False
-        log(f"{role}: agent prompt sent ({len(prompt)} chars)")
+        log(f"{role}: agent prompt sent ({len(prompt)} chars, sha256={prompt_digest})")
 
         # 4) Wait for the prompt reply to finish.
         ok, why = self.wait_prompt_answered(page, role)

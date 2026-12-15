@@ -27,7 +27,9 @@ The FIX / TEST / INTEGRATE / VERIFY / ORCHESTRATOR ChatGPT cycle is driven by a 
 
 - Path: [`tools/five_agent_relay/`](tools/five_agent_relay/)
 - Install: `tools\five_agent_relay\install.bat`
-- Prompts pasted on full-chat renew: `tools/five_agent_relay/agent_instructions/`
+- Role prompts: `tools/five_agent_relay/agent_instructions/` — **project-owned and evolvable** via the normal agent cycle (not a frozen external copy)
 - Assignment notes for #212: `tools/five_agent_relay/ASSIGNMENT_FOR_212.md`
+
+When a ChatGPT role chat is renewed, the relay pastes whatever prompt version is currently in that folder (or `ELYSIA_RELAY_PROMPTS`). Improving routing/format rules means editing those files, testing, and integrating — the next renew picks them up.
 
 Do not fold this into `elysia/agents/` or the packaged Windows app. It attaches to a local Edge DevTools port and only runs on the operator machine.

@@ -17,7 +17,9 @@ so the manual ChatGPT agent cycle is versioned with the project, installable fro
 
 ## Why
 
-The relay is already proven on the operator machine (handoffs, full-chat auto-renew from `agent_instructions/`, crash-safe pending state). It belongs beside `tools/windows_sync/`, not inside the Windows runtime or `elysia/agents/`.
+The relay is already proven on the operator machine (handoffs, full-chat auto-renew, crash-safe pending state). It belongs beside `tools/windows_sync/`, not inside the Windows runtime or `elysia/agents/`.
+
+The important difference from keeping prompts only beside the desktop shortcut: **Elysia can evolve the five role prompts**. They stop being static operator paste-files and become repo artifacts under `tools/five_agent_relay/agent_instructions/`. ORCHESTRATOR/FIX may improve routing and response rules through #212; after INTEGRATE, the next auto-renew pastes the new text.
 
 ## Scope (FIX)
 

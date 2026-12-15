@@ -2,7 +2,11 @@
 
 Operator tooling for the Elysia manual development cycle (FIX / TEST / INTEGRATE / VERIFY / ORCHESTRATOR).
 
-It attaches to a local Edge profile over CDP (`127.0.0.1:9222`), reads finished ChatGPT replies, and sends `N` (or approved text) to the next role. When a conversation hits ChatGPT’s length limit it can auto-renew: open a new Elysia-project chat, paste the matching file from `agent_instructions/`, rename, pin, and continue.
+It attaches to a local Edge profile over CDP (`127.0.0.1:9222`), reads finished ChatGPT replies, and sends `N` (or approved text) to the next role. When a conversation hits ChatGPT’s length limit it can auto-renew: open a new Elysia-project chat, paste the current role prompt, rename, pin, and continue.
+
+### Evolving prompts (not static)
+
+`agent_instructions/` is the **starting** copy. Once this tool lives in the Elysia repo, FIX / ORCHESTRATOR can change those files through the normal #212 cycle. On each renew the relay prefers the project-managed files (or `ELYSIA_RELAY_PROMPTS`) over any older bundled copy, and logs path + content hash so you can see which prompt generation was pasted.
 
 This is **not** part of the Elysia runtime. It does not call models or GitHub APIs itself.
 

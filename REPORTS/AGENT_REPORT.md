@@ -3577,3 +3577,39 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## 2026-12-15 diff compared path scope
+
+**Status:** COMPLETE on this branch. Not on `main`. No PR.
+
+**Implementation commit:** `c6c0969027d4d02079200659fecd4ab1a9f535d2`
+
+**Base:** `722d8e4fe85d7e42ac34066c2d651849d15e734c` (`origin/main`). Not based on the 2026-12-14 diff mutation-file branch.
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_diff_compared_path.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `GET /diff` returns HTTP 400 `Invalid path` when the compared path is empty, absolute, contains `..`, or resolves outside the repository, including a symlink to a file, a symlink directory, or a dangling symlink. The check runs after the path is found in the payload and before that file is opened. The response detail does not include the path. A path that is not listed still returns HTTP 400 `Path not in mutation touched_paths`. A relative file inside the repository, a symlink to another file inside the repository, and a missing relative file inside the repository still reach the renderer.
+
+**Before:** At `/tmp/elysia-before-diff-path`, TestClient and live uvicorn on port 41987 returned HTTP 500 `Internal Server Error` for an absolute path, a `..` path, a symlink out of the repository, and an in-repository file. The traceback is Starlette `TypeError: unhashable type: 'dict'` at `diff_viewer` after the read block. The outside file was mode `000`. Reaching the template means the read was attempted and `IOError` was swallowed. That is not HTTP 400.
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_diff_compared_path.py -v --tb=short` — 2 passed. TestClient and live uvicorn on loopback. After probe at `/tmp/elysia-after-diff-path` on port 42033 returned HTTP 400 `{"detail":"Invalid path"}` for the absolute path, the `..` path, and the symlink. The secret text, `Permission denied`, and `Expecting value` were absent. `GET /diff` for `notes/fictional.txt` still returns HTTP 500 `Internal Server Error` from `TypeError: unhashable type: 'dict'`. Fictional names only. No external service.
+
+**Limitations:**
+- A valid in-repo diff still does not render on Starlette 1.7.0. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- `GET /diff` on this branch still reads a mutation file that resolves outside `MUTATIONS/`. Reproduced `GET /diff?mutation=linked.json&path=notes/fictional.txt` HTTP 500 `Expecting value`. That fix stays on `origin/cursor/product-workflow-improvements-d0c4` (`aff8481`, handoff `f47d5d0`). Do not copy it.
+- `GET /mutations/{filename}` still reads a symlink outside `MUTATIONS/` on this branch. That fix stays on `origin/cursor/bc-17e506a8-8e60-4e52-80ba-2aaa8451ac95-8579` (`df8bbea`, handoff `29886d4`). Payload-path, blank-path, and payload-overwrite fixes stay on `origin/cursor/bc-d693305a-9072-4b3b-b407-fd19be787718-130a` (`273fcef`, handoff `d753349`), `origin/cursor/bc-07ec7a51-092b-4660-85a3-c657a5befd36-1d14` (`d721ecd`, handoff `3d7562a`), and `origin/cursor/bc-4b39d6fd-78c2-4e7f-b733-cfa9c6f3e8ba-602a` (`7f28626`, handoff `bc85615`). Do not copy them.
+- The older combined diff path check stays on `origin/cursor/bc-2e19e771-d34d-4cf3-888b-9212688d1c7b-0787` (`ea090de`, handoff `7181c52`). This branch does not copy that branch's mutation-filename helper.
+- `GET /history/run-once/linked.json` at the same after probe returned HTTP 500 `Permission denied` after following a symlink from `REPORTS/run_once_history/` to the outside file. `inside.json` still reaches the renderer and returns HTTP 500 from the Starlette template error. `GET /history/acceptance/{filename}` uses the same join and was not probed.
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 (`fix/task039-ea02-canonical-reconcile`, `project_guardian/ui_control_panel.py` and `tests/test_document_ingestion_workflow.py`) still owns the panel document-preview change. Open draft PR #253 (`fix/ea06b-r2-caller-boundary`) is the caller-boundary regression and was not edited.
+- `project_guardian/__init__.py` still imports missing `project_guardian.module_activity`. Do not add that module here. `python -m uvicorn project_guardian.ui.app:app` still exits 1. The tests load `project_guardian.ui.app` without that package init.
+- Functional runtime safety today is `bc-a3dc0748` on `origin/cursor/runtime-safety-and-startup-1a14` (`1588835`): `elysia/cli.py`, `elysia/core/proposal_system.py`, `elysia/runtime.py`, `tests/test_elysia_runtime_heartbeat_truth.py`, and `tests/test_elysia_runtime_lifecycle.py` only. It was idle and was not edited. No memory-workflow lane ran today.
+
+**Queue:** `CURRENT_TASK: NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb` on `origin/codex/limited-live-activation-wrapper`. Do not implement live memory or vector writes.
+
+**Next action:** Refuse `GET /history/run-once/{filename}` when the history file resolves outside `REPORTS/run_once_history/`, before that file is read. Do not copy the Starlette page-render fix, the diff mutation-file check, the mutation-detail file check, the payload-path check, the blank-path check, the payload overwrite fix, or this compared-path check. Re-check PR #235 and PR #253 before editing `project_guardian/ui_control_panel.py`. A branch commit is not integrated product readiness.

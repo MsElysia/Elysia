@@ -25,6 +25,33 @@ from project_guardian.memory import MemoryCore
 mem = MemoryCore(store, enable_timeline_logging=False, enable_vector_search=False)
 lib = DocumentLibrary(mem)
 
+def folder_case(mode):
+    from project_guardian.local_documents_search import (
+        DocumentSearchError, folder_fingerprint, search_local_documents, verify_document_matches,
+    )
+    folder = Path(store).parent / 'sources'
+    folder.mkdir()
+    travel = folder / 'travel.txt'
+    travel.write_text('Travel USD 120', encoding='utf-8')
+    identity = folder_fingerprint(str(folder))
+    hits = search_local_documents(str(folder), 'travel', authorize_search=True)['matches']
+    if not hits or not verify_document_matches(str(folder), hits, authorize_search=True)['ok']:
+        raise RuntimeError('folder baseline missing')
+    if mode == 'edit':
+        travel.write_text('Travel USD 150', encoding='utf-8')
+    elif mode == 'unrelated':
+        (folder / 'other.txt').write_text('Juniper', encoding='utf-8')
+    elif mode == 'missing':
+        travel.unlink()
+    try:
+        ok = verify_document_matches(str(folder), hits, authorize_search=mode != 'denied')['ok']
+    except DocumentSearchError:
+        ok = False
+    if ok != (mode in ('clean', 'unrelated')):
+        raise RuntimeError('unexpected folder decision for ' + mode)
+    return dict(folder_case=mode, same_folder=identity == folder_fingerprint(str(folder)), verified=ok)
+
+
 def integrity_case(mode):
     import hashlib
     from project_guardian.document_ingestion import extract_chunks
@@ -60,6 +87,73 @@ def integrity_case(mode):
     first, middle, _ = sorted(chunks(rows), key=lambda r: r['metadata']['chunk_number'])
     if 'Meridian' not in middle['thought']:
         raise RuntimeError('fixture layout changed')
+    if action == 'freshness':
+        from project_guardian.document_ingestion import VERSION, digest
+
+        def manifest(items):
+            return sorted(signature(r['thought'], r['metadata']) for r in chunks(items))
+
+        def receipt(items):
+            return [r['metadata'] for r in items if r['category'] == 'document_source'
+                    and r['metadata']['source_id'] == source][-1]
+
+        def highlight(adapter):
+            evidence = build_context_from_adapter(adapter, 'Meridian color', {})['evidence']
+            excerpts = [h['text'] for item in evidence for h in item.get('highlights', [])]
+            return [c for c in ('violet', 'orange') if any(c in t for t in excerpts)]
+
+        adapter = reopen()
+        core = adapter.memory
+        if highlight(adapter) != ['violet'] or manifest(core.memory_log) != expected:
+            raise RuntimeError('clean baseline missing')
+        baseline = receipt(rows).copy()
+        if mode == 'unrelated':
+            lib.import_bytes('third.txt', b'Willow')
+        elif mode == 'replace':
+            original.write_bytes(raw.replace(b'violet', b'orange'))
+        elif mode == 'absent':
+            original.unlink()
+        elif mode == 'live':
+            target = next(r for r in chunks(core.memory_log) if 'Meridian' in r['thought'])
+            target['thought'] = target['thought'].replace('violet', 'orange')
+        elif mode == 'reload':
+            adapter = reopen()
+            core = adapter.memory
+            highlight(adapter)
+        elif mode != 'clean':
+            if mode == 'disk':
+                middle['thought'] = middle['thought'].replace('violet', 'orange')
+            elif mode == 'position':
+                middle['metadata']['start'] += 1
+            elif mode == 'version':
+                receipt(rows)['processing_version'] = 'fixture-old'
+            elif mode == 'withdrawn':
+                receipt(rows)['status'] = 'failed'
+            else:
+                raise ValueError(mode)
+            path.write_text(json.dumps(rows), encoding='utf-8')
+
+        # Compare observations only. A writer fence would mutate persistence state.
+        changed = core._current_primary_digest() != core._primary_digest
+        current = json.loads(path.read_text(encoding='utf-8'))
+        data = original.read_bytes() if original.exists() else None
+        matches = data is not None and 'doc_' + digest(data) == source
+        valid = receipt(current) == baseline == receipt(core.memory_log)
+        if baseline['processing_version'] != VERSION or baseline['status'] != 'completed':
+            raise RuntimeError('invalid baseline')
+        live = manifest(core.memory_log)
+        saved = manifest(current)
+        reuse = matches and valid and live == saved == expected
+        # Independent direct re-extraction control on the current managed copy.
+        fresh = None if data is None else sorted(
+            signature(t, m) for t, m in extract_chunks(original, '.txt', source)['chunks'])
+        direct = data == raw and valid and live == saved == fresh
+        if reuse != direct or direct != (mode in ('clean', 'reload', 'unrelated')):
+            raise RuntimeError('unexpected decision for ' + mode)
+        return dict(case=mode, primary_changed=changed, source_matches=matches,
+                    receipt_matches=valid, live_matches=live == expected, saved_matches=saved == expected,
+                    reuse=reuse, loaded_chat=highlight(adapter), reopened_chat=highlight(reopen()))
+
     if mode == 'missing':
         rows.remove(middle)
     elif mode == 'repeat':
@@ -105,10 +199,10 @@ def integrity_case(mode):
                 chat=[c for c in ('violet', 'orange', 'yellow') if any(c in t for t in excerpts)])
 
 
-if action == 'integrity':
+if action in ('integrity', 'freshness'):
     import contextlib, io
     with contextlib.redirect_stdout(io.StringIO()):
-        result = integrity_case(name)
+        result = folder_case(name[7:]) if name.startswith('folder:') else integrity_case(name)
     print(json.dumps(result))
     sys.exit()
 
@@ -205,16 +299,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', type=Path, default=ROOT)
     parser.add_argument('--ui', type=Path, default=ROOT)
-    parser.add_argument('--integrity', action='store_true', help='Run Python-only receipt diagnostics')
+    diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument('--freshness', action='store_true', help='Compare source checks with extraction')
+    diagnostics.add_argument('--integrity', action='store_true', help='Run Python-only receipt diagnostics')
     args = parser.parse_args()
-    if args.integrity:
-        for mode in ('clean', 'missing', 'repeat', 'changed', 'rehashed', 'no_original',
-                     'renamed', 'new_version', 'denied'):
+    if args.integrity or args.freshness:
+        if args.freshness:
+            action = 'freshness'
+            modes = ('clean', 'reload', 'unrelated', 'disk', 'live', 'position',
+                     'replace', 'absent', 'version', 'withdrawn',
+                     'folder:clean', 'folder:edit', 'folder:unrelated', 'folder:missing', 'folder:denied')
+        else:
+            action = 'integrity'
+            modes = ('clean', 'missing', 'repeat', 'changed', 'rehashed', 'no_original',
+                     'renamed', 'new_version', 'denied')
+        for mode in modes:
             with tempfile.TemporaryDirectory() as d:
                 store = Path(d) / 'memory.json'
                 store.write_text('[]', encoding='utf-8')
                 result = subprocess.run([sys.executable, '-B', '-c', WORKER, str(args.backend.resolve()),
-                                str(store), 'integrity', mode], cwd=d, check=True, timeout=90,
+                                str(store), action, mode], cwd=d, check=True, timeout=90,
                                stdout=subprocess.PIPE, text=True)
                 print(json.dumps(json.loads(result.stdout.splitlines()[-1])))
         return

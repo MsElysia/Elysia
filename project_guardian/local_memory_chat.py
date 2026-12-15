@@ -975,6 +975,54 @@ _LABOR_RATE_RE = re.compile(
 )
 
 
+def _model_continuity_context(context: Mapping[str, Any]) -> Dict[str, Any]:
+    """Project computed summaries for model use, without altering stored evidence."""
+    projected = dict(context)
+    for key in ("estimate_bundle", "estimate_draft"):
+        summary = projected.get(key)
+        if summary is None:
+            continue
+        if isinstance(summary, Mapping) and summary.get("stale") is True:
+            projected[key] = {
+                "stale": True,
+                "status": "unavailable",
+                "reason": "Computed result invalidated; recompute the affected task first.",
+            }
+            continue
+        # Older verified results omit stale (the dashboard projects this as None).
+        # Accept that legacy shape only when the expected summary is present.
+        valid = isinstance(summary, Mapping) and (
+            summary.get("stale") is False or summary.get("stale") is None
+        )
+        if valid:
+            approved = summary.get("approved")
+            valid = (approved is None or type(approved) is bool) and not summary.get("stale_reason")
+        if valid and key == "estimate_bundle":
+            subtotal = summary.get("subtotal_usd")
+            valid = (
+                isinstance(subtotal, str)
+                and re.fullmatch(r"-?[0-9]+(?:\.[0-9]{1,2})?", subtotal.strip()) is not None
+                and isinstance(summary.get("components"), dict)
+            )
+        elif valid:
+            preview = summary.get("preview")
+            digest = summary.get("draft_sha256")
+            valid = (
+                isinstance(preview, str) and bool(preview.strip())
+                and isinstance(digest, str)
+                and re.fullmatch(r"[a-fA-F0-9]{64}", digest) is not None
+            )
+        if valid:
+            projected[key] = dict(summary)
+        else:
+            projected[key] = {
+                "stale": None,
+                "status": "unavailable",
+                "reason": "Computed summary validity is unavailable; verify before use.",
+            }
+    return projected
+
+
 def converse_bundle(
     bundle: Mapping[str, Any],
     question: str,
@@ -1072,7 +1120,9 @@ def converse_bundle(
             "operator_task_state.completed_steps as the only verified completed work. Never invent "
             "missing objectives or next steps and never mark steps complete yourself; if continuity "
             "fields are incomplete, say what is missing. Tool results come from the host. "
-            "Checkpoints never grant tool permission."
+            "An unavailable computed estimate or draft is not current evidence. Do not "
+            "reconstruct it from historical conversation; report that verification or "
+            "recomputation is needed. Checkpoints never grant tool permission."
         )
         + labor_hint
         + (
@@ -1097,7 +1147,7 @@ def converse_bundle(
         "capabilities": catalog,
     }
     if continuity_context is not None:
-        payload["continuity"] = dict(continuity_context)
+        payload["continuity"] = _model_continuity_context(continuity_context)
     messages = [
         {"role": "system", "content": instruction},
         {

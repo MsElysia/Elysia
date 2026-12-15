@@ -74,6 +74,7 @@ def main():
     test_safe_renewal()
     test_legacy_pending()
     test_durable_pause()
+    test_delivery_identity()
 
     # Soft rotate: write a tiny log then force size check path exists
     with open(relay.LOG_FILE, "w", encoding="utf-8") as f:
@@ -124,7 +125,7 @@ def test_safe_renewal():
                 result = False
         if mode == "healthy":
             check("renew preserves old and adopts fresh", result and events ==
-                  ["send", "rename", "pin", "retire", "adopt"])
+                  ["send", "rename", "pin", "adopt"])
         elif mode == "unconfirmed":
             check("uncertain renewal stops without resend", not result and events == ["send"])
         else:
@@ -241,6 +242,62 @@ def test_durable_pause():
             w.begin(1)
         check("Start after fresh reply clears " + kind, w.paused is None
               and w.state["attention"] is None and w.running)
+
+
+
+def test_delivery_identity():
+    old = "https://chatgpt.com/c/test-old"
+    fresh = "https://chatgpt.com/c/test-new"
+    source = "https://chatgpt.com/c/fix-old"
+    for phase in ("queued", "sending", "unconfirmed"):
+        s = relay.default_state()
+        s["run_enabled"] = True
+        s["urls"] = {"FIX": source, "TEST": old}
+        st = s["stage"]
+        st["active"] = "FIX"
+        p = relay.new_pending("TEST", "FIX", "source-reply")
+        p["state"] = phase
+        if phase != "queued":
+            p["dest_before"] = {"reply_id": "before", "user_count": 3, "turn_key": "key"}
+        st["pending"] = p
+        relay.save_state(s)
+        w = relay.Worker(queue.Queue())
+        new_page = SimpleNamespace(url=fresh, is_closed=lambda: False)
+        source_page = SimpleNamespace(url=source, is_closed=lambda: False)
+        w.pages = {"FIX": source_page, "TEST": new_page}
+        w.read_all_windows = lambda: [{"title": "2 TEST", "href": fresh, "page": new_page}]
+        w.page_ready = w.wait_page_ready = lambda *a: (True, "")
+        w.ensure_browser = lambda *a, **k: True
+        w.chatgpt_pages = lambda: [source_page, new_page]
+        observed = []
+        w.deliver = lambda: observed.append(w.page_for("TEST").url)
+        w.step_guarded()
+        reloaded = relay.load_state()
+        if phase == "queued":
+            check("queued may move", observed == [fresh] and reloaded["urls"]["TEST"] == fresh
+                  and reloaded["stage"]["pending"]["state"] == "queued"
+                  and reloaded["retired"]["TEST"] == ["test-old"])
+        else:
+            check("uncertain original retained " + phase, not observed
+                  and w.paused.kind == "delivery" and reloaded["urls"]["TEST"] == old
+                  and reloaded["stage"]["pending"] == p and not reloaded["retired"])
+            w2 = relay.Worker(queue.Queue())
+            w2.pages = {"TEST": new_page}
+            w2.ensure_browser = lambda *a, **k: True
+            w2.chatgpt_pages = lambda: [new_page]
+            check("automatic renewal refuses locked destination " + phase,
+                  not w2.auto_replace("TEST") and not w2.renew_full_chat("TEST"))
+            try:
+                w2.bind("TEST", new_page)
+            except relay.Attention:
+                pass
+            else:
+                raise AssertionError("locked direct bind succeeded")
+            original_page = SimpleNamespace(url=old, is_closed=lambda: False)
+            w2.chatgpt_pages = lambda: [new_page, original_page]
+            check("same conversation rematches " + phase, w2.page_for("TEST") is original_page)
+            check("source lock retained " + phase, w2.locked_chat("FIX") == source)
+            check("journal still unchanged " + phase, relay.load_state()["stage"]["pending"] == p)
 
 
 if __name__ == "__main__":

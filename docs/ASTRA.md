@@ -4,6 +4,31 @@
 
 This is a proposal and a reproducible diagnostic. [Master authority](https://github.com/MsElysia/Elysia/issues/11), AGENTS.md and existing protections apply. The [manual](https://github.com/MsElysia/Elysia/issues/212) and [automatic](https://github.com/MsElysia/Elysia/issues/233) orchestrators own selection and dispatch. Preserve active work. Check for an existing fix or assignment before starting any item. No runtime change, deployment, provider use or autonomy is requested here.
 
+## ASTRA 39 | Document queue integration
+
+[EA-02 and EA-03](https://github.com/MsElysia/Elysia/issues/232) · 15 December 2026 · [Canonical to staging](https://github.com/MsElysia/Elysia/compare/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58...3e1804e978ad662a248bc0906ad590d76fda154a) · Offline rehearsal only. Existing orchestrators retain assignment and integration control.
+
+**Recover the queue changes together.** Staging has two unique commits and lacks 79 canonical commits. The complete incoming comparison covers three paths. Preserve the canonical backend. Do not replace the entire dashboard with staging.
+
+| Synthetic event | Canonical UI with canonical importer | Rehearsed UI with canonical importer |
+|---|---|---|
+| All succeed, double Save, or drop D during save | ABC once in each case | ABC once in each case |
+| Switch selection to D after previewing ABC, invoke Save | ABC persisted | Nothing persisted until another preview and Save |
+| B fails before writing | AC persisted. No retry offered | Only B retried. ABC persisted |
+| Cancel after A starts | A persisted. B and C lost from the queue | A persisted. Only BC retried |
+| B succeeds but its reply is lost | ABC persisted. Queue cleared without confirming B | Only B retried. Importer confirmed duplicate. ABC persisted once |
+
+**Reproduce.** Run [the queue probe](../tools/astra_queue_probe.py) from this proposal with Python 3 and Node on trusted disposable checkouts. Pass `--backend PATH` for canonical and `--ui PATH` for each UI. The defaults point to this script's checkout. A nonzero result is expected on the original canonical UI. The staged UI and the locally combined UI produced identical results. The probe uses the embedded queue functions and real TXT preview, extraction, import, receipt readback and chunk counts. Each backend operation starts a new process. The browser DOM, transport and injected failures are simulated. The UI stays open. A page reload, real HTTP permissions, Windows and other document types remain untested. Drop during a save only checks that D did not enter this batch.
+
+**Integration recipe for the reviewed revisions.** Refresh both refs first. Use the original merge base `6e98a5387424c4d017407671e1709db6154cf47e`, canonical `95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58` and staging `3e1804e978ad662a248bc0906ad590d76fda154a`. Check the exact diff and both relays before assigning work.
+
+1. A local three-way file merge of `project_guardian/ui_control_panel.py` preserved canonical and applied the six queue hunks without conflict. Resulting Git blob `7c19323e3a62b9255e2084e160bbcce110c2d058`.
+2. `tests/test_document_ingestion_workflow.py` conflicted at the end. The staged file began with the entire base file. Preserve canonical and append only the 33 additional lines from staging. The result retained 22 existing test functions and added two distinct queue tests. Blob `1c30f5bcea9c76571992b4d8e03ff3a14fd81b2c`.
+3. Include `tests/test_document_save_queue.js` from staging unchanged. Blob `d79fd67b3cabd06003e1d74383de3f9c84af56ae`. Both new Python test functions passed when invoked directly on the combined files. The standalone Node test also passed. The full 24-function suite was not run.
+4. Independently test the real entry point, including permission denial, lost acknowledgements, cancellation and restart. Check the original association and disclosure tests. Require no duplicate chunks or completed sources. Refresh expected hashes and repeat verification if either input changes.
+
+**Next check.** A live queue can retain File objects across backend restarts. On a browser reload, prove the operator can reconcile completed receipts and safely reselect missing work without restoring private file data or retrying silently.
+
 ## ASTRA 38 | What still needs implementation
 
 15 December 2026 · [Canonical](https://github.com/MsElysia/Elysia/tree/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58) · [Staging comparison](https://github.com/MsElysia/Elysia/compare/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58...3e1804e978ad662a248bc0906ad590d76fda154a). This update supersedes the older scheduling diagnosis below for this canonical revision. The original reproduction remains useful as a regression case.

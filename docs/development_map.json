@@ -44,7 +44,7 @@
       "tests": [],
       "requires": [],
       "acceptance": "Recover from a conflicting record count without replacing a newer healthy store. Restart and check source identity.",
-      "review": "Check #257 against current behavior before porting. Reproduce concurrent writer and interrupted recovery cases independently.",
+      "review": "At 95c83d5b the #257 count guard behavior passed 25 isolated cases. Verify actual shard recovery and suite enrollment separately. Do not import the entire draft on that evidence.",
       "lane_tests": {
         "manual": [
           "tests/test_memory_snapshot_count_guard.py"
@@ -71,11 +71,21 @@
       ],
       "requires": [],
       "acceptance": "Select B after previewing A. Save only B. Retry failed files without duplicating completed imports. Verify receipts after restart.",
-      "review": "Compare staging queue recovery with canonical preview handling. #208 contains the reviewed #207 head. Separate its additional changes.",
+      "review": "Compare the staging queue path first. At 3e1804e9 it retained failed and cancelled items and rejected an obsolete preview. #235 alone missed retry cases. Test a narrow port against current canonical.",
       "lane_tests": {
         "auto": [
           "tests/test_document_save_queue.js"
         ]
+      },
+      "staging_observation": {
+        "ref": "3e1804e978ad662a248bc0906ad590d76fda154a",
+        "canonical": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
+        "paths": [
+          "project_guardian/ui_control_panel.py",
+          "tests/test_document_ingestion_workflow.py",
+          "tests/test_document_save_queue.js"
+        ],
+        "test": "Simulated JS requests. Verify real disposable receipts separately."
       }
     },
     "recall": {
@@ -135,7 +145,12 @@
         "intake"
       ],
       "acceptance": "After a correction and restart, invalidate dependent work through the final draft. Preserve unrelated results and return the first unmet prerequisite.",
-      "review": "Compare divergent #227 and #228. Test interrupted writes without repeating effects. Use the #260 offline diagnostic as a reproduction only."
+      "review": "On canonical 95c83d5b the direct and indirect scheduling regressions passed. Check stale previews and externally changed files separately. #227 and #228 concern persistence boundaries. Do not reimplement scheduling from #260.",
+      "canonical_observation": {
+        "ref": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
+        "regression": "tests/test_correction_resume_canonical.py",
+        "result": "Two offline tests passed. Seven of eleven synthetic chat checkpoints still included a stale draft preview."
+      }
     },
     "chat": {
       "issues": [
@@ -164,7 +179,7 @@
         "resume"
       ],
       "acceptance": "Switch conversations during a delayed reply. Keep each task and source in its own conversation. Check absent-provider fallback with no external calls.",
-      "review": "Check #253 as a regression lead. Use a fake adapter for parity and verify current permissions for each request."
+      "review": "Heads of #155 and #156 are ancestors of 95c83d5b. Recheck the current entry point before scheduling new work. Check #253 as a regression lead and verify each request with a fake adapter."
     },
     "verification": {
       "issues": [
@@ -217,5 +232,62 @@
       "acceptance": "Preserve distinct acknowledged observations across two writers and restart. Credit the same verified outcome once. Keep abstention separate from a tool error.",
       "review": "Compare method quality and execution success separately. Keep prior rankings advisory until independently evaluated."
     }
+  },
+  "history_review": {
+    "canonical": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
+    "excluded_handoff": 260,
+    "other_open_prs": 161,
+    "ancestor_prs": [
+      155,
+      156,
+      157,
+      158,
+      159,
+      178,
+      179
+    ],
+    "shared_head_pairs": [
+      [
+        50,
+        51
+      ],
+      [
+        55,
+        56
+      ],
+      [
+        57,
+        58
+      ],
+      [
+        59,
+        60
+      ],
+      [
+        61,
+        62
+      ],
+      [
+        70,
+        71
+      ],
+      [
+        72,
+        73
+      ],
+      [
+        74,
+        75
+      ],
+      [
+        77,
+        79
+      ],
+      [
+        80,
+        81
+      ]
+    ],
+    "rule": "At this snapshot only. Check the current heads. Ancestry does not prove behavior. Review each shared head once for code and each base separately for integration."
   }
 }

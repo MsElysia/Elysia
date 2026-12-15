@@ -91,3 +91,16 @@ def test_nonforcing_status_does_not_load(engine):
     vm.loaded = False
     obj.get_memory_stats()
     assert calls == []
+
+
+def test_deferred_status_does_not_force_vector_load(engine):
+    obj, vm, _ = engine
+    obj.embeddings_deferred = True
+    vm.loaded = False
+    calls = []
+    vm.load_if_needed = lambda: calls.append(True)
+    state = obj.get_memory_state(load_if_needed=True)
+    assert state["vector_recall_status"] == "startup_deferred"
+    assert state["vector_count_authoritative"] is False
+    assert state["memory_count"] == 7
+    assert not calls

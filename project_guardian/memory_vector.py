@@ -838,9 +838,11 @@ class EnhancedMemoryCore:
         timeline_memory=None,
         lazy_json: bool = False,
         lazy_vector: bool = False,
+        defer_embeddings: bool = False,
     ):
         from .memory import MemoryCore
         
+        self.embeddings_deferred = bool(defer_embeddings)
         # Keep existing JSON-based memory
         self.json_memory = MemoryCore(
             json_filepath,
@@ -853,11 +855,11 @@ class EnhancedMemoryCore:
         if enable_vector and FAISS_AVAILABLE:
             config = vector_config or {}
             self.vector_memory = VectorMemory(
-                vector_dim=config.get("vector_dim", 1536),
+                vector_dim=config.get("vector_dim", 384),
                 index_path=config.get("index_path", "memory/vectors/index.faiss"),
                 metadata_path=config.get("metadata_path", "memory/vectors/metadata.json"),
-                embedding_model=config.get("embedding_model", "text-embedding-ada-002"),
-                lazy=lazy_vector,
+                embedding_model=config.get("embedding_model", "all-MiniLM-L6-v2"),
+                lazy=lazy_vector or self.embeddings_deferred,
             )
             logger.info("Enhanced memory with vector search enabled")
         else:
@@ -867,10 +869,21 @@ class EnhancedMemoryCore:
                 logger.info("Vector memory disabled by configuration")
 
     def load_if_needed(self) -> None:
-        """Load JSON history and FAISS/metadata once (idempotent)."""
+        """Load primary history; leave deferred derived storage untouched."""
         self.json_memory.load_if_needed()
-        if self.vector_memory:
+        if self.vector_memory and not self.embeddings_deferred:
             self.vector_memory.load_if_needed()
+
+    def enable_embeddings(self) -> None:
+        """Enable the existing optional vector path after primary startup succeeds."""
+        if self.embeddings_deferred:
+            self.json_memory.load_if_needed()
+            if not self.json_memory.get_memory_state().get("memory_count_authoritative"):
+                raise RuntimeError("Primary memory unavailable; embeddings remain deferred")
+            if self.vector_memory is not None:
+                self.vector_memory.load_if_needed()
+        self.json_memory.enable_embeddings()
+        self.embeddings_deferred = False
 
     def is_loaded(self) -> bool:
         """True when JSON history has been loaded (vector may still be lazy)."""
@@ -888,6 +901,9 @@ class EnhancedMemoryCore:
                   vector_count_authoritative=False, vector_memory_enabled=vm is not None,
                   vector_recall_status="disabled" if vm is None else "unloaded")
         if vm is None:
+            return st
+        if self.embeddings_deferred:
+            st["vector_recall_status"] = "startup_deferred"
             return st
         try:
             with vm._metadata_io_lock:
@@ -955,7 +971,7 @@ class EnhancedMemoryCore:
         if receipt is None:
             return
 
-        if self.vector_memory:
+        if self.vector_memory and not self.embeddings_deferred:
             try:
                 self.vector_memory.add_memory(
                     text=receipt["thought"],
@@ -997,7 +1013,7 @@ class EnhancedMemoryCore:
         if not primary.get_memory_state(load_if_needed=True).get("memory_count_authoritative"):
             return []
         vm = self.vector_memory
-        if vm is not None:
+        if vm is not None and not self.embeddings_deferred:
             try:
                 with vm._metadata_io_lock:
                     vm.load_if_needed()

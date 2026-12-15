@@ -7780,7 +7780,7 @@ class GuardianCore:
             if memory_count > memory_threshold:
                 # Enhanced cleanup can delete primary history and replace a derived
                 # generation. A startup threshold is not deliberate repair authority.
-                if getattr(self.memory, "vector_memory", None) is not None:
+                if hasattr(self.memory, "json_memory") and hasattr(self.memory, "vector_memory"):
                     logger.warning("[Auto-Cleanup] Enhanced memory exceeds threshold; explicit cleanup required")
                     return
                 logger.warning(f"[Auto-Cleanup] Memory count ({memory_count}) exceeds threshold ({memory_threshold}), performing cleanup...")

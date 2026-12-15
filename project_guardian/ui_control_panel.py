@@ -1494,17 +1494,24 @@ CONTROL_PANEL_TEMPLATE = """
                 statusTextEl.textContent = statusText;
             }
             
+            // Active task count is authoritative only when the status producer
+            // supplies a non-negative integer. Do not confuse lifetime work with
+            // currently active work or leave a stale count on screen.
+            const activeTasksEl = document.getElementById('active-tasks');
+            if (activeTasksEl) {
+                const taskMetrics = data.system && data.system.tasks;
+                const activeTasks = taskMetrics && taskMetrics.active_tasks;
+                activeTasksEl.textContent = Number.isInteger(activeTasks) && activeTasks >= 0
+                    ? String(activeTasks)
+                    : 'Unavailable';
+            }
+
             // Update system metrics
             if (data.system) {
                 const uptimeEl = document.getElementById('uptime');
                 if (uptimeEl) {
                     const uptime = data.system.uptime || 0;
                     uptimeEl.textContent = Math.floor(uptime) + 's';
-                }
-                const activeTasksEl = document.getElementById('active-tasks');
-                if (activeTasksEl) {
-                    const tasks = (data.system.tasks && data.system.tasks.active_tasks) || (data.system.operational_stats && data.system.operational_stats.total_tasks_processed) || 0;
-                    activeTasksEl.textContent = tasks;
                 }
             }
             

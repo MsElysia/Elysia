@@ -75,7 +75,7 @@ class Env:
 
     def worker(self, pages, assign=True, auto=False):
         w = relay.Worker(queue.Queue())
-        w.state["auto_approve"] = auto                 # tests choose; the real default is ON
+        w.state["auto_approve"] = auto                 # inject legacy setting for regression tests
         w.browser = self.browser
         w.refresh_tabs()
         if assign:
@@ -693,35 +693,29 @@ def _auto_run(env, replies, auto=True):
     return pg, w
 
 
-def t_auto_approve(env):
-    pg, w = _auto_run(env, [APPROVAL_REPLY, "Approval received, continuing.\nNEXT: TEST"])
-    assert w.paused is None, "automatic approval should not pause"
-    assert sub(pg["ORCHESTRATOR"]) == ["N", relay.APPROVE_TEXT] and sub(pg["TEST"]) == []
-    assert "automatically" in w.state["last_handoff"]
+def t_legacy_auto_approve_never_sends(env):
+    pg, w = _auto_run(env, [APPROVAL_REPLY], auto=True)
+    assert w.paused and w.paused.kind == "approval"
+    assert sub(pg["ORCHESTRATOR"]) == ["N"]
+    never_approved(pg)
+    assert sub(pg["TEST"]) == []
+
+
+def t_auto_approve_cannot_be_enabled(env):
+    pg = env.rig()
+    script(pg["ORCHESTRATOR"], APPROVAL_REPLY)
+    w = env.worker(pg, auto=True)
+    w.handle(("auto", True))
+    assert w.state["auto_approve"] is False
+    w.begin(0.5)
+    w.step_guarded()
     idle(pg["ORCHESTRATOR"])
     w.step_guarded()
-    assert sub(pg["TEST"]) == ["N"], "continues from the reply after the approval"
-    for _ in range(3):
-        w.step_guarded()
-    assert sub(pg["ORCHESTRATOR"]) == ["N", relay.APPROVE_TEXT], "approved more than once"
+    assert w.paused.kind == "approval"
+    never_approved(pg)
 
 
-def t_auto_approve_can_be_switched_off(env):
-    pg, w = _auto_run(env, [APPROVAL_REPLY], auto=False)
-    assert w.paused and w.paused.kind == "approval" and sub(pg["ORCHESTRATOR"]) == ["N"]
-    w2 = env.rig()                                   # a second run with the box ticked then unticked
-    script(w2["ORCHESTRATOR"], APPROVAL_REPLY)
-    wk = env.worker(w2, auto=True)
-    wk.handle(("auto", False))
-    assert wk.state["auto_approve"] is False
-    wk.begin(0.5)
-    wk.step_guarded()
-    idle(w2["ORCHESTRATOR"])
-    wk.step_guarded()
-    assert wk.paused.kind == "approval" and sub(w2["ORCHESTRATOR"]) == ["N"]
-
-
-def t_auto_approve_only_for_orchestrator(env):
+def t_approval_pauses_other_roles(env):
     pg = env.rig()
     script(pg["ORCHESTRATOR"], "Integrate it.\nNEXT: INTEGRATE")
     script(pg["INTEGRATE"], "Needs a human decision.\nSTATUS: NEED YOUR APPROVAL\nNEXT: VERIFY")
@@ -736,49 +730,32 @@ def t_auto_approve_only_for_orchestrator(env):
     assert sub(pg["INTEGRATE"]) == ["N"] and sub(pg["VERIFY"]) == []
 
 
-def t_auto_approve_never_for_stop(env):
-    pg, w = _auto_run(env, ["Stopping here.\nSTATUS: STOP\nNEXT: TEST"])
-    assert w.paused and w.paused.kind == "stop" and sub(pg["ORCHESTRATOR"]) == ["N"]
+def t_stop_precedes_approval(env):
+    pg, w = _auto_run(env, ["Please approve.\nSTATUS: NEED YOUR APPROVAL\nSTATUS: STOP\nNEXT: TEST"])
+    assert w.paused and w.paused.kind == "stop"
+    never_approved(pg)
 
 
-def t_auto_approve_limit(env):
-    ask = "Another decision.\nSTATUS: NEED YOUR APPROVAL\nNEXT: TEST"
-    pg, w = _auto_run(env, [ask, ask, ask, ask])
-    for _ in range(3):
-        assert w.paused is None
-        idle(pg["ORCHESTRATOR"])
-        w.step_guarded()
-    assert w.paused and w.paused.kind == "approval" and "stopped after" in w.paused.reason
-    assert sub(pg["ORCHESTRATOR"]) == ["N"] + [relay.APPROVE_TEXT] * relay.MAX_AUTO_APPROVALS
-    assert sub(pg["TEST"]) == []
+def t_legacy_setting_does_not_block_routine_next(env):
+    pg, w = _auto_run(env, ["No additional operator approval is required.\nNEXT: TEST"])
+    assert w.paused is None
+    assert sub(pg["TEST"]) == ["N"]
+    never_approved(pg)
 
 
-def t_auto_approve_restart_after_enter(env):
+def t_legacy_approval_journal_never_retries(env):
     pg = env.rig()
-    script(pg["ORCHESTRATOR"], APPROVAL_REPLY)
     w = env.worker(pg, auto=True)
-    w.begin(0.5)
-    w.step_guarded()
-    idle(pg["ORCHESTRATOR"])
-    orig = relay.Worker.confirm_landed
-
-    def crash(*a, **k):
-        raise Crash()
-
-    relay.Worker.confirm_landed = crash
-    try:
-        try:
-            w.step_guarded()
-        except Crash:
-            pass
-    finally:
-        relay.Worker.confirm_landed = orig
+    p = relay.new_pending("ORCHESTRATOR", "ORCHESTRATOR", "old-reply")
+    p.update(text=relay.APPROVE_TEXT, approval=True, auto=True, state="sending")
+    w.state["stage"]["pending"] = p
+    w.save()
     w2 = env.worker(pg, assign=False, auto=True)
     w2.begin(0.5)
     w2.step_guarded()
-    for _ in range(2):
-        w2.check_now(0.5)
-    assert sub(pg["ORCHESTRATOR"]) == ["N", relay.APPROVE_TEXT], sub(pg["ORCHESTRATOR"])
+    assert w2.paused and w2.paused.kind == "stop"
+    assert w2.state["stage"]["pending"] is None
+    never_approved(pg)
 
 
 TESTS = [t_parse_rules, t_streaming_reply, t_streaming_without_stop_button, t_stale_next_line,
@@ -792,8 +769,8 @@ TESTS = [t_parse_rules, t_streaming_reply, t_streaming_without_stop_button, t_st
          t_auto_replace_waits_for_agent_prompt, t_auto_replace_ambiguous,
          t_auto_replace_strict_titles_without_pinned_heading,
          t_window_refresh_adopts_new_chat, t_step_adopts_when_active_window_refreshed,
-         t_auto_approve, t_auto_approve_can_be_switched_off, t_auto_approve_only_for_orchestrator,
-         t_auto_approve_never_for_stop, t_auto_approve_limit, t_auto_approve_restart_after_enter]
+         t_legacy_auto_approve_never_sends, t_auto_approve_cannot_be_enabled, t_approval_pauses_other_roles,
+         t_stop_precedes_approval, t_legacy_setting_does_not_block_routine_next, t_legacy_approval_journal_never_retries]
 
 if __name__ == "__main__":
     failed = 0

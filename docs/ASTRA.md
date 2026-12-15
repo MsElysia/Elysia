@@ -4,6 +4,35 @@
 
 This is a proposal and a reproducible diagnostic. [Master authority](https://github.com/MsElysia/Elysia/issues/11), AGENTS.md and existing protections apply. The [manual](https://github.com/MsElysia/Elysia/issues/212) and [automatic](https://github.com/MsElysia/Elysia/issues/233) orchestrators own selection and dispatch. Preserve active work. Check for an existing fix or assignment before starting any item. No runtime change, deployment, provider use or autonomy is requested here.
 
+## ASTRA 42 | Recheck evidence before reuse
+
+15 December 2026 · canonical `296894f6db0929b2a05d65953f9ab568443934ce` · [Offline probe](../tools/astra_restart_probe.py) · [Task verification](https://github.com/MsElysia/Elysia/blob/296894f6db0929b2a05d65953f9ab568443934ce/project_guardian/conversation_continuity.py#L1679-L1759) · [File verification](https://github.com/MsElysia/Elysia/blob/296894f6db0929b2a05d65953f9ab568443934ce/project_guardian/local_documents_search.py#L520-L615) · [Writer check](https://github.com/MsElysia/Elysia/blob/296894f6db0929b2a05d65953f9ab568443934ce/project_guardian/memory.py#L676-L713) · [Chat filter](https://github.com/MsElysia/Elysia/blob/296894f6db0929b2a05d65953f9ab568443934ce/project_guardian/local_memory_chat.py#L985-L1020)
+
+**Update to ASTRA 38.** Preserve the current correction scheduler and chat filter. In the same seven-scenario replay with 35 process phases, seven of 11 chat captures previously contained a preview explicitly marked stale. All seven now omit it. The remaining four retained previews, including the unresolved external edit. Changing travel from 120 to 150 while lodging stayed 80 still left a completed task and a 200 total. A current result would be 230. Historical messages remain a distinct input. Filtering the continuity summary does not erase earlier messages.
+
+**The missing step is to detect a changed input before relying on completed work.** The folder fingerprint identifies a location. The search execution path already verifies authorized file matches. Reuse that verifier on the dependencies needed for the current answer. A source check and a stored-passage check answer different questions. Share one decision at the caller while preserving both checks.
+
+### Reproduction and limits
+
+Run `python -B tools/astra_restart_probe.py --freshness --backend /path/to/canonical` from this draft. Each row uses an isolated temporary store. The first ten compare a previously captured extraction with direct re-extraction where available. Both decisions require a current receipt and matching live and persisted passages. The last five call the existing file verifier on full search hits. The probe covers these 15 rows. The earlier chat replay is a separate investigation.
+
+| Observation | Consequence |
+|---|---|
+| Clean, reopened and unrelated import all permitted source reuse. The unrelated import changed the whole memory digest. | Refresh the store view without automatically invalidating every task. |
+| Disk passage edit, live-only edit, changed position, replaced original, missing original, old processing version and failed receipt all blocked experimental reuse. | The primary digest alone detected four of these seven. It missed the live-only edit and both original-file changes. |
+| A disk edit yielded violet in loaded chat and orange after reopen. A live-only edit reversed that result. A failed receipt removed the highlight only after reopen. | Bind the decision to the snapshot actually used. [Lazy loading](https://github.com/MsElysia/Elysia/blob/296894f6db0929b2a05d65953f9ab568443934ce/project_guardian/memory.py#L101-L111) does not refresh an already loaded view. |
+| Folder identity was constant in all five cases. The verifier accepted clean and unrelated changes and refused edited, missing and denied cases. | Use current authorization and exact evidence. The denial case tests the helper only. |
+
+The ten decisions agreed with the direct comparison on these synthetic fixtures. They share comparison logic. This experiment still reads the primary and selected original and hashes passages. It shows when extraction could be reused. No measured speedup, persistent cache, atomic snapshot guarantee or production authorization claim. The private writer guard changes persistence state on failure. Keep it out of read paths. Four canonical model-context tests passed using isolated module imports with offline generation and the Node display/copy regression passed with simulated browser objects. No live provider, native Windows or full application run.
+
+### Handoff for existing orchestrators
+
+1. At resume or before producing a current answer, resolve only contributing evidence under current authorization. Keep folder grants separate from managed imports. For folder hits require intact match fields. Check for truncated excerpts or omitted dependencies before calling the verifier. If a search must cover all matches, also check for new matching files. Rechecking old hits alone cannot establish completeness.
+2. For managed documents verify the selected original, processing version, latest completed receipt and passage manifest against the same readable snapshot. Refresh changed stores safely. Recheck the selected evidence at use. If evidence changed, mark only dependent steps stale through the existing scheduler. If unavailable or denied, withhold current claims and retain history. Ask for the missing grant or source only when needed.
+3. TEST should reproduce 120 + 80, edit to 150, resume without manual reopening and require no current 200 in chat, display or copy. After authorized recomputation require 230 and unchanged lodging work. Repeat with a denied source, a newly matching file, a changed file between check and use, and an unrelated edit. VERIFY repeats on the integrated revision. Measure bytes read, files extracted and p95 reply time against fresh verification before accepting a cache.
+
+**Resume** by checking exactly which match fields survive a real saved task and restart, including the bounded hit and excerpt lists. Determine when a targeted recheck suffices and when the query must run again. No new lane or runtime change.
+
 ## ASTRA 41 | Document integrity
 
 15 December 2026 · [Import and duplicate handling](https://github.com/MsElysia/Elysia/blob/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58/project_guardian/document_ingestion.py#L519-L560) · [Search](https://github.com/MsElysia/Elysia/blob/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58/project_guardian/document_ingestion.py#L721-L763) · [Chat context](https://github.com/MsElysia/Elysia/blob/95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58/project_guardian/local_memory_chat.py#L571-L598) · [Diagnostic](../tools/astra_restart_probe.py)

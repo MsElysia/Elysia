@@ -605,6 +605,8 @@ def snapshot(page):
 def landed(page, pending):
     """True only if our N is visibly the newest user message and the chat advanced."""
     before = pending.get("dest_before")
+    if pending.get("dest_chat") and not same_chat(page.url, pending["dest_chat"]):
+        return False
     if not before:
         return False
     try:
@@ -929,7 +931,7 @@ class Worker(threading.Thread):
                         self.save()
                     break
         for role in ROLES:                      # still missing: exact role window title
-            if role in pages:
+            if role in pages or self.locked_chat(role) is not None:
                 continue
             for label, p in labels.items():
                 if label in used:
@@ -946,17 +948,52 @@ class Worker(threading.Thread):
         self.push_tabs()
         self.status(f"Found {len(labels)} ChatGPT window(s); {len(pages)} of 5 roles assigned.")
 
+    def locked_chat(self, role):
+        """None means replaceable; empty means a locked but unidentified chat."""
+        p = (self.state.get("stage") or {}).get("pending") or {}
+        saved = self.state["urls"].get(role) or ""
+        if p.get("target") == role and (p.get("state") in ("sending", "unconfirmed")
+                                        or p.get("approval") or p.get("own_draft_ok")):
+            return p.get("dest_chat") or saved
+        if p.get("source_role") == role and p.get("source_reply_id") and p.get("target") != role:
+            return p.get("source_chat") or saved
+        return None
+
+    def require_binding(self, role, url):
+        locked = self.locked_chat(role)
+        if locked is not None and (not conv_id(locked) or not same_chat(locked, url)):
+            p = self.state["stage"]["pending"]
+            kind = "delivery" if p["target"] == role and p["state"] in ("sending", "unconfirmed") else "window"
+            raise Attention(kind, f"{role_label(role)} must keep the original handoff conversation.",
+                            "Reopen the original chat; resolve uncertain delivery before replacing it.", role)
+
     def bind(self, role, page):
         url = strip_url(page.url)
+        self.require_binding(role, url)
         if "/c/" not in url:
             raise Attention("setup", f"That window is not a saved conversation yet (no /c/ in its "
                                      f"address). Send one message in it first, then pick it for {role}.")
         for other, p in self.pages.items():
             if p is page and other != role:
                 raise Attention("setup", f"That chat is already assigned to {other}.")
+        old = self.state["urls"].get(role)
+        changed = bool(old and not same_chat(old, url))
+        if changed:
+            p = self.state["stage"].get("pending")
+            if p and p.get("source_role") == role and p.get("source_reply_id"):
+                p.setdefault("source_chat", old)
+            cid = conv_id(old)
+            if cid:
+                retired = self.state["retired"].setdefault(role, [])
+                if cid not in retired:
+                    retired.append(cid)
         self.pages[role] = page
         self.state["urls"][role] = url
-        self.save()
+        if changed:
+            # Commit URL, retired identity, carried handoff and attention together.
+            self.after_bind(role, page)
+        else:
+            self.save()
 
     def choose(self, role, label):
         page = self.tabs.get(label)
@@ -1006,15 +1043,17 @@ class Worker(threading.Thread):
             return
         self.bind(role, page)
         self.staged.clear()
-        self.after_bind(role, page)
 
     def after_bind(self, role, page):
         """A new chat now belongs to this role: carry the pending stage over to it."""
         st = self.state["stage"]
         p = st["pending"]
         kind = self.paused.kind if self.paused else None
-        if p and p["target"] == role:                        # the pending N goes to the new chat
-            p["state"], p["dest_before"] = "queued", None
+        if p and p["target"] == role:                        # only unsent ordinary N can move
+            if p["state"] != "queued" or p.get("approval") or p.get("own_draft_ok"):
+                raise AssertionError("locked delivery cannot be transferred")
+            p["dest_before"] = None
+            p.pop("dest_chat", None)
         elif p and p["target"] != role:
             # Never clobber an in-flight handoff aimed at a different role.
             log(f"replace {role}: left pending {p.get('text')}→{p.get('target')} untouched")
@@ -1027,14 +1066,16 @@ class Worker(threading.Thread):
             st["baseline"] = last_message(page)[0]
             if self.paused is None or kind in ("full", "changed", "window"):
                 st["pending"] = new_pending(role, st["source_role"], st["source_reply_id"])
+        resume = (self.state.get("run_enabled") is True and self.paused and self.paused.role == role
+                  and kind not in ("approval", "stop", "none", "format", "delivery"))
+        if resume:
+            self.state["attention"] = None
         self.save()
         self.push_tabs()
         log(f"replace {role}")
         self.status(f"{role_label(role)} now uses the new chat.")
-        if (self.state.get("run_enabled") is True and self.paused and self.paused.role == role
-                and kind not in ("approval", "stop", "none", "format", "delivery")):
+        if resume:
             self.paused = None
-            self._clear_attention_state()
             self.running = True
             self.next_check = 0.0
             self.ui.put(("attention", "", "", None))
@@ -1049,7 +1090,7 @@ class Worker(threading.Thread):
             self.save()
         return retired
 
-    # ---- auto-renew a full chat (delete → new → paste prompt → rename → pin)
+    # ---- auto-renew a full chat (preserve → new → paste prompt → rename → pin)
     def _click_title_menu(self, page):
         """Open the conversation menu from the header title button."""
         page.bring_to_front()
@@ -1198,7 +1239,7 @@ class Worker(threading.Thread):
 
     def renew_full_chat(self, role):
         """Preserve the full chat; create, prompt, rename, pin and adopt a fresh chat."""
-        if not AUTO_RENEW:
+        if not AUTO_RENEW or self.locked_chat(role) is not None:
             return False
         prompt = load_agent_prompt(role)
         if not prompt:
@@ -1273,7 +1314,6 @@ class Worker(threading.Thread):
         if not is_chatgpt(page.url) or not conv_id(page.url) or same_chat(page.url, old):
             raise Attention("setup", "Renewed conversation identity changed.",
                             "Inspect the role window and replace manually.", role)
-        self.mark_retired(role, old)
         return self.adopt_page(role, page, "auto-renew")
 
     def page_ready(self, page):
@@ -1357,9 +1397,7 @@ class Worker(threading.Thread):
 
     def adopt_page(self, role, page, how):
         """Bind this role to page (already open on the new chat) and continue from there."""
-        old = self.state["urls"].get(role)
-        if old and conv_id(old) != conv_id(page.url):
-            self.mark_retired(role, old)
+        self.require_binding(role, page.url)
         ok, why = self.wait_page_ready(page)
         if not ok:
             raise Attention("window", f"{role_label(role)} opened the new chat but {why}.",
@@ -1371,12 +1409,13 @@ class Worker(threading.Thread):
         self.diag_logged.discard(role)
         self._reload_fail_at.pop(role, None)
         log(f"{role}: adopted refreshed chat via {how} -> {conv_id(page.url)}")
-        self.after_bind(role, page)
         self.status(f"{role_label(role)} now uses the refreshed chat.")
         return True
 
     def adopt_refreshed_window(self, role, briefs=None):
         """If the operator refreshed this role's named window onto a new chat, adopt it."""
+        if self.locked_chat(role) is not None:
+            return False
         self.sidebar_note = ""
         retired = set(self.state["retired"].get(role, []))
         saved = self.state["urls"].get(role)
@@ -1483,6 +1522,8 @@ class Worker(threading.Thread):
 
     def auto_replace(self, role):
         """Follow a refreshed named window, or a fresh pin named for this role."""
+        if self.locked_chat(role) is not None:
+            return False
         self.sidebar_note = ""
         briefs = self.read_all_windows()
         if self.adopt_refreshed_window(role, briefs):
@@ -1666,6 +1707,13 @@ class Worker(threading.Thread):
             self.refresh_tabs()
             missing = [r for r in ROLES if r not in self.pages]
         if missing:
+            p = self.state["stage"].get("pending") or {}
+            if p.get("target") in missing and p.get("state") in ("sending", "unconfirmed"):
+                self.state["run_enabled"] = True
+                self.running = True
+                self.pause(Attention("delivery", "Original delivery chat is unavailable.",
+                                     "Reopen that conversation and resolve the uncertain send.", p["target"]))
+                return
             self.status("Assign a chat to: " + ", ".join(missing), "warn")
             return
         st = self.state["stage"]
@@ -1754,6 +1802,18 @@ class Worker(threading.Thread):
                             "Restart it, reopen the five chats, click Refresh windows, then Start.")
         saved = self.state["urls"].get(role)
         page = self.pages.get(role)
+        locked = self.locked_chat(role)
+        if locked is not None:
+            # Only rematch the original conversation; never substitute a new role window.
+            if not conv_id(locked) or not saved or not same_chat(saved, locked):
+                self.require_binding(role, saved or "")
+            if page is None or page.is_closed() or not same_chat(page.url, locked):
+                page = self.rematch(role)
+            if page is None or page.is_closed() or not same_chat(page.url, locked):
+                self.require_binding(role, "")
+            if not is_chatgpt(page.url):
+                self.require_binding(role, "")
+            return page
         if page is None or not saved:
             if AUTO_REPLACE:
                 try:
@@ -1912,6 +1972,8 @@ class Worker(threading.Thread):
                 if st["pending"]:
                     watch.add(st["pending"]["target"])
                 for role in [r for r in ROLES if r in watch]:
+                    if self.locked_chat(role) is not None:
+                        continue
                     saved = self.state["urls"].get(role)
                     page = self.pages.get(role)
                     if page is not None and not page.is_closed() and saved and \
@@ -1958,6 +2020,7 @@ class Worker(threading.Thread):
             # Do NOT mark handled until finalize — otherwise a failed/interrupted deliver
             # permanently skips this NEXT and the relay waits forever.
             st["pending"] = new_pending(c["role"], role, rid)
+            st["pending"]["source_chat"] = self.state["urls"][role]
             self.save()
             log(f"queue {role} -> {c['role']} (reply {rid})")
             self.deliver()
@@ -1999,16 +2062,19 @@ class Worker(threading.Thread):
             raise Attention("stop", "Legacy automatic approval halted; no approval was sent by this attempt.",
                             "Inspect the chat for a prior send. Respond manually before resuming.", target)
         page = self.page_for(target)
-        snap = snapshot(page)
-        self.check_flags(target, snap)
-
         if p["state"] in ("sending", "unconfirmed"):         # a send may already have happened
+            # Legacy journals used the saved role URL. Pin it before inspecting receipt evidence.
+            if not p.get("dest_chat"):
+                p["dest_chat"] = self.state["urls"][target]
+                self.save()
             if landed(page, p):
                 self.finalize(p)
                 return
             raise Attention("delivery", f"Not sure whether {NUDGE_TEXT} reached {role_label(target)}.",
                             f"Look at the {role_label(target)} chat and answer the question.", target)
 
+        snap = snapshot(page)
+        self.check_flags(target, snap)
         # If N is already the newest user message:
         # - Stop visible / text still changing => wait (do not double-type)
         # - New unhandled reply after that N => finalize (delivery already happened)
@@ -2082,6 +2148,9 @@ class Worker(threading.Thread):
             turn_key = last_attr(page, "[data-turn-key]", "data-turn-key")
         p["dest_before"] = {"reply_id": last_message(page)[0], "user_count": count_user(page),
                             "turn_key": turn_key}
+        p["dest_chat"] = self.state["urls"][target]
+        if not same_chat(page.url, p["dest_chat"]):
+            raise Attention("changed", "Destination changed before sending.", "Reopen its original chat.", target)
         p["state"] = "sending"
         self.save()                                            # journal BEFORE touching the chat
         self.type_and_send(page, p["text"], enter_only)
@@ -2119,6 +2188,8 @@ class Worker(threading.Thread):
             except Exception:
                 pass
             time.sleep(0.3)
+        if p.get("dest_chat") and not same_chat(page.url, p["dest_chat"]):
+            return False
         box = composer(page)                    # Enter did not send: use the Send button, once
         if box is not None and composer_text(box) == p["text"]:
             for fr in page.frames:
@@ -2149,7 +2220,7 @@ class Worker(threading.Thread):
         src = p["source_role"] or "Start"
         src_rid = p.get("source_reply_id")
         if src in ROLES and src_rid:
-            src_url = self.state["urls"].get(src) or ""
+            src_url = p.get("source_chat") or self.state["urls"].get(src) or ""
             st["handled"] = normalize_handled(
                 (st.get("handled") or []) + [handled_key(src_url, src_rid)])
         if p.get("approval"):
@@ -2178,6 +2249,7 @@ class Worker(threading.Thread):
             return
         p = new_pending(a.role, a.role, st["baseline"])
         p["text"], p["approval"] = APPROVE_TEXT, True
+        p["source_chat"] = p["dest_chat"] = self.state["urls"].get(a.role)
         st["pending"] = p
         self.state["attention"] = None
         self.save()
@@ -2200,6 +2272,12 @@ class Worker(threading.Thread):
         p = self.state["stage"]["pending"]
         if not p:
             return
+        target = p["target"]
+        bound = p.get("dest_chat") or self.state["urls"].get(target)
+        if not bound or not conv_id(bound) or not same_chat(bound, self.state["urls"].get(target)):
+            self.status("Original delivery identity is missing or inconsistent. Inspect the journal before resolving.", "warn")
+            return
+        p["dest_chat"] = bound
         if arrived:
             self.finalize(p)
         else:

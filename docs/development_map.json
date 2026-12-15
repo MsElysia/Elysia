@@ -86,6 +86,12 @@
           "tests/test_document_save_queue.js"
         ],
         "test": "tools/astra_queue_probe.py in PR #260. Simulated DOM and transport with actual TXT importer and fresh backend processes. Canonical UI passed 3/7 and combined UI passed 7/7. Real HTTP, page reload and Windows still need verification."
+      },
+      "restart": {
+        "probe": "tools/astra_restart_probe.py in #260",
+        "canonical": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
+        "finding": "Receipt survived synthetic loss of a chunk. Duplicate acknowledgement did not restore search. Check backend integrity before skipping saves.",
+        "next": "Missing middle chunk, equal-count substitution, legitimate renamed duplicate and denied access. Verify held sources remain distinguishable from completion."
       }
     },
     "recall": {

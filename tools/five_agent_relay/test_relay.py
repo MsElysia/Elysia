@@ -758,7 +758,64 @@ def t_legacy_approval_journal_never_retries(env):
     never_approved(pg)
 
 
-TESTS = [t_parse_rules, t_streaming_reply, t_streaming_without_stop_button, t_stale_next_line,
+
+def t_positive_delivery_receipt(env):
+    pg = env.rig()
+    page = pg["TEST"]
+    page.set_content('<div data-user-message-bubble>N</div><div data-turn-key="old"></div>')
+    pending = relay.new_pending("TEST", "FIX", "reply")
+    pending["state"] = "sending"
+    pending["dest_chat"] = page.url
+    pending["dest_before"] = {"user_count": 1, "turn_key": "old",
+                              "user_selector": "[data-user-message-bubble]"}
+    assert not relay.landed(page, pending)
+    page.evaluate("document.querySelector('[data-turn-key]').removeAttribute('data-turn-key')")
+    assert not relay.landed(page, pending)
+    page.evaluate("document.querySelectorAll('div')[1].setAttribute('data-turn-key', 'new')")
+    assert not relay.landed(page, pending)
+    page.evaluate("document.body.insertAdjacentHTML('beforeend', '<div data-user-message-bubble>N</div>')")
+    assert relay.landed(page, pending)
+    page.evaluate("document.querySelectorAll('[data-user-message-bubble]')[1].innerText = 'other'")
+    assert not relay.landed(page, pending)
+    page.evaluate("document.querySelectorAll('[data-user-message-bubble]')[1].innerText = 'N'")
+    wrong = dict(pending, dest_chat=BASE + "/c/wrong")
+    assert not relay.landed(page, wrong)
+    assert not relay.landed(page, dict(pending, dest_before=None))
+    assert not relay.landed(page, dict(pending, dest_before={"user_count": 0}))
+    page.set_content('<div data-message-author-role="user">N</div><div data-message-author-role="user">N</div>')
+    assert not relay.landed(page, pending), "selector switch is not evidence"
+    page.set_content('<div data-user-message-bubble>N</div>')
+    empty = dict(pending, dest_before={"user_count": 0, "user_selector": None})
+    assert relay.landed(page, empty), "first genuine user message should be confirmable"
+
+
+def t_queued_stale_n_never_finalizes(env):
+    pg = env.rig()
+    page = pg["TEST"]
+    page.evaluate("mock.seed([{user:'N', assistant:'old reply'}])")
+    w = env.worker(pg)
+    w.state["run_enabled"] = True
+    w.state["stage"]["active"] = "FIX"
+    w.state["stage"]["pending"] = relay.new_pending("TEST", "FIX", "source-reply")
+    w.save()
+    original = w.type_and_send
+    def crash_before_send(*args, **kwargs):
+        raise Crash()
+    w.type_and_send = crash_before_send
+    try:
+        w.deliver()
+    except Crash:
+        pass
+    finally:
+        w.type_and_send = original
+    p = relay.load_state()["stage"]["pending"]
+    assert p and p["state"] == "sending"
+    assert p["dest_before"]["user_count"] == 1
+    assert p["dest_chat"] == page.url
+    assert not relay.landed(page, p), "old N is not a receipt"
+
+
+TESTS = [t_positive_delivery_receipt, t_queued_stale_n_never_finalizes, t_parse_rules, t_streaming_reply, t_streaming_without_stop_button, t_stale_next_line,
          t_test_routes_back_to_fix, t_disagreement_to_orchestrator, t_next_none_pauses_then_resumes,
          t_approval_request_pauses, t_unsent_draft, t_restart_after_enter, t_restart_before_typing,
          t_restart_after_fill_before_enter, t_duplicates_and_second_copy, t_full_chat_then_replace,

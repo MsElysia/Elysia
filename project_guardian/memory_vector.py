@@ -961,7 +961,8 @@ class EnhancedMemoryCore:
         if not search_limit:
             return []
         rows = self.json_memory.search_memories(query, search_limit)
-        return [row for row in rows if category is None or row.get("category") == category][:limit]
+        from copy import deepcopy
+        return deepcopy([row for row in rows if category is None or row.get("category") == category][:limit])
 
     def semantic_search(
         self,
@@ -992,16 +993,28 @@ class EnhancedMemoryCore:
                             if not primary.get_memory_state().get("memory_count_authoritative"):
                                 return []
                             current = primary.dump_all()
-                            if all(any(
-                                row.get("timestamp") is not None
-                                and row.get("timestamp") == record.get("time")
-                                and row.get("text") == record.get("thought")
-                                and row.get("category") == record.get("category", "general")
-                                and row.get("priority") == record.get("priority", 0.5)
-                                and row.get("metadata") == record.get("metadata", {})
-                                and (category is None or row.get("category") == category)
-                                for record in current) for row in rows):
-                                return rows[:limit]
+                            from copy import deepcopy
+                            normalized = []
+                            for row in rows:
+                                record = next((record for record in current if
+                                    row.get("timestamp") is not None
+                                    and row.get("timestamp") == record.get("time")
+                                    and row.get("text") == record.get("thought")
+                                    and row.get("category") == record.get("category", "general")
+                                    and row.get("priority") == record.get("priority", 0.5)
+                                    and row.get("metadata") == record.get("metadata", {})
+                                    and (category is None or row.get("category") == category)
+                                ), None)
+                                if record is None:
+                                    break
+                                # Preserve vector compatibility fields, but supply the
+                                # primary record contract used by GuardianCore consumers.
+                                result = deepcopy(row)
+                                result.update(thought=record["thought"], time=record["time"],
+                                              search_method="semantic")
+                                normalized.append(result)
+                            else:
+                                return normalized[:limit]
             except Exception as exc:
                 logger.warning("Optional vector recall unavailable: %s", type(exc).__name__)
         return [dict(row, search_method="keyword") for row in self._keyword_recall(query, limit, category)]

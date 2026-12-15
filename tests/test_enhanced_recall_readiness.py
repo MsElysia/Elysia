@@ -120,7 +120,18 @@ def test_stale_or_unbound_vector_row_never_escapes(engine, field, value):
 def test_exact_current_vector_row_retains_semantic_result(engine):
     row = vector_row(engine.rows[0])
     engine.vm.rows = [row]
-    assert engine.obj.semantic_search("unrelated", category="fact") == [row]
+    result = engine.obj.semantic_search("unrelated", category="fact")
+    assert result == [dict(row, thought=engine.rows[0]["thought"],
+                           time=engine.rows[0]["time"], search_method="semantic")]
+    result[0]["metadata"]["source"] = "changed"
+    assert row["metadata"]["source"] == "current"
+
+
+def test_mixed_valid_and_stale_rows_use_only_keyword(engine):
+    good = vector_row(engine.rows[0])
+    engine.vm.rows = [good, dict(good, text="retired lantern")]
+    assert engine.obj.semantic_search("lantern", category="fact") == [
+        dict(engine.rows[0], search_method="keyword")]
 
 
 def test_unreadable_primary_refuses_even_valid_vector(engine):

@@ -255,6 +255,16 @@ def _context_tokens(text: str) -> list[str]:
     return [w for w in words if w not in _CONTEXT_STOPWORDS and len(w) > 1]
 
 
+def _excerpt_word_part(char: str) -> bool:
+    # Protect original word spans and attached marks, including characters
+    # such as U+0345 that become letters only after casefolding. Underscore
+    # and punctuation remain separators as in the chat tokenizer.
+    return (
+        char.isalnum() or unicodedata.category(char).startswith("M")
+        or any(part.isalnum() for part in char.casefold())
+    )
+
+
 def _bounded_relevant_excerpt(
     text: str, query_tokens: set[str], *, max_chars: int = 900
 ) -> str:
@@ -263,15 +273,6 @@ def _bounded_relevant_excerpt(
         return ""
     if len(text) <= max_chars:
         return text
-
-    def word_part(char: str) -> bool:
-        # Protect original word spans and attached marks, including characters
-        # such as U+0345 that become letters only after casefolding. Underscore
-        # and punctuation remain separators as in the chat tokenizer.
-        return (
-            char.isalnum() or unicodedata.category(char).startswith("M")
-            or any(part.isalnum() for part in char.casefold())
-        )
 
     # Prefer the earliest sampled window with the most complete query terms.
     # Trim both boundaries inward before scoring AND displaying the same slice.
@@ -283,11 +284,11 @@ def _bounded_relevant_excerpt(
     starts.add(last_start)
     for start in sorted(starts):
         end = start + max_chars
-        if start and word_part(text[start - 1]) and word_part(text[start]):
-            while start < end and word_part(text[start]):
+        if start and _excerpt_word_part(text[start - 1]) and _excerpt_word_part(text[start]):
+            while start < end and _excerpt_word_part(text[start]):
                 start += 1
-        if end < len(text) and word_part(text[end - 1]) and word_part(text[end]):
-            while end > start and word_part(text[end - 1]):
+        if end < len(text) and _excerpt_word_part(text[end - 1]) and _excerpt_word_part(text[end]):
+            while end > start and _excerpt_word_part(text[end - 1]):
                 end -= 1
         if start >= end:
             continue
@@ -306,6 +307,31 @@ def _bounded_relevant_excerpt(
         excerpt += "…"
     return excerpt
 
+def _bounded_alias_source_excerpt(text: str, max_chars: int) -> str:
+    """Source prefix only; an approved source-level alias does not locate an answer.
+
+    Prefer a complete sentence/line, otherwise a complete-word prefix.
+    Do not manufacture a lexical hit or cut a single unbroken token.
+    """
+    if not text or max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    end = max_chars
+    # Sentence terminators also cover scripts without whitespace, e.g. Japanese.
+    boundaries = list(re.finditer(r"[.!?。！？\n]", text[:end]))
+    if boundaries:
+        end = boundaries[-1].end()
+    else:
+        if _excerpt_word_part(text[end - 1]) and _excerpt_word_part(text[end]):
+            while end > 0 and _excerpt_word_part(text[end - 1]):
+                end -= 1
+    prefix = text[:end].rstrip()
+    if not prefix or not _context_tokens(prefix):
+        return ""
+    return prefix + "…"
+
+
 def _fit_evidence_item(
     selected: list[dict], item: dict, query_tokens: set[str]
 ) -> dict | None:
@@ -319,9 +345,15 @@ def _fit_evidence_item(
     original = highlights[0].get("text") if isinstance(highlights[0], dict) else None
     if not isinstance(original, str) or not original:
         return None
+    # Only the builder's validated, query-matched source association may
+    # justify a non-lexical prefix. The link does not identify a passage.
+    alias_only = (not item.get("matched_tokens") and any(
+        isinstance(reason, dict) and reason.get("type") == "approved_semantic_tag"
+        for reason in (item.get("recall_reasons") or [])))
     # Shrink until the item fits or the excerpt floor is reached.
     for max_chars in (900, 600, 400, 240):
-        excerpt = _bounded_relevant_excerpt(original, query_tokens, max_chars=max_chars)
+        excerpt = (_bounded_alias_source_excerpt(original, max_chars) if alias_only
+                   else _bounded_relevant_excerpt(original, query_tokens, max_chars=max_chars))
         if not excerpt:
             continue
         shrunk = dict(item)
@@ -333,6 +365,7 @@ def _fit_evidence_item(
             "excerpt_chars": len(excerpt),
             # Hash the displayed excerpt without replacing the original source hash.
             "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+            **({"excerpt_basis": "approved_source_alias"} if alias_only else {}),
         }]
         if len(canonical(selected + [shrunk]).encode("utf-8")) <= EVIDENCE_BYTE_CAP:
             return shrunk
@@ -689,6 +722,7 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         )
         return row[0] - 0.65 * redundancy
 
+    budget_omitted = 0
     while remaining and len(selected) < EVIDENCE_ITEM_CAP:
         # The first two successful fits keep raw rank; failed fits consume
         # no slot. Thereafter preserve original rank on diversity-score ties.
@@ -703,6 +737,7 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
                 selected_tokens.append(tokens)
                 remaining = remaining[pos + 1:]
                 break
+            budget_omitted += 1
         else:
             break
     store = {}
@@ -717,12 +752,14 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         "evidence_trust": "untrusted_data",
         "selection": "current_revision_only",
         "evidence": selected,
-        "no_memory_support": not bool(selected),
+        "no_memory_support": not bool(selected) and budget_omitted == 0,
         "memory_store": {
             "module": store.get("module") if isinstance(store, dict) else None,
             "filepath": store.get("filepath") if isinstance(store, dict) else None,
         },
     }
+    if budget_omitted:
+        bundle["evidence_budget"] = {"status": "incomplete", "omitted_items": budget_omitted}
     # A missing/unknown named project or conflicting approved projects must
     # not become an answer simply because the evidence budget selected one.
     if not explicit_project and (
@@ -1149,6 +1186,17 @@ def converse_bundle(
             else ""
         )
     )
+    if bundle.get("evidence_budget") or any(
+        isinstance(h, dict) and h.get("excerpt_basis") == "approved_source_alias"
+        for item in (bundle.get("evidence") or []) if isinstance(item, dict)
+        for h in (item.get("highlights") or [])
+    ):
+        instruction += (
+            " An excerpt_basis of approved_source_alias means source-level relevance only; "
+            "the displayed prefix may not establish the answer. If evidence_budget.status "
+            "is incomplete, eligible evidence was omitted by the context budget, not absent "
+            "from memory. Be explicit about incomplete evidence."
+        )
     payload: Dict[str, Any] = {
         "question": question,
         "context_bundle": bundle,
@@ -1164,6 +1212,49 @@ def converse_bundle(
             "content": canonical(payload),
         },
     ]
+    # The evidence cap and the actual serialized prompt cap are independent.
+    # A Unicode excerpt is escaped again inside the user message. If the new
+    # alias-prefix path fills the whole prompt, shrink/drop only those excerpts,
+    # from the lowest-ranked one, retaining the existing lexical selection.
+    # Do not remove a source explicitly named in the host's calculator hint.
+    while len(canonical(messages).encode("utf-8")) > PROMPT_BYTE_CAP:
+        evidence = list(bundle.get("evidence") or [])
+        index = next((i for i in range(len(evidence) - 1, -1, -1)
+                      if isinstance(evidence[i], dict)
+                      and isinstance(evidence[i].get("highlights"), list)
+                      and evidence[i]["highlights"]
+                      and isinstance(evidence[i]["highlights"][0], dict)
+                      and evidence[i]["highlights"][0].get("excerpt_basis") == "approved_source_alias"
+                      and isinstance(evidence[i]["highlights"][0].get("text"), str)
+                      and not (labor_hint and evidence[i].get("source_id") == labor_evidence[0]["source_id"])),
+                     None)
+        if index is None:
+            break  # Existing transport guard handles unrelated oversized prompts.
+        item = evidence[index]
+        highlight = item["highlights"][0]
+        shown = highlight["text"]
+        # Remove the display ellipsis before taking a shorter source prefix.
+        prefix = shown[:-1] if shown.endswith("…") else shown
+        shorter = next((value for size in (600, 400, 240) if size < len(prefix)
+                        for value in [_bounded_alias_source_excerpt(prefix, size)]
+                        if value and len(value) < len(shown)), None)
+        budget = dict(bundle.get("evidence_budget") or {})
+        if shorter is not None:
+            evidence[index] = {**item, "highlights": [{
+                **highlight, "text": shorter, "excerpt_chars": len(shorter),
+                "excerpt_sha256": hashlib.sha256(shorter.encode("utf-8")).hexdigest(),
+            }]}
+        else:
+            evidence.pop(index)
+            budget = {"status": "incomplete", "omitted_items": budget.get("omitted_items", 0) + 1}
+        bundle = {**bundle, "evidence": evidence, "no_memory_support": False}
+        if budget:
+            bundle["evidence_budget"] = budget
+        bundle.pop("bundle_sha256", None)
+        bundle["bundle_sha256"] = hashlib.sha256(canonical(bundle).encode("utf-8")).hexdigest()
+        payload["context_bundle"] = bundle
+        messages[1]["content"] = canonical(payload)
+
     from project_guardian.capability_awareness import (
         record_capability_failure,
         record_capability_success,
@@ -1494,6 +1585,9 @@ def converse_bundle(
             reason="invalid proposal fields",
         )
         raise ChatBoundaryError("invalid model proposal fields")
+    if (bundle.get("evidence_budget") or {}).get("status") == "incomplete":
+        answer = ("Memory evidence incomplete: some matching sources could not fit "
+                  "the context budget. This is not proof of absence.\n\n" + answer)
     calc_done = bool(executed and executed[0].get("name") == "calculator.labor")
     docs_done = bool(executed and executed[0].get("name") == "local.documents.search")
     return {

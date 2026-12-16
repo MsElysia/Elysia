@@ -497,3 +497,8 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-12-16 run-once history file scope
+
+- `GET /history/run-once/{filename}` returns HTTP 400 `Invalid history filename` when the history file resolves outside `REPORTS/run_once_history/`, including a symlink, before that file is read.
+- A missing name inside that directory stays HTTP 404. A filename containing `..` stays HTTP 400 `Invalid filename`. A JSON file inside the directory still reaches the history renderer.

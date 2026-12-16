@@ -32,6 +32,11 @@ MAX_WORKER_OUTPUT_BYTES = 48 * 1024 * 1024
 CHUNK_STEP = 1000
 CHUNK_SIZE = 1200
 EXTRACT_TIMEOUT_CAP_SEC = 300
+# Lookup can encounter arbitrarily many invalid ranked sources. Limit distinct
+# source attempts, including rejected sources, and cap new verification work
+# by elapsed time. Final integrity checks are mandatory even after exhaustion.
+SEARCH_MAX_SOURCE_ATTEMPTS = 12
+SEARCH_VERIFY_BUDGET_SEC = 10.0
 VERSION = 'document-v1'
 SUPPORTED = {'.txt', '.md', '.csv', '.pdf', '.docx'}
 _LOCK = threading.RLock()
@@ -40,6 +45,18 @@ _ACTIVE_SOURCES = set()
 
 class ImportFailure(ValueError):
     pass
+
+
+class SearchBudgetExceeded(ImportFailure):
+    """Incomplete retrieval, never a definitive absence of document evidence."""
+
+    def __init__(self, reason, matches=()):
+        self.reason = reason
+        self.matches = list(matches)
+        super().__init__(
+            'Document search incomplete: verification work limit reached. '
+            'Narrow the query and retry; additional matching evidence may exist.'
+        )
 
 
 def now():
@@ -597,8 +614,16 @@ class DocumentLibrary:
         if not any(e.get('category') == category and e.get('metadata') == meta for e in self.memory.memory_log):
             raise ImportFailure('Memory write was suppressed; import is not complete')
 
-    def _run_extract_worker(self, original, extension, output, raw_len):
+    def _run_extract_worker(self, original, extension, output, raw_len, *, search_deadline=None):
         timeout = extract_timeout_sec(raw_len)
+        search_limited = False
+        if search_deadline is not None:
+            remaining = search_deadline - time.monotonic()
+            if remaining <= 0:
+                raise SearchBudgetExceeded('elapsed')
+            if remaining <= timeout:
+                timeout = remaining
+                search_limited = True
         try:
             subprocess.run(
                 [sys.executable, '-B', str(Path(__file__).resolve()),
@@ -606,6 +631,8 @@ class DocumentLibrary:
                 timeout=timeout, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired as exc:
+            if search_limited:
+                raise SearchBudgetExceeded('elapsed') from exc
             raise ImportFailure(
                 f'Extraction exceeded the {timeout}s processing-time limit for this file size. '
                 'Retry is safe; no completed receipt was written. Split the document if it keeps timing out.'
@@ -946,7 +973,7 @@ class DocumentLibrary:
             raise ImportFailure('Managed original changed')
         return raw
 
-    def _verify_search_source(self, receipt, saved):
+    def _verify_search_source(self, receipt, saved, *, search_deadline=None):
         source = receipt['source_id']
         if not re.fullmatch(r'doc_[0-9a-f]{64}', source):
             return False
@@ -967,12 +994,13 @@ class DocumentLibrary:
                 staged = Path(directory) / ('input' + extension)
                 staged.write_bytes(raw)
                 payload = self._run_extract_worker(
-                    staged, extension, Path(directory) / 'output.json', len(raw))
+                    staged, extension, Path(directory) / 'output.json', len(raw),
+                    search_deadline=search_deadline)
         for records in (saved, self.memory.memory_log):
             self._verify_passages(receipt, payload, records)
         return True
 
-    def _verified_matches(self, ranked, completed, limit, distinct):
+    def _verified_matches(self, ranked, completed, limit, distinct, *, search_deadline):
         if not ranked or limit <= 0:
             return []
         with self.memory._save_file_lock:
@@ -990,6 +1018,7 @@ class DocumentLibrary:
             return []
 
         checked, seen, matches = {}, set(), []
+        exhausted = None
         for row in ranked:
             if len(matches) >= limit:
                 if not distinct or any(m.get('recall_reasons') for m in matches):
@@ -1000,8 +1029,18 @@ class DocumentLibrary:
                 continue
             source = row['source_id']
             if source not in checked:
+                if len(checked) >= SEARCH_MAX_SOURCE_ATTEMPTS:
+                    exhausted = 'source_attempts'
+                    break
+                if time.monotonic() >= search_deadline:
+                    exhausted = 'elapsed'
+                    break
                 try:
-                    checked[source] = self._verify_search_source(completed[source], saved)
+                    checked[source] = self._verify_search_source(
+                        completed[source], saved, search_deadline=search_deadline)
+                except SearchBudgetExceeded as exc:
+                    exhausted = exc.reason
+                    break
                 except (OSError, ValueError, KeyError, TypeError, RecursionError):
                     checked[source] = False
             if not checked[source]:
@@ -1018,18 +1057,27 @@ class DocumentLibrary:
             for source in {m['source_id'] for m in matches}:
                 self._read_original(completed[source])
             if self.memory._current_primary_digest() != generation:
-                return []
+                matches = []
         except (OSError, ValueError):
-            return []
+            matches = []
+        if exhausted is not None:
+            # Only expose partial results after the same final integrity checks.
+            raise SearchBudgetExceeded(exhausted, matches)
         return matches
 
     def search(self, query, limit=6, *, context_distinct=False):
-        """Default search stays lexical; chat can request approved association recall."""
+        """Return verified matches, or raise SearchBudgetExceeded with verified partials.
+
+        Default search stays lexical; chat can request approved association recall.
+        The deadline bounds new source verification, not lock acquisition or
+        non-interruptible reads, ranking, process cleanup and final checks.
+        """
         # Import holds the same lock through durable receipt publication.
         with _LOCK:
             return self._search(query, limit, context_distinct=context_distinct)
 
     def _search(self, query, limit, *, context_distinct):
+        search_deadline = time.monotonic() + SEARCH_VERIFY_BUDGET_SEC
         tokens = set(re.findall(r'\w{3,}', query.casefold())) - {'the', 'what', 'which', 'does', 'and', 'from', 'with'}
         if not tokens and not context_distinct:
             return []
@@ -1077,7 +1125,8 @@ class DocumentLibrary:
                 -x['score'], not bool(x.get('recall_reasons')), x['source_id'], x['chunk_id']))
         else:
             ranked = sorted(found, key=lambda x: (-x['score'], x['chunk_id']))
-        matches = self._verified_matches(ranked, completed, limit, context_distinct)
+        matches = self._verified_matches(
+            ranked, completed, limit, context_distinct, search_deadline=search_deadline)
         if matches:
             from project_guardian.runtime_activity import record
             record('Document evidence retrieved')

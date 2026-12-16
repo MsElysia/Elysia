@@ -2087,9 +2087,13 @@ CONTROL_PANEL_TEMPLATE = """
             fetch('/api/documents/search', {method: 'POST', headers: Object.assign({'Content-Type': 'application/json'}, restrictedHeaders()),
                 body: JSON.stringify({query: document.getElementById('document-query').value})})
                 .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-                .then(function(data) { result.textContent = (data.matches || []).map(function(m) {
+                .then(function(data) { var matches = (data.matches || []).map(function(m) {
                     return m.filename + ' · page/location ' + m.page + ' · ' + m.chunk_id + '\\n' + m.text;
-                }).join('\\n\\n') || 'No matching document evidence.'; })
+                }).join('\\n\\n');
+                    result.textContent = data.complete === false
+                        ? (data.warning || 'Document search incomplete.') + (matches ? '\\n\\n' + matches : '')
+                        : matches || 'No matching document evidence.';
+                })
                 .catch(function(err) { result.textContent = 'Search failed: ' + err; });
         };
         window.loadChatHistory = function(id) {
@@ -4850,11 +4854,16 @@ class UIControlPanel:
             denied = document_request_gate()
             if denied is not None:
                 return denied
-            from project_guardian.document_ingestion import DocumentLibrary
+            from project_guardian.document_ingestion import DocumentLibrary, SearchBudgetExceeded
             query = (request.get_json(silent=True) or {}).get('query')
             if not isinstance(query, str) or not 1 <= len(query.strip()) <= 800:
                 return jsonify({'success': False, 'error': 'Enter a query of 1 to 800 characters'}), 400
-            return jsonify({'success': True, 'matches': DocumentLibrary(self._runtime_memory_core()).search(query)})
+            try:
+                matches = DocumentLibrary(self._runtime_memory_core()).search(query)
+            except SearchBudgetExceeded as exc:
+                return jsonify({'success': True, 'matches': exc.matches,
+                                'complete': False, 'warning': str(exc)})
+            return jsonify({'success': True, 'matches': matches, 'complete': True})
 
         @self.app.route('/api/local-documents/search', methods=['POST'])
         def api_local_documents_search():

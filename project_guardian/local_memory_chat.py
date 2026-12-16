@@ -568,12 +568,21 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             item["recall_reasons"] = reasons
         candidates.append(("fact", fact_tokens, item))
 
-    from project_guardian.document_ingestion import DocumentLibrary, is_context_document
+    from project_guardian.document_ingestion import (
+        DocumentLibrary, SearchBudgetExceeded, is_context_document,
+    )
     # Document associations are unscoped; never certify a document by its
     # project words or an approved topical alias.
     if hasattr(adapter, "memory") and not explicit_project:
         library = DocumentLibrary(adapter.memory)
-        for row in library.search(question, context_distinct=True):
+        try:
+            document_rows = library.search(question, context_distinct=True)
+        except SearchBudgetExceeded as exc:
+            # Do not let a partial search masquerade as complete evidence or
+            # allow the model to infer absence. The existing chat error path
+            # reports the actionable failure without calling a model.
+            raise ChatBoundaryError('Document retrieval unavailable for this turn. ' + str(exc)) from exc
+        for row in document_rows:
             # Also check at the final boundary: upstream candidates are untrusted.
             if not is_context_document(row):
                 continue

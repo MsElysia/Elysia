@@ -295,6 +295,18 @@ def queue_code(ui):
     return template[start:template.index('window.searchImportedDocuments = function()', start)]
 
 
+def check_chat(row):
+    """Check synthetic highlights at use and after reopen, independently of reuse."""
+    case = row['case']
+    loaded, reopened = row['loaded_chat'], row['reopened_chat']
+    if case in ('clean', 'reload', 'unrelated'):
+        return loaded == reopened == ['violet']
+    if case == 'live':
+        # The persisted copy remains intact. A safe refresh may restore it.
+        return loaded in ([], ['violet']) and reopened == ['violet']
+    return loaded == reopened == []
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', type=Path, default=ROOT)
@@ -302,7 +314,12 @@ def main():
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument('--freshness', action='store_true', help='Compare source checks with extraction')
     diagnostics.add_argument('--integrity', action='store_true', help='Run Python-only receipt diagnostics')
+    parser.add_argument('--check-chat', action='store_true',
+                        help='With --freshness, fail on unsafe highlights or lost controls')
     args = parser.parse_args()
+    if args.check_chat and not args.freshness:
+        parser.error('--check-chat requires --freshness')
+    failures = []
     if args.integrity or args.freshness:
         if args.freshness:
             action = 'freshness'
@@ -320,7 +337,13 @@ def main():
                 result = subprocess.run([sys.executable, '-B', '-c', WORKER, str(args.backend.resolve()),
                                 str(store), action, mode], cwd=d, check=True, timeout=90,
                                stdout=subprocess.PIPE, text=True)
-                print(json.dumps(json.loads(result.stdout.splitlines()[-1])))
+                row = json.loads(result.stdout.splitlines()[-1])
+                if args.check_chat and not mode.startswith('folder:'):
+                    if row['case'] != mode or not check_chat(row):
+                        failures.append(mode)
+                print(json.dumps(row))
+        if failures:
+            raise SystemExit('Chat freshness failed: ' + ', '.join(failures))
         return
     code = queue_code(args.ui)
     cases = [('success','ABC'),('failure','AC'),('cancel','A'),

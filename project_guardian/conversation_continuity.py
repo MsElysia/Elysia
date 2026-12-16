@@ -771,9 +771,16 @@ class ConversationStore:
         documents_folder: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Project saved computations for this request without changing task history."""
-        from project_guardian.capability_composition import _dependency_ids
+        from project_guardian.capability_composition import (
+            _dependency_ids, CompositionError, DOMAIN_TEMPLATES,
+            aggregate_usd_amounts, assemble_estimate_subtotal,
+            extract_amount_usd_from_required, resolve_upstream_amount,
+        )
+        from project_guardian.structured_field_extraction import (
+            ExtractionError, aggregate_record_line_items,
+        )
         from project_guardian.local_documents_search import (
-            DocumentSearchError, folder_fingerprint, verify_document_matches,
+            DocumentSearchError, folder_fingerprint, meets_evidence_criteria, verify_document_matches,
         )
 
         record = self.get(conversation_id)
@@ -781,7 +788,7 @@ class ConversationStore:
         by_id = {s["step_id"]: s for s in steps}
         checked = {}
 
-        def current_document(step):
+        def current_document(step, args):
             if (authorize_documents_search is not True
                     or not isinstance(documents_folder, str) or not documents_folder.strip()):
                 return False
@@ -801,34 +808,157 @@ class ConversationStore:
                     return False
                 result = verify_document_matches(documents_folder, hits, authorize_search=True)
                 return (result.get("ok") is True and result.get("verified_count") == len(hits)
-                        and result.get("folder_fingerprint") == identity)
+                        and result.get("folder_fingerprint") == identity
+                        and meets_evidence_criteria(
+                            hits, min_matches=args["min_matches"],
+                            required_substring=args.get("required_substring"),
+                            expected_relative_path=args.get("expected_relative_path"))[0])
             except (DocumentSearchError, OSError, ValueError):
                 return False
+
+        def expected_bundle(step, args):
+            """Re-use the execution-time calculation and input link constructors."""
+            capability = step["capability"]
+            if capability == "estimate.assemble":
+                material, material_link = resolve_upstream_amount(
+                    steps, args["material_step_id"], expected_capability="local.documents.search")
+                labor, labor_link = resolve_upstream_amount(
+                    steps, args["labor_step_id"], expected_capability="calculator.labor")
+                return assemble_estimate_subtotal(
+                    material_usd=material, labor_usd=labor,
+                    material_link=material_link, labor_link=labor_link)
+            template = DOMAIN_TEMPLATES.get(args.get("domain_template") or "", {})
+            missing = args.get("missing_categories") or list(template.get("missing_categories") or [])
+            if args.get("line_items"):
+                li = args["line_items"]
+                source = by_id[li["record_step_id"]]
+                if source["capability"] != "compose.extract_records":
+                    raise CompositionError("invalid line-item source")
+                assembled = aggregate_record_line_items(
+                    source["result_reference"].get("records") or [],
+                    quantity_field=li["quantity_field"], unit_price_field=li["unit_price_field"])
+                return {
+                    "subtotal_usd": assembled["subtotal_usd"],
+                    "components": {item["record_id"]: item["extension_usd"]
+                                   for item in assembled["line_items"]},
+                    "missing_cost_categories": missing,
+                    "inputs": {"line_items": assembled["line_items"],
+                               "record_step_id": li["record_step_id"]},
+                }
+            components = []
+            specs = args.get("components")
+            if not specs:
+                ids = args["source_step_ids"]
+                labels = args.get("component_labels") or [f"item_{i+1}" for i in range(len(ids))]
+                fields = args.get("component_field_ids") or [None] * len(ids)
+                specs = [{"step_id": sid, "label": label, "field_id": field}
+                         for sid, label, field in zip(ids, labels, fields)]
+            for i, spec in enumerate(specs):
+                amount, link = resolve_upstream_amount(
+                    steps, spec["step_id"], field_id=spec.get("field_id"))
+                label = spec.get("label") or spec.get("field_id") or f"item_{i+1}"
+                components.append({**link, "amount_usd": amount, "label": label})
+            return aggregate_usd_amounts(components=components, missing_categories=missing)
 
         def current(step_id):
             if step_id in checked:
                 return checked[step_id]
             checked[step_id] = False  # cycles and missing prerequisites fail closed
             step = by_id.get(step_id)
-            if (not step or step["status"] != "completed"
-                    or (step.get("result_reference") or {}).get("stale")):
+            if not step or step["status"] != "completed":
                 return False
-            if (step.get("verification_status") != "verified"
-                    or not step.get("execution_receipt_id")
-                    or (step.get("result_reference") or {}).get("execution_id")
-                    != step["execution_receipt_id"]):
+            ref = step.get("result_reference") or {}
+            receipt = step.get("execution_receipt_id")
+            if (ref.get("stale") or step.get("verification_status") != "verified"
+                    or step.get("execution_status") != "succeeded"
+                    or not receipt or ref.get("execution_id") != receipt):
+                return False
+            history = [h for h in step["execution_history"] if h.get("execution_id") == receipt]
+            if (len(history) != 1 or history[0].get("verified") is not True
+                    or history[0].get("checkpoint_revision") != step["completed_at_revision"]
+                    or history[0].get("result") != ref.get("result")):
                 return False
             try:
-                args = _normalize_step_capability_arguments(step["capability"], step["arguments"])
-            except (ContinuityError, TypeError, ValueError):
+                capability = step["capability"]
+                args = _normalize_step_capability_arguments(capability, step["arguments"])
+                if capability == "local.documents.search":
+                    checked[step_id] = (
+                        history[0].get("amount_usd") == ref.get("amount_usd")
+                        == extract_amount_usd_from_required(args.get("required_substring"))
+                        and history[0].get("match_count") == ref.get("match_count")
+                        and current_document(step, args))
+                elif all(current(dep) for dep in _dependency_ids(args)):
+                    if capability in ("estimate.assemble", "compose.aggregate_usd"):
+                        expected = expected_bundle(step, args)
+                        checked[step_id] = (
+                            ref.get("result") == ref.get("amount_usd") == expected["subtotal_usd"]
+                            and all(ref.get(key) == expected[key] for key in
+                                    ("components", "missing_cost_categories", "inputs")))
+                    elif capability in ("estimate.draft", "compose.synthesize"):
+                        digest = ref.get("draft_sha256")
+                        checked[step_id] = (
+                            isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) is not None
+                            and history[0].get("draft_sha256") == digest)
+                        if capability == "estimate.draft":
+                            source = by_id[args["assemble_step_id"]]
+                            checked[step_id] = (checked[step_id]
+                                and source["capability"] == "estimate.assemble"
+                                and ref.get("assemble_step_id") == source["step_id"]
+                                and ref.get("subtotal_usd") == source["result_reference"].get("amount_usd"))
+                    elif capability == "calculator.labor":
+                        checked[step_id] = ref.get("amount_usd") == ref.get("result")
+                    else:
+                        checked[step_id] = True
+            except (ContinuityError, CompositionError, ExtractionError, KeyError, TypeError, ValueError, ArithmeticError):
                 return False
-            if step["capability"] == "local.documents.search":
-                checked[step_id] = current_document(step)
-            else:
-                deps = _dependency_ids(args)
-                checked[step_id] = all(current(dep) for dep in deps)
             return checked[step_id]
 
+        def matches_summary(key, value, owner):
+            ref = owner["result_reference"]
+            capability = owner["capability"]
+            if value.get("approved") is not False:
+                return False
+            if key == "estimate_bundle":
+                schema = {"estimate.assemble": "elysia.estimate-bundle.v1",
+                          "compose.aggregate_usd": "elysia.compose-bundle.v1"}.get(capability)
+                return (schema is not None and value.get("schema") == schema
+                        and value.get("subtotal_usd") == ref.get("amount_usd")
+                        and (capability != "compose.aggregate_usd" or value.get("capability") == capability)
+                        and all(value.get(k) == ref.get(k) for k in
+                                ("components", "missing_cost_categories", "inputs")))
+            text = value.get("text")
+            if (not isinstance(text, str)
+                    or hashlib.sha256(text.encode("utf-8")).hexdigest() != ref.get("draft_sha256")
+                    or value.get("draft_sha256") != ref.get("draft_sha256")):
+                return False
+            if capability == "estimate.draft":
+                return (value.get("schema") == "elysia.estimate-draft.v1"
+                        and value.get("subtotal_usd") == ref.get("subtotal_usd")
+                        and value.get("assemble_step_id") == ref.get("assemble_step_id")
+                        and value.get("banner") == "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY")
+            if capability == "compose.synthesize":
+                args = _normalize_step_capability_arguments(capability, owner["arguments"])
+                tmpl = DOMAIN_TEMPLATES.get(args.get("domain_template") or "", {})
+                banner = str(args.get("banner") or tmpl.get("banner")
+                             or "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY")
+                mode = str(args.get("mode") or tmpl.get("draft_mode") or "summary")
+                return (value.get("schema") == "elysia.compose-synthesis.v1"
+                        and value.get("capability") == capability
+                        and value.get("mode") == ref.get("mode") == mode
+                        and value.get("banner") == banner and value.get("subtotal_usd") is None)
+            return False
+
+        # Assess historical bound completions independently of the last-written summary slots.
+        bound_steps = [s for s in steps if s["capability"] in SUPPORTED_STEP_CAPABILITIES]
+        stale_steps = {s["step_id"] for s in bound_steps
+                       if (s["status"] == "completed" or s.get("execution_receipt_id"))
+                       and not current(s["step_id"])}
+        # Re-executed/reopened steps retain earlier receipts, but saved messages
+        # do not identify the receipt generation that supplied their claims.
+        prior_generations = any(
+            h.get("verified") is True and h.get("execution_id") != s.get("execution_receipt_id")
+            or h.get("event") == "reopened"
+            for s in bound_steps for h in s["execution_history"])
         projected = {}
         for key in ("estimate_bundle", "estimate_draft"):
             value = record.get(key)
@@ -836,9 +966,16 @@ class ConversationStore:
                 owners = [s for s in steps if value.get("execution_id")
                           and s.get("execution_receipt_id") == value["execution_id"]]
                 if (len(by_id) != len(steps) or len(owners) != 1
-                        or not current(owners[0]["step_id"])):
+                        or not current(owners[0]["step_id"])
+                        or not matches_summary(key, value, owners[0])):
+                    stale_steps.update(s["step_id"] for s in owners)
                     value = {"stale": True}
+            elif value is not None:
+                value = {"stale": True}
             projected[key] = value
+        projected["stale_step_ids"] = sorted(stale_steps)
+        projected["withhold_recent"] = bool(stale_steps or prior_generations or len(by_id) != len(steps)
+            or any(isinstance(v, dict) and v.get("stale") is True for v in projected.values()))
         return projected
 
     def get_checkpoint(self, conversation_id: str) -> Optional[Dict[str, Any]]:

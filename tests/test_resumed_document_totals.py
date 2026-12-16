@@ -76,20 +76,36 @@ class ResumedTotals(unittest.TestCase):
         self.assertEqual(self.store.get(self.cid), self.record)
 
     def test_transitive_draft_and_missing_dependency(self):
-        steps = self.record['task_steps']
-        aggregate = steps[-1]
-        draft_id = 'exec_' + 'a' * 16
-        steps.append(dict(aggregate, step_id='step_' + 'b' * 12,
-                          capability='estimate.draft', execution_receipt_id=draft_id,
-                          arguments={'assemble_step_id': aggregate['step_id']},
-                          result_reference={'execution_id': draft_id, 'stale': False}))
-        self.record['estimate_draft'] = {'execution_id': draft_id, 'text': 'Total 200.00'}
+        import json
+        from project_guardian.local_memory_chat import LocalOllama
+        aggregate = self.record["task_steps"][-1]
+        rec = self.store.commit_operator_task_state(
+            self.cid, expected_revision=self.record["checkpoint_revision"],
+            outstanding_steps=["Draft"], next_safe_action="Draft")["conversation"]
+        sid = next(s["step_id"] for s in rec["task_steps"] if s["description"] == "Draft")
+        rec = self.store.bind_operator_step(
+            self.cid, step_id=sid, expected_revision=rec["checkpoint_revision"],
+            capability="compose.synthesize",
+            arguments={"evidence_step_ids": [aggregate["step_id"]],
+                       "aggregate_step_id": aggregate["step_id"]})["conversation"]
+        model = LocalOllama("fixture")
+        with patch.object(model, "generate", return_value=json.dumps({
+            "draft": "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY\nTotal 200.00; Travel 120.00; Lodging 80.00."
+        })):
+            self.record = self.store.execute_verified_bound_step(
+                self.cid, step_id=sid, expected_revision=rec["checkpoint_revision"],
+                authorize_compose_synthesize=True, authorize_record_completion=True,
+                draft_model=model)["conversation"]
+        aggregate = self.record["task_steps"][-2]
         with patch.object(self.store, 'get', return_value=self.record):
             def draft():
                 return self.store.chat_summaries(
                     self.cid, authorize_documents_search=True,
                     documents_folder=str(self.folder))['estimate_draft']
-            self.assertEqual(draft()['text'], 'Total 200.00')
+            self.assertEqual(draft()['text'], self.record['estimate_draft']['text'])
+            self.record['estimate_draft']['text'] += ' fake total 999'
+            self.assertEqual(draft(), {'stale': True})
+            self.record['estimate_draft']['text'] = self.record['estimate_draft']['text'].removesuffix(' fake total 999')
             (self.folder / 'Travel.txt').write_text('Travel USD 150')
             self.assertEqual(draft(), {'stale': True})
             aggregate['arguments'] = {}

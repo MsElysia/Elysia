@@ -7479,8 +7479,7 @@ class UIControlPanel:
                     authorize_documents_search=allow_documents_search,
                     documents_folder=documents_folder if allow_documents_search else None,
                 )
-                if any(isinstance(item, dict) and item.get("stale") is True
-                       for item in conv_record.values()):
+                if conv_record.get("withhold_recent"):
                     # A historical reply can repeat the very total being withheld.
                     recent = ()
                     action = "Recheck the source evidence before relying on the saved result."
@@ -7525,7 +7524,8 @@ class UIControlPanel:
                                 "step_id": s.get("step_id"),
                                 "description": s.get("description"),
                             }
-                            for s in (slim_ops.get("completed_steps") or [])[:8]
+                            for s in [step for step in (slim_ops.get("completed_steps") or [])
+                                      if step.get("step_id") not in conv_record.get("stale_step_ids", ())][:8]
                         ],
                         "pending_steps": (slim_ops.get("pending_steps") or [])[:8],
                         "checkpoint_revision": slim_ops.get("checkpoint_revision"),

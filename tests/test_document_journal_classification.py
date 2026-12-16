@@ -7,6 +7,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 RAW = b'preface ' * 180 + b'Meridian color violet. ' + b'appendix ' * 170
@@ -171,6 +172,122 @@ class DocumentJournalTests(unittest.TestCase):
                 self.assertTrue(self.call(store, 'seed')['ok'])
                 self.damage(store, case)
                 self.assert_refused_without_writes(store, original)
+
+    def test_completed_source_requires_intact_passages_and_original(self):
+        for case in ('missing', 'duplicate', 'rehashed', 'position', 'boolean',
+                     'foreign_id', 'extra', 'absent', 'replaced', 'wrong_count'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                store, original = self.fixture(Path(tmp))
+                self.call(store, 'seed')
+                rows = json.loads(store.read_text(encoding='utf-8'))
+                chunks = [r for r in rows if r['category'] == 'document_chunk'
+                          and r['metadata']['source_id'] == SOURCE]
+                target = chunks[1]
+                meta = target['metadata']
+                if case == 'missing':
+                    rows.remove(target)
+                elif case == 'duplicate':
+                    rows[rows.index(target)] = chunks[0]
+                elif case == 'rehashed':
+                    target['thought'] = target['thought'].replace('violet', 'orange')
+                    self.assertIn('orange', target['thought'])
+                    meta['content_sha256'] = hashlib.sha256(target['thought'].encode()).hexdigest()
+                elif case == 'position':
+                    meta['start'] += 1
+                elif case == 'boolean':
+                    meta['chunk_number'] = True
+                elif case in ('foreign_id', 'extra'):
+                    copy = json.loads(json.dumps(target))
+                    copy['metadata']['source_id' if case == 'foreign_id' else 'chunk_id'] = 'other'
+                    rows.append(copy)
+                elif case == 'absent':
+                    original.unlink()
+                elif case == 'replaced':
+                    original.write_bytes(RAW.replace(b'violet', b'orange'))
+                else:
+                    receipt = next(r['metadata'] for r in reversed(rows)
+                                   if r['category'] == 'document_source'
+                                   and r['metadata']['source_id'] == SOURCE)
+                    receipt['chunk_count'] = receipt['chunks_written'] = 2
+                store.write_text(json.dumps(rows), encoding='utf-8')
+                before = store.read_bytes()
+                preserved = original.read_bytes() if original.exists() else None
+                for action in ('preview', 'renamed'):
+                    with self.subTest(action=action):
+                        result = self.call(store, action)
+                        self.assertFalse(result['ok'], result)
+                        self.assertIn('recovery', result['reason'])
+                        self.assertEqual(store.read_bytes(), before)
+                        self.assertEqual(original.read_bytes() if original.exists() else None, preserved)
+
+    @patch.dict(sys.modules)
+    def test_verified_search_rejects_tampering_and_keeps_other_hits(self):
+        if 'project_guardian' not in sys.modules:
+            package = types.ModuleType('project_guardian')
+            package.__path__ = [str(ROOT / 'project_guardian')]
+            sys.modules['project_guardian'] = package
+        from project_guardian.document_ingestion import DocumentLibrary
+        from project_guardian.memory import MemoryCore
+        from project_guardian.local_memory_chat import build_context_from_adapter
+        from project_guardian.restricted_runtime_adapter import (
+            LocalPrincipal, OPERATOR_FACT_PERMISSIONS, RestrictedRuntimeAdapter,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store, original = self.fixture(Path(tmp))
+            self.call(store, 'seed')
+            other = DocumentLibrary(MemoryCore(str(store), enable_timeline_logging=False,
+                                               enable_vector_search=False))
+            good = other.import_bytes('other.txt', b'Meridian control')['source_id']
+            clean = store.read_bytes()
+            def reopen():
+                return RestrictedRuntimeAdapter(
+                    principals=[LocalPrincipal('fixture', 'offline', OPERATOR_FACT_PERMISSIONS)],
+                    memory_filepath=str(store))
+            for mode in ('disk', 'live', 'rehashed', 'position', 'missing', 'replaced',
+                         'withdrawn', 'filename', 'unrelated', 'clean'):
+                with self.subTest(mode=mode):
+                    store.write_bytes(clean)
+                    original.write_bytes(RAW)
+                    adapter = reopen()
+                    library = DocumentLibrary(adapter.memory)
+                    query = 'Meridian color'
+                    self.assertEqual(library.search(query, limit=1)[0]['source_id'], SOURCE)
+                    rows = adapter.memory.memory_log if mode == 'live' else json.loads(clean)
+                    target = next(r for r in rows if r['category'] == 'document_chunk'
+                                  and 'violet' in r['thought'])
+                    if mode in ('disk', 'live', 'rehashed'):
+                        target['thought'] = target['thought'].replace('violet', 'orange')
+                        if mode == 'rehashed':
+                            target['metadata']['content_sha256'] = hashlib.sha256(
+                                target['thought'].encode()).hexdigest()
+                    elif mode == 'filename':
+                        target['metadata']['filename'] = 'other.txt'
+                    elif mode == 'position':
+                        target['metadata']['start'] += 1
+                    elif mode == 'missing':
+                        original.unlink()
+                    elif mode == 'replaced':
+                        original.write_bytes(RAW.replace(b'violet', b'orange'))
+                    elif mode == 'withdrawn':
+                        next(r for r in reversed(rows) if r['category'] == 'document_source'
+                             and r['metadata']['source_id'] == SOURCE)['metadata']['status'] = 'failed'
+                    elif mode == 'unrelated':
+                        rows.append({'category': 'general', 'thought': 'unrelated', 'metadata': {}})
+                    if mode not in ('live', 'clean'):
+                        store.write_text(json.dumps(rows), encoding='utf-8')
+                    before = store.read_bytes()
+                    for current in (adapter, reopen()):
+                        valid = mode in ('clean', 'unrelated') or (mode == 'live' and current is not adapter)
+                        for distinct in (False, True):
+                            hits = DocumentLibrary(current.memory).search(
+                                query, limit=1, context_distinct=distinct)
+                            self.assertEqual([r['source_id'] for r in hits], [SOURCE if valid else good])
+                        evidence = build_context_from_adapter(current, query, {})['evidence']
+                        ids = {r['source_id'] for r in evidence}
+                        self.assertEqual(SOURCE in ids, valid)
+                        self.assertIn(good, ids)
+                        self.assertNotIn('orange', json.dumps(evidence))
+                    self.assertEqual(store.read_bytes(), before)
 
     def test_clean_rename_new_source_and_unrelated_general_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:

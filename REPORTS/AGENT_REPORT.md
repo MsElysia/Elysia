@@ -3577,3 +3577,38 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## 2026-12-16 run-once history file scope
+
+**Status:** COMPLETE on this branch. Not on `main`. No PR.
+
+**Implementation commit:** `4b82922a13faacf9aefc10f11e7a91623d13fb7b`
+
+**Base:** `722d8e4fe85d7e42ac34066c2d651849d15e734c` (`origin/main`). Not based on the 2026-12-15 compared-path branch.
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_history_run_once_file.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `GET /history/run-once/{filename}` returns HTTP 400 `Invalid history filename` when the history file resolves outside `REPORTS/run_once_history/`, including a symlink to a file, a symlink directory, a dangling symlink, a chain of symlinks, or a symlink loop. The check runs before that file is opened. The response detail does not include the path or the file text. A missing name inside the directory stays HTTP 404 `History file not found`. A symlink to a missing file inside the directory stays HTTP 404. A filename containing `..` stays HTTP 400 `Invalid filename`. A non-JSON file inside the directory is still opened and returns HTTP 500 `Error reading history file`. A JSON file inside the directory, and a symlink to another JSON file inside the directory, still reach the renderer.
+
+**Before:** At `/tmp/elysia-before-history-9wl82dh5`, TestClient returned HTTP 500 `Expecting value` for `linked.json`, HTTP 500 `Permission denied` for `locked.json`, HTTP 500 `Is a directory` for `dirlink.json` and `parentlink.json`, HTTP 404 for `dangling.json`, HTTP 500 `Internal Server Error` for `inside.json`, and HTTP 400 `Invalid filename` for `foo..bar.json`.
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_history_run_once_file.py -v --tb=short` — 2 passed. TestClient and live uvicorn on loopback. After probe at `/tmp/elysia-after-history-_25dr4fi` on port 40523 returned HTTP 400 `{"detail":"Invalid history filename"}` for `linked.json`. The secret text, `Permission denied`, and `Expecting value` were absent. `inside.json` still returns HTTP 500 `Internal Server Error` from Starlette `TypeError: unhashable type: 'dict'` at `history_run_once_detail`. Fictional names only. No external service.
+
+**Limitations:**
+- A valid in-directory history file still does not render on Starlette 1.7.0. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- `GET /history/acceptance/linked.json` at the same after probe returned HTTP 500 `Permission denied` after following a symlink from `REPORTS/acceptance_history/` to the outside file. `inside.json` on that route still reaches the renderer and returns HTTP 500 from the Starlette template error.
+- `GET /history` still opens each `*.json` name under both history directories before rendering. This probe's list response was the same Starlette template error.
+- The compared-path check stays on `origin/cursor/product-workflow-engineer-tasks-35f3` (`c6c0969`, handoff `8306062`). The diff mutation-file check stays on `origin/cursor/product-workflow-improvements-d0c4` (`aff8481`, handoff `f47d5d0`). The mutation-detail file check stays on `origin/cursor/bc-17e506a8-8e60-4e52-80ba-2aaa8451ac95-8579` (`df8bbea`, handoff `29886d4`). Do not copy them.
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 (`fix/task039-ea02-canonical-reconcile`, `project_guardian/ui_control_panel.py` and `tests/test_document_ingestion_workflow.py`) still owns the panel document-preview change. Open draft PR #253 (`fix/ea06b-r2-caller-boundary`) is the caller-boundary regression and was not edited.
+- `project_guardian/__init__.py` still imports missing `project_guardian.module_activity`. Do not add that module here. `python -m uvicorn project_guardian.ui.app:app` still exits 1. The tests load `project_guardian.ui.app` without that package init.
+- Functional runtime safety today is `bc-0b209be9` on `origin/cursor/bc-0b209be9-6a43-40da-8a5c-0f8c82110f71-94c6` (`049517c`): `elysia/cli.py`, `elysia/core/proposal_system.py`, `elysia/runtime.py`, `tests/test_elysia_runtime_heartbeat_truth.py`, and `tests/test_elysia_runtime_lifecycle.py` only. It was idle and was not edited. No memory-workflow lane ran today.
+
+**Queue:** `CURRENT_TASK: NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb` on `origin/codex/limited-live-activation-wrapper`. Do not implement live memory or vector writes.
+
+**Next action:** Refuse `GET /history/acceptance/{filename}` when the history file resolves outside `REPORTS/acceptance_history/`, before that file is read. Do not copy the Starlette page-render fix, the run-once history file check, the compared-path check, the diff mutation-file check, or the mutation-detail file check. Re-check PR #235 and PR #253 before editing `project_guardian/ui_control_panel.py`. A branch commit is not integrated product readiness.

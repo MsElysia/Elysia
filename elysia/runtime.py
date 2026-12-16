@@ -33,6 +33,8 @@ class ElysiaRuntime:
         self._start_time: Optional[datetime] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._heartbeat_stop = threading.Event()
+        self._lifecycle_lock = threading.Lock()
+        self._start_generation = 0
 
         self.architect = None
         self.proposal_system: Optional[ProposalSystem] = None
@@ -126,6 +128,8 @@ class ElysiaRuntime:
             )
 
         watcher_started_here = False
+        with self._lifecycle_lock:
+            generation = self._start_generation
         try:
             if watcher:
                 already_running = bool(watcher._running)
@@ -146,7 +150,21 @@ class ElysiaRuntime:
             # then failed (Issue #254 Vega 2026-12-15). The heartbeat loop
             # waits for this commit so the first sample is still True.
             self._start_heartbeat()
-            self._running = True
+            # A concurrent stop() can join the just-launched emitter while
+            # Thread.start is still returning (Issue #254 Vega 2026-12-16).
+            # That stop bumps the generation so this attempt must not claim
+            # running=true without an emitter.
+            with self._lifecycle_lock:
+                if generation != self._start_generation:
+                    superseded = True
+                else:
+                    self._running = True
+                    superseded = False
+            if superseded:
+                self._rollback_partial_start(
+                    stop_watcher=watcher_started_here or initialized_here
+                )
+                return
         except BaseException:
             # Embedding start() has no finally. Roll back workers this attempt
             # launched, including a watcher created by init() inside this start(),
@@ -227,7 +245,9 @@ class ElysiaRuntime:
             return
 
         logger.info("Stopping ElysiaRuntime...")
-        self._running = False
+        with self._lifecycle_lock:
+            self._start_generation += 1
+            self._running = False
 
         if self.webscout:
             try:

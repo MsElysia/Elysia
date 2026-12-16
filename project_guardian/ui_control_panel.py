@@ -7474,7 +7474,21 @@ class UIControlPanel:
                 )
                 rolled_over = bool(assembled.get("rolled_over"))
                 recent = assembled.get("recent_conversation") or ()
-                conv_record = store.get(active_conversation_id)
+                conv_record = store.chat_summaries(
+                    active_conversation_id,
+                    authorize_documents_search=allow_documents_search,
+                    documents_folder=documents_folder if allow_documents_search else None,
+                )
+                if any(isinstance(item, dict) and item.get("stale") is True
+                       for item in conv_record.values()):
+                    # A historical reply can repeat the very total being withheld.
+                    recent = ()
+                    action = "Recheck the source evidence before relying on the saved result."
+                    assembled["next_safe_action"] = action
+                    assembled["operator_task_state"] = {
+                        **(assembled.get("operator_task_state") or {}),
+                        "next_safe_action": action,
+                    }
                 estimate_bundle = conv_record.get("estimate_bundle")
                 estimate_draft = conv_record.get("estimate_draft")
                 bundle_summary = None

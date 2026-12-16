@@ -766,6 +766,81 @@ class ConversationStore:
                 raise ContinuityError("conversation identity mismatch")
             return data
 
+    def chat_summaries(
+        self, conversation_id: str, *, authorize_documents_search: bool = False,
+        documents_folder: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Project saved computations for this request without changing task history."""
+        from project_guardian.capability_composition import _dependency_ids
+        from project_guardian.local_documents_search import (
+            DocumentSearchError, folder_fingerprint, verify_document_matches,
+        )
+
+        record = self.get(conversation_id)
+        steps = _normalize_task_steps(record.get("task_steps"))
+        by_id = {s["step_id"]: s for s in steps}
+        checked = {}
+
+        def current_document(step):
+            if (authorize_documents_search is not True
+                    or not isinstance(documents_folder, str) or not documents_folder.strip()):
+                return False
+            ref = step.get("result_reference") or {}
+            hits = ref.get("excerpts")
+            if (not isinstance(hits, list) or not 1 <= len(hits) <= 6
+                    or type(ref.get("match_count")) is not int
+                    or len(hits) != ref["match_count"]):
+                return False
+            try:
+                identity = folder_fingerprint(documents_folder)
+                if (identity != ref.get("folder_fingerprint")
+                        or any(not isinstance(hit, dict)
+                               or hit.get("folder_fingerprint") != identity
+                               or not isinstance(hit.get("excerpt"), str)
+                               or not hit["excerpt"].strip() for hit in hits)):
+                    return False
+                result = verify_document_matches(documents_folder, hits, authorize_search=True)
+                return (result.get("ok") is True and result.get("verified_count") == len(hits)
+                        and result.get("folder_fingerprint") == identity)
+            except (DocumentSearchError, OSError, ValueError):
+                return False
+
+        def current(step_id):
+            if step_id in checked:
+                return checked[step_id]
+            checked[step_id] = False  # cycles and missing prerequisites fail closed
+            step = by_id.get(step_id)
+            if (not step or step["status"] != "completed"
+                    or (step.get("result_reference") or {}).get("stale")):
+                return False
+            if (step.get("verification_status") != "verified"
+                    or not step.get("execution_receipt_id")
+                    or (step.get("result_reference") or {}).get("execution_id")
+                    != step["execution_receipt_id"]):
+                return False
+            try:
+                args = _normalize_step_capability_arguments(step["capability"], step["arguments"])
+            except (ContinuityError, TypeError, ValueError):
+                return False
+            if step["capability"] == "local.documents.search":
+                checked[step_id] = current_document(step)
+            else:
+                deps = _dependency_ids(args)
+                checked[step_id] = all(current(dep) for dep in deps)
+            return checked[step_id]
+
+        projected = {}
+        for key in ("estimate_bundle", "estimate_draft"):
+            value = record.get(key)
+            if isinstance(value, dict) and value.get("stale") is not True:
+                owners = [s for s in steps if value.get("execution_id")
+                          and s.get("execution_receipt_id") == value["execution_id"]]
+                if (len(by_id) != len(steps) or len(owners) != 1
+                        or not current(owners[0]["step_id"])):
+                    value = {"stale": True}
+            projected[key] = value
+        return projected
+
     def get_checkpoint(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             path = self._checkpoint_path(conversation_id)

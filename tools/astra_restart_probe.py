@@ -20,7 +20,7 @@ package = types.ModuleType('project_guardian')
 package.__path__ = [str(Path(root)/'project_guardian')]
 sys.modules['project_guardian'] = package
 sys.path.insert(0,root)
-from project_guardian.document_ingestion import DocumentLibrary
+from project_guardian.document_ingestion import DocumentLibrary, ImportFailure
 from project_guardian.memory import MemoryCore
 mem = MemoryCore(store, enable_timeline_logging=False, enable_vector_search=False)
 lib = DocumentLibrary(mem)
@@ -178,9 +178,22 @@ def integrity_case(mode):
     library = DocumentLibrary(adapter.memory)
     name = 'copy.txt' if mode == 'renamed' else 'sample.txt'
     incoming = raw.replace(b'violet', b'yellow') if mode == 'new_version' else raw
-    known = library.preview_bytes(name, incoming)['already_imported']
-    receipt = library.import_bytes(name, incoming)
-    if receipt['source_id'] != 'doc_' + hashlib.sha256(incoming).hexdigest():
+    before = path.read_bytes()
+    known = receipt = None
+    damaged = mode in ('missing', 'repeat', 'changed', 'rehashed', 'no_original')
+    try:
+        known = library.preview_bytes(name, incoming)['already_imported']
+    except ImportFailure as exc:
+        if not damaged or 'recovery' not in str(exc):
+            raise
+    try:
+        receipt = library.import_bytes(name, incoming)
+    except ImportFailure as exc:
+        if not damaged or 'recovery' not in str(exc):
+            raise
+    if damaged and path.read_bytes() != before:
+        raise RuntimeError('damaged fixture rewritten')
+    if receipt is not None and receipt['source_id'] != 'doc_' + hashlib.sha256(incoming).hexdigest():
         raise RuntimeError('unexpected source identity')
     adapter = reopen()
     library = DocumentLibrary(adapter.memory)
@@ -191,7 +204,7 @@ def integrity_case(mode):
     hits = library.search(query, context_distinct=True)
     evidence = build_context_from_adapter(adapter, query, {})['evidence']
     excerpts = [h['text'] for item in evidence for h in item.get('highlights', [])]
-    return dict(case=mode, known=known, duplicate=receipt['duplicate'],
+    return dict(case=mode, known=known, duplicate=None if receipt is None else receipt['duplicate'],
                 original=original.exists() and original.read_bytes() == raw,
                 count=len(actual), matches=actual == expected,
                 hashes=all(s[-1] == s[-2] for s in actual),
@@ -218,7 +231,12 @@ if action == 'inspect':
                           state={keys[r['source_id']]:r['status'] for r in rows},
                           attempts={keys[r['source_id']]:r['attempt'] for r in rows})))
 elif action == 'preview':
-    print(json.dumps(lib.preview_bytes(name+'.txt',raw(name))))
+    try:
+        print(json.dumps(lib.preview_bytes(name+'.txt',raw(name))))
+    except ImportFailure as exc:
+        if 'recovery' not in str(exc):
+            raise
+        print(json.dumps({'recovery': True}))
 else:
     if action == 'interrupt':
         save = lib._save
@@ -241,11 +259,15 @@ function call(action,key='') {
   return JSON.parse(r.stdout.trim().split('\n').at(-1));
 }
 const elems={}, get=id=>elems[id]??={textContent:'',addEventListener(k,f){this[k]=f}};
-const w={refreshDocumentLibrary(){}}, posts=[],duplicates=[];
+const w={refreshDocumentLibrary(){}}, posts=[],duplicates=[],refused=[];
 async function fetch(url,options) {
   const k=options.body.file.name[0];
   if(url==='/api/documents/preview') {
     const preview=call('preview',k);
+    if(preview.recovery) {
+      refused.push(k);
+      return {ok:false,json:async()=>({success:false,error:'recovery needed'})};
+    }
     return {ok:true,json:async()=>({success:true,preview})};
   }
   if(url!=='/api/documents') throw Error(url);
@@ -279,7 +301,7 @@ vm.runInNewContext(fs.readFileSync(source,'utf8'),{window:w,document:{getElement
   const saving=w.savePreviewedDocuments();
   if(phase==='initial' && mode==='cancel') w._cancelDocumentQueue=true;
   await saving;
-  console.log(JSON.stringify({mode,phase,start,before,known,ready,hold:hold.join(''),posts:posts.join(''),
+  console.log(JSON.stringify({mode,phase,start,before,known,ready,refused:refused.join(''),hold:hold.join(''),posts:posts.join(''),
     duplicates:duplicates.join(''),remaining:queue(),after:call('inspect')}));
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
@@ -316,7 +338,11 @@ def main():
     diagnostics.add_argument('--integrity', action='store_true', help='Run Python-only receipt diagnostics')
     parser.add_argument('--check-chat', action='store_true',
                         help='With --freshness, fail on unsafe highlights or lost controls')
+    parser.add_argument('--check-receipts', action='store_true',
+                        help='With --integrity require explicit refusal of damaged duplicates')
     args = parser.parse_args()
+    if args.check_receipts and not args.integrity:
+        parser.error('--check-receipts requires --integrity')
     if args.check_chat and not args.freshness:
         parser.error('--check-chat requires --freshness')
     failures = []
@@ -341,9 +367,16 @@ def main():
                 if args.check_chat and not mode.startswith('folder:'):
                     if row['case'] != mode or not check_chat(row):
                         failures.append(mode)
+                if args.check_receipts and mode != 'denied':
+                    decision = (row['known'], row['duplicate'])
+                    expected = {'clean': (True, True), 'renamed': (True, True),
+                                'new_version': (False, False)}.get(mode, (None, None))
+                    if row['case'] != mode or decision != expected:
+                        failures.append(mode)
                 print(json.dumps(row))
         if failures:
-            raise SystemExit('Chat freshness failed: ' + ', '.join(failures))
+            label = 'Receipt integrity' if args.check_receipts else 'Chat freshness'
+            raise SystemExit(label + ' failed: ' + ', '.join(failures))
         return
     code = queue_code(args.ui)
     cases = [('success','ABC'),('failure','AC'),('cancel','A'),
@@ -389,6 +422,13 @@ def main():
                     'restored_to_search': 'B' in normal['after']['visible'],
                     'fixture_review': comparison['hold'],
                 }))
+                if normal['refused'] or comparison['refused']:
+                    for row in (normal, comparison):
+                        if (row['refused'] != 'B' or row['known'] != 'AC'
+                                or row['ready'] != 'AC' or 'B' in row['posts']
+                                or row['after'] != row['before']):
+                            raise SystemExit('unexpected damaged-source recovery')
+                    continue
                 if comparison['hold'] != 'B' or comparison['posts']:
                     raise SystemExit('review missing content before trusting the receipt')
                 continue

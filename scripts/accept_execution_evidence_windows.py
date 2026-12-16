@@ -20,13 +20,13 @@ MODEL = os.environ.get("ELYSIA_LOCAL_MODEL", "llama3.2:3b")
 EVIDENCE = ROOT / "docs" / "evidence" / "native-windows-execution-evidence.json"
 
 
-def http_json(method: str, path: str, body: dict | None = None, timeout: float = 120.0):
+def http_json(method: str, path: str, body: dict | None = None, timeout: float = 120.0, *, headers: dict | None = None):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         f"http://{HOST}:{PORT}{path}",
         data=data,
         method=method,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        headers={"Content-Type": "application/json", "Accept": "application/json", **(headers or {})},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -131,7 +131,7 @@ def main() -> int:
             timeout=30,
         )
         status_m, body_m = http_json(
-            "POST", "/api/chat", {"message": "What is the fictional labor rate?"}
+            "POST", "/api/chat", {"message": "What is the fictional labor rate?"}, headers=headers
         )
         status1, caps1 = http_json("GET", "/api/local-model/capabilities")
         by1 = {c["id"]: c for c in caps1.get("capabilities") or []}

@@ -403,9 +403,10 @@ def main() -> int:
         from project_guardian.ui_control_panel import UIControlPanel  # noqa: F401 — import side-effects none
 
         # Memory retrieve still works (no model).
-        status_mem, body_mem = http_json(
+        status_mem, body_mem = http_json_headers(
             "POST",
             "/api/chat",
+            headers,
             {"message": "crystal bridges Zyphora"},
         )
         dead = LocalOllama(MODEL, endpoint="http://127.0.0.1:1")
@@ -485,9 +486,10 @@ def main() -> int:
         }
 
         # H — memory retrieve path still works (existing contained chat)
-        status_h, body_h = http_json(
+        status_h, body_h = http_json_headers(
             "POST",
             "/api/chat",
+            headers,
             {"message": "fictional labor rate"},
         )
         h_pass = status_h == 200 and body_h.get("provider") == "restricted-memory"

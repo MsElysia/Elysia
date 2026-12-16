@@ -494,7 +494,8 @@ check().then(() => { clearTimeout(watchdog); console.log('handler assertions pas
     assert "handler assertions passed" in result.stdout
 
 
-def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize("marker", [{}, {"saved_facts_only": False}, {"saved_facts_only": None}, {"saved_facts_only": True}])
+def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch, marker):
     from project_guardian.local_memory_chat import LOCAL_MODEL_ENV, LocalOllama
 
     monkeypatch.delenv(LOCAL_MODEL_ENV, raising=False)
@@ -514,8 +515,17 @@ def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
     before = path.read_bytes()
     model = client.post("/api/chat", json={"message": OTHER_WORDING, "use_local_model": True})
     assert model.status_code == 503
-    lookup = {"message": OTHER_WORDING, "use_local_model": False, "saved_facts_only": True}
+    lookup = {"message": OTHER_WORDING, "use_local_model": False, **marker}
     headers = _auth(panel)
+    adapter = panel._restricted_adapter()
+    handle = adapter.handle
+    calls = []
+
+    def record_retrieve(method, route, *, headers, body):
+        calls.append((method, route, headers, body))
+        return handle(method, route, headers=headers, body=body)
+
+    monkeypatch.setattr(adapter, "handle", record_retrieve)
     response = client.post("/api/chat", json=lookup, headers=headers)
     assert response.status_code == 200
     body = response.get_json()
@@ -524,6 +534,7 @@ def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
     assert f"{fact_id} revision 2: {CORRECTED}" in body["reply"]
     assert ORIGINAL not in body["reply"]
     assert not body.get("tools_executed") and not body.get("conversation_id")
+    assert calls == [("POST", "/api/restricted/v1/facts/retrieve", headers, {"query": OTHER_WORDING})]
     monkeypatch.setattr(panel, "_conversation_store", forbidden)
     conflicting_grants = client.post("/api/chat", headers=headers, json={
         **lookup, "allow_calculator": True, "allow_documents_search": True,
@@ -545,8 +556,9 @@ def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
     assert wrong.status_code == 401
     wrong_identity = client.post("/api/chat", json=lookup, headers={**headers, "X-Elysia-Identity": "wrong"})
     assert wrong_identity.status_code == 401
-    conflict = client.post("/api/chat", json={**lookup, "use_local_model": True}, headers=headers)
-    assert conflict.status_code == 400
+    if marker.get("saved_facts_only") is True:
+        conflict = client.post("/api/chat", json={**lookup, "use_local_model": True}, headers=headers)
+        assert conflict.status_code == 400
     remote = client.post("/api/chat", json=lookup, headers=headers, environ_overrides={"REMOTE_ADDR": "192.0.2.1"})
     assert remote.status_code == 403
     wide = _panel(_memory(tmp_path / "wide.json"), host="0.0.0.0", config={"contained_startup": True})
@@ -554,8 +566,14 @@ def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
     wrong_bind = wide.app.test_client().post("/api/chat", json=lookup, headers=_auth(wide),
                                             environ_overrides={"REMOTE_ADDR": "127.0.0.1"})
     assert wrong_bind.status_code == 403
-    panel.orchestrator.config["contained_startup"] = False
-    panel.orchestrator.ask_ai = forbidden
-    stale = client.post("/api/chat", json=lookup, headers=headers)
-    assert stale.status_code == 400 and stale.get_json()["provider"] == "none"
+    if marker.get("saved_facts_only") is True:
+        panel.orchestrator.config["contained_startup"] = False
+        panel.orchestrator.ask_ai = forbidden
+        stale = client.post("/api/chat", json=lookup, headers=headers)
+        assert stale.status_code == 400 and stale.get_json()["provider"] == "none"
+    assert calls == [
+        ("POST", "/api/restricted/v1/facts/retrieve", headers, {"query": OTHER_WORDING}),
+        ("POST", "/api/restricted/v1/facts/retrieve", headers, {"query": OTHER_WORDING}),
+        ("POST", "/api/restricted/v1/facts/retrieve", headers, {"query": "ultraviolet mandolin"}),
+    ]
     assert path.read_bytes() == before

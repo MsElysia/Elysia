@@ -618,6 +618,61 @@ class DocumentLibrary:
             raise ImportFailure(payload['error'])
         return payload
 
+    def _verify_completed(self, receipt, raw, payload):
+        """Reconcile an existing import with a bounded extraction of supplied bytes."""
+        source = receipt['source_id']
+        error = 'Saved document content inconsistent; recovery needed'
+        # The extractor may have run for minutes. Recheck the durable generation
+        # before trusting either its journal or the current in-memory passages.
+        if self._source_receipt(source) != receipt:
+            raise ImportFailure(error)
+        original = physical(self.root / receipt['managed_copy'])
+        try:
+            if not original.is_file() or original.stat().st_size != len(raw):
+                raise ImportFailure(error)
+            with original.open('rb') as handle:
+                if handle.read(len(raw) + 1) != raw:
+                    raise ImportFailure(error)
+        except OSError as exc:
+            raise ImportFailure(error) from exc
+        expected = {c['m']['chunk_id']: c for c in payload['chunks']}
+        if (not expected or len(expected) != len(payload['chunks'])
+                or len(expected) != receipt['chunk_count']
+                or payload['char_count'] != receipt['char_count']
+                or payload['page_count'] != receipt['page_count']):
+            raise ImportFailure(error)
+        for entry in self.memory.memory_log:
+            if entry.get('category') != 'document_chunk':
+                continue
+            meta = entry.get('metadata')
+            if not isinstance(meta, dict):
+                continue
+            key = meta.get('chunk_id')
+            if meta.get('source_id') != source and not (
+                    isinstance(key, str) and key.startswith(source + ':')):
+                continue
+            chunk = expected.pop(key, None) if isinstance(key, str) else None
+            # A retry may have preserved chunks under an earlier filename.
+            # Compare all extractor fields, including position, type and trust.
+            if (chunk is None or entry.get('thought') != chunk['t']
+                    or any(type(meta.get(k)) is not type(v) or meta.get(k) != v
+                           for k, v in chunk['m'].items())):
+                raise ImportFailure(error)
+        if expected:
+            raise ImportFailure(error)
+
+    def _extract_upload(self, raw, extension):
+        physical(self.root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix='.extract-', dir=self.root) as directory:
+            staging = Path(directory) / ('input' + extension)
+            with staging.open('xb') as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            output = Path(directory) / 'output.json'
+            return self._run_extract_worker(staging, extension, output, len(raw))
+
     def preview_bytes(self, filename, raw):
         with _LOCK:
             return self._preview_bytes(filename, raw)
@@ -637,16 +692,9 @@ class DocumentLibrary:
         source = 'doc_' + digest(raw)
         receipt = self._source_receipt(source)
         previous = receipt if receipt and receipt['status'] == 'completed' else None
-        physical(self.root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix='.extract-', dir=self.root) as directory:
-            staging = Path(directory) / ('input' + extension)
-            with staging.open('xb') as handle:
-                handle.write(raw)
-                handle.flush()
-                os.fsync(handle.fileno())
-            output = Path(directory) / 'output.json'
-            payload = self._run_extract_worker(staging, extension, output, len(raw))
+        payload = self._extract_upload(raw, extension)
+        if previous:
+            self._verify_completed(previous, raw, payload)
         rows = [(c['t'], c['m']) for c in payload['chunks']]
         # Preview only: first ~4000 chars from early chunks (not a truncation of the import).
         preview_parts = []
@@ -713,6 +761,8 @@ class DocumentLibrary:
                                for e in self.memory.memory_log)):
                     raise ImportFailure('Document approval requires a new source; duplicate or interrupted imports cannot be retagged')
             if previous and previous['status'] == 'completed':
+                payload = self._extract_upload(raw, previous['file_type'])
+                self._verify_completed(previous, raw, payload)
                 return dict(previous, duplicate=True)
             if previous and previous.get('attempt', 0) >= 3:
                 raise ImportFailure('Import retry limit reached (3 attempts)')

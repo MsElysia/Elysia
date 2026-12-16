@@ -172,6 +172,53 @@ class DocumentJournalTests(unittest.TestCase):
                 self.damage(store, case)
                 self.assert_refused_without_writes(store, original)
 
+    def test_completed_source_requires_intact_passages_and_original(self):
+        for case in ('missing', 'duplicate', 'rehashed', 'position', 'boolean',
+                     'foreign_id', 'extra', 'absent', 'replaced', 'wrong_count'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                store, original = self.fixture(Path(tmp))
+                self.call(store, 'seed')
+                rows = json.loads(store.read_text(encoding='utf-8'))
+                chunks = [r for r in rows if r['category'] == 'document_chunk'
+                          and r['metadata']['source_id'] == SOURCE]
+                target = chunks[1]
+                meta = target['metadata']
+                if case == 'missing':
+                    rows.remove(target)
+                elif case == 'duplicate':
+                    rows[rows.index(target)] = chunks[0]
+                elif case == 'rehashed':
+                    target['thought'] = target['thought'].replace('violet', 'orange')
+                    self.assertIn('orange', target['thought'])
+                    meta['content_sha256'] = hashlib.sha256(target['thought'].encode()).hexdigest()
+                elif case == 'position':
+                    meta['start'] += 1
+                elif case == 'boolean':
+                    meta['chunk_number'] = True
+                elif case in ('foreign_id', 'extra'):
+                    copy = json.loads(json.dumps(target))
+                    copy['metadata']['source_id' if case == 'foreign_id' else 'chunk_id'] = 'other'
+                    rows.append(copy)
+                elif case == 'absent':
+                    original.unlink()
+                elif case == 'replaced':
+                    original.write_bytes(RAW.replace(b'violet', b'orange'))
+                else:
+                    receipt = next(r['metadata'] for r in reversed(rows)
+                                   if r['category'] == 'document_source'
+                                   and r['metadata']['source_id'] == SOURCE)
+                    receipt['chunk_count'] = receipt['chunks_written'] = 2
+                store.write_text(json.dumps(rows), encoding='utf-8')
+                before = store.read_bytes()
+                preserved = original.read_bytes() if original.exists() else None
+                for action in ('preview', 'renamed'):
+                    with self.subTest(action=action):
+                        result = self.call(store, action)
+                        self.assertFalse(result['ok'], result)
+                        self.assertIn('recovery', result['reason'])
+                        self.assertEqual(store.read_bytes(), before)
+                        self.assertEqual(original.read_bytes() if original.exists() else None, preserved)
+
     def test_clean_rename_new_source_and_unrelated_general_metadata(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, original = self.fixture(Path(tmp))

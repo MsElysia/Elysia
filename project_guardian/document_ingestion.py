@@ -427,6 +427,151 @@ class DocumentLibrary:
                 latest[meta['source_id']] = dict(meta)
         return list(latest.values())
 
+    _COMPLETION_FIELDS = ('chunk_count', 'page_count', 'char_count',
+                          'elapsed_ms', 'completed_at')
+    _PROGRESS_THOUGHT = re.compile(r'Indexing progress ([0-9]{1,3})% \(([0-9]{1,5})/([0-9]{1,5}) chunks\)')
+
+    @staticmethod
+    def _receipt_timestamp(value):
+        if type(value) is not str:
+            return False
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return (parsed.tzinfo is not None
+                and parsed.utcoffset() == timezone.utc.utcoffset(None)
+                and parsed.isoformat() == value)
+
+    def _source_receipt(self, source):
+        """Classify this source's durable journal before considering any retry.
+
+        Use the existing MemoryCore generation, not a stale/filtered cache.
+        A changed generation requires reload; its records cannot be combined
+        with the in-memory chunk list used by import_bytes.
+        """
+        unavailable = 'Saved document journal unavailable; recovery needed'
+        inconsistent = 'Saved document receipt inconsistent; recovery needed'
+        self.memory.load_if_needed()
+        with self.memory._save_file_lock:
+            if (self.memory.persistence_blocked
+                    or self.memory._loaded_filepath != os.path.abspath(self.memory.filepath)):
+                raise ImportFailure(unavailable)
+            try:
+                raw = Path(self.memory.filepath).read_bytes()
+            except FileNotFoundError as exc:
+                if self.memory._primary_digest is None and not self.memory.memory_log:
+                    return None  # a genuinely new, absent primary
+                raise ImportFailure(unavailable) from exc
+            except OSError as exc:
+                raise ImportFailure(unavailable) from exc
+            if hashlib.sha256(raw).digest() != self.memory._primary_digest:
+                raise ImportFailure(unavailable)
+            try:
+                saved = json.loads(raw.decode('utf-8'))
+            except ValueError as exc:
+                raise ImportFailure(unavailable) from exc
+            if (type(saved) is not list or any(type(row) is not dict for row in saved)
+                    or saved != self.memory.memory_log):
+                raise ImportFailure(unavailable)
+
+        latest = None
+        managed_names = {source + ext for ext in SUPPORTED}
+        for entry in saved:
+            meta = entry.get('metadata')
+            if type(meta) is not dict:
+                continue  # no attributable identity
+            managed = meta.get('managed_copy')
+            if not (meta.get('source_id') == source or meta.get('sha256') == source[4:]
+                    or (isinstance(managed, str) and managed in managed_names)):
+                continue
+            thought = entry.get('thought')
+            progress = self._PROGRESS_THOUGHT.fullmatch(thought) if isinstance(thought, str) else None
+            journal_thought = thought in ('Document import started', 'Document import failed',
+                                          'Document chunks persisted and verified') or progress is not None
+            receipt_shape = (
+                ('managed_copy' in meta and ('sha256' in meta or 'imported_at' in meta))
+                or ('imported_at' in meta and 'attempt' in meta)
+                or ('chunks_written' in meta and 'progress_pct' in meta)
+                or ('completed_at' in meta and 'chunk_count' in meta)
+            )
+            # Ordinary records may reference source_id; actual chunk text can
+            # even equal a journal phrase. Neither alone is a receipt.
+            if not (entry.get('category') == 'document_source' or receipt_shape
+                    or (journal_thought and 'chunk_id' not in meta)):
+                continue
+            if entry.get('category') != 'document_source' or 'chunk_id' in meta:
+                raise ImportFailure(inconsistent)
+            if latest is not None and latest['status'] == 'completed':
+                raise ImportFailure(inconsistent)
+            self._validate_receipt(meta, thought, progress, source, inconsistent)
+            latest = meta
+        return latest
+
+    def _validate_receipt(self, meta, thought, progress, source, error):
+        """Validate producer identity and state fields, not extracted chunk content."""
+        extension = meta.get('file_type')
+        filename = meta.get('filename')
+        status = meta.get('status')
+
+        def integer(key, low=0, high=None):
+            value = meta.get(key)
+            return type(value) is int and value >= low and (high is None or value <= high)
+
+        if (meta.get('source_id') != source or meta.get('sha256') != source[4:]
+                or meta.get('processing_version') != VERSION
+                or type(extension) is not str or extension not in SUPPORTED
+                or meta.get('managed_copy') != source + extension
+                or type(filename) is not str or not filename or len(filename) > 180
+                or '/' in filename or '\\' in filename or ':' in filename
+                or Path(filename).suffix.lower() != extension
+                or not self._receipt_timestamp(meta.get('imported_at'))
+                or not integer('attempt', 1, 3)
+                or not integer('chunks_written', 0, MAX_CHUNK_COUNT)
+                or not integer('chars_processed', 0, MAX_EXTRACTED_CHARS)
+                or not integer('progress_pct', 0, 100)
+                or status not in ('processing', 'failed', 'completed')):
+            raise ImportFailure(error)
+
+        has_completion = any(key in meta for key in self._COMPLETION_FIELDS)
+        if status == 'failed':
+            if (thought != 'Document import failed'
+                    or not self._receipt_timestamp(meta.get('failed_at'))
+                    or type(meta.get('error')) is not str or not meta['error']):
+                raise ImportFailure(error)
+        elif 'failed_at' in meta or 'error' in meta:
+            raise ImportFailure(error)
+
+        if status == 'processing':
+            if has_completion:
+                raise ImportFailure(error)
+            if thought == 'Document import started':
+                if any(meta[key] != 0 for key in ('chunks_written', 'chars_processed', 'progress_pct')):
+                    raise ImportFailure(error)
+            elif progress is not None:
+                pct, written, total = map(int, progress.groups())
+                if (not 1 <= written <= total <= MAX_CHUNK_COUNT
+                        or written != meta['chunks_written'] or pct != meta['progress_pct']
+                        or pct != int(100 * written / total)):
+                    raise ImportFailure(error)
+            else:
+                raise ImportFailure(error)
+
+        # A failed completion receipt write legitimately retains completion
+        # fields on the failed journal row, but only with valid failed markers
+        # and the same complete metadata shape as the producer.
+        if status == 'completed' or has_completion:
+            if (status == 'completed' and thought != 'Document chunks persisted and verified'
+                    or not self._receipt_timestamp(meta.get('completed_at'))
+                    or not integer('elapsed_ms')
+                    or not integer('chunk_count', 1, MAX_CHUNK_COUNT)
+                    or not integer('page_count', 1)
+                    or not integer('char_count', 1, MAX_EXTRACTED_CHARS)
+                    or meta['chunk_count'] != meta['chunks_written']
+                    or meta['char_count'] != meta['chars_processed']
+                    or meta['progress_pct'] != 100):
+                raise ImportFailure(error)
+
     def _save(self, category, text, meta):
         # Refuse MemoryCore's optional eviction behavior for document writes.
         if self.memory.max_memories is not None and len(self.memory.memory_log) >= self.memory.max_memories:
@@ -480,7 +625,8 @@ class DocumentLibrary:
                 f'({MAX_BYTES // (1024 * 1024)} MiB)'
             )
         source = 'doc_' + digest(raw)
-        previous = next((r for r in self.receipts() if r['source_id'] == source and r['status'] == 'completed'), None)
+        receipt = self._source_receipt(source)
+        previous = receipt if receipt and receipt['status'] == 'completed' else None
         physical(self.root)
         self.root.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix='.extract-', dir=self.root) as directory:
@@ -541,7 +687,7 @@ class DocumentLibrary:
             )
         source = 'doc_' + digest(raw)
         with _LOCK:
-            previous = next((r for r in self.receipts() if r['source_id'] == source), None)
+            previous = self._source_receipt(source)
             approved_links = None
             if approval is not None or approving_actor is not None:
                 if (approving_actor != _DOCUMENT_APPROVING_ACTOR or type(approval) is not dict

@@ -505,6 +505,16 @@ class DocumentLibrary:
             if latest is not None and latest['status'] == 'completed':
                 raise ImportFailure(inconsistent)
             self._validate_receipt(meta, thought, progress, source, inconsistent)
+            # The producer writes one start per attempt, then zero or more
+            # progress rows and at most one terminal row for that attempt.
+            # A restart may follow processing directly (no failed marker).
+            if thought == 'Document import started':
+                expected = 1 if latest is None else latest['attempt'] + 1
+                if meta['attempt'] != expected:
+                    raise ImportFailure(inconsistent)
+            elif (latest is None or latest['status'] != 'processing'
+                  or meta['attempt'] != latest['attempt']):
+                raise ImportFailure(inconsistent)
             latest = meta
         return latest
 

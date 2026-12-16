@@ -41,14 +41,18 @@ def worker(store, action):
                       'association': value['approved_document_association_v1']}
         except ImportFailure as exc:
             result = {'ok': False, 'reason': str(exc)}
-    elif action in ('interrupt', 'interrupt_partial'):
+    elif action in ('interrupt', 'interrupt_partial', 'interrupt_unmarked', 'interrupt_unmarked_partial'):
         save = lib._save
 
         def stop(category, text, meta):
-            if action == 'interrupt':
+            if action in ('interrupt', 'interrupt_unmarked'):
                 if category == 'document_source' and meta.get('status') == 'completed':
+                    if action == 'interrupt_unmarked':
+                        raise SystemExit('synthetic exit before completion receipt')
                     raise OSError('synthetic interrupted completion')
             elif category == 'document_chunk' and meta['chunk_number'] == 1:
+                if action == 'interrupt_unmarked_partial':
+                    raise SystemExit('synthetic exit before failure receipt')
                 raise OSError('synthetic interrupted chunk write')
             return save(category, text, meta)
 
@@ -56,7 +60,11 @@ def worker(store, action):
         try:
             lib.import_bytes('sample.txt', RAW)
         except ImportFailure:
-            result = {'ok': False}
+            result = {'ok': False, 'marked': True}
+        except SystemExit:
+            if action not in ('interrupt_unmarked', 'interrupt_unmarked_partial'):
+                raise
+            result = {'ok': False, 'marked': False}
         else:
             raise AssertionError('interrupt did not occur')
     else:
@@ -188,11 +196,19 @@ class DocumentJournalTests(unittest.TestCase):
             self.assertFalse(self.call(store, 'bad_approval')['ok'])
 
     def test_genuine_partial_and_completion_save_failures_can_resume(self):
-        for action in ('interrupt', 'interrupt_partial'):
+        for action in ('interrupt', 'interrupt_partial', 'interrupt_unmarked',
+                       'interrupt_unmarked_partial'):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
                 store, original = self.fixture(Path(tmp))
-                self.assertFalse(self.call(store, action)['ok'])
+                interrupted = self.call(store, action)
+                self.assertFalse(interrupted['ok'])
+                self.assertEqual(interrupted['marked'], not action.startswith('interrupt_unmarked'))
                 before = store.read_bytes()
+                records = json.loads(before)
+                latest = next(r['metadata'] for r in reversed(records)
+                              if r['category'] == 'document_source')
+                self.assertEqual(latest['status'],
+                                 'failed' if interrupted['marked'] else 'processing')
                 preview = self.call(store, 'preview')
                 self.assertTrue(preview['ok'], preview)
                 self.assertFalse(preview['known'])
@@ -205,6 +221,45 @@ class DocumentJournalTests(unittest.TestCase):
                 self.assertEqual(original.read_bytes(), RAW)
                 rows = json.loads(store.read_text(encoding='utf-8'))
                 self.assertEqual(sum(r['category'] == 'document_chunk' for r in rows), 3)
+
+    def test_attempt_continuity_refuses_counter_rollback_after_three_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, original = self.fixture(Path(tmp))
+            for _ in range(3):
+                self.assertFalse(self.call(store, 'interrupt_partial')['ok'])
+            before = store.read_bytes()
+            rows = json.loads(before)
+            self.assertEqual([r['metadata']['attempt'] for r in rows
+                              if r['category'] == 'document_source'], [1, 1, 2, 2, 3, 3])
+            self.assertFalse(self.call(store, 'preview')['known'])
+            exhausted = self.call(store, 'renamed')
+            self.assertFalse(exhausted['ok'], exhausted)
+            self.assertIn('3 attempts', exhausted['reason'])
+            self.assertEqual(store.read_bytes(), before)
+            self.assertEqual(original.read_bytes(), RAW)
+            rows[-1]['metadata']['attempt'] = 2
+            store.write_text(json.dumps(rows), encoding='utf-8')
+            self.assert_refused_without_writes(store, original)
+
+    def test_attempt_continuity_refuses_out_of_sequence_rows(self):
+        for case in ('completion', 'progress', 'first_start', 'missing_start',
+                     'duplicate_start'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                store, original = self.fixture(Path(tmp))
+                self.call(store, 'seed')
+                rows = json.loads(store.read_bytes())
+                journal = [r for r in rows if r['category'] == 'document_source'
+                           and r['metadata']['source_id'] == SOURCE]
+                self.assertEqual([r['metadata']['attempt'] for r in journal], [1, 1, 1])
+                if case == 'missing_start':
+                    rows.remove(journal[0])
+                elif case == 'duplicate_start':
+                    rows.insert(rows.index(journal[0])+1, journal[0].copy())
+                else:
+                    index = {'first_start': 0, 'progress': 1, 'completion': 2}[case]
+                    journal[index]['metadata']['attempt'] = 2
+                store.write_text(json.dumps(rows), encoding='utf-8')
+                self.assert_refused_without_writes(store, original)
 
     def test_approved_completion_and_no_retag_after_restart(self):
         with tempfile.TemporaryDirectory() as tmp:

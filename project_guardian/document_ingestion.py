@@ -111,7 +111,10 @@ def extract_chunks(path, extension, source):
     Holds at most one page/segment of decoded text at a time for PDF; text files
     decode once (source already ≤ MAX_BYTES) then walk fixed-size windows.
     """
-    raw = path.read_bytes()
+    return _extract_bytes(path.read_bytes(), path, extension, source)
+
+
+def _extract_bytes(raw, path, extension, source):
     if len(raw) > MAX_BYTES:
         raise ImportFailure(
             f'File is {len(raw):,} bytes; maximum is {MAX_BYTES:,} bytes '
@@ -422,9 +425,10 @@ class DocumentLibrary:
         self.memory.load_if_needed()
         latest = {}
         for entry in self.memory.memory_log:
-            if entry.get('category') == 'document_source':
-                meta = entry.get('metadata', {})
-                latest[meta['source_id']] = dict(meta)
+            if isinstance(entry, dict) and entry.get('category') == 'document_source':
+                meta = entry.get('metadata')
+                if isinstance(meta, dict) and isinstance(meta.get('source_id'), str):
+                    latest[meta['source_id']] = dict(meta)
         return list(latest.values())
 
     _COMPLETION_FIELDS = ('chunk_count', 'page_count', 'char_count',
@@ -451,7 +455,6 @@ class DocumentLibrary:
         with the in-memory chunk list used by import_bytes.
         """
         unavailable = 'Saved document journal unavailable; recovery needed'
-        inconsistent = 'Saved document receipt inconsistent; recovery needed'
         self.memory.load_if_needed()
         with self.memory._save_file_lock:
             if (self.memory.persistence_blocked
@@ -475,6 +478,10 @@ class DocumentLibrary:
                     or saved != self.memory.memory_log):
                 raise ImportFailure(unavailable)
 
+        return self._journal_receipt(source, saved)
+
+    def _journal_receipt(self, source, saved):
+        inconsistent = 'Saved document receipt inconsistent; recovery needed'
         latest = None
         managed_names = {source + ext for ext in SUPPORTED}
         for entry in saved:
@@ -635,13 +642,24 @@ class DocumentLibrary:
                     raise ImportFailure(error)
         except OSError as exc:
             raise ImportFailure(error) from exc
+        self._verify_passages(receipt, payload, self.memory.memory_log)
+
+    @staticmethod
+    def _verify_passages(receipt, payload, records):
+        source = receipt['source_id']
+        error = 'Saved document content inconsistent; recovery needed'
         expected = {c['m']['chunk_id']: c for c in payload['chunks']}
         if (not expected or len(expected) != len(payload['chunks'])
                 or len(expected) != receipt['chunk_count']
                 or payload['char_count'] != receipt['char_count']
                 or payload['page_count'] != receipt['page_count']):
             raise ImportFailure(error)
-        for entry in self.memory.memory_log:
+        filenames = {e['metadata']['filename'] for e in records
+                     if e.get('category') == 'document_source'
+                     and isinstance(e.get('metadata'), dict)
+                     and e['metadata'].get('source_id') == source
+                     and e.get('thought') == 'Document import started'}
+        for entry in records:
             if entry.get('category') != 'document_chunk':
                 continue
             meta = entry.get('metadata')
@@ -655,6 +673,7 @@ class DocumentLibrary:
             # A retry may have preserved chunks under an earlier filename.
             # Compare all extractor fields, including position, type and trust.
             if (chunk is None or entry.get('thought') != chunk['t']
+                    or not isinstance(meta.get('filename'), str) or meta['filename'] not in filenames
                     or any(type(meta.get(k)) is not type(v) or meta.get(k) != v
                            for k, v in chunk['m'].items())):
                 raise ImportFailure(error)
@@ -916,6 +935,94 @@ class DocumentLibrary:
                 return []
             return reasons
 
+    def _read_original(self, receipt):
+        # Only validated journal names may reach the filesystem.
+        original = physical(self.root / receipt['managed_copy'])
+        if not original.is_file() or not 0 < original.stat().st_size <= MAX_BYTES:
+            raise ImportFailure('Managed original unavailable')
+        with original.open('rb') as handle:
+            raw = handle.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES or digest(raw) != receipt['sha256']:
+            raise ImportFailure('Managed original changed')
+        return raw
+
+    def _verify_search_source(self, receipt, saved):
+        source = receipt['source_id']
+        if not re.fullmatch(r'doc_[0-9a-f]{64}', source):
+            return False
+        # Compare just this source. Another import may have advanced the
+        # primary without invalidating this evidence in the loaded instance.
+        for records in (saved, self.memory.memory_log):
+            if self._journal_receipt(source, records) != receipt:
+                return False
+        raw = self._read_original(receipt)
+        extension = receipt['file_type']
+        if extension in ('.txt', '.md', '.csv'):
+            payload = _extract_bytes(raw, None, extension, source)
+            payload['chunks'] = [{'t': t, 'm': m} for t, m in payload['chunks']]
+        else:
+            # Keep parsers in the bounded worker. Stage verified bytes outside
+            # the managed library, so a lookup never modifies the library.
+            with TemporaryDirectory() as directory:
+                staged = Path(directory) / ('input' + extension)
+                staged.write_bytes(raw)
+                payload = self._run_extract_worker(
+                    staged, extension, Path(directory) / 'output.json', len(raw))
+        for records in (saved, self.memory.memory_log):
+            self._verify_passages(receipt, payload, records)
+        return True
+
+    def _verified_matches(self, ranked, completed, limit, distinct):
+        if not ranked or limit <= 0:
+            return []
+        with self.memory._save_file_lock:
+            if (self.memory.persistence_blocked or
+                    self.memory._loaded_filepath != os.path.abspath(self.memory.filepath)):
+                return []
+            try:
+                raw = Path(self.memory.filepath).read_bytes()
+                saved = json.loads(raw.decode('utf-8'))
+                generation = hashlib.sha256(raw).digest()
+                del raw
+            except (OSError, ValueError, RecursionError):
+                return []
+        if not isinstance(saved, list) or any(not isinstance(r, dict) for r in saved):
+            return []
+
+        checked, seen, matches = {}, set(), []
+        for row in ranked:
+            if len(matches) >= limit:
+                if not distinct or any(m.get('recall_reasons') for m in matches):
+                    break
+                if not row.get('recall_reasons'):
+                    continue
+            if distinct and row['text'] in seen:
+                continue
+            source = row['source_id']
+            if source not in checked:
+                try:
+                    checked[source] = self._verify_search_source(completed[source], saved)
+                except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                    checked[source] = False
+            if not checked[source]:
+                continue
+            seen.add(row['text'])
+            if len(matches) == limit:
+                # Preserve the existing reservation for one validated alias.
+                matches[-1] = row
+                break
+            matches.append(row)
+        # Recheck after potentially slow extraction. Never use the writer
+        # guard on a read, since it can change persistence state.
+        try:
+            for source in {m['source_id'] for m in matches}:
+                self._read_original(completed[source])
+            if self.memory._current_primary_digest() != generation:
+                return []
+        except (OSError, ValueError):
+            return []
+        return matches
+
     def search(self, query, limit=6, *, context_distinct=False):
         """Default search stays lexical; chat can request approved association recall."""
         # Import holds the same lock through durable receipt publication.
@@ -926,7 +1033,7 @@ class DocumentLibrary:
         tokens = set(re.findall(r'\w{3,}', query.casefold())) - {'the', 'what', 'which', 'does', 'and', 'from', 'with'}
         if not tokens and not context_distinct:
             return []
-        completed = {r['source_id']: r for r in self.receipts() if r['status'] == 'completed'}
+        completed = {r['source_id']: r for r in self.receipts() if r.get('status') == 'completed'}
         # Count chunk identities across the entire store before scoring. A
         # duplicate ID cannot establish the unique binding required by the
         # final context boundary, even if the other row is malformed.
@@ -941,15 +1048,16 @@ class DocumentLibrary:
                     chunk_counts[chunk_id] = chunk_counts.get(chunk_id, 0) + 1
         found = []
         for entry in self.memory.memory_log:
-            if context_distinct and not isinstance(entry, dict):
+            if not isinstance(entry, dict):
                 continue
             meta = entry.get('metadata', {})
-            if context_distinct and (
-                    not isinstance(meta, dict) or not isinstance(meta.get('source_id'), str)):
+            if not isinstance(meta, dict) or not isinstance(meta.get('source_id'), str):
                 continue
             if entry.get('category') != 'document_chunk' or meta.get('source_id') not in completed:
                 continue
-            text = entry.get('thought') if context_distinct else entry['thought']
+            text = entry.get('thought')
+            if not isinstance(text, str) or not isinstance(meta.get('chunk_id'), str):
+                continue
             if context_distinct and not is_context_document(dict(meta, text=text)):
                 continue
             overlap = tokens & set(re.findall(r'\w{3,}', text.casefold()))
@@ -967,27 +1075,9 @@ class DocumentLibrary:
         if context_distinct:
             ranked = sorted(found, key=lambda x: (
                 -x['score'], not bool(x.get('recall_reasons')), x['source_id'], x['chunk_id']))
-            # Group only exact original text, not token sets, normalized
-            # paraphrases, or untrusted source hash metadata.
-            seen = set()
-            distinct = []
-            for row in ranked:
-                if row['text'] not in seen:
-                    seen.add(row['text'])
-                    distinct.append(row)
-            ranked = distinct
         else:
             ranked = sorted(found, key=lambda x: (-x['score'], x['chunk_id']))
-        matches = ranked[:limit]
-        if (context_distinct and limit > 0 and matches
-                and not any(row.get('recall_reasons') for row in matches)):
-            # Keep one slot for the best validated alias hit when the lexical
-            # prefilter would otherwise exclude all of them. Scores and the
-            # order of other candidates stay unchanged. The final context
-            # ranker still decides what fits within its separate budget.
-            best_association = next((row for row in ranked if row.get('recall_reasons')), None)
-            if best_association is not None:
-                matches[-1] = best_association
+        matches = self._verified_matches(ranked, completed, limit, context_distinct)
         if matches:
             from project_guardian.runtime_activity import record
             record('Document evidence retrieved')

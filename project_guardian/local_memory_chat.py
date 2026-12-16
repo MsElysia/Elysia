@@ -332,6 +332,43 @@ def _bounded_alias_source_excerpt(text: str, max_chars: int) -> str:
     return prefix + "…"
 
 
+def _approved_alias_only(item: dict) -> bool:
+    """Recognize the builder's validated, query-matched source-level association."""
+    return (isinstance(item, dict) and item.get("matched_tokens") == []
+            and isinstance(item.get("recall_reasons"), list)
+            and any(isinstance(reason, dict) and reason.get("type") == "approved_semantic_tag"
+                    for reason in item["recall_reasons"]))
+
+
+def _shrink_alias_item(item: dict, max_chars: int) -> dict | None:
+    """Project a shorter prefix, retaining the full-source identity and length."""
+    if not _approved_alias_only(item):
+        return None
+    highlights = item.get("highlights")
+    if not isinstance(highlights, list) or not highlights or not isinstance(highlights[0], dict):
+        return None
+    h = highlights[0]
+    shown = h.get("text")
+    if not isinstance(shown, str) or not shown:
+        return None
+    prior_excerpt = h.get("excerpted") is True and h.get("excerpt_basis") == "approved_source_alias"
+    # Only an existing host-added display marker may be stripped; a full
+    # source can legitimately end with an ellipsis of its own.
+    prefix = shown[:-1] if prior_excerpt and shown.endswith("…") else shown
+    if len(prefix) <= max_chars:
+        return None
+    excerpt = _bounded_alias_source_excerpt(prefix, max_chars)
+    if not excerpt or len(excerpt) >= len(shown):
+        return None
+    return {**item, "highlights": [{
+        **h, "text": excerpt, "excerpted": True,
+        "original_chars": h["original_chars"] if prior_excerpt else len(shown),
+        "excerpt_chars": len(excerpt),
+        "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+        "excerpt_basis": "approved_source_alias",
+    }]}
+
+
 def _fit_evidence_item(
     selected: list[dict], item: dict, query_tokens: set[str]
 ) -> dict | None:
@@ -347,13 +384,15 @@ def _fit_evidence_item(
         return None
     # Only the builder's validated, query-matched source association may
     # justify a non-lexical prefix. The link does not identify a passage.
-    alias_only = (not item.get("matched_tokens") and any(
-        isinstance(reason, dict) and reason.get("type") == "approved_semantic_tag"
-        for reason in (item.get("recall_reasons") or [])))
+    alias_only = _approved_alias_only(item)
     # Shrink until the item fits or the excerpt floor is reached.
     for max_chars in (900, 600, 400, 240):
-        excerpt = (_bounded_alias_source_excerpt(original, max_chars) if alias_only
-                   else _bounded_relevant_excerpt(original, query_tokens, max_chars=max_chars))
+        if alias_only:
+            shrunk = _shrink_alias_item(item, max_chars)
+            if shrunk is not None and len(canonical(selected + [shrunk]).encode("utf-8")) <= EVIDENCE_BYTE_CAP:
+                return shrunk
+            continue
+        excerpt = _bounded_relevant_excerpt(original, query_tokens, max_chars=max_chars)
         if not excerpt:
             continue
         shrunk = dict(item)
@@ -365,7 +404,6 @@ def _fit_evidence_item(
             "excerpt_chars": len(excerpt),
             # Hash the displayed excerpt without replacing the original source hash.
             "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
-            **({"excerpt_basis": "approved_source_alias"} if alias_only else {}),
         }]
         if len(canonical(selected + [shrunk]).encode("utf-8")) <= EVIDENCE_BYTE_CAP:
             return shrunk
@@ -1186,17 +1224,18 @@ def converse_bundle(
             else ""
         )
     )
+    alias_budget_instruction = (
+        " An excerpt_basis of approved_source_alias means source-level relevance only; "
+        "the displayed prefix may not establish the answer. If evidence_budget.status "
+        "is incomplete, eligible evidence was omitted by the context budget, not absent "
+        "from memory. Be explicit about incomplete evidence."
+    )
     if bundle.get("evidence_budget") or any(
         isinstance(h, dict) and h.get("excerpt_basis") == "approved_source_alias"
         for item in (bundle.get("evidence") or []) if isinstance(item, dict)
         for h in (item.get("highlights") or [])
     ):
-        instruction += (
-            " An excerpt_basis of approved_source_alias means source-level relevance only; "
-            "the displayed prefix may not establish the answer. If evidence_budget.status "
-            "is incomplete, eligible evidence was omitted by the context budget, not absent "
-            "from memory. Be explicit about incomplete evidence."
-        )
+        instruction += alias_budget_instruction
     payload: Dict[str, Any] = {
         "question": question,
         "context_bundle": bundle,
@@ -1212,38 +1251,35 @@ def converse_bundle(
             "content": canonical(payload),
         },
     ]
-    # The evidence cap and the actual serialized prompt cap are independent.
-    # A Unicode excerpt is escaped again inside the user message. If the new
-    # alias-prefix path fills the whole prompt, shrink/drop only those excerpts,
-    # from the lowest-ranked one, retaining the existing lexical selection.
-    # Do not remove a source explicitly named in the host's calculator hint.
+    # Evidence and serialized prompt caps are independent. Full alias-only
+    # items can fit 10k evidence yet exceed 18k after Unicode escaping again.
+    # Refit both full and already-excerpted eligible items, lowest-ranked
+    # first, without changing lexical selection or the calculator hint.
     while len(canonical(messages).encode("utf-8")) > PROMPT_BYTE_CAP:
         evidence = list(bundle.get("evidence") or [])
         index = next((i for i in range(len(evidence) - 1, -1, -1)
-                      if isinstance(evidence[i], dict)
-                      and isinstance(evidence[i].get("highlights"), list)
-                      and evidence[i]["highlights"]
-                      and isinstance(evidence[i]["highlights"][0], dict)
-                      and evidence[i]["highlights"][0].get("excerpt_basis") == "approved_source_alias"
-                      and isinstance(evidence[i]["highlights"][0].get("text"), str)
+                      if _approved_alias_only(evidence[i])
                       and not (labor_hint and evidence[i].get("source_id") == labor_evidence[0]["source_id"])),
                      None)
         if index is None:
             break  # Existing transport guard handles unrelated oversized prompts.
         item = evidence[index]
-        highlight = item["highlights"][0]
-        shown = highlight["text"]
-        # Remove the display ellipsis before taking a shorter source prefix.
-        prefix = shown[:-1] if shown.endswith("…") else shown
-        shorter = next((value for size in (600, 400, 240) if size < len(prefix)
-                        for value in [_bounded_alias_source_excerpt(prefix, size)]
-                        if value and len(value) < len(shown)), None)
+        # Add the source-level/omission instruction only when needed. Include
+        # it in all subsequent exact prompt-size checks.
+        if not messages[0]["content"].endswith(alias_budget_instruction):
+            messages[0]["content"] += alias_budget_instruction
+        replacement = None
+        for max_chars in (900, 600, 400, 240):
+            shrunk = _shrink_alias_item(item, max_chars)
+            if shrunk is None:
+                continue
+            trial = evidence[:index] + [shrunk] + evidence[index + 1:]
+            if len(canonical(trial).encode("utf-8")) <= EVIDENCE_BYTE_CAP:
+                replacement = shrunk
+                break
         budget = dict(bundle.get("evidence_budget") or {})
-        if shorter is not None:
-            evidence[index] = {**item, "highlights": [{
-                **highlight, "text": shorter, "excerpt_chars": len(shorter),
-                "excerpt_sha256": hashlib.sha256(shorter.encode("utf-8")).hexdigest(),
-            }]}
+        if replacement is not None:
+            evidence[index] = replacement
         else:
             evidence.pop(index)
             budget = {"status": "incomplete", "omitted_items": budget.get("omitted_items", 0) + 1}

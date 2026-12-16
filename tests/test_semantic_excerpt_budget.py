@@ -74,15 +74,28 @@ class SemanticExcerptBudgetTests(unittest.TestCase):
             _conversation_store=lambda: ConversationStore(self.path.parent/'conversations'),
             _restricted_adapter=lambda: adapter, _dashboard_operator_token=lambda: 'offline-fixture')
         before = self.path.read_bytes()
+        captured = []
+
+        def offline_request(method, path, payload=None):
+            if (method, path) == ("GET", "/api/tags"):
+                return {"models": [{"name": "fixture"}]}
+            if (method, path) == ("POST", "/api/show"):
+                return {"model_info": {"general.architecture": "fixture"}}
+            if (method, path) == ("POST", "/api/chat"):
+                captured.append(payload["messages"])
+                return {"done": True, "model": "fixture",
+                        "message": {"content": json.dumps({"answer": "Offline capture"})}}
+            raise AssertionError((method, path))
+
         with patch.dict(os.environ, {'ELYSIA_LOCAL_MODEL':'fixture','ELYSIA_CONTEXT_BUDGET_TOKENS':'8192'}), patch.object(
-                self.chat.LocalOllama, 'generate', return_value=json.dumps({'answer':'Offline capture'})) as gen, patch(
+                self.chat.LocalOllama, '_request', side_effect=offline_request), patch(
                 'socket.create_connection', side_effect=AssertionError('network prohibited')), patch(
                 'http.client.HTTPConnection.connect', side_effect=AssertionError('network prohibited')):
             response = scope['_contained_local_model_chat'](panel, question, allow_calculator=False)
             self.assertIsInstance(response, dict, response)
             self.assertTrue(response['success'], response)
-            gen.assert_called_once()
-        messages = gen.call_args.args[0]
+            self.assertEqual(len(captured), 1)
+        messages = captured[0]
         self.last_prompt_bytes = len(self.chat.canonical(messages).encode())
         self.assertLessEqual(self.last_prompt_bytes, self.chat.PROMPT_BYTE_CAP)
         payload = json.loads(messages[1]['content'])
@@ -135,6 +148,76 @@ class SemanticExcerptBudgetTests(unittest.TestCase):
         self.assertIn('coating', h['text'])
         self.assertEqual(h['excerpt_sha256'], self.sha(h['text']))
         self.assertNotEqual(h.get('excerpt_basis'), 'approved_source_alias')
+
+    def test_full_alias_item_fits_evidence_but_not_serialized_prompt(self):
+        source = SOURCE[:1400]
+        fact = self.save(source)
+        original = self.chat.build_context_from_adapter(self.adapter(), QUESTION, {})
+        self.assertEqual(len(self.chat.canonical(original["evidence"]).encode()), 8869)
+        original_evidence = original["evidence"][0]
+        self.assertNotIn("excerpt_basis", original_evidence["highlights"][0])
+        b, system, response = self.invoke()
+        self.assertEqual(len(b["evidence"]), 1)
+        e = b["evidence"][0]
+        h = e["highlights"][0]
+        self.assertEqual(e["source_id"], fact)
+        self.assertEqual(e["revision"], 1)
+        self.assertEqual(e["source_sha256"], self.sha(source))
+        self.assertEqual(e["matched_tokens"], [])
+        self.assertEqual(e["recall_reasons"], original_evidence["recall_reasons"])
+        self.assertEqual(h["highlight_id"], original_evidence["highlights"][0]["highlight_id"])
+        self.assertEqual(h["original_chars"], 1400)
+        self.assertTrue(h["excerpted"])
+        self.assertEqual(h["excerpt_basis"], "approved_source_alias")
+        self.assertTrue(source.startswith(h["text"].removesuffix("…")))
+        self.assertEqual(h["excerpt_chars"], len(h["text"]))
+        self.assertEqual(h["excerpt_sha256"], self.sha(h["text"]))
+        self.assertIn("source-level", system)
+        self.assertFalse(b["no_memory_support"])
+        self.assertEqual(response["evidence_supplied"], b["evidence"])
+        self.assertEqual(response["bundle_sha256"], b["bundle_sha256"])
+
+    def test_small_alias_and_full_item_omission(self):
+        small = "Client selected opaque acrylic."
+        fact = self.save(small)
+        b, _, _ = self.invoke()
+        self.assertEqual(b["evidence"][0]["source_id"], fact)
+        self.assertEqual(b["evidence"][0]["highlights"][0]["text"], small)
+        self.assertNotIn("excerpted", b["evidence"][0]["highlights"][0])
+        # Correction to a single unbroken token fits initial evidence but not
+        # the prompt and has no safe prefix. Explicit omission, not absence.
+        self.save("青" * 1400, fact_id=fact)
+        b, _, response = self.invoke()
+        self.assertEqual(b["evidence"], [])
+        self.assertEqual(b["evidence_budget"]["omitted_items"], 1)
+        self.assertFalse(b["no_memory_support"])
+        self.assertIn("incomplete", response["reply"])
+
+    def test_full_alias_multi_source_pressure_preserves_lexical(self):
+        question = "Which coating?"
+        lexical_text = "Coating chosen: synthetic acrylic."
+        lexical = self.save(lexical_text)
+        sources = {self.save(SOURCE[:650].replace("青色", color)):
+                   SOURCE[:650].replace("青色", color)
+                   for color in ("赤色", "緑色")}
+        initial = self.chat.build_context_from_adapter(self.adapter(), question, {})
+        self.assertEqual(len(initial["evidence"]), 3)
+        self.assertTrue(all("excerpted" not in e["highlights"][0] for e in initial["evidence"]))
+        b, _, response = self.invoke(question)
+        self.assertEqual(b["evidence"][0]["source_id"], lexical)
+        self.assertEqual(b["evidence"][0]["highlights"][0]["text"], lexical_text)
+        self.assertNotIn("excerpted", b["evidence"][0]["highlights"][0])
+        self.assertGreater(len(b["evidence"]), 1)
+        for e in b["evidence"][1:]:
+            original = sources[e["source_id"]]
+            h = e["highlights"][0]
+            self.assertEqual(e["source_sha256"], self.sha(original))
+            self.assertEqual(e["matched_tokens"], [])
+            if h.get("excerpted"):
+                self.assertEqual(h["original_chars"], len(original))
+                self.assertTrue(original.startswith(h["text"].removesuffix("…")))
+                self.assertEqual(h["excerpt_sha256"], self.sha(h["text"]))
+        self.assertEqual(response["evidence_supplied"], b["evidence"])
 
     def test_no_safe_excerpt_distinguished_from_no_match(self):
         # One enormous unbroken token has no safe complete-word prefix.

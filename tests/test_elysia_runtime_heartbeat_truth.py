@@ -4,8 +4,9 @@ Issue #254: the heartbeat thread launches after local workers start, and
 the running flag is committed only after that thread's start() returns,
 so GET /api/status stays false during a failed launch while the first
 successful sample is still True. A failed heartbeat start still rolls
-back so retry is allowed. Uses a disposable proposals directory and no
-live providers.
+back so retry is allowed. A concurrent stop() during delayed Thread.start
+invalidates that pending commit. Uses a disposable proposals directory
+and no live providers.
 """
 
 from __future__ import annotations
@@ -274,4 +275,47 @@ def test_status_stays_false_until_heartbeat_launch(runtime_config, monkeypatch):
         assert _wait_for_heartbeat(runtime)["payload"]["running"] is True
         assert observed == [False]
     finally:
+        runtime.stop()
+
+
+def test_stop_during_launch(runtime_config, monkeypatch):
+    """Issue #254 Vega 2026-12-16: stop during delayed heartbeat launch.
+
+    A completed stop must invalidate the pending _running commit so public
+    status cannot report true without an emitter.
+    """
+    runtime = _runtime(runtime_config)
+    monkeypatch.setattr(runtime, "_init_architect", lambda: None)
+    runtime.init()
+    launched = threading.Event()
+    release = threading.Event()
+    original = threading.Thread.start
+
+    def hold_return(thread):
+        original(thread)
+        if thread is runtime._heartbeat_thread:
+            launched.set()
+            assert release.wait(4)
+
+    caller = threading.Thread(target=runtime.start)
+    monkeypatch.setattr(threading.Thread, "start", hold_return)
+    try:
+        caller.start()
+        assert launched.wait(3)
+        assert runtime.get_status()["running"] is False
+        runtime.stop()
+        assert not runtime._heartbeat_thread.is_alive()
+        release.set()
+        caller.join(3)
+        assert not caller.is_alive()
+        assert not runtime.get_status()["running"] or runtime._heartbeat_thread.is_alive()
+
+        runtime.start()
+        assert runtime.get_status()["running"] is True
+        assert runtime._heartbeat_thread is not None
+        assert runtime._heartbeat_thread.is_alive()
+        assert _wait_for_heartbeat(runtime)["payload"]["running"] is True
+    finally:
+        release.set()
+        caller.join(3)
         runtime.stop()

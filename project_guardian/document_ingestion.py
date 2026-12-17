@@ -119,6 +119,53 @@ def _docx_body_text(document):
     return '\n'.join(parts).replace('\r\n', '\n').replace('\r', '\n').strip()
 
 
+_CHUNK_IDENTITY_FIELDS = (
+    'source_id', 'chunk_id', 'chunk_number', 'page', 'start', 'end',
+    'processing_version', 'content_sha256', 'trust',
+)
+
+
+def _validate_source_chunks(entries, source, rows, *, require_all=False):
+    """Validate retry/readback chunks without treating their IDs as proof."""
+    incompatible = (
+        'Durable chunk verification failed; recovery is required before retry'
+        if require_all else
+        'Incompatible partial document chunks require recovery before retry; '
+        'no new chunks were written'
+    )
+    expected = {}
+    for text, meta in rows:
+        chunk_id = meta.get('chunk_id')
+        if not isinstance(chunk_id, str) or chunk_id in expected:
+            raise ImportFailure(
+                'Extracted chunk identities conflict; recovery is required before retry'
+            )
+        expected[chunk_id] = (text, meta)
+
+    found = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get('category') != 'document_chunk':
+            continue
+        meta = entry.get('metadata')
+        if not isinstance(meta, dict):
+            continue
+        chunk_id = meta.get('chunk_id')
+        if meta.get('source_id') != source and chunk_id not in expected:
+            continue
+        if chunk_id not in expected:
+            raise ImportFailure(incompatible)
+        text, wanted = expected[chunk_id]
+        if (entry.get('thought') != text or any(
+                meta.get(field) != wanted.get(field)
+                for field in _CHUNK_IDENTITY_FIELDS)):
+            raise ImportFailure(incompatible)
+        found.add(chunk_id)
+
+    if require_all and found != set(expected):
+        raise ImportFailure('Durable chunk verification failed; retry is safe')
+    return found
+
+
 def extract_chunks(path, extension, source):
     """Extract and chunk incrementally. Returns page_count, char_count, rows.
 
@@ -504,11 +551,9 @@ class DocumentLibrary:
                     output = Path(directory) / 'output.json'
                     payload = self._run_extract_worker(original, extension, output, len(raw))
                 rows = [(c['t'], c['m']) for c in payload['chunks']]
-                existing = {
-                    e.get('metadata', {}).get('chunk_id')
-                    for e in self.memory.memory_log
-                    if e.get('category') == 'document_chunk'
-                }
+                existing = _validate_source_chunks(
+                    self.memory.memory_log, source, rows
+                )
                 total = len(rows)
                 for index, (text, meta) in enumerate(rows, 1):
                     if meta['chunk_id'] not in existing:
@@ -529,9 +574,9 @@ class DocumentLibrary:
                         )
                 # Check durable bytes, not merely the in-process list.
                 saved = json.loads(Path(self.memory.filepath).read_text(encoding='utf-8'))
-                ids = {e.get('metadata', {}).get('chunk_id') for e in saved if e.get('category') == 'document_chunk'}
-                if not rows or not all(meta['chunk_id'] in ids for _, meta in rows):
-                    raise ImportFailure('Durable chunk verification failed')
+                if not rows:
+                    raise ImportFailure('Durable chunk verification failed; retry is safe')
+                _validate_source_chunks(saved, source, rows, require_all=True)
                 receipt.update(
                     status='completed',
                     chunk_count=len(rows),

@@ -519,6 +519,7 @@ CONTROL_PANEL_TEMPLATE = """
                 <p style="font-size: 12px; color: var(--text-secondary); margin-top: 8px;">Chunk settings: ~1000 characters with 200-character overlap (document-v1). Failed saves can be retried (up to three attempts).</p>
                 <div id="document-import-status" role="status" aria-live="polite"></div>
                 <pre id="document-preview" style="white-space: pre-wrap; max-height: 280px; overflow: auto; background: var(--bg-dark); padding: 10px; border-radius: 8px;"></pre>
+                <div id="document-association-reviews"></div>
                 <label for="document-query">Search saved memory</label>
                 <input id="document-query" maxlength="800" placeholder="Search imported document chunks">
                 <button onclick="searchImportedDocuments()">Search</button>
@@ -1219,7 +1220,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (chatInput) chatInput.placeholder = 'Ask using words from a saved fact, or ask the local model';
                     var localControls = document.getElementById('local-model-chat-controls');
                     if (localControls) localControls.style.display = 'block';
-                    window._activeConversationId = null;
+                    window.setDocumentReviewConversation(null);
                     if (typeof window.refreshConversations === 'function') window.refreshConversations();
                     fetch('/api/local-model/status')
                         .then(function(r) { return r.json(); })
@@ -1960,9 +1961,142 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window._documentPreviewQueue = [];
         window._documentPreviewGeneration = 0;
+        window.documentAssociationContext = function() {
+            var sel = document.getElementById('conversation-select');
+            return JSON.stringify([window._activeConversationId || '', (sel && sel.value) || '']);
+        };
+        window.invalidateDocumentAssociationReviews = function() {
+            (window._documentPreviewQueue || []).forEach(function(item) {
+                if (item.review && item.review.approve.checked) {
+                    item.review.approve.checked = false;
+                    item.approval = null;
+                    item.review.status.textContent = 'Conversation changed. Review and approve again, or clear the association.';
+                }
+            });
+        };
+        window.setDocumentReviewConversation = function(id) {
+            if (window._activeConversationId !== id) window.invalidateDocumentAssociationReviews();
+            window._activeConversationId = id;
+        };
+        var documentConversationSelect = document.getElementById('conversation-select');
+        if (documentConversationSelect && documentConversationSelect.addEventListener) {
+            documentConversationSelect.addEventListener('change', window.invalidateDocumentAssociationReviews);
+        }
+        window.addDocumentAssociationReview = function(item) {
+            var root = document.getElementById('document-association-reviews');
+            if (!root || !document.createElement) return;
+            var p = item.preview;
+            var fieldset = document.createElement('fieldset');
+            var name = document.createElement('legend');
+            name.textContent = p.filename;
+            fieldset.appendChild(name);
+            root.appendChild(fieldset);
+            item.reviewElement = fieldset;
+            var status = document.createElement('p');
+            if (!p.association_available || p.file_type !== '.txt' || p.chunk_count !== 1 ||
+                p.already_imported || !/^[a-f0-9]{64}$/.test(p.sha256 || '') ||
+                p.source_id !== 'doc_' + p.sha256) {
+                status.textContent = 'Association unavailable: only new, single-chunk TXT sources can be approved. Existing or interrupted sources cannot be retagged here. Ordinary import remains available.';
+                fieldset.appendChild(status);
+                return;
+            }
+            var hint = document.createElement('p');
+            hint.textContent = 'Optional: explicitly associate this exact preview with a concept and recall phrases. Associations are shared durable memory, not conversation-only grants. SHA-256: ' + p.sha256;
+            fieldset.appendChild(hint);
+            function input(label, length) {
+                var wrapper = document.createElement('label');
+                wrapper.textContent = label + ' ';
+                var field = document.createElement('input');
+                field.type = 'text';
+                field.maxLength = length;
+                wrapper.appendChild(field);
+                fieldset.appendChild(wrapper);
+                return field;
+            }
+            var concept = input('Concept (e.g. insulation_choice)', 49);
+            var aliases = input('Recall phrases (comma-separated, up to 8)', 512);
+            var label = document.createElement('label');
+            var approve = document.createElement('input');
+            approve.type = 'checkbox';
+            label.appendChild(approve);
+            var caption = document.createElement('span');
+            caption.textContent = ' I approve these associations for this exact preview.';
+            label.appendChild(caption);
+            fieldset.appendChild(label);
+            var clear = document.createElement('button');
+            clear.type = 'button';
+            clear.textContent = 'Clear association (save untagged)';
+            fieldset.appendChild(clear);
+            fieldset.appendChild(status);
+            item.review = {concept: concept, aliases: aliases, approve: approve, clear: clear, status: status};
+            function reset(message) {
+                item.approval = null;
+                approve.checked = false;
+                status.textContent = message;
+            }
+            function edited() {
+                reset('Association not approved. Review and approve, or clear to save untagged.');
+            }
+            concept.addEventListener('input', edited);
+            aliases.addEventListener('input', edited);
+            clear.addEventListener('click', function() {
+                concept.value = ''; aliases.value = '';
+                reset('Will save without an association.');
+            });
+            approve.addEventListener('change', function() {
+                item.approval = null;
+                if (!approve.checked) { edited(); return; }
+                var c = concept.value.trim();
+                var a = aliases.value.split(',').map(function(value) { return value.trim(); });
+                if (!/^#?[a-zA-Z][a-zA-Z0-9_]{1,47}$/.test(c) || a.length > 8 ||
+                    a.some(function(value) { return !value || value.length > 56; })) {
+                    reset('Enter a valid concept and 1–8 nonempty recall phrases before approving.');
+                    return;
+                }
+                if (window._documentImportBusy || item.generation !== window._documentPreviewGeneration ||
+                    window._documentPreviewQueue.indexOf(item) === -1) {
+                    reset('Preview changed. Extract and review again.');
+                    return;
+                }
+                item.approval = {
+                    file: item.file, source: p.source_id, digest: p.sha256,
+                    generation: item.generation, context: window.documentAssociationContext(),
+                    concept: concept.value, aliases: aliases.value,
+                    payload: {preview_sha256: p.sha256, links: [
+                        {concept: c, aliases: a, state: 'selected_existing'}
+                    ]}
+                };
+                status.textContent = 'Approved for this preview. Save to memory to commit; server validation still applies.';
+            });
+        };
+        window.documentAssociationFormValue = function(item) {
+            var r = item.review;
+            if (!r) return null;
+            var a = item.approval;
+            if (!a && !r.concept.value.trim() && !r.aliases.value.trim() && !r.approve.checked) return null;
+            if (!a || !r.approve.checked || a.file !== item.file || a.digest !== item.preview.sha256 ||
+                a.source !== item.preview.source_id || a.generation !== window._documentPreviewGeneration ||
+                a.context !== window.documentAssociationContext() ||
+                a.concept !== r.concept.value || a.aliases !== r.aliases.value) {
+                r.approve.checked = false;
+                item.approval = null;
+                r.status.textContent = 'Review changed. Approve again or clear to save untagged.';
+                throw new Error('Association review is not current; approve again or clear it.');
+            }
+            return JSON.stringify(a.payload);
+        };
+        window.setDocumentAssociationBusy = function(queue, busy) {
+            queue.forEach(function(item) {
+                if (item.review) ['concept', 'aliases', 'approve', 'clear'].forEach(function(key) {
+                    item.review[key].disabled = busy;
+                });
+            });
+        };
         window.invalidateDocumentPreviewSelection = function(message) {
             window._documentPreviewGeneration += 1;
             window._documentPreviewQueue = [];
+            var reviews = document.getElementById('document-association-reviews');
+            if (reviews) reviews.textContent = '';
             window._cancelDocumentQueue = true;
             var saveBtn = document.getElementById('document-import-button');
             var preview = document.getElementById('document-preview');
@@ -1989,6 +2123,8 @@ CONTROL_PANEL_TEMPLATE = """
             window._documentImportBusy = true;
             window._cancelDocumentQueue = false;
             window._documentPreviewQueue = [];
+            var reviews = document.getElementById('document-association-reviews');
+            if (reviews) reviews.textContent = '';
             var previewBtn = document.getElementById('document-preview-button');
             var saveBtn = document.getElementById('document-import-button');
             var status = document.getElementById('document-import-status');
@@ -2014,7 +2150,9 @@ CONTROL_PANEL_TEMPLATE = """
                             break;
                         }
                         var p = data.preview;
-                        window._documentPreviewQueue.push({file: file, preview: p, generation: generation});
+                        var item = {file: file, preview: p, generation: generation};
+                        window._documentPreviewQueue.push(item);
+                        window.addDocumentAssociationReview(item);
                         status.textContent += ' Ready · ' + p.chunk_count + ' chunks · ' + p.page_count + ' page(s)' + (p.already_imported ? ' · already in memory (reimport will not duplicate)' : '');
                         preview.textContent += '=== ' + p.filename + ' ===\\n' +
                             'source_id=' + p.source_id + ' · chunks=' + p.chunk_count +
@@ -2043,6 +2181,7 @@ CONTROL_PANEL_TEMPLATE = """
             var status = document.getElementById('document-import-status');
             if (saveBtn) saveBtn.disabled = true;
             if (fileInput) fileInput.disabled = true;
+            window.setDocumentAssociationBusy(queue, true);
             try {
                 for (var item of queue) {
                     if (window._cancelDocumentQueue || generation !== window._documentPreviewGeneration) {
@@ -2052,6 +2191,8 @@ CONTROL_PANEL_TEMPLATE = """
                     status.textContent += '\\nSaving ' + item.file.name + ' to durable memory...';
                     try {
                         var form = new FormData(); form.append('file', item.file);
+                        var association = window.documentAssociationFormValue(item);
+                        if (association !== null) form.append('approved_document_association_v1', association);
                         var response = await fetch('/api/documents', {method: 'POST', headers: restrictedUploadHeaders(), body: form});
                         var data = await response.json();
                         if (!response.ok || !data.success) throw new Error(data.error || ('HTTP ' + response.status));
@@ -2064,6 +2205,7 @@ CONTROL_PANEL_TEMPLATE = """
                         if (generation === window._documentPreviewGeneration) {
                             var savedIndex = window._documentPreviewQueue.indexOf(item);
                             if (savedIndex !== -1) window._documentPreviewQueue.splice(savedIndex, 1);
+                            if (item.reviewElement) item.reviewElement.remove();
                         }
                     } catch (err) { status.textContent += ' Failed: ' + err.message; }
                     window.refreshDocumentLibrary();
@@ -2076,6 +2218,7 @@ CONTROL_PANEL_TEMPLATE = """
                     });
                 }
                 if (fileInput) fileInput.disabled = false;
+                window.setDocumentAssociationBusy(queue, false);
             }
         };
         window.importSelectedDocuments = function(files) {
@@ -2155,7 +2298,7 @@ CONTROL_PANEL_TEMPLATE = """
                         if (status) status.textContent = (data && data.error) || 'Create failed';
                         return;
                     }
-                    window._activeConversationId = data.conversation_id;
+                    window.setDocumentReviewConversation(data.conversation_id);
                     window.loadChatHistory(data.conversation_id);
                     if (status) status.textContent = 'Started ' + data.conversation_id + ' (no authorization carried).';
                     if (view) view.textContent = '';
@@ -2181,7 +2324,7 @@ CONTROL_PANEL_TEMPLATE = """
                         if (status) status.textContent = (data && data.error) || 'Resume failed';
                         return;
                     }
-                    window._activeConversationId = id;
+                    window.setDocumentReviewConversation(id);
                     window.loadChatHistory(id);
                     var recovered = data.continuity_recovered ? 'recovered' : 'partial';
                     var missing = (data.missing || []).join(', ') || 'none';
@@ -3100,7 +3243,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Start or resume a conversation, then save task state.');
                     return;
                 }
-                window._activeConversationId = conversationId;
+                window.setDocumentReviewConversation(conversationId);
                 if (typeof window.saveTaskState === 'function') window.saveTaskState();
                 else if (saveStatus) saveStatus.textContent = 'Task state helper unavailable.';
             };
@@ -3125,7 +3268,7 @@ CONTROL_PANEL_TEMPLATE = """
                         window._planStatus('Could not create conversation: ' + (data.error || ('HTTP ' + res.status)));
                         return;
                     }
-                    window._activeConversationId = cid;
+                    window.setDocumentReviewConversation(cid);
                     var sel = document.getElementById('conversation-select');
                     if (sel) {
                         var opt = document.createElement('option');
@@ -3338,7 +3481,7 @@ CONTROL_PANEL_TEMPLATE = """
                     var data = res.data || {};
                     if (data.conversation_id) {
                         var changedConversation = data.conversation_id !== window._activeConversationId;
-                        window._activeConversationId = data.conversation_id;
+                        window.setDocumentReviewConversation(data.conversation_id);
                         if (sel) sel.value = data.conversation_id;
                         if (changedConversation) window.loadTaskStatePanel(data.conversation_id);
                     }

@@ -828,6 +828,15 @@ class DocumentLibrary:
             },
             'preview_text': preview,
             'already_imported': bool(previous),
+            # Presentation hint only. import_bytes repeats all authoritative checks.
+            'association_available': (
+                extension == '.txt' and len(rows) == 1 and not receipt
+                and not self.memory.persistence_blocked
+                and not (self.root / (source + extension)).exists()
+                and not any(e.get('category') == 'document_chunk'
+                            and e.get('metadata', {}).get('source_id') == source
+                            for e in self.memory.memory_log)
+            ),
             'limits': {
                 'max_source_bytes': MAX_BYTES,
                 'max_extracted_chars': MAX_EXTRACTED_CHARS,

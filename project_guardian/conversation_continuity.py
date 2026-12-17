@@ -4085,7 +4085,7 @@ class ConversationStore:
                 # Provenance is untrusted context, never a stored tool grant.
                 msg['source_references'] = [
                     {key: str(row[key])[:240] for key in
-                     ('source_id', 'chunk_id', 'filename', 'page', 'source_sha256') if key in row}
+                     ('source_id', 'revision', 'chunk_id', 'filename', 'page', 'source_sha256') if key in row}
                     for row in list(source_references)[:6] if isinstance(row, Mapping)
                 ]
             if role == "assistant" and labor_calculation is not None:
@@ -4162,6 +4162,12 @@ class ConversationStore:
             self._upsert_index(record)
             return checkpoint
 
+    def reviewed_messages(self, messages, *, memory_bundle=None):
+        from project_guardian.local_memory_chat import review_fact_history
+
+        return review_fact_history(messages, self.current_facts,
+                                   window=MAX_RECENT_RAW_MESSAGES, bundle=memory_bundle)
+
     def assemble_model_context(
         self,
         conversation_id: str,
@@ -4208,9 +4214,16 @@ class ConversationStore:
         elif any(requirements.values()):
             base += estimate_tokens(_canonical(requirements))
         remaining = max(0, usable - base)
+        # Review exactly the eligible window, before clipping away a citation.
+        # Skipping an unsafe turn must never pull in an older unreviewed one.
+        turns = [m for m in messages if m.get("role") in {"user", "assistant"}]
+        # Look back one additional window for echoes of recently displaced facts.
+        scope = dict(memory_bundle or {})
+        scope["query"] = f"{user_message} {scope.get('query', '')}"
+        reviewed = self.reviewed_messages(turns[-2 * MAX_RECENT_RAW_MESSAGES:], memory_bundle=scope)
         # Later replies can quote an earlier calculation. Do not replay the
         # window if a linked result lacks current, in-scope evidence.
-        recent_window = messages[-MAX_RECENT_RAW_MESSAGES:]
+        recent_window = reviewed[-MAX_RECENT_RAW_MESSAGES:]
         rate_unconfirmed = any(
             m.get("role") == "assistant"
             and (m.get("kind") == "verified_labor" or "labor_calculation" in m
@@ -4219,8 +4232,8 @@ class ConversationStore:
                      and "Memory source: " in str(m.get("content"))))
             and not _current_message_rate(m, memory_bundle)
             for m in recent_window)
-        for msg in reversed([] if rate_unconfirmed else messages):
-            if msg.get("role") not in {"user", "assistant"}:
+        for msg in reversed([] if rate_unconfirmed else recent_window):
+            if msg.get("fact_history_status"):
                 continue
             piece = {"role": str(msg["role"]), "content": str(msg.get("content") or "")[:1500]}
             cost = estimate_tokens(piece["content"]) + 4

@@ -656,6 +656,21 @@ CONTROL_PANEL_TEMPLATE = """
                                 </div>
                                 <p id="task-state-review-note" style="font-size: 12px; margin-top: 6px; color: var(--text-secondary);"></p>
                                 <p id="task-state-save-status" style="font-size: 12px; margin-top: 6px; color: var(--text-secondary);"></p>
+                                <dialog id="aggregate-binding" aria-labelledby="aggregate-title" aria-describedby="aggregate-target aggregate-help"
+                                        oncancel="clearAggregateBinding()" style="margin: auto; padding: 18px; width: min(520px, 94vw); background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border); border-radius: 8px;">
+                                    <form id="aggregate-form" method="dialog" autocomplete="off" style="display: grid; gap: 10px; font-size: 14px; overflow-wrap: anywhere;">
+                                        <strong id="aggregate-title">Choose amounts to add</strong>
+                                        <p id="aggregate-target"></p>
+                                        <p id="aggregate-help">Choose 1–12 saved amounts. Include each charge once, either on its own or in a subtotal. Check that the original prices still apply. Execution requires separate approval.</p>
+                                        <fieldset id="aggregate-controls" style="min-width: 0; border: 0;">
+                                            <legend>Completed amounts in USD</legend>
+                                            <div id="aggregate-sources" style="max-height: 40vh; overflow: auto;"></div>
+                                            <button type="submit" id="aggregate-save">Save selected steps</button>
+                                            <button type="button" onclick="clearAggregateBinding()">Cancel</button>
+                                        </fieldset>
+                                        <p id="aggregate-status" role="status"></p>
+                                    </form>
+                                </dialog>
                                 <input type="hidden" id="task-state-expected-revision" value="0">
                             </div>
                             <pre id="conversation-checkpoint-view" style="font-size: 11px; max-height: 120px; overflow: auto; margin-top: 6px; white-space: pre-wrap; background: var(--bg-dark); padding: 8px; border-radius: 6px;"></pre>
@@ -2225,6 +2240,21 @@ CONTROL_PANEL_TEMPLATE = """
         window._estimateDraftText = '';
         window._estimateDraftConversationId = null;
 
+        window.clearAggregateBinding = function() {
+            var dialog = document.getElementById('aggregate-binding');
+            if (dialog && dialog.open) dialog.close();
+            var form = document.getElementById('aggregate-form');
+            if (form) form.onsubmit = null;
+            ['aggregate-target', 'aggregate-sources', 'aggregate-status'].forEach(function(key) {
+                var field = document.getElementById(key);
+                if (field) field.textContent = '';
+            });
+            ['authorize-step-compose-aggregate', 'authorize-step-record'].forEach(function(key) {
+                var grant = document.getElementById(key);
+                if (grant) grant.checked = false;
+            });
+        };
+
         window._currentTaskConversation = function() {
             return window._activeConversationId || ((document.getElementById('conversation-select') || {}).value) || '';
         };
@@ -2284,7 +2314,7 @@ CONTROL_PANEL_TEMPLATE = """
             if (bundle != null && bundlePanel && bundleView) {
                 bundlePanel.style.display = 'block';
                 if (window._validEstimateSummary(bundle, 'bundle')) {
-                    if (bundleTitle) bundleTitle.textContent = 'Verified estimate values';
+                    if (bundleTitle) bundleTitle.textContent = 'Saved estimate values · source files have not been rechecked';
                     bundleView.textContent = JSON.stringify(bundle, null, 2);
                 } else {
                     bundleView.textContent = unavailable(bundle);
@@ -2310,6 +2340,7 @@ CONTROL_PANEL_TEMPLATE = """
             if (conversationId && conversationId !== window._currentTaskConversation()) return;
             var generation = ++window._taskStateLoadGeneration;
             window._clearEstimatePresentation();
+            window.clearAggregateBinding();
             if (!conversationId) {
                 if (panel) panel.style.display = 'none';
                 return;
@@ -2339,9 +2370,35 @@ CONTROL_PANEL_TEMPLATE = """
                     var steps = conv.outstanding_steps || [];
                     var nextAction = conv.next_safe_action || '';
                     var taskSteps = conv.task_steps || [];
+                    // This picker can only replace simple source lists with dashboard labels.
+                    var canChooseAmounts = function(step) {
+                        if (step.status !== 'pending') return false;
+                        var args = step.arguments;
+                        if (!step.capability) return !args || !Object.keys(args).length;
+                        if (step.capability !== 'compose.aggregate_usd' || !args ||
+                            !Array.isArray(args.source_step_ids) || !args.source_step_ids.length ||
+                            !Object.keys(args).every(function(key) {
+                                return key === 'source_step_ids' || key === 'component_labels';
+                            })) return false;
+                        var labels = args.component_labels;
+                        return labels === undefined || (Array.isArray(labels) && labels.length === args.source_step_ids.length &&
+                            labels.every(function(label, i) { return label === 'item_' + (i + 1); }));
+                    };
                     window._taskStateSnapshot = {
+                        id: conversationId,
                         outstanding: steps.slice(),
                         next: nextAction,
+                        generation: generation,
+                        aggregateSteps: taskSteps.map(function(step) {
+                            var ref = step.result_reference || {};
+                            var amount = step.status === 'completed' && step.verification_status === 'verified' &&
+                                (ref.stale == null || ref.stale === false) && !ref.stale_reason &&
+                                (ref.currency == null || ref.currency === 'USD') && typeof ref.amount_usd === 'string' &&
+                                /^-?[0-9]+(?:[.][0-9]{1,2})?$/.test(ref.amount_usd) ? ref.amount_usd : null;
+                            return { id: step.step_id, description: step.description, amount: amount,
+                                canChooseAmounts: canChooseAmounts(step),
+                                subtotal: ['estimate.assemble', 'compose.aggregate_usd'].includes(step.capability) };
+                        }),
                         revision: rev
                     };
                     if (panel) panel.style.display = 'block';
@@ -2371,7 +2428,7 @@ CONTROL_PANEL_TEMPLATE = """
                             listEl.innerHTML = '<div style="color: var(--text-secondary);">No structured steps yet. Save outstanding steps to create them.</div>';
                         } else {
                             var html = '<div style="margin-bottom: 4px;"><strong>Steps</strong></div>';
-                            taskSteps.forEach(function(step) {
+                            taskSteps.forEach(function(step, index) {
                                 var done = step.status === 'completed';
                                 var boundLabor = step.capability === 'calculator.labor';
                                 var boundDocs = step.capability === 'local.documents.search';
@@ -2404,6 +2461,12 @@ CONTROL_PANEL_TEMPLATE = """
                                     html += '<button type="button" onclick="completeTaskStep(\\'' +
                                         window._escapeHtml(step.step_id || '') +
                                         '\\')">Mark complete</button>';
+                                    if (window._taskStateSnapshot.aggregateSteps[index].canChooseAmounts) {
+                                        html += '<button type="button" data-step="' + window._escapeHtml(step.step_id) +
+                                            '" data-generation="' + generation + '" aria-haspopup="dialog" ' +
+                                            'onclick="bindComposeAggregateStep(this.dataset)">' +
+                                            (boundComposeAgg ? 'Change amounts' : 'Choose amounts to add') + '</button>';
+                                    }
                                     if (!bound) {
                                         html += '<button type="button" onclick="bindLaborStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
@@ -2417,9 +2480,6 @@ CONTROL_PANEL_TEMPLATE = """
                                         html += '<button type="button" onclick="bindDraftStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind draft</button>';
-                                        html += '<button type="button" onclick="bindComposeAggregateStep(\\'' +
-                                            window._escapeHtml(step.step_id || '') +
-                                            '\\')">Bind compose aggregate</button>';
                                         html += '<button type="button" onclick="bindComposeSynthesizeStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind compose synthesize</button>';
@@ -2640,47 +2700,98 @@ CONTROL_PANEL_TEMPLATE = """
                 .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
         };
 
-        window.bindComposeAggregateStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
-            var saveStatus = document.getElementById('task-state-save-status');
-            var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
-            if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
-                .then(function(r) { return r.json(); })
-                .then(function(state) {
-                    var steps = (state.task_steps || state.conversation && state.conversation.task_steps) || [];
-                    var sources = steps.filter(function(s) {
-                        return s.status === 'completed' && s.result_reference && s.result_reference.amount_usd;
-                    });
-                    if (sources.length < 1) {
-                        if (saveStatus) saveStatus.textContent = 'Need completed steps with verified amount_usd first.';
-                        return;
-                    }
-                    if (saveStatus) saveStatus.textContent = 'Binding compose.aggregate_usd...';
-                    return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
+        window.bindComposeAggregateStep = function(row) {
+            var snapshot = window._taskStateSnapshot;
+            var id = window._currentTaskConversation();
+            var revision = document.getElementById('task-state-expected-revision');
+            var selector = document.getElementById('conversation-select');
+            var current = function() {
+                return snapshot && snapshot === window._taskStateSnapshot && id && id === snapshot.id &&
+                    id === window._currentTaskConversation() && (!selector || selector.value === id) &&
+                    snapshot.generation === window._taskStateLoadGeneration && !window._estimateReopenPending.has(id) &&
+                    Number.isSafeInteger(snapshot.revision) && snapshot.revision >= 0 &&
+                    revision && revision.value === String(snapshot.revision);
+            };
+            if (!row || !snapshot || Number(row.generation) !== snapshot.generation) return;
+            if (!current()) {
+                document.getElementById('task-state-save-status').textContent = 'Resume the selected conversation to review amounts.';
+                return;
+            }
+            var target = snapshot.aggregateSteps.find(function(step) { return step.id === row.step && step.canChooseAmounts; });
+            if (!target) return;
+            window.clearAggregateBinding();
+            var dialog = document.getElementById('aggregate-binding');
+            var form = document.getElementById('aggregate-form');
+            var controls = document.getElementById('aggregate-controls');
+            var list = document.getElementById('aggregate-sources');
+            var status = document.getElementById('aggregate-status');
+            if (!dialog || !dialog.showModal) {
+                document.getElementById('task-state-save-status').textContent = 'Amount selection is unavailable in this browser.';
+                return;
+            }
+            document.getElementById('aggregate-target').textContent = target.description + ' · ' + target.id +
+                (target.subtotal ? '. Saving replaces the previous selection.' : '');
+            controls.disabled = false;
+            var sources = snapshot.aggregateSteps.filter(function(step) { return step.amount !== null; });
+            var checks = sources.map(function(step) {
+                var label = document.createElement('label');
+                label.style.cssText = 'display: flex; gap: 10px; align-items: center; padding: 10px 4px; border-bottom: 1px solid var(--border);';
+                var check = document.createElement('input');
+                check.type = 'checkbox';
+                check.style.cssText = 'width: auto; margin: 0;';
+                label.append(check, (step.subtotal ? 'Subtotal · ' : '') + step.amount + ' USD · ' + step.description + ' · ' + step.id);
+                list.append(label);
+                return check;
+            });
+            var save = document.getElementById('aggregate-save');
+            save.disabled = !sources.length;
+            if (!sources.length) status.textContent = 'Complete a step with a verified USD amount first.';
+            form.onsubmit = async function submit(event) {
+                event.preventDefault();
+                if (!dialog.open || form.onsubmit !== submit || controls.disabled || save.disabled) return;
+                if (!current()) {
+                    status.textContent = 'Task state changed. Close this review and reopen it from the current task.';
+                    return;
+                }
+                var selected = sources.filter(function(step, i) { return checks[i].checked; });
+                if (!selected.length || selected.length > 12) {
+                    status.textContent = 'Choose 1–12 amounts to save.';
+                    return;
+                }
+                controls.disabled = true;
+                status.textContent = 'Saving selected steps…';
+                try {
+                    var response = await fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(target.id) + '/bind', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
-                            expected_revision: expected,
+                            expected_revision: snapshot.revision,
                             capability: 'compose.aggregate_usd',
                             arguments: {
-                                source_step_ids: sources.map(function(s) { return s.step_id; }),
-                                component_labels: sources.map(function(s, i) { return 'item_' + (i + 1); })
+                                source_step_ids: selected.map(function(step) { return step.id; }),
+                                component_labels: selected.map(function(step, i) { return 'item_' + (i + 1); })
                             }
                         })
-                    }).then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); });
-                })
-                .then(function(res) {
-                    if (!res) return;
-                    var data = res.data || {};
-                    if (!data.success || res.status >= 400) {
-                        if (saveStatus) saveStatus.textContent = 'Bind rejected: ' + (data.error || res.status);
+                    });
+                    var data = await response.json();
+                    if (!current() || form.onsubmit !== submit) return;
+                    if (!response.ok || !data || data.success !== true) {
+                        save.disabled = response.status === 409 || !!(data && data.stale);
+                        status.textContent = save.disabled ? 'Task changed. Close this review and resume the conversation to refresh.'
+                            : 'Binding rejected. ' + ((data && data.error) || response.status);
                         return;
                     }
-                    if (saveStatus) saveStatus.textContent = 'Bound compose.aggregate_usd · r' + ((data.checkpoint || {}).revision || '?');
                     window.loadTaskStatePanel(id);
-                })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
+                } catch (err) {
+                    if (current() && form.onsubmit === submit) {
+                        save.disabled = true;
+                        status.textContent = 'Could not confirm the binding. Refresh task state before retrying.';
+                    }
+                } finally {
+                    if (form.onsubmit === submit) controls.disabled = false;
+                }
+            };
+            dialog.showModal();
         };
 
         window.bindComposeSynthesizeStep = function(stepId) {
@@ -2812,6 +2923,7 @@ CONTROL_PANEL_TEMPLATE = """
             window._estimateReopenPending.add(id);
             ++window._taskStateLoadGeneration;
             window._clearEstimatePresentation();
+            window.clearAggregateBinding();
             if (saveStatus) saveStatus.textContent = 'Reopening step...';
             return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/reopen', {
                 method: 'POST',
@@ -5531,7 +5643,7 @@ class UIControlPanel:
             try:
                 store = self._conversation_store()
                 if request.method == "GET":
-                    record = store.get(conversation_id)
+                    record = store.dashboard_record(store.get(conversation_id))
                     checkpoint = store.get_checkpoint(conversation_id)
                     return jsonify({
                         "success": True,
@@ -5552,7 +5664,7 @@ class UIControlPanel:
                 ):
                     data.pop(banned, None)
                 record = store.update_task_fields(conversation_id, data)
-                return jsonify({"success": True, "conversation": record})
+                return jsonify({"success": True, "conversation": store.dashboard_record(record)})
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 404
 
@@ -5632,7 +5744,7 @@ class UIControlPanel:
             try:
                 store = self._conversation_store()
                 if request.method == "GET":
-                    record = store.get(conversation_id)
+                    record = store.dashboard_record(store.get(conversation_id))
                     checkpoint = store.get_checkpoint(conversation_id)
                     return jsonify({
                         "success": True,
@@ -5688,7 +5800,7 @@ class UIControlPanel:
                     "success": True,
                     "saved": True,
                     "idempotent": bool(result.get("idempotent")),
-                    "conversation": result.get("conversation"),
+                    "conversation": store.dashboard_record(result["conversation"]),
                     "checkpoint": result.get("checkpoint"),
                     "authorization_inherited": False,
                     "task_state_source": "operator",
@@ -5756,7 +5868,7 @@ class UIControlPanel:
                     "advanced": bool(result.get("advanced")),
                     "advancement_needs_review": bool(result.get("advancement_needs_review")),
                     "completed_step": result.get("completed_step"),
-                    "conversation": result.get("conversation"),
+                    "conversation": store.dashboard_record(result["conversation"]),
                     "checkpoint": result.get("checkpoint"),
                     "authorization_inherited": False,
                     "task_state_source": "operator",
@@ -5822,7 +5934,7 @@ class UIControlPanel:
                     "success": True,
                     "saved": True,
                     "idempotent": bool(result.get("idempotent")),
-                    "conversation": result.get("conversation"),
+                    "conversation": store.dashboard_record(result["conversation"]),
                     "checkpoint": result.get("checkpoint"),
                     "authorization_inherited": False,
                 })
@@ -5936,6 +6048,7 @@ class UIControlPanel:
                     documents_folder=documents_folder if authorize_documents else None,
                     draft_model=draft_model,
                 )
+                view = store.dashboard_record(result["conversation"])
                 return jsonify({
                     "success": True,
                     "saved": True,
@@ -5946,10 +6059,10 @@ class UIControlPanel:
                     "advancement_needs_review": bool(result.get("advancement_needs_review")),
                     "receipt": result.get("receipt"),
                     "completed_step": result.get("completed_step"),
-                    "conversation": result.get("conversation"),
+                    "conversation": view,
                     "checkpoint": result.get("checkpoint"),
-                    "estimate_bundle": (result.get("conversation") or {}).get("estimate_bundle"),
-                    "estimate_draft": (result.get("conversation") or {}).get("estimate_draft"),
+                    "estimate_bundle": view.get("estimate_bundle"),
+                    "estimate_draft": view.get("estimate_draft"),
                     "authorization_inherited": False,
                     "calculator_authorized_this_request": authorize_calculator,
                     "documents_search_authorized_this_request": authorize_documents,
@@ -6018,7 +6131,7 @@ class UIControlPanel:
                     "idempotent": bool(result.get("idempotent")),
                     "reopened_step": result.get("reopened_step"),
                     "advancement_needs_review": bool(result.get("advancement_needs_review")),
-                    "conversation": result.get("conversation"),
+                    "conversation": store.dashboard_record(result["conversation"]),
                     "checkpoint": result.get("checkpoint"),
                     "authorization_inherited": False,
                 })

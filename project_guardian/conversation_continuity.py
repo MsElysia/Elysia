@@ -349,6 +349,59 @@ def _normalize_compose_aggregate_arguments(raw: Any) -> Dict[str, Any]:
     return args
 
 
+def _aggregate_specs(args):
+    """Expand either normalized scalar binding format in the order it will be summed."""
+    if args.get("components"):
+        return args["components"]
+    ids = args["source_step_ids"]
+    labels = args.get("component_labels") or [f"item_{i+1}" for i in range(len(ids))]
+    fields = args.get("component_field_ids") or [None] * len(ids)
+    return [{"step_id": sid, "label": label, "field_id": field}
+            for sid, label, field in zip(ids, labels, fields)]
+
+
+def _check_aggregate_sources(steps, step_id, args):
+    """Reject overlapping contributions, independent of amount, order or display label.
+
+    Only traverse additive edges. Two fields may share a document, and
+    prerequisites can be common to many charges. Each subtotal expands at
+    most once. Unresolved forward references still require execution checks.
+    """
+    by_id = {step["step_id"]: step for step in steps}
+    if len(by_id) != len(steps):
+        raise ContinuityError("Ambiguous step IDs. Review the selected charges.")
+    seen = {step_id: {None}}
+    pending = [args]
+    while pending:
+        binding = pending.pop()
+        items = binding.get("line_items")
+        if items:
+            # The whole row set contributes once for this price column.
+            specs = [{"step_id": items["record_step_id"], "field_id": items["unit_price_field"]}]
+        else:
+            specs = _aggregate_specs(binding)
+        for spec in specs:
+            sid = spec["step_id"]
+            source = by_id.get(sid, {})
+            capability = source.get("capability")
+            typed = capability in ("compose.extract_fields", "compose.extract_records")
+            field = spec.get("field_id") if typed else None
+            # An implicit scalar is valid only when there is one possible price.
+            # It cannot be disjoint from another selection on that same step.
+            used = seen.setdefault(sid, set())
+            if used and (field is None or None in used or field in used):
+                raise ContinuityError(
+                    f"Selected amounts overlap at {sid}. Choose each charge once, "
+                    "either directly or through a subtotal."
+                )
+            used.add(field)
+            if capability == "compose.aggregate_usd":
+                pending.append(_normalize_compose_aggregate_arguments(source.get("arguments")))
+            elif capability == "estimate.assemble":
+                pair = _normalize_estimate_assemble_arguments(source.get("arguments"))
+                pending.append({"source_step_ids": [pair["material_step_id"], pair["labor_step_id"]]})
+
+
 def _normalize_compose_extract_arguments(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise ContinuityError("compose.extract_fields arguments must be an object")
@@ -829,6 +882,7 @@ class ConversationStore:
                 return assemble_estimate_subtotal(
                     material_usd=material, labor_usd=labor,
                     material_link=material_link, labor_link=labor_link)
+            _check_aggregate_sources(steps, step["step_id"], args)
             template = DOMAIN_TEMPLATES.get(args.get("domain_template") or "", {})
             missing = args.get("missing_categories") or list(template.get("missing_categories") or [])
             if args.get("line_items"):
@@ -848,14 +902,7 @@ class ConversationStore:
                                "record_step_id": li["record_step_id"]},
                 }
             components = []
-            specs = args.get("components")
-            if not specs:
-                ids = args["source_step_ids"]
-                labels = args.get("component_labels") or [f"item_{i+1}" for i in range(len(ids))]
-                fields = args.get("component_field_ids") or [None] * len(ids)
-                specs = [{"step_id": sid, "label": label, "field_id": field}
-                         for sid, label, field in zip(ids, labels, fields)]
-            for i, spec in enumerate(specs):
+            for i, spec in enumerate(_aggregate_specs(args)):
                 amount, link = resolve_upstream_amount(
                     steps, spec["step_id"], field_id=spec.get("field_id"))
                 label = spec.get("label") or spec.get("field_id") or f"item_{i+1}"
@@ -926,13 +973,41 @@ class ConversationStore:
         documents_folder: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Project saved computations for this request without changing task history."""
+        return self._summaries_from_record(
+            self.get(conversation_id), authorize_documents_search=authorize_documents_search,
+            documents_folder=documents_folder,
+        )
+
+    @staticmethod
+    def dashboard_record(record):
+        """Check historical arithmetic for display without reopening files or changing history."""
+        if not record.get("estimate_bundle") and not record.get("estimate_draft") and not any(
+            s.get("capability") in ("compose.aggregate_usd", "estimate.assemble")
+            for s in _normalize_task_steps(record.get("task_steps"))
+        ):
+            return record
+        review = ConversationStore._summaries_from_record(record, saved_only=True)
+        stale = set(review["stale_step_ids"])
+        view = dict(record)
+        for key in ("estimate_bundle", "estimate_draft"):
+            if key in view:
+                view[key] = review[key]
+        if stale:
+            view["task_steps"] = [
+                {**s, "result_reference": {**(s.get("result_reference") or {}), "stale": True}}
+                if s["step_id"] in stale else s for s in _normalize_task_steps(record.get("task_steps"))
+            ]
+        return view
+
+    @staticmethod
+    def _summaries_from_record(record, *, saved_only=False, authorize_documents_search=False,
+                               documents_folder=None):
         from project_guardian.capability_composition import DOMAIN_TEMPLATES
 
-        record = self.get(conversation_id)
         steps = _normalize_task_steps(record.get("task_steps"))
         by_id = {s["step_id"]: s for s in steps}
-        current = self._step_verifier(
-            steps, authorize_documents_search=authorize_documents_search,
+        current = ConversationStore._step_verifier(
+            steps, saved_only=saved_only, authorize_documents_search=authorize_documents_search,
             documents_folder=documents_folder,
         )
 
@@ -1622,6 +1697,9 @@ class ConversationStore:
                     and ckpt["last_bound_step"].get("arguments") == cleaned_args
                 ),
             )
+            steps = _normalize_task_steps(record.get("task_steps"))
+            if capability == "compose.aggregate_usd":
+                _check_aggregate_sources(steps, step_id, cleaned_args)
             if record.get("_idempotent_hit"):
                 return {
                     "conversation": {k: v for k, v in record.items() if k != "_idempotent_hit"},
@@ -1630,7 +1708,6 @@ class ConversationStore:
                     "saved": True,
                 }
 
-            steps = _normalize_task_steps(record.get("task_steps"))
             target = next((s for s in steps if s["step_id"] == step_id), None)
             if target is None:
                 raise ContinuityError("step not found")
@@ -1808,7 +1885,7 @@ class ConversationStore:
                 from project_guardian.capability_composition import _dependency_ids
 
                 dependencies = _dependency_ids(target.get("arguments") or {})
-                upstream = {CAPABILITY_AGGREGATE, CAPABILITY_SYNTHESIZE}
+                upstream = {CAPABILITY_AGGREGATE, CAPABILITY_ASSEMBLE, CAPABILITY_SYNTHESIZE}
                 if capability == CAPABILITY_SYNTHESIZE:
                     upstream.update({CAPABILITY_EXTRACT, CAPABILITY_EXTRACT_RECORDS})
                 check = self._step_verifier(steps, saved_only=True)
@@ -2704,10 +2781,7 @@ class ConversationStore:
                 except ContinuityError as exc:
                     raise ContinuityError(str(exc)) from exc
                 tmpl = DOMAIN_TEMPLATES.get(args.get("domain_template") or "", {})
-                labels = args.get("component_labels") or [
-                    f"item_{i + 1}"
-                    for i in range(len(args.get("source_step_ids") or []))
-                ]
+                _check_aggregate_sources(steps, step_id, args)
                 try:
                     if args.get("line_items"):
                         li = args["line_items"]
@@ -2767,34 +2841,12 @@ class ConversationStore:
                         }
                     else:
                         components = []
-                        if args.get("components"):
-                            for idx, spec in enumerate(args["components"]):
-                                amount, link = resolve_upstream_amount(
-                                    steps,
-                                    spec["step_id"],
-                                    field_id=spec.get("field_id"),
-                                )
-                                label = (
-                                    spec.get("label")
-                                    or spec.get("field_id")
-                                    or f"item_{idx + 1}"
-                                )
-                                components.append(
-                                    {**link, "amount_usd": amount, "label": label}
-                                )
-                        else:
-                            field_ids = args.get("component_field_ids") or [None] * len(
-                                args["source_step_ids"]
+                        for idx, spec in enumerate(_aggregate_specs(args)):
+                            amount, link = resolve_upstream_amount(
+                                steps, spec["step_id"], field_id=spec.get("field_id")
                             )
-                            for sid, label, field_id in zip(
-                                args["source_step_ids"], labels, field_ids
-                            ):
-                                amount, link = resolve_upstream_amount(
-                                    steps, sid, field_id=field_id
-                                )
-                                components.append(
-                                    {**link, "amount_usd": amount, "label": label}
-                                )
+                            label = spec.get("label") or spec.get("field_id") or f"item_{idx + 1}"
+                            components.append({**link, "amount_usd": amount, "label": label})
                         assembled = aggregate_usd_amounts(
                             components=components,
                             bundle_label=str(

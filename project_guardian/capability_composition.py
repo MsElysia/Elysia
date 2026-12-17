@@ -332,8 +332,10 @@ def aggregate_usd_amounts(
     for idx, comp in enumerate(components):
         amount = _dec(comp.get("amount_usd"))
         label = str(comp.get("label") or f"item_{idx + 1}").strip()[:40] or f"item_{idx + 1}"
-        if label in labeled:
-            label = f"{label}_{idx + 1}"
+        base, suffix = label, idx + 1
+        while label in labeled:
+            label = f"{base}_{suffix}"
+            suffix += 1
         labeled[label] = money_str(amount)
         total += amount
         inputs[label] = dict(comp)

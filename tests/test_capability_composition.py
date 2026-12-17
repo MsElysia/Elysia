@@ -393,3 +393,126 @@ def test_model_claim_cannot_complete_without_verification(store, event_docs):
         if s["step_id"] == agg_id
     )
     assert step["status"] == "pending"
+
+
+def test_colliding_component_labels_preserve_every_input():
+    result = aggregate_usd_amounts(components=[
+        {"label": label, "amount_usd": str(i)}
+        for i, label in enumerate(("fee_3", "fee", "fee"), 1)
+    ])
+    assert result["subtotal_usd"] == "6.00"
+    assert list(result["components"].values()) == ["1.00", "2.00", "3.00"]
+    assert list(result["components"]) == list(result["inputs"])
+
+
+@pytest.mark.parametrize("case", ["repeat", "nested", "shared", "disjoint"])
+def test_sum_uses_each_charge_once_across_bind_restart_and_retry(store, tmp_path, monkeypatch, case):
+    from project_guardian import conversation_continuity as continuity
+
+    cid = store.create(objective="Event staffing")["conversation_id"]
+    names = ["Setup", "Sound", "Cleanup", "Morning", "Evening", "Event total"]
+    state = store.commit_operator_task_state(
+        cid, expected_revision=0, outstanding_steps=names, next_safe_action=names[0],
+    )["conversation"]
+    a, b, c, left, right, final = [s["step_id"] for s in state["task_steps"]]
+
+    def bind(sid, args, capability="compose.aggregate_usd", revision=None):
+        return store.bind_operator_step(
+            cid, expected_revision=rev() if revision is None else revision,
+            step_id=sid, capability=capability, arguments=args,
+        )
+
+    def rev():
+        return store.get(cid)["checkpoint_revision"]
+
+    def execute(sid, retry=None):
+        labor = sid in (a, b, c)
+        return store.execute_verified_bound_step(
+            cid, step_id=sid, expected_revision=rev() - int(bool(retry)),
+            authorize_record_completion=True, authorize_compose_aggregate=not labor,
+            authorize_calculator=labor, execution_id=retry,
+        )["receipt"]
+
+    # Setup and cleanup really are two separate $70 charges.
+    for sid, rate in ((a, "35"), (b, "50"), (c, "35")):
+        bind(sid, {"painters": 1, "days": 1, "hours_per_day": 2,
+                   "hourly_rate_usd": rate}, "calculator.labor")
+        execute(sid)
+    bind(left, {"source_step_ids": [a, b]})
+    assert execute(left)["subtotal_usd"] == "170.00"
+    bind(right, {"source_step_ids": [b, c] if case == "shared" else [c]})
+    execute(right)
+    args = {"source_step_ids": [left, a if case == "nested" else right]}
+    if case == "repeat":
+        args = {"components": [{"step_id": a, "label": label} for label in ("base", "extra")]}
+
+    invalid = case != "disjoint"
+    before = store.get(cid)
+    if invalid:
+        with pytest.raises(ContinuityError, match="overlap"):
+            bind(final, args)
+        assert store.get(cid) == before
+    # Create a genuine legacy binding, then a legacy receipt, without editing saved JSON.
+    with monkeypatch.context() as old:
+        if invalid:
+            old.setattr(continuity, "_check_aggregate_sources", lambda *args: None)
+        bind(final, args)
+    pending = store.get(cid)
+    if invalid:
+        with pytest.raises(ContinuityError, match="overlap"):
+            bind(final, args, revision=rev() - 1)
+        with pytest.raises(ContinuityError, match="overlap"):
+            execute(final)
+        assert store.get(cid) == pending
+    with monkeypatch.context() as old:
+        if invalid:
+            old.setattr(continuity, "_check_aggregate_sources", lambda *args: None)
+        receipt = execute(final)
+    store = ConversationStore(resolve_conversation_root(tmp_path))
+    saved = store.get(cid)
+    chat = store.chat_summaries(cid)
+    display = store.dashboard_record(saved)
+    if invalid:
+        assert chat["withhold_recent"] and chat["stale_step_ids"] == [final]
+        assert chat["estimate_bundle"] == display["estimate_bundle"] == {"stale": True}
+        assert display["task_steps"][-1]["result_reference"]["stale"]
+        with pytest.raises(ContinuityError, match="receipt needs review"):
+            execute(final, receipt["execution_id"])
+    else:
+        assert not chat["stale_step_ids"]
+        assert chat["estimate_bundle"]["subtotal_usd"] == "240.00"
+        assert display["estimate_bundle"] == chat["estimate_bundle"]
+        assert execute(final, receipt["execution_id"]) == receipt
+    assert store.get(cid) == saved
+    assert saved["estimate_bundle"]["subtotal_usd"] == receipt["subtotal_usd"]
+
+
+def test_monetary_edges_exclude_shared_evidence_and_include_only_the_selected_fields():
+    from project_guardian.conversation_continuity import _check_aggregate_sources
+
+    a, b, c, d, e = [f"step_{i:012x}" for i in range(5)]
+    steps = [
+        {"step_id": a, "capability": "compose.extract_fields", "arguments": {"evidence_step_ids": [e]}},
+        {"step_id": b, "capability": "compose.aggregate_usd",
+         "arguments": {"source_step_ids": [a], "component_field_ids": ["shipping"]}},
+        {"step_id": c, "capability": "compose.aggregate_usd",
+         "arguments": {"components": [{"step_id": a, "field_id": "price"}]}},
+    ]
+    args = {"source_step_ids": [b, c]}
+    _check_aggregate_sources(steps, d, args)
+    for field in ("shipping", None):
+        steps[-1]["arguments"]["components"][0]["field_id"] = field
+        with pytest.raises(ContinuityError, match="overlap"):
+            _check_aggregate_sources(steps, d, args)
+    for repeated in (c, d):
+        steps[-1]["arguments"] = {"source_step_ids": [repeated]}
+        with pytest.raises(ContinuityError):
+            _check_aggregate_sources(steps, d, args)
+    for step in steps[1:]:
+        step["arguments"] = {"line_items": {"record_step_id": e, "quantity_field": "qty",
+                                             "unit_price_field": "price"}}
+    with pytest.raises(ContinuityError, match="overlap"):
+        _check_aggregate_sources(steps, d, args)
+    steps[-1].update(capability="estimate.assemble", arguments={"material_step_id": e, "labor_step_id": a})
+    with pytest.raises(ContinuityError, match="overlap"):
+        _check_aggregate_sources(steps, d, {"source_step_ids": [c, e]})

@@ -31,6 +31,8 @@ MAX_CHUNK_COUNT = 20_000
 MAX_WORKER_OUTPUT_BYTES = 48 * 1024 * 1024
 CHUNK_STEP = 1000
 CHUNK_SIZE = 1200
+PREVIEW_MAX_CHARS = 4000
+PREVIEW_PAGE_SEPARATOR = '\n\n'
 EXTRACT_TIMEOUT_CAP_SEC = 300
 VERSION = 'document-v1'
 SUPPORTED = {'.txt', '.md', '.csv', '.pdf', '.docx'}
@@ -105,6 +107,27 @@ def _append_chunks(rows, text, source, page, absolute_start, number_start):
     return n
 
 
+def _append_preview_unit(parts, size, text, separator_before=False):
+    """Append one normalized extraction unit to the bounded preview prefix.
+
+    PDF pages are separated by two newlines, matching the two-character page
+    offset already used by chunk metadata. Whitespace is source content here;
+    unlike chunk indexing, preview construction never drops whitespace-only
+    windows or reconstructs text from overlapping chunks.
+    """
+    if size >= PREVIEW_MAX_CHARS:
+        return size
+    if separator_before:
+        take = PREVIEW_PAGE_SEPARATOR[:PREVIEW_MAX_CHARS - size]
+        parts.append(take)
+        size += len(take)
+    if size < PREVIEW_MAX_CHARS:
+        take = text[:PREVIEW_MAX_CHARS - size]
+        parts.append(take)
+        size += len(take)
+    return size
+
+
 def extract_chunks(path, extension, source):
     """Extract and chunk incrementally. Returns page_count, char_count, rows.
 
@@ -121,6 +144,8 @@ def extract_chunks(path, extension, source):
     char_count = 0
     page_count = 0
     chunk_n = 0
+    preview_parts = []
+    preview_size = 0
 
     if extension in {'.txt', '.md', '.csv'}:
         if b'\x00' in raw or raw.startswith((b'%PDF-', b'PK\x03\x04')):
@@ -137,6 +162,7 @@ def extract_chunks(path, extension, source):
             )
         page_count = 1
         char_count = len(text)
+        preview_size = _append_preview_unit(preview_parts, preview_size, text)
         chunk_n = _append_chunks(rows, text, source, 1, 0, 0)
         # Release large string before return (rows hold the windows).
         del text
@@ -158,6 +184,9 @@ def extract_chunks(path, extension, source):
             _reject_extracted_growth(char_count, len(text))
             char_count += len(text)
             page_count = page_index
+            preview_size = _append_preview_unit(
+                preview_parts, preview_size, text, separator_before=page_index > 1
+            )
             chunk_n = _append_chunks(rows, text, source, page_index, abs_offset, chunk_n)
             abs_offset += len(text) + 2
             del text
@@ -192,6 +221,7 @@ def extract_chunks(path, extension, source):
             )
         page_count = 1
         char_count = len(text)
+        preview_size = _append_preview_unit(preview_parts, preview_size, text)
         chunk_n = _append_chunks(rows, text, source, 1, 0, 0)
         del text
 
@@ -200,7 +230,12 @@ def extract_chunks(path, extension, source):
             'No readable text extracted. Scanned documents require local OCR, '
             'which is unavailable in this importer'
         )
-    return {'page_count': page_count, 'char_count': char_count, 'chunks': rows}
+    return {
+        'page_count': page_count,
+        'char_count': char_count,
+        'chunks': rows,
+        'preview_text': ''.join(preview_parts),
+    }
 
 
 def extract(path, extension):
@@ -403,16 +438,10 @@ class DocumentLibrary:
             output = Path(directory) / 'output.json'
             payload = self._run_extract_worker(staging, extension, output, len(raw))
         rows = [(c['t'], c['m']) for c in payload['chunks']]
-        # Preview only: first ~4000 chars from early chunks (not a truncation of the import).
-        preview_parts = []
-        size = 0
-        for text, _meta in rows:
-            if size >= 4000:
-                break
-            take = text[: max(0, 4000 - size)]
-            preview_parts.append(take)
-            size += len(take)
-        preview = ''.join(preview_parts)
+        preview = payload.get('preview_text')
+        if (not isinstance(preview, str) or not preview
+                or len(preview) > PREVIEW_MAX_CHARS):
+            raise ImportFailure('Extraction produced an invalid bounded preview; retry is safe')
         return {
             'filename': filename,
             'source_id': source,
@@ -615,6 +644,7 @@ if __name__ == '__main__':
             'page_count': result['page_count'],
             'char_count': result['char_count'],
             'chunks': [{'t': text, 'm': meta} for text, meta in result['chunks']],
+            'preview_text': result['preview_text'],
         }
     except Exception as exc:
         value = {

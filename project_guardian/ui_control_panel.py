@@ -2125,9 +2125,15 @@ CONTROL_PANEL_TEMPLATE = """
             var sel = document.getElementById('conversation-select');
             var status = document.getElementById('conversation-continuity-status');
             if (!sel) return;
+            var epoch = window._conversationEpoch;
+            var request = ++window._conversationListRequest;
+            var currentList = function() {
+                return epoch === window._conversationEpoch && request === window._conversationListRequest;
+            };
             fetch('/api/conversations')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
+                    if (!currentList()) return;
                     var rows = (data && data.conversations) || [];
                     var current = window._activeConversationId || '';
                     sel.innerHTML = '<option value="">New conversation</option>';
@@ -2142,6 +2148,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (status && !current) status.textContent = 'No conversation selected.';
                 })
                 .catch(function(err) {
+                    if (!currentList()) return;
                     if (status) status.textContent = 'Could not load conversations: ' + err;
                 });
         };
@@ -2220,9 +2227,10 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.saveConversationCheckpoint = function() {
+            if (window._navigationPending) return;
             var status = document.getElementById('conversation-continuity-status');
             var view = document.getElementById('conversation-checkpoint-view');
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
             if (!id) {
                 if (status) status.textContent = 'No active conversation to checkpoint.';
                 return;
@@ -2249,6 +2257,7 @@ CONTROL_PANEL_TEMPLATE = """
         // Navigation requests can finish out of order. Each successful activation
         // starts a new UI lifetime, even when returning to the same saved ID.
         window._navigationRequest = 0;
+        window._conversationListRequest = 0;
         window._conversationEpoch = 0;
         window._navigationPending = false;
         window._conversationReady = function() {
@@ -2261,6 +2270,7 @@ CONTROL_PANEL_TEMPLATE = """
         window._activateConversation = function(id, sentMessage) {
             window._navigationPending = false;
             ++window._conversationEpoch;
+            window._chatPending = false;
             window._activeConversationId = id;
             window._taskStateSnapshot = null;
             window._planValidated = window._planReplan = window._planEvaluation = null;
@@ -2558,7 +2568,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.bindLaborStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2590,7 +2601,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.bindDocumentsStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             var folder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
@@ -2634,7 +2646,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.bindAssembleStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2680,7 +2693,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.bindDraftStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2725,7 +2739,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.bindComposeAggregateStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2772,7 +2787,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.bindComposeSynthesizeStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2837,7 +2853,7 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.executeBoundStep = function(stepId) {
             if (!window._conversationReady()) return;
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             var authCalc = !!(document.getElementById('authorize-step-calculator') || {}).checked;
@@ -2902,7 +2918,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.reopenTaskStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2936,7 +2953,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.completeTaskStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) {
@@ -2994,7 +3012,7 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.saveTaskState = function() {
             if (!window._conversationReady()) return;
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var view = document.getElementById('conversation-checkpoint-view');
             if (!id) {
@@ -3268,7 +3286,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.evaluateSelectedPlanStep = function() {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
             var scope = window._planScope(true);
             var stepId = window._selectedPlanStepId;
             var view = document.getElementById('plan-eval-view');
@@ -3317,7 +3335,7 @@ CONTROL_PANEL_TEMPLATE = """
         }
 
         window.proposeReplanForSelectedStep = function() {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
             var stepId = window._selectedPlanStepId;
             var view = document.getElementById('plan-replan-view');
             if (!id || !stepId) {
@@ -3368,7 +3386,7 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.applyProposedReplan = function() {
             if (!window._conversationReady()) return;
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
             var scope = window._planScope(true);
             var stepId = window._selectedPlanStepId;
             var data = window._planReplan;
@@ -3443,7 +3461,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (epoch !== window._conversationEpoch) return;
                 if (el) el.textContent = 'Saved-fact lookup unavailable: ' + err;
             } finally {
-                window._chatPending = false;
+                if (epoch === window._conversationEpoch) window._chatPending = false;
             }
         };
 
@@ -3520,7 +3538,9 @@ CONTROL_PANEL_TEMPLATE = """
                     if (epoch !== window._conversationEpoch) return;
                     if (el) el.textContent = 'Error: ' + err; addLog('Local model chat error: ' + err, 'error');
                 })
-                .finally(function() { window._chatPending = false; });
+                .finally(function() {
+                    if (epoch === window._conversationEpoch) window._chatPending = false;
+                });
         };
 
         window.runLocalDocumentsSearch = function() {

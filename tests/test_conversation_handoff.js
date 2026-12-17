@@ -264,3 +264,54 @@ test('a response naming a different conversation is not adopted', async () => {
     assert.equal(w._activeConversationId, 'A');
     assert.doesNotMatch(el('api-chat-result').textContent, /Birch/);
 });
+
+for (const fn of ['sendLocalModelChat', 'lookupSavedFacts']) {
+    test('pending ' + fn + ' in A neither blocks B nor unlocks a duplicate B send', async () => {
+        const {w, el, calls, settle} = panel();
+        const sends = () => calls.filter(c => c.url === '/api/chat');
+        el('api-chat-message').value = 'Atlas';
+        w[fn]();
+        const old = calls.at(-1);
+        await settle('B');
+        el('api-chat-message').value = 'Birch';
+        w.sendLocalModelChat();
+        assert.equal(sends().length, 2);
+        const current = calls.at(-1);
+        assert.equal(current.body.conversation_id, 'B');
+        old.reply({success: true, conversation_id: 'A', reply: 'Atlas'});
+        await tick();
+        w.sendLocalModelChat();
+        assert.equal(sends().length, 2);
+        current.reply({success: true, conversation_id: 'B', reply: 'Birch'});
+        await tick();
+        assert.equal(el('api-chat-result').textContent, 'Birch');
+        assert.equal(w._chatPending, false);
+    });
+}
+
+test('a delayed list cannot clear a new conversation selection', async () => {
+    const {w, el, calls, settle} = panel();
+    const sel = el('conversation-select');
+    Object.defineProperty(sel, 'innerHTML', {set() { this.value = ''; }});
+    sel.appendChild = option => { if (option.selected) sel.value = option.value; };
+    w.refreshConversations();
+    const old = calls.at(-1);
+    w.startNewConversation();
+    const create = calls.at(-1);
+    await settle('B', create);
+    const current = calls.filter(c => c.url === '/api/conversations' && c.method === 'GET').at(-1);
+    current.reply({conversations: [{conversation_id: 'B'}]});
+    await tick();
+    old.reply({conversations: [{conversation_id: 'A'}]});
+    await tick();
+    assert.equal(sel.value, 'B');
+});
+
+test('old step controls do not dispatch mutations during a switch', () => {
+    const {w, calls, resume} = panel();
+    resume('B');
+    w.reopenTaskStep('first');
+    w.completeTaskStep('second');
+    w.saveConversationCheckpoint();
+    assert.equal(calls.length, 1);
+});

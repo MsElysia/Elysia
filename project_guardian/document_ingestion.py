@@ -105,6 +105,20 @@ def _append_chunks(rows, text, source, page, absolute_start, number_start):
     return n
 
 
+def _docx_body_text(document):
+    """Return top-level DOCX body text in its stored reading order."""
+    parts = []
+    for block in document.iter_inner_content():
+        if hasattr(block, 'rows'):
+            parts.extend(
+                ' | '.join(cell.text for cell in row.cells)
+                for row in block.rows
+            )
+        else:
+            parts.append(block.text)
+    return '\n'.join(parts).replace('\r\n', '\n').replace('\r', '\n').strip()
+
+
 def extract_chunks(path, extension, source):
     """Extract and chunk incrementally. Returns page_count, char_count, rows.
 
@@ -180,10 +194,7 @@ def extract_chunks(path, extension, source):
         except ImportError:
             raise ImportFailure('DOCX extraction unavailable: install the local document dependencies')
         document = Document(path)
-        text = '\n'.join(
-            [p.text for p in document.paragraphs]
-            + [' | '.join(c.text for c in row.cells) for table in document.tables for row in table.rows]
-        ).replace('\r\n', '\n').replace('\r', '\n').strip()
+        text = _docx_body_text(document)
         _reject_extracted_growth(0, len(text))
         if not text:
             raise ImportFailure(
@@ -248,10 +259,7 @@ def extract(path, extension):
         except ImportError:
             raise ImportFailure('DOCX extraction unavailable: install the local document dependencies')
         document = Document(path)
-        pages = ['\n'.join(
-            [p.text for p in document.paragraphs]
-            + [' | '.join(c.text for c in row.cells) for table in document.tables for row in table.rows]
-        ).replace('\r\n', '\n').replace('\r', '\n').strip()]
+        pages = [_docx_body_text(document)]
         _reject_extracted_growth(0, len(pages[0]))
     if sum(map(len, pages)) > MAX_EXTRACTED_CHARS:
         _reject_extracted_growth(0, sum(map(len, pages)))

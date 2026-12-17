@@ -28,6 +28,16 @@ class ReviewRequest:
     
     def __post_init__(self):
         """Validate request"""
+        if not isinstance(self.request_id, str) or not self.request_id.strip():
+            raise ValueError("request_id must be a non-empty string")
+        if not isinstance(self.component, str):
+            raise ValueError("component must be a string")
+        if not isinstance(self.action, str):
+            raise ValueError("action must be a string")
+        if not isinstance(self.context, dict):
+            raise ValueError("context must be a dictionary")
+        if not isinstance(self.created_at, str):
+            raise ValueError("created_at must be a string")
         if self.status not in ["pending", "approved", "denied"]:
             raise ValueError(f"Invalid status: {self.status}")
     
@@ -38,7 +48,22 @@ class ReviewRequest:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'ReviewRequest':
         """Create from dictionary"""
-        return cls(**data)
+        if not isinstance(data, dict):
+            raise ValueError("review request row must be an object")
+
+        fields = (
+            "request_id",
+            "component",
+            "action",
+            "context",
+            "created_at",
+            "status",
+        )
+        try:
+            values = {field: data[field] for field in fields}
+        except KeyError as exc:
+            raise ValueError(f"Missing review request field: {exc.args[0]}") from exc
+        return cls(**values)
 
 
 class ReviewQueue:
@@ -95,6 +120,50 @@ class ReviewQueue:
             f.write(json.dumps(request.to_dict()) + '\n')
         
         return request_id
+
+    def _load_latest_requests(self) -> Dict[str, ReviewRequest]:
+        """Reconstruct safe latest state without modifying the append-only file."""
+        latest: Dict[str, ReviewRequest] = {}
+        ambiguous_pending = set()
+
+        if not self.queue_file.exists():
+            return latest
+
+        with open(self.queue_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                if not line.strip():
+                    continue
+
+                data = None
+                try:
+                    data = json.loads(line)
+                    request = ReviewRequest.from_dict(data)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    # If a typed-but-invalid row names a pending request, its
+                    # state is ambiguous. Hide that request rather than revive
+                    # an earlier pending record. Final decisions remain final.
+                    request_id = data.get("request_id") if isinstance(data, dict) else None
+                    if isinstance(request_id, str) and request_id.strip():
+                        current = latest.get(request_id)
+                        if current is None or current.status == "pending":
+                            ambiguous_pending.add(request_id)
+                    continue
+
+                current = latest.get(request.request_id)
+                if current is not None and current.status in ["approved", "denied"]:
+                    # The first final decision is authoritative. Later rows
+                    # cannot reverse it, even if they are otherwise well typed.
+                    continue
+
+                latest[request.request_id] = request
+                ambiguous_pending.discard(request.request_id)
+
+        for request_id in ambiguous_pending:
+            current = latest.get(request_id)
+            if current is None or current.status == "pending":
+                latest.pop(request_id, None)
+
+        return latest
     
     def list_pending(self) -> List[ReviewRequest]:
         """
@@ -103,25 +172,11 @@ class ReviewQueue:
         Returns:
             List of ReviewRequest objects with status="pending"
         """
-        if not self.queue_file.exists():
-            return []
-        
-        pending = []
-        
-        with open(self.queue_file, 'r', encoding='utf-8') as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    data = json.loads(line)
-                    request = ReviewRequest.from_dict(data)
-                    if request.status == "pending":
-                        pending.append(request)
-                except (json.JSONDecodeError, ValueError):
-                    # Skip malformed lines
-                    continue
-        
-        return pending
+        return [
+            request
+            for request in self._load_latest_requests().values()
+            if request.status == "pending"
+        ]
     
     def get_request(self, request_id: str) -> Optional[ReviewRequest]:
         """
@@ -136,26 +191,9 @@ class ReviewQueue:
         Returns:
             ReviewRequest or None if not found
         """
-        if not self.queue_file.exists():
+        if not isinstance(request_id, str) or not request_id.strip():
             return None
-        
-        latest_request = None
-        
-        # Read entire file and find latest matching request_id
-        # (JSONL append-only design means latest is last occurrence)
-        with open(self.queue_file, 'r', encoding='utf-8') as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    data = json.loads(line)
-                    request = ReviewRequest.from_dict(data)
-                    if request.request_id == request_id:
-                        latest_request = request  # Keep overwriting to get latest
-                except (json.JSONDecodeError, ValueError):
-                    continue
-        
-        return latest_request
+        return self._load_latest_requests().get(request_id)
     
     def update_status(self, request_id: str, status: str, approver: str = "system", notes: str = "") -> bool:
         """
@@ -179,6 +217,9 @@ class ReviewQueue:
         Returns:
             True if updated, False if request not found
         """
+        if status not in ["approved", "denied"]:
+            return False
+
         request = self.get_request(request_id)
         if not request:
             return False

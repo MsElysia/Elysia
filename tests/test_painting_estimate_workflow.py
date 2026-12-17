@@ -212,7 +212,8 @@ def test_upstream_reopen_marks_assemble_stale(store, estimates):
     assert reopened["conversation"]["estimate_bundle"]["stale"] is True
 
 
-def test_draft_uses_mock_model(store, estimates):
+@pytest.mark.parametrize("rejected", [False, True])
+def test_draft_uses_mock_model(store, estimates, rejected):
     cid, mat_id, labor_id, assemble_id, draft_id, rev = _run_materials_and_labor(
         store, estimates
     )
@@ -246,6 +247,8 @@ def test_draft_uses_mock_model(store, estimates):
         model = "fake"
 
         def generate(self, messages, json_mode=False):
+            if rejected:
+                return '{"draft":"invalid"}'
             return (
                 '{"draft":"DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY\\n'
                 "Materials 482.50 from paint-estimate-duration.md.\\n"
@@ -262,6 +265,11 @@ def test_draft_uses_mock_model(store, estimates):
         execution_id="exec_" + "f" * 16,
         draft_model=FakeModel(),
     )
+    path = "host_after_rejection" if rejected else "model"
+    assert done["receipt"]["draft_path"] == path
+    assert store.get_checkpoint(cid)["last_execution_receipt"] == done["receipt"]
+    result, = [e for e in store.outcome_store.export_store()["entries"] if e["capability"] == "estimate.draft"]
+    assert result["draft_path"] == path and result["success"] is (not rejected)
     assert done["verified"] is True
     assert "2162.50" in done["conversation"]["estimate_draft"]["text"]
     assert done["conversation"]["estimate_draft"]["approved"] is False

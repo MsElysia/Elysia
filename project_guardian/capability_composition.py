@@ -21,6 +21,14 @@ CAPABILITY_EXTRACT_RECORDS = "compose.extract_records"
 CAPABILITY_ASSEMBLE = "estimate.assemble"
 CAPABILITY_DRAFT = "estimate.draft"
 
+# A verified draft can come from the model or the deterministic host.
+DRAFT_RECOVERY = {
+    "model": None,
+    "model_retry": "model_retry",
+    "host_after_rejection": "host_fallback",
+    "host_after_error": "host_fallback",
+}
+
 COMPOSITION_CAPABILITIES = frozenset(
     {
         CAPABILITY_AGGREGATE,
@@ -1115,10 +1123,24 @@ def evaluate_step_outcome(
                 "replanning_recommended": True,
                 "authorization_granted": False,
             }
+        reason = "step completed with host-verified result"
+        attribution = {}
+        if cap in (CAPABILITY_SYNTHESIZE, CAPABILITY_DRAFT):
+            path = ref.get("draft_path")
+            if not isinstance(path, str) or path not in DRAFT_RECOVERY:
+                path = "unknown"
+            if path.startswith("host_"):
+                reason = "The host assembled a verified fallback. Review the draft against the original objective."
+            elif path == "model_retry":
+                reason = "A model retry produced a verified draft."
+            elif path == "unknown":
+                reason = "Verified draft with no recorded origin. Review before use."
+            attribution = {"draft_path": path, "review_required": path not in ("model", "model_retry")}
         return {
             "met": True,
             "category": OUTCOME_VERIFIED_SUCCESS,
-            "reason": "step completed with host-verified result",
+            "reason": reason,
+            **attribution,
             "expected_outcome": (expected_outcome or "")[:400] or None,
             "replanning_recommended": False,
             "authorization_granted": False,

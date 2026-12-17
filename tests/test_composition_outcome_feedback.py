@@ -389,3 +389,130 @@ def test_missing_search_failure_ingested(tmp_path: Path):
     assert stats["failure_count"] >= 1
     classes = stats["failure_class_counts"]
     assert "insufficient_evidence" in classes
+
+
+def _draft(root, path, *, constrained=False):
+    import json
+
+    cs = ConversationStore(resolve_conversation_root(root))
+    cid = cs.create(objective="Summarize staffing",
+                    completion_condition="Get approval" if constrained else "")["conversation_id"]
+    steps = cs.commit_operator_task_state(
+        cid, expected_revision=0, outstanding_steps=["Setup", "Summary", "Review"],
+        next_safe_action="Setup",
+    )["conversation"]["task_steps"]
+    labor, summary, review = [s["step_id"] for s in steps]
+
+    def bind(sid, cap, args):
+        return cs.bind_operator_step(
+            cid, expected_revision=cs.get(cid)["checkpoint_revision"], step_id=sid,
+            capability=cap, arguments=args,
+        )["conversation"]["checkpoint_revision"]
+
+    rev = bind(labor, "calculator.labor", {"hourly_rate_usd": "46", "painters": 1,
+                                            "hours_per_day": 4, "days": 1})
+    cs.execute_verified_bound_step(cid, step_id=labor, expected_revision=rev,
+                                   authorize_calculator=True, authorize_record_completion=True)
+    rev = bind(summary, "compose.synthesize", {"evidence_step_ids": [labor]})
+
+    class Model:
+        calls = 0
+
+        def generate(self, messages, **options):
+            self.calls += 1
+            if path == "host_after_error":
+                raise RuntimeError("private exception detail")
+            text = "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY\nSetup $184."
+            if path == "host_after_rejection" or (path == "model_retry" and self.calls == 1):
+                text += " Private rejected $888."
+            # Model text and metadata cannot set host attribution.
+            return json.dumps({"draft": text, "draft_path": "host_after_error", "recovery": "fabricated"})
+
+    model = Model()
+    kwargs = dict(expected_revision=rev, step_id=summary, authorize_compose_synthesize=True,
+                  authorize_record_completion=True, draft_model=model)
+    result = cs.execute_verified_bound_step(cid, **kwargs)
+    assert result["verified"]
+    cs = ConversationStore(resolve_conversation_root(root))
+    saved = cs.get(cid)
+    assert saved["objective"] == "Summarize staffing" and saved["next_safe_action"] == "Review"
+    assert saved["task_steps"][-1]["step_id"] == review
+    receipt = cs.get_checkpoint(cid)["last_execution_receipt"]
+    step = saved["task_steps"][1]
+    draft = saved["estimate_draft"]
+    assert receipt == result["receipt"]
+    assert not draft["approved"] and "184" in draft["text"] and "888" not in draft["text"]
+    assert model.calls == (1 if path == "model" else 2)
+    for item in (receipt, step["result_reference"], step["execution_history"][-1], draft):
+        assert item["draft_path"] == path
+    evaluation = cs.evaluate_bound_step(cid, step_id=summary)["evaluation"]
+    assert evaluation["met"] and not evaluation["authorization_granted"]
+    assert evaluation["draft_path"] == path
+    assert evaluation["review_required"] is path.startswith("host_")
+    entries = cs.outcome_store.export_store()["entries"]
+    entry, = [e for e in entries if e["receipt_id"] == receipt["execution_id"]]
+    assert entry["draft_path"] == path
+    assert entry["recovery"] == receipt["outcome"]["recovery"]
+    assert "Private rejected" not in repr(saved) + repr(entries)
+    assert "private exception detail" not in repr(saved) + repr(entries)
+    replay = cs.execute_verified_bound_step(cid, execution_id=receipt["execution_id"], **kwargs)
+    assert replay["idempotent"] and replay["receipt"] == receipt
+    assert cs.outcome_store.export_store()["entries"] == entries
+    assert model.calls == (1 if path == "model" else 2)
+    return cs.outcome_store, entry
+
+
+@pytest.mark.parametrize("path,success,recovery", [
+    ("model", True, None), ("model_retry", True, "model_retry"),
+    ("host_after_rejection", False, "host_fallback"), ("host_after_error", None, "host_fallback"),
+])
+def test_draft_verification_and_strategy_attribution_are_separate(tmp_path, path, success, recovery):
+    store, entry = _draft(tmp_path, path)
+    assert entry["success"] is success and entry["recovery"] == recovery
+    assert entry["verification_status"] == "verified"
+    assert entry["counts_toward_reliability"] is (success is not None)
+    if success:
+        assert entry["failure_category"] is entry["failure_class"] is None
+    stats = store.stats_for("compose.synthesize")
+    assert stats["sample_size"] == int(success is not None)
+    assert stats["verified_success_count"] == int(success is True)
+    assert stats["failure_count"] == int(success is False)
+
+
+def test_ten_verified_host_recoveries_cannot_recommend_failed_model(tmp_path):
+    for _ in range(10):
+        store, entry = _draft(tmp_path, "host_after_rejection")
+    ctx = build_strategy_context("compose.synthesize")
+    row, = rank_replan_candidates([{"capability": "compose.synthesize"}],
+                                  outcome_store=store, strategy_context=ctx)
+    assert row["history_bonus"] == 0 and not row["authorization_granted"]
+    stats = row["stats"]
+    assert stats["raw_entry_count"] == stats["host_fallback_count"] == 10
+    assert stats["observed_success_rate_numerator"] == 0
+    assert stats["observed_success_rate_denominator"] == 10
+    assert stats["failure_class_counts"] == {"unsuccessful_execution": 10}
+
+
+def test_legacy_draft_entries_are_visible_without_rewriting_or_awarding_credit(store):
+    import json
+
+    store.ingest_receipt(_receipt(1, "compose.synthesize"), conversation_id="conv_aaaaaaaaaaaaaaaa")
+    record = json.loads(store.path.read_text(encoding="utf-8"))
+    row = record["entries"][0]
+    row.pop("draft_path", None)
+    row.update(success=True, counts_toward_reliability=True, failure_category="verified_success",
+               failure_class="unsuccessful_execution")
+    store.path.write_text(json.dumps(record), encoding="utf-8")
+    before = store.path.read_bytes()
+    stats = store.stats_for("compose.synthesize")
+    assert stats["raw_entry_count"] == 1 and stats["sample_size"] == 0
+    entry, = store.export_store()["entries"]
+    assert entry["success"] is None and entry["counts_toward_reliability"] is False
+    assert entry["failure_class"] is None and entry["failure_category"] is None
+    assert store.path.read_bytes() == before
+
+
+def test_an_explicit_task_condition_is_not_established_by_draft_verification(tmp_path):
+    store, entry = _draft(tmp_path, "model", constrained=True)
+    assert entry["success"] is None
+    assert store.stats_for("compose.synthesize")["sample_size"] == 0

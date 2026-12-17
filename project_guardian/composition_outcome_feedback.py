@@ -142,14 +142,58 @@ def _entry_id(
     receipt_id: str,
     capability: str,
     task_class: str,
-    success: bool,
+    success: Optional[bool],
     comparison_key: str = "",
 ) -> str:
     raw = (
         f"{receipt_id}|{capability}|{task_class}|{comparison_key}|"
-        f"{int(bool(success))}"
+        f"{'unassessed' if success is None else int(success)}"
     )
     return "out_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+_DRAFT_CAPABILITIES = ("compose.synthesize", "estimate.draft")
+
+
+def _draft_observation(receipt, step, conversation, ctx):
+    """Attribute a verified artifact using its host step, never generated text."""
+    from project_guardian.capability_composition import DRAFT_RECOVERY
+
+    path = receipt.get("draft_path")
+    step = step if isinstance(step, Mapping) else {}
+    ref = step.get("result_reference") or {}
+    outcome = receipt.get("outcome")
+    if (not isinstance(path, str) or path not in DRAFT_RECOVERY
+            or not isinstance(ref, Mapping) or ref.get("draft_path") != path
+            or step.get("capability") != receipt.get("capability")
+            or step.get("step_id") != receipt.get("step_id")
+            or step.get("execution_receipt_id") != receipt.get("execution_id")
+            or ref.get("execution_id") != receipt.get("execution_id")
+            or not receipt.get("draft_sha256") or ref.get("draft_sha256") != receipt["draft_sha256"]
+            or not isinstance(outcome, Mapping) or outcome.get("recovery") != DRAFT_RECOVERY[path]):
+        return "unknown", None
+    if path == "host_after_rejection":
+        return path, False
+    # Missing responses, unavailable dependencies and unevaluated operator
+    # conditions are not positive or negative evidence of model reliability.
+    if (path == "host_after_error" or ctx.get("completion_condition") or ctx.get("requires_review")
+            or (isinstance(conversation, Mapping) and conversation.get("constraints"))):
+        return path, None
+    return path, True
+
+
+def _reported_outcome(entry: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Do not award older verified drafts whose producer is unknown. Keep the ledger intact."""
+    if (entry.get("capability") in _DRAFT_CAPABILITIES and entry.get("success") is True
+            and entry.get("draft_path") not in ("model", "model_retry")):
+        ctx = entry.get("strategy_context")
+        ctx = ctx if isinstance(ctx, Mapping) else {}
+        return {
+            **entry, "success": None, "counts_toward_reliability": False,
+            "draft_path": "unknown", "failure_category": None, "failure_class": None,
+            "strategy_context": {**ctx, "completion_condition_met": None},
+        }
+    return entry
 
 
 def _threshold_from_env(name: str, default: int) -> int:
@@ -377,7 +421,8 @@ class OutcomeFeedbackStore:
                 "min_attempts_for_reliability": self.min_attempts,
                 "min_task_instances_for_reliability": self.min_task_instances,
                 "authorization_note": store.get("authorization_note"),
-                "entries": list(store.get("entries") or [])[:MAX_ENTRIES],
+                "entries": [_reported_outcome(e) for e in (store.get("entries") or [])[:MAX_ENTRIES]
+                            if isinstance(e, dict)],
                 "authorization_granted": False,
             }
 
@@ -433,6 +478,8 @@ class OutcomeFeedbackStore:
         success_flag = outcome.get("success")
         if success_flag is None:
             success_flag = verified
+        if type(success_flag) is not bool:
+            raise OutcomeFeedbackError("outcome success must be boolean")
         # Model cannot assert success without verified=True on the receipt.
         if success_flag is True and verified is not True:
             raise OutcomeFeedbackError(
@@ -452,7 +499,7 @@ class OutcomeFeedbackStore:
         failure_category = None
         if isinstance(step, Mapping):
             failure_category = step.get("last_failure_category")
-        if failure_category is None and isinstance(evaluation, Mapping):
+        if not success_flag and failure_category is None and isinstance(evaluation, Mapping):
             failure_category = evaluation.get("category")
         if failure_category is None:
             failure_category = outcome.get("failure_category")
@@ -499,8 +546,17 @@ class OutcomeFeedbackStore:
 
         # Strategy success for ranking: host verified AND completion not explicitly unmet.
         strategy_success = bool(success_flag and verified and completion_met is not False)
+        draft_path = None
+        if capability in _DRAFT_CAPABILITIES and strategy_success:
+            draft_path, strategy_success = _draft_observation(receipt, step, conversation, ctx)
+            if strategy_success is not True:
+                completion_met = None
+            counts_toward_reliability = strategy_success is not None
+            failure_category = "incorrect_result" if strategy_success is False else None
+            failure_class = normalize_failure_class(failure_category)
 
         entry = {
+            **({"draft_path": draft_path} if draft_path else {}),
             "entry_id": _entry_id(
                 receipt_id, capability, tc, strategy_success, comparison_key=ck
             ),
@@ -544,7 +600,7 @@ class OutcomeFeedbackStore:
                     return {
                         "ingested": False,
                         "idempotent": True,
-                        "entry": existing,
+                        "entry": _reported_outcome(existing),
                         "authorization_granted": False,
                     }
                 # Conflicting record for same receipt_id with different success.
@@ -599,7 +655,7 @@ class OutcomeFeedbackStore:
         with self._lock:
             store = self._load()
             entries = [
-                e
+                _reported_outcome(e)
                 for e in (store.get("entries") or [])
                 if isinstance(e, dict)
                 and e.get("capability") == capability
@@ -614,7 +670,7 @@ class OutcomeFeedbackStore:
         quality = [
             e
             for e in entries
-            if e.get("counts_toward_reliability") is not False
+            if e.get("counts_toward_reliability") is not False and type(e.get("success")) is bool
         ]
         quality = self._independent_observations(quality)
         successes = [e for e in quality if e.get("success") is True]
@@ -644,6 +700,9 @@ class OutcomeFeedbackStore:
             "comparison_key": ck,
             "sample_size": sample_size,
             "raw_entry_count": len(entries),
+            "host_fallback_count": sum(e.get("draft_path") in ("host_after_rejection", "host_after_error")
+                                       for e in entries),
+            "model_retry_count": sum(e.get("draft_path") == "model_retry" for e in entries),
             "verified_success_count": len(successes),
             "failure_count": len(failures),
             "task_instance_count": len(instances),
@@ -816,7 +875,7 @@ class OutcomeFeedbackStore:
             latency_note = "unknown"
             if stats.get("mean_duration_ms") is not None:
                 latency_note = f"mean_duration_ms={stats['mean_duration_ms']}"
-                if stats["evidence_sufficient"] and comparable:
+                if stats["evidence_sufficient"] and comparable and stats["verified_success_count"]:
                     history_bonus += max(
                         0, 20 - min(20, int(stats["mean_duration_ms"]) // 500)
                     )

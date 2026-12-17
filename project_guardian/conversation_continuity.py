@@ -1806,6 +1806,7 @@ class ConversationStore:
             CAPABILITY_EXTRACT,
             CAPABILITY_EXTRACT_RECORDS,
             CAPABILITY_SYNTHESIZE,
+            DRAFT_RECOVERY,
             DOMAIN_TEMPLATES,
             CompositionError,
             aggregate_usd_amounts,
@@ -1919,6 +1920,18 @@ class ConversationStore:
                             and source["capability"] in upstream
                             and not check(source["step_id"])):
                         raise ContinuityError("Review the saved subtotal before using it again.")
+
+            # Count actual responses, never claims inside generated text. An
+            # exception or absent response cannot establish a rejected answer.
+            draft_responses = 0
+            draft_path = "model"
+
+            def request_draft(messages):
+                nonlocal draft_responses
+                raw = draft_model.generate(messages, json_mode=True)
+                if isinstance(raw, str) and raw.strip():
+                    draft_responses += 1
+                return raw
 
             if capability == "calculator.labor":
                 if not authorize_calculator:
@@ -2363,7 +2376,7 @@ class ConversationStore:
                     ]
                     draft_check = None
                     try:
-                        raw_out = draft_model.generate(messages, json_mode=True)
+                        raw_out = request_draft(messages)
                         draft_text = parse_model_draft(raw_out)
                         draft_check = verify_draft_amounts(
                             draft_text,
@@ -2384,7 +2397,8 @@ class ConversationStore:
                                     ),
                                 },
                             ]
-                            raw_out = draft_model.generate(retry_messages, json_mode=True)
+                            draft_path = "model_retry"
+                            raw_out = request_draft(retry_messages)
                             draft_text = parse_model_draft(raw_out)
                             draft_check = verify_draft_amounts(
                                 draft_text,
@@ -2395,6 +2409,7 @@ class ConversationStore:
                         except Exception:
                             draft_check = None
                     if draft_check is None:
+                        draft_path = "host_after_rejection" if draft_responses == 2 else "host_after_error"
                         draft_text = host_grounded_summary_draft(
                             banner="DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY",
                             evidence=[
@@ -3056,7 +3071,7 @@ class ConversationStore:
                     draft_text = None
                     draft_check = None
                     try:
-                        raw_out = draft_model.generate(messages, json_mode=True)
+                        raw_out = request_draft(messages)
                         draft_text = parse_model_draft(raw_out)
                         draft_check = verify_synthesize_output(
                             draft_text,
@@ -3092,7 +3107,8 @@ class ConversationStore:
                                     }
                                 ]
                             )
-                            raw_out = draft_model.generate(retry_messages, json_mode=True)
+                            draft_path = "model_retry"
+                            raw_out = request_draft(retry_messages)
                             draft_text = parse_model_draft(raw_out)
                             draft_check = verify_synthesize_output(
                                 draft_text,
@@ -3105,6 +3121,7 @@ class ConversationStore:
                             draft_check = None
                     if draft_check is None:
                         # Host-grounded fallback: verified evidence only, no invented totals.
+                        draft_path = "host_after_rejection" if draft_responses == 2 else "host_after_error"
                         draft_text = host_grounded_summary_draft(
                             banner=banner,
                             evidence=evidence,
@@ -3182,6 +3199,17 @@ class ConversationStore:
                 }
             else:
                 raise ContinuityError("unsupported bound capability")
+
+            if capability in (CAPABILITY_DRAFT, CAPABILITY_SYNTHESIZE):
+                # Record how the verified artifact was produced before the checkpoint
+                # is written. A replay must report the same path without a new vote.
+                for item in (receipt, result_reference, history_entry, record["estimate_draft"]):
+                    item["draft_path"] = draft_path
+                if capability == CAPABILITY_DRAFT:
+                    receipt["outcome"] = recordable_outcome(
+                        capability=capability, task_class="grounded_synthesis", success=True,
+                    )
+                receipt["outcome"]["recovery"] = DRAFT_RECOVERY[draft_path]
 
             history = list(target.get("execution_history") or [])
             history.append(history_entry)

@@ -7333,6 +7333,7 @@ class UIControlPanel:
             LocalOllama,
             ManualAuthorization,
             build_context_from_adapter,
+            verify_selected_fact_evidence,
             configured_local_model_name,
             converse_bundle,
             refuse_requested_tool,
@@ -7559,6 +7560,9 @@ class UIControlPanel:
                 continuity_context=continuity_payload,
                 document_folder=documents_folder if allow_documents_search else None,
             )
+            # Observe the authoritative primary again after inference, against
+            # the final fitted evidence, before publishing/persisting the reply.
+            verify_selected_fact_evidence(adapter, result.get("evidence_supplied") or [])
         except ChatBoundaryError as exc:
             detail = str(exc)
             from project_guardian.runtime_activity import record as record_event

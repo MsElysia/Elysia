@@ -417,6 +417,35 @@ def _semantic_phrase_present(question: str, phrase: str) -> bool:
     return (" " + phrase + " ") in (" " + query + " ")
 
 
+def _verified_fact_rows(adapter: Any) -> list:
+    try:
+        return adapter.current_fact_snapshots(verify_primary=True)
+    except Exception as exc:
+        raise ChatBoundaryError("Durable fact evidence unavailable; retry after checking memory storage.") from exc
+
+
+def verify_selected_fact_evidence(adapter: Any, evidence: Sequence[Mapping[str, Any]]) -> None:
+    """Fence the final supplied fact revisions against an authoritative observation.
+
+    Compare the actual selected statement hashes rather than the whole store
+    digest so unrelated writes do not invalidate a supported answer. This is
+    an observation immediately before publication, not cross-file atomicity.
+    """
+    rows = _verified_fact_rows(adapter)
+    current = {row["fact_id"]: row for row in rows}
+    for item in evidence:
+        # Imported document chunks have a separate integrity contract.
+        source = item.get("source_id")
+        if not isinstance(source, str) or not source.startswith("fact_"):
+            continue
+        fact = current.get(source)
+        if (fact is None or fact["revision"] != item.get("revision")
+                or hashlib.sha256(fact["statement"].encode("utf-8")).hexdigest() != item.get("source_sha256")):
+            raise ChatBoundaryError(
+                "Durable fact evidence unavailable: a selected fact changed during the request. Retry with current memory."
+            )
+
+
 def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str, str]) -> Dict[str, Any]:
     """Bounded read-only context from the pilot's RestrictedRuntimeAdapter / MemoryCore.
 
@@ -442,7 +471,7 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         SEMANTIC_LINKS_FIELD, validated_approved_semantic_links,
     )
     fact_rows = []
-    for fact in adapter.current_fact_snapshots():
+    for fact in _verified_fact_rows(adapter):
         if not isinstance(fact, dict):
             continue
         statement, fact_id = fact.get("statement"), fact.get("fact_id")

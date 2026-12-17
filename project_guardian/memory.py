@@ -55,6 +55,9 @@ class MemoryCore:
         # Exact primary bytes observed at successful load/save. None means absent.
         # Instance locks do not protect against another MemoryCore process.
         self._primary_digest: Optional[bytes] = None
+        # A detached successful read can observe a primary created by another
+        # adapter even when this writer was originally loaded against absence.
+        self._observed_primary_present = False
         self._loaded_filepath: Optional[str] = None
         self._primary_lock_timeout_seconds = 5.0
         # A corrupt/unreadable authoritative JSON file must never be silently
@@ -684,6 +687,47 @@ class MemoryCore:
         except FileNotFoundError:
             return None
 
+    def _read_decoded_primary(self):
+        """Decode the exact bytes whose digest identifies the observation.
+
+        Caller holds the existing instance/save and OS sidecar locks.
+        """
+        with open(self.filepath, "rb") as source:
+            raw = source.read()
+        decoded = json.loads(raw.decode("utf-8"))
+        if not isinstance(decoded, list) or any(not isinstance(x, dict) for x in decoded):
+            raise ValueError("memory history must be a JSON list of records")
+        return decoded, hashlib.sha256(raw).digest()
+
+    def verified_primary_snapshot(self):
+        """Detached authoritative observation, not a reload or a writer grant.
+
+        Never change the loaded cache or its write-generation receipt. The
+        sidecar is held only while reading; cooperating writers may commit
+        again after this observation. Initially absent is empty, previously
+        observed missing/unreadable or blocked is unavailable.
+        """
+        self.load_if_needed()
+        with self._save_file_lock:
+            if (self.persistence_blocked
+                    or self._loaded_filepath != os.path.abspath(self.filepath)):
+                raise RuntimeError("MemoryCore primary unavailable; explicit reload required")
+            try:
+                with self._primary_process_lock():
+                    try:
+                        records, digest = self._read_decoded_primary()
+                    except FileNotFoundError:
+                        if (self._primary_digest is not None or self._observed_primary_present
+                                or self.memory_log):
+                            raise RuntimeError("Previously observed primary missing")
+                        return [], None
+                    self._observed_primary_present = True
+                    return records, digest
+            except Exception as exc:
+                # Do not auto-reload or replace the primary; preserve the loaded
+                # write receipt. The writer's existing digest fence still applies.
+                raise RuntimeError("MemoryCore primary unavailable for verified read") from exc
+
     def _assert_primary_unchanged(self) -> None:
         """Fence a loaded writer if another process changed its primary store.
 
@@ -860,13 +904,10 @@ class MemoryCore:
                         return
                     try:
                         # Decode the same bytes used for our generation receipt.
-                        with open(self.filepath, "rb") as f:
-                            raw = f.read()
-                        decoded = json.loads(raw.decode("utf-8"))
-                        if not isinstance(decoded, list) or any(not isinstance(x, dict) for x in decoded):
-                            raise ValueError("memory history must be a JSON list of records")
+                        decoded, digest = self._read_decoded_primary()
                         self.memory_log = decoded
-                        self._primary_digest = hashlib.sha256(raw).digest()
+                        self._primary_digest = digest
+                        self._observed_primary_present = True
                         self._loaded_filepath = os.path.abspath(self.filepath)
                         self.persistence_blocked = False
                         self.last_load_error = None

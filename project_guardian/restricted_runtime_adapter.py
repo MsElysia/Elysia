@@ -338,9 +338,17 @@ class RestrictedRuntimeAdapter:
     def store_identity(self) -> Dict[str, str]:
         return memory_store_identity(self.memory)
 
-    def current_fact_snapshots(self) -> List[Dict[str, Any]]:
-        """Read-only current fact rows for bounded local-model context (not a write path)."""
+    def current_fact_snapshots(self, *, verify_primary: bool = False) -> List[Dict[str, Any]]:
+        """Read-only current rows; verified mode observes detached primary bytes.
+
+        Verified mode does not reload the writer or change its generation
+        receipt. Absence/unavailability remain distinct through exceptions.
+        """
         with self._lock:
+            records = None
+            if verify_primary:
+                entries, _digest = self.memory.verified_primary_snapshot()
+                records = self._fact_records(entries)
             return [
                 {
                     "fact_id": fact["fact_id"],
@@ -353,7 +361,7 @@ class RestrictedRuntimeAdapter:
                     **({SEMANTIC_LINKS_FIELD: fact[SEMANTIC_LINKS_FIELD]}
                        if fact.get(SEMANTIC_LINKS_FIELD) else {}),
                 }
-                for fact in self._current_facts()
+                for fact in self._current_facts(records)
             ]
 
     def handle(
@@ -657,9 +665,9 @@ class RestrictedRuntimeAdapter:
             },
         )
 
-    def _current_facts(self) -> List[Dict[str, Any]]:
+    def _current_facts(self, records=None) -> List[Dict[str, Any]]:
         by_id: Dict[str, Dict[str, Any]] = {}
-        for record in self._fact_records():
+        for record in self._fact_records() if records is None else records:
             previous = by_id.get(record["fact_id"])
             if previous is None or record["revision"] >= previous["revision"]:
                 by_id[record["fact_id"]] = record
@@ -670,10 +678,12 @@ class RestrictedRuntimeAdapter:
         rows.sort(key=lambda item: (item["revision"], item["time"]))
         return rows
 
-    def _fact_records(self) -> List[Dict[str, Any]]:
-        self.memory.load_if_needed()
+    def _fact_records(self, entries=None) -> List[Dict[str, Any]]:
+        if entries is None:
+            self.memory.load_if_needed()
+            entries = self.memory.memory_log
         records: List[Dict[str, Any]] = []
-        for entry in self.memory.memory_log:
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
             metadata = entry.get("metadata") or {}

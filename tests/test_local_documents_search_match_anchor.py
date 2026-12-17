@@ -3,7 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from project_guardian.local_documents_search import SearchLimits, search_local_documents
+from project_guardian.local_documents_search import (
+    SearchLimits,
+    _casefold_match_span,
+    search_local_documents,
+)
 
 
 class LocalDocumentMatchAnchorTests(unittest.TestCase):
@@ -14,6 +18,14 @@ class LocalDocumentMatchAnchorTests(unittest.TestCase):
 
     def tearDown(self):
         self.tempdir.cleanup()
+
+    def test_no_hit_does_not_build_per_character_offset_mapping(self):
+        class NoIterationOnMiss(str):
+            def __iter__(self):
+                raise AssertionError("a no-hit line must not build an offset map")
+
+        line = NoIterationOnMiss("x" * 64_000)
+        self.assertIsNone(_casefold_match_span(line, "absent-token"))
 
     def test_repeated_phrase_excerpts_stay_anchored_to_reported_lines(self):
         first = "FIRST-VALUE=111 repeated phrase " + "x" * 320

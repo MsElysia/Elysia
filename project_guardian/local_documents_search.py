@@ -145,22 +145,27 @@ def _casefold_match_span(text: str, folded_needle: str) -> Optional[Tuple[int, i
     Casefolding can expand one source character (for example, ß -> ss), so a
     folded-string index cannot safely be used to slice the original text.
     """
-    folded_parts: List[str] = []
-    starts: List[int] = []
-    ends: List[int] = []
-    for offset, char in enumerate(text):
-        folded = char.casefold()
-        folded_parts.append(folded)
-        starts.extend([offset] * len(folded))
-        ends.extend([offset + 1] * len(folded))
-    folded_text = "".join(folded_parts)
+    # Preserve the base implementation's cheap no-hit path. Building a
+    # per-character offset map before knowing whether the line matches made
+    # ordinary misses much slower and could consume the search deadline.
+    folded_text = text.casefold()
     index = folded_text.find(folded_needle)
     if index < 0:
         return None
-    last = index + len(folded_needle) - 1
-    if not starts or last >= len(ends):
-        return None
-    return starts[index], ends[last]
+
+    match_end = index + len(folded_needle)
+    folded_offset = 0
+    original_start: Optional[int] = None
+    for offset, char in enumerate(text):
+        next_folded_offset = folded_offset + len(char.casefold())
+        if original_start is None and index < next_folded_offset:
+            original_start = offset
+        if match_end <= next_folded_offset:
+            if original_start is None:
+                return None
+            return original_start, offset + 1
+        folded_offset = next_folded_offset
+    return None
 
 
 @dataclass(frozen=True)

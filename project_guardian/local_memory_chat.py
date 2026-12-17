@@ -18,7 +18,7 @@ import re
 import socket
 import threading
 import unicodedata
-from typing import Any, Dict, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
 REQUEST_DEADLINE_SECONDS = 35
@@ -573,6 +573,7 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         if len(queried_projects) == 1 and not unsupported_project_hints
         else None
     )
+    labor_rates = set()
     for fact, rev_n, approved in fact_rows:
         statement, fact_id = fact["statement"], fact["fact_id"]
         fact_tokens = set(_context_tokens(statement))
@@ -581,6 +582,11 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             # Named-project fact evidence needs a current validated project link.
             if not any(link["project_id"] == explicit_project for link in approved):
                 continue
+        # Evaluate the whole authenticated scope before ranking, deduplication
+        # and byte/slot limits. Expose no omitted statement or identifier.
+        rate = _LABOR_RATE_RE.fullmatch(statement.strip())
+        if rate and fact.get("current") is True:
+            labor_rates.add(Decimal(rate.group(1)))
         overlap = query_set & fact_tokens
         # Keep all valid relevant project identities, not just the first
         # semantic reason. Lexical matches can be project-bound too.
@@ -796,6 +802,11 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             "filepath": store.get("filepath") if isinstance(store, dict) else None,
         },
     }
+    if any(_labor_fact_value(row) is not None for row in selected):
+        if explicit_project:
+            bundle["labor_project_id"] = explicit_project
+        if len(labor_rates) > 1:
+            bundle["labor_rate_conflict"] = True
     if budget_omitted:
         bundle["evidence_budget"] = {"status": "incomplete", "omitted_items": budget_omitted}
     # A missing/unknown named project or conflicting approved projects must
@@ -1053,10 +1064,106 @@ def capability_catalog(authorization: ManualAuthorization) -> list:
 
 
 _LABOR_RATE_RE = re.compile(
-    r"^Fictional labor rate is (?:USD\s*|\$)([0-9]{1,4}(?:\.[0-9]{1,2})?)\s*"
+    r"^(?:Fictional |My )?labor rate is (?:USD\s*|\$)([0-9]{1,4}(?:\.[0-9]{1,2})?)\s*"
     r"(?:per\s+hour|/\s*(?:hour|hr)|an?\s+hour)\.?$",
     re.I,
 )
+
+
+# Only the host can resolve the scope. A semantic alias is a retrieval
+# hint, not permission to discard competing rates from other projects.
+def scoped_labor_rates(facts, project_id=None):
+    from project_guardian.restricted_runtime_adapter import (
+        SEMANTIC_LINKS_FIELD, validated_approved_semantic_links,
+    )
+
+    rates = {}
+    for row in facts:
+        if not isinstance(row, dict) or row.get("current") is not True:
+            continue
+        text = row.get("statement")
+        match = _LABOR_RATE_RE.fullmatch(text.strip()) if isinstance(text, str) else None
+        if not match:
+            continue
+        if project_id is not None:
+            links = validated_approved_semantic_links(
+                row.get(SEMANTIC_LINKS_FIELD), fact_id=row["fact_id"], revision=row["revision"],
+                statement=text, actor=row.get("actor"),
+            )
+            if not any(link["project_id"] == project_id for link in links):
+                continue
+        rates[row["fact_id"]] = Decimal(match.group(1))
+    return rates
+
+
+def _labor_fact_value(row):
+    """A document quoting a rate cannot stand in for an approved fact."""
+    if (not isinstance(row, dict) or row.get("trust") == "untrusted_document"
+            or row.get("source_id") != row.get("chunk_id")
+            or not re.fullmatch(r"fact_[0-9a-f]{16}", str(row.get("source_id")))):
+        return None
+    parts = row.get("highlights")
+    if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
+        return None
+    text = parts[0].get("text")
+    match = _LABOR_RATE_RE.fullmatch(text.strip()) if isinstance(text, str) else None
+    return format(Decimal(match.group(1)), "f") if match else None
+
+
+# Treat explicit prices as constraints on the memory-backed tool.
+# Keep cost ceilings and shift lengths separate from pay rates.
+_HOURLY_REQUEST = re.compile(
+    r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*(?:(?:usd|dollars?)\s*)?"
+    r"(?:per\s+\w+\s+)?(?:hourly|(?:/|per\s+|an?\s+)\s*(?:hours?|hrs?|h))\b"
+    r"|\brate\s*(?:of|is|:|=)?\s*(?:usd\s*|\$)?\s*(\d+(?:[.,]\d+)?)"
+    r"|\b(?:use|using|at|pay)\s*(?:usd\s*|\$)\s*(\d+(?:[.,]\d+)?)",
+    re.I,
+)
+_BUDGET_PREFIX = re.compile(r"\b(?:budget|cap|ceiling|limit|total|subtotal)\s+(?:capped\s+)?$", re.I)
+_OTHER_PAY_BASIS = re.compile(
+    r"[€£¥]|\b(?:CAD|EUR|GBP|AUD|NZD|INR|JPY|MXN|euros?|pounds?|pesos?)\b"
+    r"|\b(?:daily|weekly|monthly|annual|day|flat|overtime)\s+(?:pay|rate|fee|wage)\b"
+    r"|\d\s*(?:dollars?|USD)?\s*(?:/|per\s+|a\s+)\s*(?:day|week|month|year|shift)\b",
+    re.I,
+)
+
+
+def _labor_issue(bundle, question, selected, current_facts):
+    """Decide before the prompt and again at the host execution boundary."""
+    if bundle.get("project_ambiguity"):
+        return "Which single project should supply the hourly rate?"
+    amounts = {Decimal(_labor_fact_value(row)) for row in selected}
+    if bundle.get("labor_rate_conflict") or len(amounts) > 1:
+        return "Different saved hourly rates apply. Name the project or review the saved rates before calculating."
+    if not selected:
+        return "I need a current saved USD hourly rate for this calculation."
+    if _OTHER_PAY_BASIS.search(question):
+        return "This calculator uses a saved USD hourly rate. Please clarify the currency and pay period."
+    rate = next(iter(amounts))
+    for match in _HOURLY_REQUEST.finditer(question):
+        if match.group(3) and _BUDGET_PREFIX.search(question[:match.start()]):
+            continue
+        number = next(part for part in match.groups() if part)
+        if "," in number or Decimal(number) != rate:
+            return ("The requested rate differs from the saved USD hourly rate. "
+                    "I left your saved rate unchanged. Which project rate should I use?")
+    if current_facts is not None:
+        try:
+            rows = list(current_facts())
+            rates = scoped_labor_rates(rows, bundle.get("labor_project_id"))
+            index = {row["fact_id"]: row for row in rows}
+            valid = len(index) == len(rows) and set(rates.values()) == amounts
+            for item in selected:
+                sid = item["source_id"]
+                valid = (valid and sid in rates and index[sid]["revision"] == item["revision"]
+                         and index[sid]["statement"] == item["highlights"][0]["text"]
+                         and hashlib.sha256(index[sid]["statement"].encode()).hexdigest()
+                         == item.get("source_sha256"))
+        except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+            valid = False
+        if not valid:
+            return "The current hourly rate could not be confirmed. Refresh the saved facts and review the rate."
+    return None
 
 
 def _model_continuity_context(context: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1115,6 +1222,7 @@ def converse_bundle(
     recent: Sequence[Mapping[str, str]] = (),
     continuity_context: Optional[Mapping[str, Any]] = None,
     document_folder: Optional[str] = None,
+    current_facts: Optional[Callable[[], Sequence[Mapping[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Host supplies validated evidence and authorization; model never grants scope."""
     authorization.require("local.chat")
@@ -1158,23 +1266,25 @@ def converse_bundle(
         r.get("name") == "local.documents.search" and r.get("available") and r.get("authorized")
         for r in catalog
     ) and bool(document_folder and str(document_folder).strip())
-    labor_evidence = [
-        r
-        for r in (bundle.get("evidence") or [])
-        if isinstance(r, dict)
-        and any(
-            isinstance(h, dict)
-            and isinstance(h.get("text"), str)
-            and _LABOR_RATE_RE.match(h.get("text", "").strip())
-            for h in (r.get("highlights") or [])
-        )
-    ]
+    def clarify(reason, *, discarded=False):
+        return {
+            "ok": True, "kind": "rate_clarification", "answer": reason,
+            "answer_sources": [], "calculation_verified": False,
+            "tools_executed": [{"name": "calculator.labor", "status": "discarded"}] if discarded else [],
+            "memory_written": False, "document_search_verified": False,
+            "evidence_supplied": list(bundle.get("evidence") or []),
+            "bundle_sha256": bundle.get("bundle_sha256"), "assumptions_require_review": True,
+            "model": None, "provider": "local",
+        }
+
+    labor_evidence = [r for r in bundle.get("evidence") or [] if _labor_fact_value(r) is not None]
     labor_hint = ""
-    if labor_authorized and labor_evidence and re.search(
-        r"\b(labor|painter|painters|hour|hours|day|days|calculator|estimate|expense)\b",
-        question,
-        re.I,
-    ):
+    labor_request = re.search(r"\b(?:labou?r|painters?|hourly rate|crew cost|wages?)\b", question, re.I)
+    if labor_request and labor_evidence and (labor_authorized or bundle.get("labor_rate_conflict")):
+        issue = _labor_issue(bundle, question, labor_evidence, current_facts)
+        if issue:
+            return clarify(issue)
+    if labor_authorized and labor_request and labor_evidence:
         labor_hint = (
             " The operator authorized calculator.labor for this request and current evidence "
             f"includes rate source_id={labor_evidence[0]['source_id']}. You MUST return a tool "
@@ -1565,20 +1675,17 @@ def converse_bundle(
                     reason="missing rate source",
                 )
                 raise ChatBoundaryError("calculator requires a current retrieved rate source")
-            texts = " ".join(
-                h["text"]
-                for h in (source.get("highlights") or [])
-                if isinstance(h, dict) and "text" in h
-            )
-            rates = _LABOR_RATE_RE.findall(texts)
-            if len(set(rates)) != 1:
+            rate = _labor_fact_value(source)
+            if rate is None:
                 record_capability_failure(
                     "tools.calculator.labor",
                     verification_method="deterministic_calculate_local",
-                    reason="ambiguous rate memory",
+                    reason="invalid rate evidence",
                 )
-                raise ChatBoundaryError("memory must establish one unambiguous USD hourly rate")
-            rate = rates[0]
+                raise ChatBoundaryError("calculator requires a current saved USD hourly rate")
+            issue = _labor_issue(bundle, question, labor_evidence, current_facts)
+            if issue:
+                return clarify(issue)
             expression = f"{rate} * {args['painters']} * {args['days']} * {args['hours_per_day']}"
             try:
                 total = calculate_local(expression)
@@ -1589,6 +1696,9 @@ def converse_bundle(
                     reason="arithmetic failed",
                 )
                 raise ChatBoundaryError(str(exc)) from exc
+            issue = _labor_issue(bundle, question, labor_evidence, current_facts)
+            if issue:
+                return clarify(issue, discarded=True)
             executed = [
                 {
                     "name": name,
@@ -1598,6 +1708,7 @@ def converse_bundle(
                     "currency": "USD",
                     "source_id": source["source_id"],
                     "revision": source["revision"],
+                    **({"project_id": bundle["labor_project_id"]} if bundle.get("labor_project_id") else {}),
                 }
             ]
             answer = (

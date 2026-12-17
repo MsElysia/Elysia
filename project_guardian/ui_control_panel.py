@@ -7557,6 +7557,7 @@ class UIControlPanel:
                 model,
                 recent=recent,
                 continuity_context=continuity_payload,
+                current_facts=lambda: adapter.current_fact_snapshots(verify_primary=True),
                 document_folder=documents_folder if allow_documents_search else None,
             )
         except ChatBoundaryError as exc:

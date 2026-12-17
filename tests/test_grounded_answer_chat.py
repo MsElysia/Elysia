@@ -124,6 +124,20 @@ class GroundedAnswerChat(unittest.TestCase):
             self.assertEqual(result["answer_sources"][0]["revision"], revision)
             self.assertNotIn("highlights", result["answer_sources"][0])
 
+    def test_wrong_amount_with_current_id_never_enters_history_or_next_prompt(self):
+        source = self.save(125)
+        result, turn = self.ask(
+            LOOKUP, f"The saved price for Atlas was $9876. Source {source} revision 1.")
+        with patch.object(self.model, "generate", return_value='{"answer":"Draft."}') as model:
+            followup = self.scope["_contained_local_model_chat"](
+                self.panel, "Draft a summary for Atlas.", allow_calculator=False, conversation_id=self.cid)
+        self.assertTrue(followup["success"])
+        model.assert_called_once()
+        self.assertNotIn("$9876", str(model.call_args))
+        self.assertNotIn("$9876", turn)
+        self.assertEqual(result["kind"], "memory_abstention")
+        self.assertFalse(result["answer_sources"])
+
     def test_correction_during_generation_invalidates_selected_citation(self):
         source = self.save(125)
 

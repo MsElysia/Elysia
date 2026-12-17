@@ -100,6 +100,18 @@ class AnswerBoundary(unittest.TestCase):
         for question in ("How does computer memory work?", "How do I save a file?", "Write a poem"):
             self.assertEqual(self.invoke("Ordinary reply", question=question)["answer"], "Ordinary reply")
 
+    def test_direct_lookup_numbers_must_appear_in_cited_text(self):
+        self.bundle["evidence"].append(dict(item("Unused rate is 9876."), source_id=OTHER, chunk_id=OTHER))
+        for number in ("9876", "12", "1200", "120.5", "-120", "2", "120e3"):
+            with self.subTest(number=number):
+                self.withheld(f"The saved rate was {number}. {ID} revision 2")
+        self.withheld(f"You told me 9876. {ID} revision 2", question="Hello")
+        self.bundle["evidence"] = [item("Workshop variance was -7.5 percent.")]
+        reply = f"Variance was -7.5 percent. {ID} revision 2"
+        self.assertEqual(self.invoke(reply)["answer"], reply)
+        self.withheld(f"Variance was 7.5 percent. {ID} revision 2")
+        self.assertEqual(self.invoke("Try 9876.", question="Pick a number")["answer"], "Try 9876.")
+
     def test_ordinary_identifiers_are_not_source_claims(self):
         answer = "Use doc_path for the file path and fact_table for the table."
         self.assertEqual(self.invoke(answer, question="Explain my Python variables")["answer"], answer)

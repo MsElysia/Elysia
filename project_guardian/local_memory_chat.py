@@ -1183,12 +1183,32 @@ def _answer_references(answer, evidence, current_facts):
     return list(refs.values())
 
 
+# Check literal numbers only for direct recall. Never treat the citation's
+# own revision or digits from a different retrieved row as numerical support.
+# Keep signs and separators. Do not guess locale, convert units or infer math.
+_PRINTED_NUMBER = re.compile(r"([-+−]?)[$€£]?((?:\d+(?:[.,]\d+)*|[.]\d+)(?:[Ee][-+]?\d+)?)")
+
+
+def _unsupported_numbers(answer, refs):
+    def values(text):
+        return {(sign.replace("−", "-"), digits)
+                for sign, digits in _PRINTED_NUMBER.findall(_CITATION.sub(" ", text))}
+
+    missing = values(answer)
+    for row in refs:
+        for highlight in row["highlights"]:
+            if isinstance(highlight, Mapping) and isinstance(highlight.get("text"), str):
+                missing.difference_update(values(highlight["text"]))
+    return bool(missing)
+
+
 def _review_memory_answer(question, answer, bundle, current_facts):
     refs = _answer_references(answer, bundle.get("evidence") or [], current_facts)
     needs_source = _MEMORY_LOOKUP.search(question) or _MEMORY_CLAIM.search(answer)
     if (bundle.get("project_ambiguity") or {}).get("requires_clarification") and (needs_source or refs):
         return "Which project do you mean? I need that to check the right saved information.", None
-    if refs is None or (refs and bundle.get("no_memory_support")) or (needs_source and not refs):
+    if (refs is None or (refs and bundle.get("no_memory_support"))
+            or (needs_source and (not refs or _unsupported_numbers(answer, refs)))):
         return ("I couldn't verify that answer against the current memory evidence. "
                 "Please specify the project or the saved fact to check."), None
     return answer, refs

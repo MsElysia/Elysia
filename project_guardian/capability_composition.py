@@ -572,6 +572,74 @@ def _dependency_ids(args: Mapping[str, Any]) -> set:
     return deps
 
 
+def dependency_index(steps: Sequence[Mapping[str, Any]]) -> Dict[str, set]:
+    """Validate both plan ordering and bound tool inputs before any mutation."""
+    indexed: Dict[str, set] = {}
+    for step in steps:
+        step_id = step.get("step_id")
+        if not isinstance(step_id, str):
+            continue
+        if step_id in indexed:
+            raise CompositionError(f"duplicate step_id in dependency graph: {step_id}")
+        deps = set(step.get("prerequisite_step_ids", ()))
+        if step.get("capability") in COMPOSITION_CAPABILITIES and isinstance(step.get("arguments"), dict):
+            deps.update(_dependency_ids(step["arguments"]))
+        indexed[step_id] = deps
+    for step in steps:
+        if any(sid not in indexed for sid in step.get("prerequisite_step_ids", ())):
+            raise CompositionError("missing plan prerequisite")
+
+    # Reject cycles formed by known task steps before mutating any receipt.
+    visiting: set = set()
+    visited: set = set()
+
+    def _visit(step_id: str) -> None:
+        if step_id in visiting:
+            raise CompositionError("cycle in composition dependency graph")
+        if step_id in visited:
+            return
+        visiting.add(step_id)
+        for dep in indexed[step_id]:
+            if dep in indexed:
+                _visit(dep)
+        visiting.remove(step_id)
+        visited.add(step_id)
+
+    for step_id in indexed:
+        _visit(step_id)
+
+    return indexed
+
+
+def plan_prerequisites_ready(step: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]]) -> bool:
+    """Only verified receipts unlock plan successors. Manual checkoffs are insufficient."""
+    checked = {}
+
+    def verified(sid):
+        if sid in checked:
+            return checked[sid]
+        checked[sid] = False
+        source = by_id.get(sid)
+        if not source or source.get("status") != "completed":
+            return False
+        ref = source.get("result_reference")
+        receipt = source.get("execution_receipt_id")
+        if (source.get("completion_source") != "operator_verified_execution"
+                or source.get("verification_status") != "verified"
+                or source.get("execution_status") != "succeeded"
+                or not isinstance(ref, Mapping) or ref.get("stale")
+                or not receipt or ref.get("execution_id") != receipt
+                or not any(h.get("execution_id") == receipt and h.get("verified") is True
+                           and h.get("checkpoint_revision") == source.get("completed_at_revision")
+                           and h.get("result") == ref.get("result")
+                           for h in source.get("execution_history", ()) if isinstance(h, Mapping))):
+            return False
+        checked[sid] = all(verified(dep) for dep in source.get("prerequisite_step_ids", ()))
+        return checked[sid]
+
+    return all(verified(sid) for sid in step.get("prerequisite_step_ids", ()))
+
+
 def mark_dependent_steps_stale(
     steps: List[Dict[str, Any]],
     *,
@@ -585,49 +653,14 @@ def mark_dependent_steps_stale(
     history are retained as labor evidence; they are never treated as current
     verified results after invalidation.
     """
-    indexed: List[Tuple[str, Dict[str, Any], set]] = []
-    known_ids: set = set()
-    for step in steps:
-        step_id = step.get("step_id")
-        if not isinstance(step_id, str):
-            continue
-        if step_id in known_ids:
-            raise CompositionError(f"duplicate step_id in dependency graph: {step_id}")
-        known_ids.add(step_id)
-        args = step.get("arguments") if isinstance(step.get("arguments"), dict) else {}
-        deps = (
-            _dependency_ids(args)
-            if step.get("capability") in COMPOSITION_CAPABILITIES
-            else set()
-        )
-        indexed.append((step_id, step, deps))
-
-    # Reject cycles formed by known task steps before mutating any receipt.
-    visiting: set = set()
-    visited: set = set()
-
-    def _visit(step_id: str) -> None:
-        if step_id in visiting:
-            raise CompositionError("cycle in composition dependency graph")
-        if step_id in visited:
-            return
-        visiting.add(step_id)
-        deps = next((d for sid, _step, d in indexed if sid == step_id), set())
-        for dep in deps:
-            if dep in known_ids:
-                _visit(dep)
-        visiting.remove(step_id)
-        visited.add(step_id)
-
-    for step_id, _step, _deps in indexed:
-        _visit(step_id)
+    indexed = dependency_index(steps)
 
     stale_ids: List[str] = []
     affected = {changed_step_id}
     frontier = {changed_step_id}
     while frontier:
         next_frontier: set = set()
-        for step_id, _step, deps in indexed:
+        for step_id, deps in indexed.items():
             if step_id in affected or not deps.intersection(frontier):
                 continue
             stale_ids.append(step_id)
@@ -635,7 +668,7 @@ def mark_dependent_steps_stale(
             next_frontier.add(step_id)
         frontier = next_frontier
 
-    by_id = {step_id: step for step_id, step, _deps in indexed}
+    by_id = {step["step_id"]: step for step in steps if isinstance(step.get("step_id"), str)}
     for step_id in stale_ids:
         step = by_id[step_id]
         ref = step.get("result_reference")
@@ -685,6 +718,8 @@ def first_ready_pending_step(
         return None
     for step in steps:
         if not isinstance(step, Mapping) or step.get("status") != "pending":
+            continue
+        if not plan_prerequisites_ready(step, by_id):
             continue
         if step.get("capability") not in COMPOSITION_CAPABILITIES:
             return step
@@ -796,6 +831,16 @@ def parse_model_plan_json(raw: str) -> Optional[Dict[str, Any]]:
     return parsed
 
 
+def plan_indices(step: Mapping[str, Any], position: int) -> List[int]:
+    """Plan offsets are zero-based and point strictly backwards."""
+    deps = step.get("depends_on", [])
+    if (not isinstance(deps, list) or len(deps) > 8
+            or any(type(n) is not int or not 0 <= n < position for n in deps)
+            or len(set(deps)) != len(deps)):
+        raise CompositionError(f"plan step {position} has invalid depends_on")
+    return list(deps)
+
+
 def validate_proposed_plan(
     proposal: Mapping[str, Any],
     available_capabilities: Sequence[Any],
@@ -833,11 +878,7 @@ def validate_proposed_plan(
                 "order": idx,
                 "capability": cap,
                 "expected_outcome": outcome.strip()[:400],
-                "depends_on": [
-                    d
-                    for d in (raw.get("depends_on") or [])
-                    if isinstance(d, int) and 0 <= d < idx
-                ][:8],
+                "depends_on": plan_indices(raw, idx),
                 "notes": str(raw.get("notes") or "")[:200],
             }
         )

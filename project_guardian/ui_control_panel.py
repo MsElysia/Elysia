@@ -611,6 +611,27 @@ CONTROL_PANEL_TEMPLATE = """
                                     <button type="button" onclick="cancelLaborReview()">Cancel</button>
                                 </fieldset>
                                 <div id="task-steps-list" style="margin-top: 10px; font-size: 12px;"></div>
+                                <dialog id="document-binding" aria-labelledby="document-binding-title" oncancel="clearDocumentBinding()"
+                                        style="margin: auto; padding: 18px; width: min(420px, 95vw); background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border); border-radius: 8px;">
+                                    <form id="document-binding-form" method="dialog" autocomplete="off" style="display: grid; gap: 8px; font-size: 13px;">
+                                        <strong id="document-binding-title">Review document search</strong>
+                                        <p id="document-binding-target" style="overflow-wrap: anywhere;"></p>
+                                        <label for="document-binding-query">Search terms</label>
+                                        <input id="document-binding-query" type="text" maxlength="200" required autofocus>
+                                        <label for="document-binding-min">Minimum matches (1–12)</label>
+                                        <input id="document-binding-min" type="number" min="1" max="12" step="1" value="1" required>
+                                        <label for="document-binding-path">Expected file path relative to the folder (optional)</label>
+                                        <input id="document-binding-path" type="text" maxlength="200">
+                                        <label for="document-binding-text">Required text in an excerpt (optional)</label>
+                                        <input id="document-binding-text" type="text" maxlength="120">
+                                        <p>Saving stores these criteria only. Execution requires an absolute folder and fresh search and completion authorizations.</p>
+                                        <p id="document-binding-error" role="alert"></p>
+                                        <div>
+                                            <button type="submit">Save binding</button>
+                                            <button type="button" onclick="clearDocumentBinding()">Cancel</button>
+                                        </div>
+                                    </form>
+                                </dialog>
                                 <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);">
                                     <label style="display: flex; align-items: center; gap: 8px; font-size: 12px;">
                                         <input type="checkbox" id="authorize-step-calculator">
@@ -2569,6 +2590,7 @@ CONTROL_PANEL_TEMPLATE = """
             var priorNotice = document.getElementById('task-state-review-note');
             if (priorNotice) priorNotice.textContent = '';
             var generation = ++window._taskStateLoadGeneration;
+            if (window.clearDocumentBinding) window.clearDocumentBinding(conversationId || '');
             window._clearEstimatePresentation();
             if (!conversationId) {
                 if (panel) panel.style.display = 'none';
@@ -2649,7 +2671,14 @@ CONTROL_PANEL_TEMPLATE = """
                             listEl.innerHTML = '<div style="color: var(--text-secondary);">No structured steps yet. Save outstanding steps to create them.</div>';
                         } else {
                             var html = '<div style="margin-bottom: 4px;"><strong>Steps</strong></div>';
-                            taskSteps.forEach(function(step) {
+                            taskSteps.forEach(function(step, stepIndex) {
+                                var parents = step.prerequisite_step_ids || [];
+                                var blocked = parents.length && (!Array.isArray(data.blocked_plan_steps) ||
+                                    data.blocked_plan_steps.includes(step.step_id));
+                                var waits = parents.map(function(parent) {
+                                    var index = taskSteps.findIndex(function(row) { return row.step_id === parent; });
+                                    return index < 0 ? '?' : index + 1;
+                                });
                                 var done = step.status === 'completed';
                                 var boundLabor = step.capability === 'calculator.labor';
                                 var boundDocs = step.capability === 'local.documents.search';
@@ -2670,44 +2699,64 @@ CONTROL_PANEL_TEMPLATE = """
                                     boundComposeExtRec ? '[compose.extract_records]' : '';
                                 html += '<div style="display: flex; gap: 8px; align-items: center; margin: 4px 0; flex-wrap: wrap;">';
                                 html += '<span style="flex: 1; min-width: 140px;">' +
-                                    (done ? '✓ ' : '') +
+                                    (stepIndex + 1) + '. ' + (done ? '✓ ' : '') +
                                     window._escapeHtml(step.description || '') +
+                                    (waits.length ? (blocked ? ' · Waiting for verified step ' : ' · Requires step ') +
+                                        waits.join(', ') : '') +
                                     (done ? ' <span style="color: var(--text-secondary);">(completed)</span>' : '') +
                                     (capLabel ? ' <span style="color: var(--text-secondary);">' + capLabel + '</span>' : '') +
                                     (boundLabor ? '<br>' + window._escapeHtml(window._laborDescription(step.arguments || {})) : '') +
                                     (step.rate_review_required ? '<br><strong>Recheck the linked rate. Reopen completed labor and review its inputs.</strong>' : '') +
                                     '</span>';
+                                if (boundDocs && step.arguments) {
+                                    var search = step.arguments;
+                                    var summary = ['Search terms: ' + search.query, 'Minimum matches: ' + search.min_matches];
+                                    if (search.folder_label) summary.push('Folder name: ' + search.folder_label);
+                                    if (search.expected_relative_path) summary.push('Expected file: ' + search.expected_relative_path);
+                                    if (search.required_substring) summary.push('Required text: ' + search.required_substring);
+                                    html += '<span style="overflow-wrap: anywhere;">' + window._escapeHtml(summary.join(' · ')) + '</span>';
+                                }
                                 html += '<button type="button" onclick="selectPlanStep(\\'' +
                                     window._escapeHtml(step.step_id || '') +
                                     '\\')">Select</button>';
                                 if (!done) {
-                                    if (!step.rate_review_required) {
+                                    if (!blocked && !step.rate_review_required) {
                                         html += '<button type="button" onclick="completeTaskStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Mark complete</button>';
                                     }
-                                    if (!bound || boundLabor) {
+                                    if ((!bound || boundLabor) && (!step.planned_capability || step.planned_capability === 'calculator.labor')) {
                                         html += '<button type="button" onclick="bindLaborStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">' + (boundLabor ? 'Change labor inputs' : 'Bind labor calculator') + '</button>';
                                     }
                                     if (!bound) {
-                                        html += '<button type="button" onclick="bindDocumentsStep(\\'' +
-                                            window._escapeHtml(step.step_id || '') +
-                                            '\\')">Bind document search</button>';
-                                        html += '<button type="button" onclick="bindAssembleStep(\\'' +
+                                        if (['compose.extract_fields', 'compose.extract_records'].includes(step.planned_capability)) {
+                                            html += '<span>Extraction needs a reviewed schema through the binding API. ' +
+                                                'Marking complete will not verify this input.</span>';
+                                        }
+                                        if (!step.planned_capability || step.planned_capability === 'local.documents.search')
+                                            html += '<button type="button" data-step="' + window._escapeHtml(step.step_id || '') +
+                                            '" data-description="' + window._escapeHtml(step.description || '') +
+                                            '" data-generation="' + generation +
+                                            '" onclick="bindDocumentsStep(this.dataset)">Bind document search</button>';
+                                        if (!step.planned_capability || step.planned_capability === 'estimate.assemble')
+                                            html += '<button type="button" onclick="bindAssembleStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind assemble</button>';
-                                        html += '<button type="button" onclick="bindDraftStep(\\'' +
+                                        if (!step.planned_capability || step.planned_capability === 'estimate.draft')
+                                            html += '<button type="button" onclick="bindDraftStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind draft</button>';
-                                        html += '<button type="button" onclick="bindComposeAggregateStep(\\'' +
+                                        if (!step.planned_capability || step.planned_capability === 'compose.aggregate_usd')
+                                            html += '<button type="button" onclick="bindComposeAggregateStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind compose aggregate</button>';
-                                        html += '<button type="button" onclick="bindComposeSynthesizeStep(\\'' +
+                                        if (!step.planned_capability || step.planned_capability === 'compose.synthesize')
+                                            html += '<button type="button" onclick="bindComposeSynthesizeStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind compose synthesize</button>';
-                                    } else if (!step.rate_review_required) {
+                                    } else if (!blocked && !step.rate_review_required) {
                                         html += '<button type="button" onclick="executeBoundStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Execute verified</button>';
@@ -2872,49 +2921,114 @@ CONTROL_PANEL_TEMPLATE = """
                 });
         };
 
-        window.bindDocumentsStep = function(stepId) {
+        window.clearDocumentBinding = function(conversationId) {
+            var dialog = document.getElementById('document-binding');
+            var form = document.getElementById('document-binding-form');
+            if (dialog && dialog.open) dialog.close();
+            if (form) {
+                form.onsubmit = null;
+                if (form.reset) form.reset();
+            }
+            window._documentBindingRequest = null;
+            ['document-binding-target', 'document-binding-error'].forEach(function(name) {
+                var field = document.getElementById(name);
+                if (field) field.textContent = '';
+            });
+            ['allow-documents-search', 'authorize-step-documents', 'authorize-step-record'].forEach(function(name) {
+                var grant = document.getElementById(name);
+                if (grant) grant.checked = false;
+            });
+            if (conversationId !== undefined) {
+                var list = document.getElementById('task-steps-list');
+                if (list) list.textContent = '';
+                var folder = document.getElementById('documents-search-folder');
+                if (folder && window._documentBindingConversation && window._documentBindingConversation !== conversationId)
+                    folder.value = '';
+                window._documentBindingConversation = conversationId;
+            }
+        };
+
+        window.bindDocumentsStep = function(row) {
             if (window._navigationPending) return;
             var id = window._activeConversationId;
+            var generation = window._taskStateLoadGeneration;
+            var stepId = row && row.step;
             var saveStatus = document.getElementById('task-state-save-status');
-            var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
-            var folder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
-            if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
-            if (saveStatus) saveStatus.textContent = 'Binding local.documents.search...';
-            var args = {
-                query: 'Duration exterior paint',
-                min_matches: 1,
-                required_substring: '482.50',
-                expected_relative_path: 'paint-estimate-duration.md'
+            var revision = (document.getElementById('task-state-expected-revision') || {}).value;
+            var expected = Number(revision);
+            var current = function() {
+                return !window._navigationPending && id === window._activeConversationId && generation === window._taskStateLoadGeneration;
             };
-            if (folder) {
-                var parts = folder.replace(/\\\\/g, '/').split('/');
-                var label = parts[parts.length - 1] || parts[parts.length - 2] || '';
-                if (label) args.folder_label = label;
+            if (!id || !stepId || id !== window._documentBindingConversation || Number(row.generation) !== generation ||
+                !revision || !Number.isSafeInteger(expected) || expected < 0) return;
+            window.clearDocumentBinding();
+            var dialog = document.getElementById('document-binding');
+            var form = document.getElementById('document-binding-form');
+            if (!dialog || !dialog.showModal || !form) {
+                if (saveStatus) saveStatus.textContent = 'Document review is unavailable in this browser.';
+                return;
             }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    expected_revision: expected,
-                    capability: 'local.documents.search',
-                    arguments: args
-                })
-            })
-                .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
-                .then(function(res) {
-                    if (id !== window._currentTaskConversation()) return;
-                    var data = res.data || {};
-                    if (!data.success || res.status >= 400) {
-                        if (saveStatus) saveStatus.textContent = 'Bind rejected: ' + (data.error || res.status);
+            var folder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
+            var root = folder.replace(/\\\\/g, '/').replace(/\\/+$/, '');
+            var label = root.split('/').pop();
+            if (folder && (!/^(?:[a-z]:)?\\//i.test(root) || root.split('/').includes('..') ||
+                !label || label === '.' || label.length > 120)) {
+                if (saveStatus) saveStatus.textContent = 'Enter an absolute folder path above or leave it empty to choose at execution.';
+                return;
+            }
+            document.getElementById('document-binding-target').textContent =
+                (row.description || stepId) + ' · ' + (label ? 'Folder name: ' + label : 'Choose a folder at execution.');
+            form.onsubmit = async function submit(event) {
+                event.preventDefault();
+                if (!dialog.open || form.onsubmit !== submit || !current()) return;
+                var error = document.getElementById('document-binding-error');
+                var value = function(key) { return document.getElementById('document-binding-' + key).value.trim(); };
+                var query = value('query');
+                var matches = Number(value('min'));
+                var path = value('path').replace(/\\\\/g, '/');
+                var text = value('text');
+                if (!query || query.length > 200) {
+                    error.textContent = 'Enter 1–200 characters of search terms.';
+                    return;
+                }
+                if (!Number.isInteger(matches) || matches < 1 || matches > 12) {
+                    error.textContent = 'Enter a whole number of matches from 1 to 12.';
+                    return;
+                }
+                if (path.length > 200 || /^(?:[a-z]:|\\/)/i.test(path) || path.split('/').includes('..')) {
+                    error.textContent = 'Use a relative file path of up to 200 characters within the folder.';
+                    return;
+                }
+                if (text.length > 120) {
+                    error.textContent = 'Required text can contain up to 120 characters.';
+                    return;
+                }
+                var args = { query: query, min_matches: matches };
+                if (label) args.folder_label = label;
+                if (path) args.expected_relative_path = path;
+                if (text) args.required_substring = text;
+                window.clearDocumentBinding();
+                var request = window._documentBindingRequest = {};
+                if (saveStatus) saveStatus.textContent = 'Binding local.documents.search...';
+                try {
+                    var response = await fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ expected_revision: expected, capability: 'local.documents.search', arguments: args })
+                    });
+                    var data = await response.json();
+                    if (!current() || request !== window._documentBindingRequest) return;
+                    if (!response.ok || !data || data.success !== true) {
+                        if (saveStatus) saveStatus.textContent = 'Bind rejected: ' + ((data && data.error) || response.status);
                         return;
                     }
-                    if (saveStatus) saveStatus.textContent = 'Bound local.documents.search · r' + ((data.checkpoint || {}).revision || '?');
                     window.loadTaskStatePanel(id);
-                })
-                .catch(function(err) {
-                    if (id !== window._currentTaskConversation()) return;
-                    if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err;
-                });
+                } catch (err) {
+                    if (current() && request === window._documentBindingRequest && saveStatus)
+                        saveStatus.textContent = 'Document binding failed. Refresh task state to verify.';
+                }
+            };
+            dialog.showModal();
         };
 
         window.bindAssembleStep = function(stepId) {
@@ -3283,7 +3397,7 @@ CONTROL_PANEL_TEMPLATE = """
             if (saveStatus) saveStatus.textContent = 'Edits cancelled; form restored.';
         };
 
-        window.saveTaskState = function() {
+        window.saveTaskState = function(validatedSteps) {
             if (!window._conversationReady()) return;
             var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
@@ -3296,6 +3410,16 @@ CONTROL_PANEL_TEMPLATE = """
             var nextRaw = ((document.getElementById('task-state-next-action') || {}).value || '').trim();
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             var steps = outRaw.split(/\\r?\\n/).map(function(s) { return s.trim(); }).filter(Boolean);
+            if (validatedSteps) {
+                steps = validatedSteps.map(function(step) {
+                    return Array.from(step.capability + ': ' + step.expected_outcome.trim()).slice(0, 400).join('');
+                });
+                nextRaw = steps[0];
+            }
+            var generation = window._taskStateLoadGeneration;
+            function current() {
+                return generation === window._taskStateLoadGeneration && id === window._currentTaskConversation();
+            }
             if (!nextRaw) {
                 if (saveStatus) saveStatus.textContent = 'Save rejected: next action is required.';
                 return;
@@ -3307,12 +3431,13 @@ CONTROL_PANEL_TEMPLATE = """
                 body: JSON.stringify({
                     expected_revision: expected,
                     outstanding_steps: steps,
+                    validated_steps: validatedSteps,
                     next_safe_action: nextRaw
                 })
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
-                    if (id !== window._currentTaskConversation()) return;
+                    if (!current()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) {
@@ -3332,8 +3457,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window.refreshConversations();
                 })
                 .catch(function(err) {
-                    if (id !== window._currentTaskConversation()) return;
-                    if (saveStatus) saveStatus.textContent = 'Save failed: ' + err;
+                    if (current() && saveStatus) saveStatus.textContent = 'Save failed: ' + err;
                 });
         };
 
@@ -3346,7 +3470,7 @@ CONTROL_PANEL_TEMPLATE = """
         window._planScope = function(forStep) {
             var objective = (document.getElementById('task-state-objective') || {}).textContent;
             var goal = (document.getElementById('plan-goal-input') || {}).value || objective || '';
-            return JSON.stringify([window._conversationEpoch, window._activeConversationId || '',
+            return JSON.stringify([window._conversationEpoch, window._taskStateLoadGeneration, window._activeConversationId || '',
                 (document.getElementById('task-state-expected-revision') || {}).value,
                 forStep ? window._selectedPlanStepId : goal.trim()]);
         };
@@ -3404,9 +3528,16 @@ CONTROL_PANEL_TEMPLATE = """
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
                     lines.push('Executable: ' + String((data.validated || {}).executable === true));
-                    lines.push('Recommended next: ' + (data.recommended_capability || '—'));
-                    lines.push('Basis: ' + (data.recommendation_basis || '—'));
-                    lines.push('Rationale: ' + (data.selection_rationale || '—'));
+                    var roots = ((data.validated || {}).steps || []).filter(function(step) {
+                        return !(step.depends_on || []).length;
+                    });
+                    if (roots.some(function(step) { return step.capability === data.recommended_capability; })) {
+                        lines.push('Recommended next: ' + data.recommended_capability);
+                        lines.push('Basis: ' + (data.recommendation_basis || '—'));
+                        lines.push('Rationale: ' + (data.selection_rationale || '—'));
+                    } else {
+                        lines.push('Start with a step that has no prerequisites.');
+                    }
                     lines.push('');
                     lines.push('Validated steps:');
                     ((data.validated || {}).steps || []).forEach(function(step, idx) {
@@ -3414,6 +3545,9 @@ CONTROL_PANEL_TEMPLATE = """
                             (idx + 1) + '. [' + (step.status || 'proposed') + '] ' +
                             (step.capability || '?') + ' — ' + (step.expected_outcome || step.purpose || '')
                         );
+                        if ((step.depends_on || []).length) {
+                            lines.push('   Wait for step ' + step.depends_on.map(function(n) { return n + 1; }).join(', '));
+                        }
                         if (step.authorization_required) {
                             lines.push('   Requires: ' + step.authorization_required);
                         }
@@ -3445,7 +3579,9 @@ CONTROL_PANEL_TEMPLATE = """
             var scope = window._planScope(false);
             var rankView = document.getElementById('plan-ranking-view');
             var validated = window._planValidated || {};
-            var candidates = (validated.steps || []).map(function(s) {
+            var candidates = (validated.steps || []).filter(function(s) {
+                return !(s.depends_on || []).length;
+            }).map(function(s) {
                 return { capability: s.capability, expected_outcome: s.expected_outcome || '' };
             }).filter(function(c) { return !!c.capability; });
             if (!candidates.length) {
@@ -3498,8 +3634,6 @@ CONTROL_PANEL_TEMPLATE = """
             if (!window._conversationReady()) return;
             var validated = window._planValidated;
             var saveStatus = document.getElementById('task-state-save-status');
-            var outEl = document.getElementById('task-state-outstanding');
-            var nextEl = document.getElementById('task-state-next-action');
             var goalEl = document.getElementById('plan-goal-input');
             if (!validated || !(validated.steps || []).length ||
                 !window._planOwner || window._planOwner.scope !== window._planScope(false)) {
@@ -3507,19 +3641,15 @@ CONTROL_PANEL_TEMPLATE = """
                 return;
             }
             var id = window._activeConversationId;
-            var goal = ((goalEl && goalEl.value) || '').trim();
+            var goal = ((goalEl && goalEl.value) ||
+                (document.getElementById('task-state-objective') || {}).textContent || '').trim();
             var createThen = function(conversationId) {
-                var steps = (validated.steps || []).map(function(s) {
-                    return (s.capability || 'step') + ': ' + (s.expected_outcome || s.purpose || 'complete');
-                });
-                if (outEl) outEl.value = steps.join('\\n');
-                if (nextEl) nextEl.value = steps[0] || 'Review validated plan';
-                window._planStatus('Validated steps copied into task state fields. Saving...');
+                window._planStatus('Saving the validated steps and their prerequisites...');
                 if (!conversationId) {
                     window._planStatus('Start or resume a conversation, then save task state.');
                     return;
                 }
-                if (typeof window.saveTaskState === 'function') window.saveTaskState();
+                if (typeof window.saveTaskState === 'function') window.saveTaskState(validated.steps);
                 else if (saveStatus) saveStatus.textContent = 'Task state helper unavailable.';
             };
             if (id) {
@@ -3650,6 +3780,9 @@ CONTROL_PANEL_TEMPLATE = """
                     lines.push('Proposed alternative steps:');
                     ((data.validated || {}).steps || []).forEach(function(step, idx) {
                         lines.push((idx + 1) + '. ' + (step.capability || '?') + ' — ' + (step.expected_outcome || ''));
+                        if ((step.depends_on || []).length) {
+                            lines.push('   Wait for step ' + step.depends_on.map(function(n) { return n + 1; }).join(', '));
+                        }
                     });
                     lines.push('');
                     lines.push('Fresh authorization is required before any alternative executes.');
@@ -6013,6 +6146,7 @@ class UIControlPanel:
                     return jsonify({
                         "success": True,
                         "conversation": record,
+                        "blocked_plan_steps": store.blocked_plan_steps(record),
                         "checkpoint": checkpoint,
                         "task_review": store.review_result(record),
                         "authorization_inherited": False,
@@ -6166,11 +6300,16 @@ class UIControlPanel:
                         "error": "expected_revision is required",
                         "saved": False,
                     }), 400
+                if "validated_steps" in data and (
+                    not isinstance(data["validated_steps"], list) or type(expected) is not int
+                ):
+                    raise ContinuityError("plan steps and an integer revision are required")
                 result = store.commit_operator_task_state(
                     conversation_id,
                     expected_revision=expected_revision,
                     outstanding_steps=data.get("outstanding_steps"),
                     next_safe_action=data.get("next_safe_action"),
+                    validated_steps=data.get("validated_steps"),
                 )
                 return jsonify({
                     "success": True,

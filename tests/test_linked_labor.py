@@ -244,6 +244,24 @@ class LinkedLabor(unittest.TestCase):
         self.assertFalse(any(s.get("rate_review_required") for s in view["task_steps"]))
         self.assertEqual(self.store().chat_summaries(self.cid)["estimate_bundle"]["subtotal_usd"], "3600.00")
 
+    def test_rate_correction_blocks_declared_dependency_without_shared_arguments(self):
+        steps = [{"capability": "calculator.labor", "expected_outcome": label, "depends_on": deps}
+                 for label, deps in (("Variable", []), ("Fixed", [0]))]
+        self.store().commit_operator_task_state(self.cid, expected_revision=1, validated_steps=steps)
+        self.ids = [s["step_id"] for s in self.read()["task_steps"]]
+        self.bind(0, self.linked())
+        self.run_cost(0)
+        self.bind(1, FIXED)
+        self.save("40", self.fact_id)
+        self.assertTrue(self.read()["task_steps"][1]["rate_review_required"])
+        before = self.store().get(self.cid)
+        from project_guardian.conversation_continuity import ContinuityError
+        with self.assertRaises(ContinuityError):
+            self.store().complete_operator_step(self.cid, expected_revision=before["checkpoint_revision"],
+                                                step_id=self.ids[1])
+        self.run_cost(1, status=400)
+        self.assertEqual(self.store().get(self.cid), before)
+
     def test_no_unreviewed_or_foreign_links(self):
         args = self.linked()
         for key, bad in (("revision", True), ("source_sha256", "0"*64), ("source_id", "fact_" + "a"*16),

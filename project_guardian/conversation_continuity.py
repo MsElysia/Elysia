@@ -1108,7 +1108,10 @@ class ConversationStore:
 
     def review_record(self, conversation_id):
         """Read-only projection for the dashboard and evaluation. Preserve the ledger."""
-        record = self.get(conversation_id)
+        return self._review_snapshot(self.get(conversation_id))
+
+    def _review_snapshot(self, record):
+        """Annotate a detached snapshot, including when the caller already holds the task lock."""
         steps = _normalize_task_steps(record.get("task_steps"))
         messages = record.get("messages") or []
         linked = [m for m in messages if isinstance(m, dict) and "labor_calculation" in m]
@@ -1438,7 +1441,8 @@ class ConversationStore:
     def update_task_fields(self, conversation_id: str, updates: Mapping[str, Any]) -> Dict[str, Any]:
         """Host-side field merge. Operator-locked next/outstanding cannot be overwritten here."""
         with self._lock:
-            record = self._load_unlocked(conversation_id)
+            original = self._load_unlocked(conversation_id)
+            record = dict(original)
             ops = record.get("operator_task_state") if isinstance(record.get("operator_task_state"), dict) else {}
             editing_requirements = "constraints" in updates or "completion_condition" in updates
             if editing_requirements:
@@ -1484,12 +1488,61 @@ class ConversationStore:
                             if ref:
                                 cleaned.append(ref)
                     record[key] = cleaned
-            if editing_requirements:
+            # A proposal, binding or receipt retry may already be waiting on
+            # this revision. Compare normalized values, including explicit clears.
+            defaults = {"objective": "", "constraints": [], "completion_condition": ""}
+            if any(record.get(k, default) != original.get(k, default) for k, default in defaults.items()):
                 self._check_requirements_fit(record)
+                return self._persist_host_requirements_unlocked(record, original)
+            if record == original:
+                return original
             record["updated_utc"] = _utc_now()
             _atomic_write_json(self._conv_path(conversation_id), record)
             self._upsert_index(record)
             return record
+
+    def _persist_host_requirements_unlocked(
+        self, record: Dict[str, Any], original: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Version the entire host merge, preserving the previous snapshot on write failure."""
+        cid = record["conversation_id"]
+        checkpoint = self._checkpoint_path(cid)
+        index = self.root / "index.json"
+        try:
+            previous = None
+            if checkpoint.is_file():
+                previous = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if not isinstance(previous, dict) or previous.get("conversation_id") != cid:
+                    raise ContinuityError("Invalid task checkpoint.")
+            prior_index = json.loads(index.read_text(encoding="utf-8"))
+            if not isinstance(prior_index, dict):
+                raise ContinuityError("Invalid task index.")
+        except (OSError, ValueError) as exc:
+            raise ContinuityError("Cannot read the previous task state.") from exc
+        try:
+            return self._persist_operator_mutation_unlocked(
+                record, previous=previous, reason="host_requirements", require_outstanding=None
+            )["conversation"]
+        except (OSError, ValueError) as exc:
+            # Each file is replaced separately. Restore only files that changed,
+            # while other stores for this root are still excluded.
+            rollback_error = None
+            for path, prior in ((checkpoint, previous), (self._conv_path(cid), original), (index, prior_index)):
+                try:
+                    if prior is None:
+                        path.unlink(missing_ok=True)
+                        continue
+                    try:
+                        current = json.loads(path.read_text(encoding="utf-8"))
+                    except (FileNotFoundError, ValueError):
+                        current = None
+                    if current != prior:
+                        _atomic_write_json(path, prior)
+                except (OSError, ValueError) as error:
+                    rollback_error = error
+            if rollback_error:
+                raise ContinuityError("Task save and recovery failed. Check local storage.") from rollback_error
+            raise ContinuityError("Task requirements could not be saved. Previous state retained.") from exc
 
     @staticmethod
     def blocked_plan_steps(record: Mapping[str, Any]) -> List[str]:
@@ -1637,6 +1690,30 @@ class ConversationStore:
                 extra_checkpoint_fields={"plan_applied": True} if rows else None,
             )
 
+    def planning_progress(self, reviewed):
+        """Reuse the chat receipt checks. Planning never recovers a folder grant."""
+        from project_guardian.capability_composition import collect_verified_links
+
+        stale = set(self._summaries_from_record(reviewed)["stale_step_ids"])
+        steps = _normalize_task_steps(reviewed.get("task_steps"))
+        if len({step["step_id"] for step in steps}) != len(steps):
+            raise ContinuityError("Resolve duplicate step IDs before replanning.")
+        return collect_verified_links(
+            reviewed["conversation_id"], [step for step in steps if step["step_id"] not in stale],
+            checkpoint_revision=reviewed.get("checkpoint_revision", 0),
+        )
+
+    def assert_planning_snapshot(self, record, *, include_progress=False):
+        """Do not publish a proposal returned after the operator changed the task."""
+        latest = self.get(record["conversation_id"])
+        fields = ("checkpoint_revision", "objective", "constraints", "completion_condition")
+        if include_progress:
+            # A linked rate correction need not change the conversation revision.
+            latest = self._review_snapshot(latest)
+            fields += ("task_steps",)
+        if any(record.get(key) != latest.get(key) for key in fields):
+            raise StaleTaskEditError("The task changed while planning. Refresh and propose again.")
+
     def evaluate_bound_step(
         self,
         conversation_id: str,
@@ -1645,6 +1722,9 @@ class ConversationStore:
         expected_outcome: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read-only host evaluation of whether a step met its objective."""
+        return self._evaluate_snapshot(self.review_record(conversation_id), step_id, expected_outcome)
+
+    def _evaluate_snapshot(self, record, step_id, expected_outcome=None):
         from project_guardian.capability_composition import (
             evaluate_step_outcome,
             list_composable_capabilities,
@@ -1652,7 +1732,6 @@ class ConversationStore:
 
         if not isinstance(step_id, str) or not re.fullmatch(r"step_[a-f0-9]{12}", step_id):
             raise ContinuityError("invalid step_id")
-        record = self.review_record(conversation_id)
         steps = _normalize_task_steps(record.get("task_steps"))
         target = next((s for s in steps if s.get("step_id") == step_id), None)
         if target is None:
@@ -1671,9 +1750,23 @@ class ConversationStore:
             available_capabilities=list_composable_capabilities(),
         )
         evaluation["scope"] = "step"
-        evaluation["task_review"] = self.review_result(record, target)
+        review = self.review_result(record, target)
+        evaluation["task_review"] = review
+        # An independently checked amount can be correct and still exceed the
+        # operator's ceiling. Generic review or an ambiguous currency is not failure.
+        recovery = None
+        if evaluation.get("met") is True and review and review["status"] == "limit_exceeded":
+            evaluation["replanning_recommended"] = True
+            recovery = {
+                "scope": "task_constraint", "met": False, "step_met": True,
+                "reason": review["message"], "category": "limit_exceeded",
+                "replanning_recommended": True, "authorization_granted": False,
+                "step_id": step_id, "execution_id": target.get("execution_receipt_id"),
+                "revision": record["checkpoint_revision"],
+            }
         return {
-            "conversation_id": conversation_id,
+            "conversation_id": record["conversation_id"],
+            "replan_evaluation": recovery,
             "step_id": step_id,
             "objective": record.get("objective") or "",
             "evaluation": evaluation,
@@ -1694,9 +1787,9 @@ class ConversationStore:
 
         Preserves completed verified steps and archives failed pending attempts.
         """
+        from copy import deepcopy
         from project_guardian.capability_composition import (
             MAX_REPLAN_ATTEMPTS,
-            collect_verified_links,
             sanitize_prompt_injection_claims,
         )
 
@@ -1751,6 +1844,23 @@ class ConversationStore:
                     f"stale task edit: expected revision {expected_revision}, current is {current_rev}"
                 )
 
+            # Never let a client turn a verified step into a failed task.
+            # Re-read the receipt under the same lock as the replacement. Do
+            # this after the idempotent path: a pending step may be archived.
+            constraint = evaluation.get("scope") == "task_constraint"
+            reviewed = self._review_snapshot(deepcopy(record))
+            if failed_step_id is not None or constraint:
+                checked = self._evaluate_snapshot(reviewed, failed_step_id)
+                current = checked["replan_evaluation"] or checked["evaluation"]
+                if current.get("met") is not False or not current.get("replanning_recommended"):
+                    raise ContinuityError("Current evidence does not support a replan.")
+                if constraint or checked["replan_evaluation"]:
+                    if evaluation != current:
+                        raise StaleTaskEditError("Review the current task limit and result before replanning.")
+                elif current.get("category") != evaluation.get("category"):
+                    raise StaleTaskEditError("Step evaluation changed. Evaluate again before replanning.")
+                evaluation = current
+
             original_objective = (record.get("objective") or "").strip()
             plan_objective = str(validated_plan.get("objective") or "").strip()
             if original_objective and plan_objective and plan_objective != original_objective:
@@ -1797,11 +1907,7 @@ class ConversationStore:
                 )
             failed_archive = failed_archive[-12:]
 
-            verified_links = collect_verified_links(
-                conversation_id,
-                steps,
-                checkpoint_revision=current_rev,
-            )
+            verified_links = self.planning_progress(reviewed)
 
             record["task_steps"] = _install_plan(steps, rows)
             _sync_lists_from_task_steps(record)
@@ -1817,10 +1923,9 @@ class ConversationStore:
                         str(validated_plan.get("revision_reason") or evaluation.get("reason") or "")
                     ),
                     "failure_category": evaluation.get("category"),
+                    "evaluation_scope": "task_constraint" if constraint else "step",
                     "failed_step_id": failed_step_id,
-                    "failed_capability": (failed_step or {}).get("capability")
-                    if isinstance(failed_step, dict)
-                    else None,
+                    "failed_capability": None if constraint else (failed_step or {}).get("capability"),
                     "selected_next_capability": validated_plan.get("selected_next_capability"),
                     "outstanding_steps": outstanding,
                     "verified_progress_count": len(verified_links),
@@ -3985,7 +4090,7 @@ class ConversationStore:
         conversation_id = record["conversation_id"]
         cpath = self._checkpoint_path(conversation_id)
         checkpoint = self._build_checkpoint(record, reason=reason)
-        if reason != "operator_requirements":
+        if reason not in {"operator_requirements", "host_requirements"}:
             checkpoint["task_state_source"] = "operator"
         checkpoint["operator_authored"] = {
             "outstanding_steps": bool(

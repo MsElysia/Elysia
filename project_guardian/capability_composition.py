@@ -151,6 +151,9 @@ def collect_verified_links(
             continue
         if step.get("verification_status") != "verified":
             continue
+        ref = step.get("result_reference")
+        if step.get("rate_review_required") or (isinstance(ref, Mapping) and ref.get("stale")):
+            continue
         links.append(
             build_cross_step_link(
                 conversation_id=conversation_id,
@@ -1262,9 +1265,13 @@ def compose_replan_prompt(
     constraint_lines = [
         str(c)[:200] for c in (constraints or []) if str(c).strip()
     ][:8]
+    constraint = evaluation.get("scope") == "task_constraint"
+    issue = ("The step succeeded but its verified amount exceeds a saved limit. "
+             "Keep the receipt and propose a changed approach without relaxing the limit. "
+             if constraint else "A prior authorized step did not satisfy the objective. ")
+    subject = "Verified" if constraint else "Failed"
     return (
-        "The operator goal is unchanged. A prior authorized step did not satisfy the "
-        "objective. Propose a bounded alternative plan using only listed capabilities. "
+        f"The operator goal is unchanged. {issue}Propose a bounded alternative plan using only listed capabilities. "
         "Do not change the goal, grant authorization, invent evidence, or claim "
         "completion. Prefer deterministic local capabilities when they can fully "
         "satisfy the need. Do not repeat the identical failing approach.\n"
@@ -1272,8 +1279,8 @@ def compose_replan_prompt(
         f"Goal (immutable): {goal.strip()[:800]}\n"
         f"Failure category: {evaluation.get('category')}\n"
         f"Failure reason: {str(evaluation.get('reason') or '')[:400]}\n"
-        f"Failed capability: {failed.get('capability')}\n"
-        f"Failed step description: {str(failed.get('description') or '')[:300]}\n"
+        f"{subject} capability: {failed.get('capability')}\n"
+        f"{subject} step description: {str(failed.get('description') or '')[:300]}\n"
         f"Verified progress:\n{progress_block}\n"
         f"Prior replan attempts:\n"
         + ("\n".join(f"- {p}" for p in prior) or "- (none)")

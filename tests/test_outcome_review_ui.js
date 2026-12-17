@@ -84,3 +84,35 @@ test('successful execution shows the review without waiting for a second request
     await tick();
     assert.ok(el('task-state-save-status').textContent.includes(notice.message));
 });
+
+test('manual ranking refresh sends the saved conversation and its revision', async () => {
+    const {w, calls} = panel();
+    w.rankCapabilitiesForGoal();
+    const [request] = calls;
+    assert.equal(request.url, '/api/composition/rank-capabilities');
+    assert.equal(request.body.conversation_id, 'A');
+    assert.equal(request.body.expected_revision, 3);
+    assert.equal(request.body.constraints, undefined);
+});
+
+test('a verified step can require an alternative without automatic execution', async () => {
+    const {w, el, calls} = panel();
+    const step = 'step_111122223333';
+    w.selectPlanStep(step);
+    w.evaluateSelectedPlanStep();
+    const review = {...notice, status: 'limit_exceeded'};
+    calls[0].reply({success:true, evaluation:{met:true, task_review:review, replanning_recommended:true}});
+    await tick();
+    assert.match(el('plan-progress-status').textContent, /verified.*220.*Propose replan/i);
+    assert.equal(calls.length, 1);
+    w.proposeReplanForSelectedStep();
+    const evaluation = {met:false, scope:'task_constraint', step_met:true, category:'limit_exceeded'};
+    const validated = {steps:[{capability:'calculator.labor', expected_outcome:'Compare a shorter schedule'}]};
+    calls[1].reply({success:true, validated, evaluation});
+    await tick();
+    assert.match(el('plan-replan-view').textContent, /Unmet requirement/);
+    assert.equal(calls.length, 2);
+    w.applyProposedReplan();
+    assert.equal(calls[2].url, '/api/composition/apply-replan');
+    assert.deepEqual(calls[2].body, {conversation_id:'A', step_id:step, expected_revision:3, validated, evaluation});
+});

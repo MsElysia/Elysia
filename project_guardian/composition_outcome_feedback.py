@@ -179,6 +179,12 @@ def _threshold_from_env(name: str, default: int) -> int:
         return default
 
 
+def _requires_review(ctx: Mapping[str, Any]) -> bool:
+    """A step receipt cannot establish compliance with task requirements."""
+    return bool(ctx.get("requires_review") or ctx.get("constraints")
+                or str(ctx.get("completion_condition") or "").strip())
+
+
 def build_strategy_context(
     capability: Optional[str],
     *,
@@ -234,8 +240,7 @@ def build_strategy_context(
     else:
         completion = completion.strip()[:200]
 
-    requires_review = bool(completion or conv.get("constraints") or exp.get("requires_review")
-                           or exp.get("constraints"))
+    requires_review = _requires_review(conv) or _requires_review(exp)
     ctx = {
         "task_class": task_class,
         "required_output_type": required_output,
@@ -278,7 +283,7 @@ def capability_satisfies_output(capability: str, required_output_type: Optional[
 
 def contexts_comparable(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
     """True only when both contexts describe the same required outcome family."""
-    if not a or not b:
+    if not a or not b or _requires_review(a) or _requires_review(b):
         return False
     if not a.get("context_complete") or not b.get("context_complete"):
         return False
@@ -638,7 +643,9 @@ class OutcomeFeedbackStore:
             # Without a comparison key, task-class alone is insufficient for measured
             # cross-capability ranking; still allow scoped diagnostics.
             entries = [e for e in entries if e.get("task_class") == task_class]
-        quality = [
+        # Retain raw diagnostic counts. No receipt in this ledger independently
+        # verifies task requirements, even when a caller supplies a matching key.
+        quality = [] if ctx and _requires_review(ctx) else [
             e
             for e in entries
             if e.get("counts_toward_reliability") is not False and type(e.get("success")) is bool
@@ -731,7 +738,7 @@ class OutcomeFeedbackStore:
                 "required_output_type": strategy_context.get("required_output_type"),
                 "input_structure": strategy_context.get("input_structure"),
                 "verification_mode": strategy_context.get("verification_mode"),
-                "completion_condition": strategy_context.get("completion_condition"),
+                "requires_review": _requires_review(strategy_context),
             }
             req_ctx["comparison_key"] = comparison_key_for(req_ctx)
             req_ctx["context_complete"] = bool(
@@ -742,6 +749,7 @@ class OutcomeFeedbackStore:
             )
 
         context_complete = bool(req_ctx and req_ctx.get("context_complete"))
+        requires_review = bool(req_ctx and req_ctx["requires_review"])
         required_output = (req_ctx or {}).get("required_output_type")
 
         ranked: List[Dict[str, Any]] = []
@@ -791,7 +799,7 @@ class OutcomeFeedbackStore:
                 cap,
                 task_class=(req_ctx or {}).get("task_class") or task_class,
                 comparison_key=cap_ctx.get("comparison_key") if comparable else None,
-                strategy_context=cap_ctx if comparable else None,
+                strategy_context=cap_ctx if comparable or requires_review else None,
             )
             # If contexts aren't comparable, force unknown reliability.
             if not comparable:
@@ -814,7 +822,11 @@ class OutcomeFeedbackStore:
                 "available and permitted",
                 f"suitability_score={suitability}",
             ]
-            if not context_complete:
+            if requires_review:
+                rationale_parts.append(
+                    "task requirements need review. Step history cannot establish compliance"
+                )
+            elif not context_complete:
                 rationale_parts.append(
                     "strategy context incomplete; reliability unknown"
                 )
@@ -871,6 +883,7 @@ class OutcomeFeedbackStore:
                         "task_class": cap_ctx.get("task_class"),
                         "comparison_key": cap_ctx.get("comparison_key"),
                         "context_complete": cap_ctx.get("context_complete"),
+                        "requires_review": requires_review,
                         "comparable_to_request": comparable and context_complete,
                     },
                     "usefulness_score": total,

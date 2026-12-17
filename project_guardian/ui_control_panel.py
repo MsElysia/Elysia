@@ -3626,7 +3626,8 @@ CONTROL_PANEL_TEMPLATE = """
             fetch('/api/composition/rank-capabilities', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ candidates: candidates })
+                body: JSON.stringify({candidates: candidates, conversation_id: window._activeConversationId || null,
+                    expected_revision: Number((document.getElementById('task-state-expected-revision') || {}).value || 0)})
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
@@ -3765,6 +3766,8 @@ CONTROL_PANEL_TEMPLATE = """
 
         function evMetMessage(ev) {
             ev = ev || {};
+            if (ev.met === true && ev.task_review && ev.task_review.status === 'limit_exceeded')
+                return 'Tool result verified. ' + ev.task_review.message + ' Select Propose replan to review alternatives.';
             if (ev.met === true) return 'Tool result verified.' +
                 (ev.task_review ? ' ' + ev.task_review.message : '');
             if (ev.replanning_recommended) return 'Step insufficient — replan recommended (not auto-executed).';
@@ -3805,7 +3808,8 @@ CONTROL_PANEL_TEMPLATE = """
                     var lines = [];
                     lines.push('authorization_granted: ' + String(data.authorization_granted === true));
                     lines.push('executable: ' + String((data.validated || {}).executable === true));
-                    lines.push('failure: ' + ((data.evaluation || {}).category || '—') + ' — ' + ((data.evaluation || {}).reason || ''));
+                    var label = (data.evaluation || {}).scope === 'task_constraint' ? 'Unmet requirement: ' : 'failure: ';
+                    lines.push(label + ((data.evaluation || {}).category || '—') + ' — ' + ((data.evaluation || {}).reason || ''));
                     lines.push('revision_reason: ' + ((data.validated || {}).revision_reason || '—'));
                     lines.push('');
                     lines.push('Proposed alternative steps:');
@@ -5661,6 +5665,23 @@ class UIControlPanel:
             )
             if strategy_context is None and task_class:
                 strategy_context = {"task_class": task_class}
+            prompt = compose_plan_prompt(goal, capabilities)
+            record = None
+            if data.get("conversation_id"):
+                from project_guardian.conversation_continuity import (
+                    ContinuityError, StaleTaskEditError, planning_requirements,
+                )
+                try:
+                    store = self._conversation_store()
+                    record = store.get(str(data["conversation_id"]))
+                    brief = planning_requirements(record, data.get("expected_revision"))
+                    prompt += brief
+                    if brief:
+                        strategy_context = {**(strategy_context or {}), "requires_review": True}
+                except StaleTaskEditError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 409
+                except ContinuityError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 400
             # Host ranking for operator visibility (does not authorize).
             ranking_preview = []
             if outcome_store is not None:
@@ -5670,18 +5691,6 @@ class UIControlPanel:
                     task_class=task_class,
                     strategy_context=strategy_context,
                 )[:8]
-            prompt = compose_plan_prompt(goal, capabilities)
-            if data.get("conversation_id"):
-                from project_guardian.conversation_continuity import (
-                    ContinuityError, StaleTaskEditError, planning_requirements,
-                )
-                try:
-                    record = self._conversation_store().get(str(data["conversation_id"]))
-                    prompt += planning_requirements(record, data.get("expected_revision"))
-                except StaleTaskEditError as exc:
-                    return jsonify({"success": False, "error": str(exc)}), 409
-                except ContinuityError as exc:
-                    return jsonify({"success": False, "error": str(exc)}), 400
             if ranking_preview:
                 lines = []
                 for item in ranking_preview[:6]:
@@ -5706,6 +5715,13 @@ class UIControlPanel:
                     "error": "model_generate_failed",
                     "detail": str(exc)[:200],
                 }), 503
+            if record is not None:
+                try:
+                    store.assert_planning_snapshot(record)
+                except StaleTaskEditError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 409
+                except ContinuityError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 400
             proposed = parse_model_plan_json(raw)
             if proposed is None:
                 return jsonify({
@@ -5829,10 +5845,18 @@ class UIControlPanel:
                 return jsonify({"success": False, "error": "contained startup required"}), 400
             data = request.get_json(silent=True) or {}
             from project_guardian.capability_composition import list_composable_capabilities
-            from project_guardian.conversation_continuity import ContinuityError
+            from project_guardian.conversation_continuity import (
+                ContinuityError, StaleTaskEditError, planning_requirements,
+            )
 
             try:
                 store = self._conversation_store()
+                brief = ""
+                if data.get("conversation_id"):
+                    record = store.get(str(data["conversation_id"]))
+                    brief = planning_requirements(record, data.get("expected_revision"))
+            except StaleTaskEditError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 409
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
             outcome_store = getattr(store, "outcome_store", None)
@@ -5855,6 +5879,8 @@ class UIControlPanel:
             )
             if strategy_context is None and task_class:
                 strategy_context = {"task_class": task_class}
+            if brief:
+                strategy_context = {**(strategy_context or {}), "requires_review": True}
             ranked = outcome_store.rank_capabilities(
                 candidates,
                 available_capabilities=caps,
@@ -5889,7 +5915,6 @@ class UIControlPanel:
                 }), 400
             from project_guardian.capability_composition import (
                 CompositionError,
-                collect_verified_links,
                 compose_replan_prompt,
                 list_composable_capabilities,
                 parse_model_plan_json,
@@ -5906,11 +5931,10 @@ class UIControlPanel:
 
             try:
                 store = self._conversation_store()
-                record = store.get(conversation_id)
+                record = store.review_record(conversation_id)
                 brief = planning_requirements(record, data.get("expected_revision"))
-                evaluated = store.evaluate_bound_step(
-                    conversation_id,
-                    step_id=step_id,
+                evaluated = store._evaluate_snapshot(
+                    record, step_id,
                     expected_outcome=(
                         str(data["expected_outcome"]).strip()
                         if isinstance(data.get("expected_outcome"), str)
@@ -5922,7 +5946,7 @@ class UIControlPanel:
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
 
-            evaluation = evaluated.get("evaluation") or {}
+            evaluation = evaluated.get("replan_evaluation") or evaluated.get("evaluation") or {}
             if evaluation.get("met"):
                 return jsonify({
                     "success": False,
@@ -5976,11 +6000,10 @@ class UIControlPanel:
                     "error": "local_model_not_configured",
                 }), 503
 
-            verified = collect_verified_links(
-                conversation_id,
-                steps,
-                checkpoint_revision=int(record.get("checkpoint_revision") or 0),
-            )
+            try:
+                verified = store.planning_progress(record)
+            except ContinuityError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
             prior_summaries = [
                 str(h.get("revision_reason") or h.get("failure_category") or "")
                 for h in (adaptive.get("history") or [])
@@ -6013,6 +6036,13 @@ class UIControlPanel:
                     "detail": str(exc)[:200],
                     "evaluation": evaluation,
                 }), 503
+            if record is not None:
+                try:
+                    store.assert_planning_snapshot(record, include_progress=True)
+                except StaleTaskEditError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 409
+                except ContinuityError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 400
             proposed = parse_model_plan_json(raw)
             if proposed is None:
                 return jsonify({
@@ -6045,6 +6075,7 @@ class UIControlPanel:
                     failed_capability=(
                         failed.get("capability") if isinstance(failed, dict) else None
                     ),
+                    strategy_context={"requires_review": True} if brief else None,
                     outcome_store=outcome_store,
                     task_class=task_class,
                 )
@@ -6086,11 +6117,10 @@ class UIControlPanel:
             conversation_id = str(data.get("conversation_id") or "").strip()
             if not conversation_id:
                 return jsonify({"success": False, "error": "conversation_id required"}), 400
-            if "expected_revision" not in data:
-                return jsonify({"success": False, "error": "expected_revision required"}), 400
-            try:
-                expected_revision = int(data.get("expected_revision"))
-            except (TypeError, ValueError):
+            if not isinstance(data.get("step_id"), str) or not data["step_id"].strip():
+                return jsonify({"success": False, "error": "step_id required"}), 400
+            expected_revision = data.get("expected_revision")
+            if type(expected_revision) is not int or expected_revision < 0:
                 return jsonify({"success": False, "error": "expected_revision invalid"}), 400
             validated = data.get("validated")
             evaluation = data.get("evaluation")
@@ -6116,11 +6146,7 @@ class UIControlPanel:
                     expected_revision=expected_revision,
                     validated_plan=validated,
                     evaluation=evaluation,
-                    failed_step_id=(
-                        str(data["step_id"]).strip()
-                        if isinstance(data.get("step_id"), str)
-                        else None
-                    ),
+                    failed_step_id=data["step_id"].strip(),
                 )
             except StaleTaskEditError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 409

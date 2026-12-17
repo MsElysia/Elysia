@@ -661,9 +661,9 @@ CONTROL_PANEL_TEMPLATE = """
                                     <form id="aggregate-form" method="dialog" autocomplete="off" style="display: grid; gap: 10px; font-size: 14px; overflow-wrap: anywhere;">
                                         <strong id="aggregate-title">Choose amounts to add</strong>
                                         <p id="aggregate-target"></p>
-                                        <p id="aggregate-help">Choose 1–12 saved amounts. Include each charge once, either on its own or in a subtotal. Check that the original prices still apply. Execution requires separate approval.</p>
+                                        <p id="aggregate-help"></p>
                                         <fieldset id="aggregate-controls" style="min-width: 0; border: 0;">
-                                            <legend>Completed amounts in USD</legend>
+                                            <legend id="aggregate-legend">Saved results</legend>
                                             <div id="aggregate-sources" style="max-height: 40vh; overflow: auto;"></div>
                                             <button type="submit" id="aggregate-save">Save selected steps</button>
                                             <button type="button" onclick="clearAggregateBinding()">Cancel</button>
@@ -2249,7 +2249,7 @@ CONTROL_PANEL_TEMPLATE = """
                 var field = document.getElementById(key);
                 if (field) field.textContent = '';
             });
-            ['authorize-step-compose-aggregate', 'authorize-step-record'].forEach(function(key) {
+            ['authorize-step-compose-aggregate', 'authorize-step-compose-synthesize', 'authorize-step-record'].forEach(function(key) {
                 var grant = document.getElementById(key);
                 if (grant) grant.checked = false;
             });
@@ -2384,19 +2384,30 @@ CONTROL_PANEL_TEMPLATE = """
                         return labels === undefined || (Array.isArray(labels) && labels.length === args.source_step_ids.length &&
                             labels.every(function(label, i) { return label === 'item_' + (i + 1); }));
                     };
+                    var canChooseEvidence = function(step) {
+                        if (step.status !== 'pending') return false;
+                        var args = step.arguments;
+                        if (!step.capability) return !args || !Object.keys(args).length;
+                        return step.capability === 'compose.synthesize' && args && args.mode === 'summary' &&
+                            Array.isArray(args.evidence_step_ids) && Object.keys(args).every(function(key) {
+                                return ['mode', 'evidence_step_ids', 'aggregate_step_id'].includes(key);
+                            });
+                    };
                     window._taskStateSnapshot = {
                         id: conversationId,
                         outstanding: steps.slice(),
                         next: nextAction,
                         generation: generation,
-                        aggregateSteps: taskSteps.map(function(step) {
+                        compositionSteps: taskSteps.map(function(step) {
                             var ref = step.result_reference || {};
-                            var amount = step.status === 'completed' && step.verification_status === 'verified' &&
-                                (ref.stale == null || ref.stale === false) && !ref.stale_reason &&
-                                (ref.currency == null || ref.currency === 'USD') && typeof ref.amount_usd === 'string' &&
+                            var verified = step.status === 'completed' && step.verification_status === 'verified' &&
+                                step.result_reference && (ref.stale == null || ref.stale === false) && !ref.stale_reason;
+                            var amount = verified && (ref.currency == null || ref.currency === 'USD') && typeof ref.amount_usd === 'string' &&
                                 /^-?[0-9]+(?:[.][0-9]{1,2})?$/.test(ref.amount_usd) ? ref.amount_usd : null;
                             return { id: step.step_id, description: step.description, amount: amount,
-                                canChooseAmounts: canChooseAmounts(step),
+                                canChooseAmounts: canChooseAmounts(step), canChooseEvidence: canChooseEvidence(step),
+                                document: verified && step.capability === 'local.documents.search',
+                                bound: !!step.capability,
                                 subtotal: ['estimate.assemble', 'compose.aggregate_usd'].includes(step.capability) };
                         }),
                         revision: rev
@@ -2428,6 +2439,9 @@ CONTROL_PANEL_TEMPLATE = """
                             listEl.innerHTML = '<div style="color: var(--text-secondary);">No structured steps yet. Save outstanding steps to create them.</div>';
                         } else {
                             var html = '<div style="margin-bottom: 4px;"><strong>Steps</strong></div>';
+                            var byId = new Map(window._taskStateSnapshot.compositionSteps.map(function(source) {
+                                return [source.id, source];
+                            }));
                             taskSteps.forEach(function(step, index) {
                                 var done = step.status === 'completed';
                                 var boundLabor = step.capability === 'calculator.labor';
@@ -2461,7 +2475,27 @@ CONTROL_PANEL_TEMPLATE = """
                                     html += '<button type="button" onclick="completeTaskStep(\\'' +
                                         window._escapeHtml(step.step_id || '') +
                                         '\\')">Mark complete</button>';
-                                    if (window._taskStateSnapshot.aggregateSteps[index].canChooseAmounts) {
+                                    var choice = window._taskStateSnapshot.compositionSteps[index];
+                                    if ((boundComposeSyn && choice.canChooseEvidence) || (boundComposeAgg && choice.canChooseAmounts)) {
+                                        var args = step.arguments;
+                                        var links = new Set(args.evidence_step_ids || args.source_step_ids);
+                                        if (args.aggregate_step_id) links.add(args.aggregate_step_id);
+                                        var names = Array.from(links, function(id) {
+                                            var source = byId.get(id);
+                                            if (!source) return 'Missing source';
+                                            return source.description + (source.amount === null ? '' : ' (' + source.amount + ' USD)') +
+                                                ' · ' + source.id;
+                                        });
+                                        html += '<div style="flex-basis: 100%; overflow-wrap: anywhere;">Saved inputs · ' +
+                                            window._escapeHtml(names.join(' / ')) + '</div>';
+                                    }
+                                    if (choice.canChooseEvidence) {
+                                        html += '<button type="button" data-step="' + window._escapeHtml(step.step_id) +
+                                            '" data-generation="' + generation + '" aria-haspopup="dialog" ' +
+                                            'onclick="bindComposeSynthesizeStep(this.dataset)">' +
+                                            (boundComposeSyn ? 'Change summary sources' : 'Choose summary sources') + '</button>';
+                                    }
+                                    if (choice.canChooseAmounts) {
                                         html += '<button type="button" data-step="' + window._escapeHtml(step.step_id) +
                                             '" data-generation="' + generation + '" aria-haspopup="dialog" ' +
                                             'onclick="bindComposeAggregateStep(this.dataset)">' +
@@ -2480,9 +2514,6 @@ CONTROL_PANEL_TEMPLATE = """
                                         html += '<button type="button" onclick="bindDraftStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind draft</button>';
-                                        html += '<button type="button" onclick="bindComposeSynthesizeStep(\\'' +
-                                            window._escapeHtml(step.step_id || '') +
-                                            '\\')">Bind compose synthesize</button>';
                                     } else {
                                         html += '<button type="button" onclick="executeBoundStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
@@ -2701,6 +2732,14 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.bindComposeAggregateStep = function(row) {
+            window._reviewCompositionSources(row, false);
+        };
+
+        window.bindComposeSynthesizeStep = function(row) {
+            window._reviewCompositionSources(row, true);
+        };
+
+        window._reviewCompositionSources = function(row, summary) {
             var snapshot = window._taskStateSnapshot;
             var id = window._currentTaskConversation();
             var revision = document.getElementById('task-state-expected-revision');
@@ -2714,10 +2753,10 @@ CONTROL_PANEL_TEMPLATE = """
             };
             if (!row || !snapshot || Number(row.generation) !== snapshot.generation) return;
             if (!current()) {
-                document.getElementById('task-state-save-status').textContent = 'Resume the selected conversation to review amounts.';
+                document.getElementById('task-state-save-status').textContent = 'Resume the selected conversation to review sources.';
                 return;
             }
-            var target = snapshot.aggregateSteps.find(function(step) { return step.id === row.step && step.canChooseAmounts; });
+            var target = snapshot.compositionSteps.find(function(step) { return step.id === row.step && (summary ? step.canChooseEvidence : step.canChooseAmounts); });
             if (!target) return;
             window.clearAggregateBinding();
             var dialog = document.getElementById('aggregate-binding');
@@ -2729,23 +2768,33 @@ CONTROL_PANEL_TEMPLATE = """
                 document.getElementById('task-state-save-status').textContent = 'Amount selection is unavailable in this browser.';
                 return;
             }
+            document.getElementById('aggregate-title').textContent = summary ? 'Choose summary sources' : 'Choose amounts to add';
+            document.getElementById('aggregate-legend').textContent = summary ? 'Saved evidence and subtotals' : 'Completed amounts in USD';
+            document.getElementById('aggregate-help').textContent = summary
+                ? 'Choose 1–12 saved results, including at most one subtotal. The draft will also use the conversation objective. Execution requires separate approval.'
+                : 'Choose 1–12 saved amounts. Include each charge once, either on its own or in a subtotal. Check that the original prices still apply. Execution requires separate approval.';
             document.getElementById('aggregate-target').textContent = target.description + ' · ' + target.id +
-                (target.subtotal ? '. Saving replaces the previous selection.' : '');
+                (target.bound ? '. Saving replaces the previous selection.' : '');
             controls.disabled = false;
-            var sources = snapshot.aggregateSteps.filter(function(step) { return step.amount !== null; });
+            var sources = snapshot.compositionSteps.filter(function(step) {
+                return step.amount !== null || (summary && step.document);
+            });
             var checks = sources.map(function(step) {
                 var label = document.createElement('label');
                 label.style.cssText = 'display: flex; gap: 10px; align-items: center; padding: 10px 4px; border-bottom: 1px solid var(--border);';
                 var check = document.createElement('input');
                 check.type = 'checkbox';
                 check.style.cssText = 'width: auto; margin: 0;';
-                label.append(check, (step.subtotal ? 'Subtotal · ' : '') + step.amount + ' USD · ' + step.description + ' · ' + step.id);
+                var kind = step.subtotal ? 'Subtotal · ' : (step.document ? 'Document · ' : '');
+                var amount = step.amount !== null ? step.amount + ' USD · ' : '';
+                label.append(check, kind + amount + step.description + ' · ' + step.id);
                 list.append(label);
                 return check;
             });
             var save = document.getElementById('aggregate-save');
             save.disabled = !sources.length;
-            if (!sources.length) status.textContent = 'Complete a step with a verified USD amount first.';
+            if (!sources.length) status.textContent = summary ? 'Complete an evidence step first.'
+                : 'Complete a step with a verified USD amount first.';
             form.onsubmit = async function submit(event) {
                 event.preventDefault();
                 if (!dialog.open || form.onsubmit !== submit || controls.disabled || save.disabled) return;
@@ -2755,8 +2804,24 @@ CONTROL_PANEL_TEMPLATE = """
                 }
                 var selected = sources.filter(function(step, i) { return checks[i].checked; });
                 if (!selected.length || selected.length > 12) {
-                    status.textContent = 'Choose 1–12 amounts to save.';
+                    status.textContent = summary ? 'Choose 1–12 results to save.' : 'Choose 1–12 amounts to save.';
                     return;
+                }
+                var ids = function(steps) { return steps.map(function(step) { return step.id; }); };
+                var args;
+                if (summary) {
+                    var totals = selected.filter(function(step) { return step.subtotal; });
+                    if (totals.length > 1) {
+                        status.textContent = 'Choose at most one subtotal for this summary.';
+                        return;
+                    }
+                    var evidence = selected.filter(function(step) { return !step.subtotal; });
+                    // The store requires evidence even for a standalone subtotal.
+                    args = {mode: 'summary', evidence_step_ids: ids(evidence.length ? evidence : totals)};
+                    if (totals.length) args.aggregate_step_id = totals[0].id;
+                } else {
+                    args = {source_step_ids: ids(selected),
+                        component_labels: selected.map(function(step, i) { return 'item_' + (i + 1); })};
                 }
                 controls.disabled = true;
                 status.textContent = 'Saving selected steps…';
@@ -2766,11 +2831,8 @@ CONTROL_PANEL_TEMPLATE = """
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             expected_revision: snapshot.revision,
-                            capability: 'compose.aggregate_usd',
-                            arguments: {
-                                source_step_ids: selected.map(function(step) { return step.id; }),
-                                component_labels: selected.map(function(step, i) { return 'item_' + (i + 1); })
-                            }
+                            capability: summary ? 'compose.synthesize' : 'compose.aggregate_usd',
+                            arguments: args
                         })
                     });
                     var data = await response.json();
@@ -2792,66 +2854,6 @@ CONTROL_PANEL_TEMPLATE = """
                 }
             };
             dialog.showModal();
-        };
-
-        window.bindComposeSynthesizeStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
-            var saveStatus = document.getElementById('task-state-save-status');
-            var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
-            if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
-                .then(function(r) { return r.json(); })
-                .then(function(state) {
-                    var steps = (state.task_steps || state.conversation && state.conversation.task_steps) || [];
-                    var evidence = steps.filter(function(s) {
-                        return s.status === 'completed' && (
-                            s.capability === 'local.documents.search' ||
-                            s.capability === 'compose.aggregate_usd' ||
-                            s.capability === 'estimate.assemble' ||
-                            s.capability === 'calculator.labor'
-                        );
-                    });
-                    if (!evidence.length) {
-                        if (saveStatus) saveStatus.textContent = 'Need completed evidence steps first.';
-                        return;
-                    }
-                    var agg = steps.find(function(s) {
-                        return s.status === 'completed' && (
-                            s.capability === 'compose.aggregate_usd' || s.capability === 'estimate.assemble'
-                        );
-                    });
-                    var args = {
-                        evidence_step_ids: evidence.filter(function(s) {
-                            return s.capability !== 'compose.aggregate_usd' && s.capability !== 'estimate.assemble';
-                        }).map(function(s) { return s.step_id; }),
-                        mode: 'summary'
-                    };
-                    if (!args.evidence_step_ids.length) {
-                        args.evidence_step_ids = evidence.map(function(s) { return s.step_id; });
-                    }
-                    if (agg) args.aggregate_step_id = agg.step_id;
-                    if (saveStatus) saveStatus.textContent = 'Binding compose.synthesize...';
-                    return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            expected_revision: expected,
-                            capability: 'compose.synthesize',
-                            arguments: args
-                        })
-                    }).then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); });
-                })
-                .then(function(res) {
-                    if (!res) return;
-                    var data = res.data || {};
-                    if (!data.success || res.status >= 400) {
-                        if (saveStatus) saveStatus.textContent = 'Bind rejected: ' + (data.error || res.status);
-                        return;
-                    }
-                    if (saveStatus) saveStatus.textContent = 'Bound compose.synthesize · r' + ((data.checkpoint || {}).revision || '?');
-                    window.loadTaskStatePanel(id);
-                })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
         };
 
         window.executeBoundStep = function(stepId) {

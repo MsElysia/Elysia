@@ -13,7 +13,7 @@ function section(start, end) {
 }
 const embedded = section('window._escapeHtml = function', 'window.refreshTaskQueue = function') +
     section('window._taskStateSnapshot = null;', 'window.bindLaborStep = function') +
-    section('window.bindComposeAggregateStep = function', 'window.bindComposeSynthesizeStep = function');
+    section('window.bindComposeAggregateStep = function', 'window.executeBoundStep = function');
 const amount = (n, description, value = '12.50') => ({
     step_id: 'step_' + n.toString(16).padStart(12, '0'), description, status:'completed',
     verification_status:'verified', capability:'calculator.labor', result_reference:{amount_usd:value, stale:false}
@@ -27,7 +27,7 @@ const steps = [
     {...amount(8, 'Incomplete'), status:'pending'}, target
 ];
 const event = {preventDefault() {}};
-const grants = ['authorize-step-compose-aggregate', 'authorize-step-record'];
+const grants = ['authorize-step-compose-aggregate', 'authorize-step-compose-synthesize', 'authorize-step-record'];
 
 async function panel(taskSteps = steps) {
     const elements = new Map(), requests = [], window = {};
@@ -65,8 +65,13 @@ async function panel(taskSteps = steps) {
             /data-step="([^"]+)" data-generation="(\d+)" aria-haspopup="dialog" onclick="bindComposeAggregateStep\(this.dataset\)"/);
         return {step,generation};
     }
+    function summarize() {
+        const [,step,generation] = el('task-steps-list').innerHTML.match(
+            /data-step="([^"]+)" data-generation="(\d+)" aria-haspopup="dialog" onclick="bindComposeSynthesizeStep\(this.dataset\)"/);
+        window.bindComposeSynthesizeStep({step,generation});
+    }
     await load('A');
-    return {window, el, dialog, form, load, reply, requests, row, open:() => window.bindComposeAggregateStep(row()),
+    return {window, el, dialog, form, load, reply, requests, row, summarize, open:() => window.bindComposeAggregateStep(row()),
         labels:() => el('aggregate-sources').children, status:el('aggregate-status')};
 }
 
@@ -209,6 +214,8 @@ test('pending and reopened dashboard totals can replace the previous sources wit
         const html = el('task-steps-list').innerHTML;
         assert.equal(html.match(/bindComposeAggregateStep\(/g)?.length, 1);
         assert.match(html, /Change amounts/);
+        assert.match(html, /Saved inputs · Rate &lt;img src=x&gt; .*Old subtotal.*Rate B/);
+        assert.ok(!html.includes('<img src=x>'));
         assert.match(html, /Execute verified/);
         open();
         assert.match(el('aggregate-target').textContent, /replace/i);
@@ -243,5 +250,79 @@ test('specialized bindings and completed totals are protected even if the handle
         window.bindComposeAggregateStep({step:step.step_id, generation:String(window._taskStateLoadGeneration)});
         assert.ok(!dialog.open);
     }
+    assert.equal(requests.length, 0);
+});
+
+const budgets = ['A','B'].flatMap((name, i) => [
+    {...amount(10*i+1, 'Quote ' + name), capability:'local.documents.search',
+        result_reference:{result_type:'document_evidence', top_relative_path:name+'.txt'}},
+    amount(10*i+2, 'Staff ' + name, i ? '80.00' : '120.00'),
+    {...amount(10*i+3, 'Budget ' + name, i ? '80.00' : '120.00'), capability:'compose.aggregate_usd'}
+]);
+
+test('summary binds only chosen evidence and subtotal, even when a different subtotal comes first', async () => {
+    const {summarize, el, form, labels, requests, reply} = await panel([...budgets, steps[4], steps[5], target]);
+    grants.forEach(id => {el(id).checked = true;});
+    summarize();
+    grants.forEach(id => assert.equal(el(id).checked, false));
+    assert.equal(labels().length, 6);
+    assert.ok(labels().every(label => !label.children[0].checked));
+    assert.equal(requests.length, 0);
+    await form.onsubmit(event);
+    assert.equal(requests.length, 0);
+    for (const i of [2,3,4,5]) labels()[i].children[0].checked = true;
+    await form.onsubmit(event);
+    assert.equal(requests.length, 0);
+    labels()[2].children[0].checked = false;
+    const pending = form.onsubmit(event);
+    const request = requests.shift();
+    assert.equal(request.url, '/api/conversations/A/task-steps/' + target.step_id + '/bind');
+    assert.deepEqual(JSON.parse(request.options.body), {
+        expected_revision:5, capability:'compose.synthesize',
+        arguments:{mode:'summary', evidence_step_ids:[budgets[3].step_id,budgets[4].step_id],
+            aggregate_step_id:budgets[5].step_id}
+    });
+    request.reply({success:true});
+    await pending;
+    reply('A');
+});
+
+test('summary accepts one subtotal alone or document evidence alone, and no previous selection', async () => {
+    const bound = {...target, capability:'compose.synthesize',
+        arguments:{mode:'summary', evidence_step_ids:[budgets[0].step_id], aggregate_step_id:budgets[2].step_id}};
+    for (const i of [3,5]) {
+        const {summarize, form, labels, requests, reply, el} = await panel([...budgets, bound]);
+        assert.match(el('task-steps-list').innerHTML, /Saved inputs · Quote A .*Budget A/);
+        summarize();
+        assert.ok(labels().every(label => !label.children[0].checked));
+        labels()[i].children[0].checked = true;
+        const pending = form.onsubmit(event);
+        const request = requests.shift();
+        const expected = {mode:'summary', evidence_step_ids:[budgets[i].step_id]};
+        if (i === 5) expected.aggregate_step_id = budgets[i].step_id;
+        assert.deepEqual(JSON.parse(request.options.body).arguments, expected);
+        request.reply({success:true});
+        await pending;
+        reply('A');
+    }
+});
+
+test('summary cannot replace custom instructions, or reuse a selection after another review opens', async () => {
+    for (const options of [{mode:'comparison'}, {mode:'draft'}, {banner:'Reviewed'}, {required_phrases:['keep']}]) {
+        const custom = {...target, capability:'compose.synthesize',
+            arguments:{mode:'summary',evidence_step_ids:[budgets[0].step_id],...options}};
+        const {el, window, requests, dialog} = await panel([...budgets, custom]);
+        assert.doesNotMatch(el('task-steps-list').innerHTML, /bindComposeSynthesizeStep/);
+        window.bindComposeSynthesizeStep({step:target.step_id,generation:String(window._taskStateLoadGeneration)});
+        assert.ok(!dialog.open);
+        assert.equal(requests.length, 0);
+    }
+    const {summarize, open, labels, form, requests} = await panel([...budgets,target]);
+    summarize();
+    labels()[0].children[0].checked = true;
+    const saved = form.onsubmit;
+    open();
+    await saved(event);
+    assert.ok(labels().every(label => !label.children[0].checked));
     assert.equal(requests.length, 0);
 });

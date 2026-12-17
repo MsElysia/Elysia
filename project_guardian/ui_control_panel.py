@@ -2111,6 +2111,9 @@ CONTROL_PANEL_TEMPLATE = """
                         });
                         return text;
                     }).join('\\n\\n');
+                    if (data.task_review && view.textContent) {
+                        view.textContent += '\\n\\n' + data.task_review.message;
+                    }
                     view.scrollTop = view.scrollHeight;
                 })
                 .catch(function(err) { view.textContent = 'Could not load saved history: ' + err; });
@@ -2221,6 +2224,13 @@ CONTROL_PANEL_TEMPLATE = """
 
         window._taskStateSnapshot = null;
         window._taskStateLoadGeneration = 0;
+        window._clearStepGrants = function() {
+            ['calculator', 'documents', 'assemble', 'draft', 'compose-aggregate',
+             'compose-synthesize', 'compose-extract', 'compose-extract-records', 'record'].forEach(function(name) {
+                var input = document.getElementById('authorize-step-' + name);
+                if (input) input.checked = false;
+            });
+        };
         window._estimateReopenPending = new Set();
         window._estimateDraftText = '';
         window._estimateDraftConversationId = null;
@@ -2308,6 +2318,8 @@ CONTROL_PANEL_TEMPLATE = """
             var saveStatus = document.getElementById('task-state-save-status');
             // A late mutation callback for a different conversation cannot clear or restore this one.
             if (conversationId && conversationId !== window._currentTaskConversation()) return;
+            var priorNotice = document.getElementById('task-state-review-note');
+            if (priorNotice) priorNotice.textContent = '';
             var generation = ++window._taskStateLoadGeneration;
             window._clearEstimatePresentation();
             if (!conversationId) {
@@ -2365,6 +2377,9 @@ CONTROL_PANEL_TEMPLATE = """
                         reviewEl.textContent = conv.advancement_needs_review
                             ? 'Task progression needs operator review: next action was preserved and is not linked to the completed step.'
                             : '';
+                        if (data.task_review) {
+                            reviewEl.textContent = [reviewEl.textContent, data.task_review.message].filter(Boolean).join(' ');
+                        }
                     }
                     if (listEl) {
                         if (!taskSteps.length) {
@@ -2439,24 +2454,7 @@ CONTROL_PANEL_TEMPLATE = """
                         }
                     }
                     window._renderEstimatePresentation(conv, conversationId);
-                    var calcAuth = document.getElementById('authorize-step-calculator');
-                    var docsAuth = document.getElementById('authorize-step-documents');
-                    var assembleAuth = document.getElementById('authorize-step-assemble');
-                    var draftAuth = document.getElementById('authorize-step-draft');
-                    var composeAggAuth = document.getElementById('authorize-step-compose-aggregate');
-                    var composeSynAuth = document.getElementById('authorize-step-compose-synthesize');
-                    var composeExtAuth = document.getElementById('authorize-step-compose-extract');
-                    var composeExtRecAuth = document.getElementById('authorize-step-compose-extract-records');
-                    var recAuth = document.getElementById('authorize-step-record');
-                    if (calcAuth) calcAuth.checked = false;
-                    if (docsAuth) docsAuth.checked = false;
-                    if (assembleAuth) assembleAuth.checked = false;
-                    if (draftAuth) draftAuth.checked = false;
-                    if (composeAggAuth) composeAggAuth.checked = false;
-                    if (composeSynAuth) composeSynAuth.checked = false;
-                    if (composeExtAuth) composeExtAuth.checked = false;
-                    if (composeExtRecAuth) composeExtRecAuth.checked = false;
-                    if (recAuth) recAuth.checked = false;
+                    window._clearStepGrants();
                     if (saveStatus) saveStatus.textContent = '';
                 })
                 .catch(function(err) {
@@ -2766,6 +2764,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (saveStatus) saveStatus.textContent = 'Document search requires an absolute folder path for this request.';
                 return;
             }
+            window._clearStepGrants();
             if (saveStatus) saveStatus.textContent = 'Executing authorized bound step...';
             fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
                 method: 'POST',
@@ -2786,18 +2785,20 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) saveStatus.textContent = 'Execute rejected: ' + (data.error || res.status);
                         return;
                     }
+                    window.loadTaskStatePanel(id);
                     var receipt = data.receipt || {};
                     if (saveStatus) {
-                        saveStatus.textContent = 'Verified ' + (receipt.result || receipt.match_count || '?') +
+                        saveStatus.textContent = (data.task_review ? data.task_review.message + ' ' : '') +
+                            'Verified tool result ' + (receipt.result || receipt.match_count || '?') +
                             ' · checkpoint r' + ((data.checkpoint || {}).revision || '?') +
                             (data.advanced ? (' · next: ' + ((data.conversation || {}).next_safe_action || '')) : '');
                     }
-                    window.loadTaskStatePanel(id);
                     window.refreshConversations();
                 })
                 .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Execute failed: ' + err; });
@@ -3162,7 +3163,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (view) {
                         var ev = data.evaluation || data;
                         view.textContent = [
-                            'met: ' + String(ev.met),
+                            'Step verified: ' + String(ev.met),
                             'category: ' + (ev.category || '—'),
                             'reason: ' + (ev.reason || '—'),
                             'replanning_recommended: ' + String(ev.replanning_recommended),
@@ -3182,7 +3183,8 @@ CONTROL_PANEL_TEMPLATE = """
 
         function evMetMessage(ev) {
             ev = ev || {};
-            if (ev.met === true) return 'Step met expected outcome.';
+            if (ev.met === true) return 'Tool result verified.' +
+                (ev.task_review ? ' ' + ev.task_review.message : '');
             if (ev.replanning_recommended) return 'Step insufficient — replan recommended (not auto-executed).';
             return 'Step not met.';
         }
@@ -3342,6 +3344,7 @@ CONTROL_PANEL_TEMPLATE = """
                         if (changedConversation) window.loadTaskStatePanel(data.conversation_id);
                     }
                     var text = data.reply || data.error || JSON.stringify(data);
+                    if (data.task_review) text = data.task_review.message + '\\n\\n' + text;
                     if (data.rolled_over) text += '\\n\\n[context rollover used continuity checkpoint]';
                     if (data.tools_executed && data.tools_executed.length) {
                         text += '\\n\\ntools_executed: ' + JSON.stringify(data.tools_executed, null, 2);
@@ -5537,6 +5540,7 @@ class UIControlPanel:
                         "success": True,
                         "conversation": record,
                         "checkpoint": checkpoint,
+                        "task_review": store.review_result(record),
                         "authorization_inherited": False,
                     })
                 data = request.get_json(silent=True) or {}
@@ -5945,6 +5949,7 @@ class UIControlPanel:
                     "advanced": bool(result.get("advanced")),
                     "advancement_needs_review": bool(result.get("advancement_needs_review")),
                     "receipt": result.get("receipt"),
+                    "task_review": result.get("task_review"),
                     "completed_step": result.get("completed_step"),
                     "conversation": result.get("conversation"),
                     "checkpoint": result.get("checkpoint"),
@@ -7326,7 +7331,7 @@ class UIControlPanel:
         """Memory-bounded local Ollama chat; tools only with host checkbox authorization."""
         import secrets
 
-        from project_guardian.conversation_continuity import ContinuityError
+        from project_guardian.conversation_continuity import ContinuityError, task_review
         from project_guardian.local_memory_chat import (
             LOCAL_MODEL_ENV,
             ChatBoundaryError,
@@ -7596,9 +7601,9 @@ class UIControlPanel:
 
         if store is not None and active_conversation_id:
             try:
-                store.append_message(active_conversation_id, role="user", content=message)
+                record = store.append_message(active_conversation_id, role="user", content=message)
                 if result.get("answer"):
-                    store.append_message(
+                    record = store.append_message(
                         active_conversation_id,
                         role="assistant",
                         content=str(result.get("answer")),
@@ -7615,8 +7620,16 @@ class UIControlPanel:
 
         from project_guardian.runtime_activity import record as record_event
         record_event('Conversation turn saved')
+        # The host reports its own review separately. A generated answer, including
+        # an approval claim or an invented amount, cannot supply this comparison.
+        tools = result.get("tools_executed") or []
+        amount_usd = None
+        if (result.get("calculation_verified") is True and len(tools) == 1
+                and tools[0].get("name") == "calculator.labor" and tools[0].get("currency") == "USD"):
+            amount_usd = tools[0].get("result")
         return jsonify({
             "success": True,
+            "task_review": task_review(record, amount_usd=amount_usd),
             "reply": result.get("answer"),
             "error": None,
             "provider": "local-ollama",

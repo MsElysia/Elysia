@@ -142,14 +142,31 @@ def _entry_id(
     receipt_id: str,
     capability: str,
     task_class: str,
-    success: bool,
+    success: Optional[bool],
     comparison_key: str = "",
 ) -> str:
     raw = (
         f"{receipt_id}|{capability}|{task_class}|{comparison_key}|"
-        f"{int(bool(success))}"
+        f"{'unassessed' if success is None else int(success)}"
     )
     return "out_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def _reported_outcome(entry: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Older hosts copied tool verification into task completion. Preserve the ledger."""
+    ctx = entry.get("strategy_context")
+    ctx = ctx if isinstance(ctx, Mapping) else {}
+    # Legacy conversation receipts omitted constraints. Without a scope marker
+    # they cannot distinguish an unconstrained task from an unassessed one.
+    legacy = "assessment" not in entry and re.fullmatch(
+        r"conv_[0-9a-f]{16}", str(entry.get("task_instance_id") or ""))
+    if entry.get("success") is True and (ctx.get("completion_condition") or legacy):
+        return {
+            **entry, "success": None, "counts_toward_reliability": False,
+            "assessment": "unassessed", "failure_category": None, "failure_class": None,
+            "strategy_context": {**ctx, "completion_condition_met": None},
+        }
+    return entry
 
 
 def _threshold_from_env(name: str, default: int) -> int:
@@ -217,13 +234,16 @@ def build_strategy_context(
     else:
         completion = completion.strip()[:200]
 
+    requires_review = bool(completion or conv.get("constraints") or exp.get("requires_review")
+                           or exp.get("constraints"))
     ctx = {
         "task_class": task_class,
         "required_output_type": required_output,
         "input_structure": input_structure,
         "verification_mode": verification_mode,
         "completion_condition": completion,
-        "completion_condition_met": completion_condition_met,
+        "requires_review": requires_review,
+        "completion_condition_met": None if requires_review else completion_condition_met,
         "capability_applicability": sorted(CAPABILITY_OUTPUT_TYPES.get(cap) or []),
     }
     ctx["comparison_key"] = comparison_key_for(ctx)
@@ -377,7 +397,8 @@ class OutcomeFeedbackStore:
                 "min_attempts_for_reliability": self.min_attempts,
                 "min_task_instances_for_reliability": self.min_task_instances,
                 "authorization_note": store.get("authorization_note"),
-                "entries": list(store.get("entries") or [])[:MAX_ENTRIES],
+                "entries": [_reported_outcome(e) for e in (store.get("entries") or [])[:MAX_ENTRIES]
+                            if isinstance(e, dict)],
                 "authorization_granted": False,
             }
 
@@ -440,11 +461,14 @@ class OutcomeFeedbackStore:
             )
         if outcome.get("provenance") == "model_claim":
             raise OutcomeFeedbackError("model-generated outcome claims are rejected")
-        # Successful task learning requires completion evaluation when a condition exists.
-        completion_met = None
-        if isinstance(evaluation, Mapping) and "met" in evaluation:
-            completion_met = bool(evaluation.get("met"))
-        if success_flag is True and completion_met is False:
+        # A host-verified step is evidence about the tool. The current execution
+        # path has no independent proof of free-form task conditions or approval.
+        step_met = evaluation.get("met") if isinstance(evaluation, Mapping) else None
+        if step_met is not None and type(step_met) is not bool:
+            raise OutcomeFeedbackError("step evaluation must be boolean")
+        if type(success_flag) is not bool:
+            raise OutcomeFeedbackError("outcome success must be boolean")
+        if success_flag and step_met is False:
             raise OutcomeFeedbackError(
                 "verified tool success with unmet completion condition cannot count as strategy success"
             )
@@ -452,7 +476,7 @@ class OutcomeFeedbackStore:
         failure_category = None
         if isinstance(step, Mapping):
             failure_category = step.get("last_failure_category")
-        if failure_category is None and isinstance(evaluation, Mapping):
+        if not success_flag and failure_category is None and isinstance(evaluation, Mapping):
             failure_category = evaluation.get("category")
         if failure_category is None:
             failure_category = outcome.get("failure_category")
@@ -479,8 +503,9 @@ class OutcomeFeedbackStore:
             step=step,
             explicit=explicit_ctx,
             conversation=conversation,
-            completion_condition_met=completion_met,
         )
+        constrained = ctx["requires_review"]
+        completion_met = None if constrained else step_met
         tc = str(ctx.get("task_class") or "unspecified")[:80]
         ck = str(ctx.get("comparison_key") or "")
 
@@ -497,8 +522,10 @@ class OutcomeFeedbackStore:
             if not isinstance(dur, int) or dur < 0 or dur > 3_600_000:
                 raise OutcomeFeedbackError("duration_ms out of bounds")
 
-        # Strategy success for ranking: host verified AND completion not explicitly unmet.
-        strategy_success = bool(success_flag and verified and completion_met is not False)
+        # An unassessed success must be neither a positive nor a negative vote.
+        # Keep the actual failure path for e.g. an unmet document evidence check.
+        unassessed = success_flag and constrained
+        strategy_success = None if unassessed else success_flag and verified
 
         entry = {
             "entry_id": _entry_id(
@@ -512,16 +539,18 @@ class OutcomeFeedbackStore:
                 "required_output_type": ctx.get("required_output_type"),
                 "input_structure": ctx.get("input_structure"),
                 "verification_mode": ctx.get("verification_mode"),
-                "completion_condition": ctx.get("completion_condition"),
+                # Keep operator text in the conversation, outside the ranking store.
+                "completion_condition": None,
                 "completion_condition_met": completion_met,
                 "context_complete": ctx.get("context_complete"),
             },
             "task_instance_id": task_instance,
             "success": strategy_success,
+            "assessment": "unassessed" if unassessed else "step",
             "verification_status": "verified" if verified else "failed",
             "failure_category": str(failure_category)[:80] if failure_category else None,
-            "failure_class": failure_class,
-            "counts_toward_reliability": counts_toward_reliability,
+            "failure_class": None if success_flag else failure_class,
+            "counts_toward_reliability": counts_toward_reliability and not unassessed,
             "duration_ms": dur,
             "recovery": (
                 str(outcome.get("recovery"))[:80]
@@ -539,23 +568,21 @@ class OutcomeFeedbackStore:
                 e for e in (store.get("entries") or []) if isinstance(e, dict)
             ]
             # Idempotent: same receipt_id + capability + task_class + success.
-            for existing in entries:
-                if existing.get("entry_id") == entry["entry_id"]:
+            for raw in entries:
+                existing = _reported_outcome(raw)
+                if (existing.get("receipt_id") == receipt_id and existing.get("capability") == capability
+                        and existing.get("success") != entry["success"]):
+                    raise OutcomeFeedbackError("conflicting outcome for the same receipt_id")
+                if (existing.get("entry_id") == entry["entry_id"] or (
+                        existing.get("success") is None and entry["success"] is None
+                        and all(existing.get(k) == entry[k] for k in
+                                ("receipt_id", "capability", "task_class", "comparison_key")))):
                     return {
                         "ingested": False,
                         "idempotent": True,
                         "entry": existing,
                         "authorization_granted": False,
                     }
-                # Conflicting record for same receipt_id with different success.
-                if (
-                    existing.get("receipt_id") == receipt_id
-                    and existing.get("capability") == capability
-                    and existing.get("success") != entry["success"]
-                ):
-                    raise OutcomeFeedbackError(
-                        "conflicting outcome for the same receipt_id"
-                    )
             entries.append(entry)
             if len(entries) > MAX_ENTRIES:
                 entries = entries[-MAX_ENTRIES:]
@@ -599,7 +626,7 @@ class OutcomeFeedbackStore:
         with self._lock:
             store = self._load()
             entries = [
-                e
+                _reported_outcome(e)
                 for e in (store.get("entries") or [])
                 if isinstance(e, dict)
                 and e.get("capability") == capability
@@ -614,7 +641,7 @@ class OutcomeFeedbackStore:
         quality = [
             e
             for e in entries
-            if e.get("counts_toward_reliability") is not False
+            if e.get("counts_toward_reliability") is not False and type(e.get("success")) is bool
         ]
         quality = self._independent_observations(quality)
         successes = [e for e in quality if e.get("success") is True]
@@ -644,6 +671,7 @@ class OutcomeFeedbackStore:
             "comparison_key": ck,
             "sample_size": sample_size,
             "raw_entry_count": len(entries),
+            "unassessed_count": sum(e.get("success") is None for e in entries),
             "verified_success_count": len(successes),
             "failure_count": len(failures),
             "task_instance_count": len(instances),

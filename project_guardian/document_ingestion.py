@@ -59,6 +59,55 @@ class SearchBudgetExceeded(ImportFailure):
         )
 
 
+def coverage_terms(tokens):
+    """Words for diversity only; standalone record numbers must not create
+    artificial novelty. Keep all original text, identifiers and relevance.
+    """
+    words = {word for word in tokens if not word.isdecimal()}
+    return words or set(tokens)
+
+
+def _coverage_order(ranked, query_tokens, limit):
+    """Promote a bounded number of relevant, less repetitive source passages.
+
+    Retain the two strongest raw ranks. Only promote candidates with comparable
+    lexical coverage; a partial match can compete when it shares every explicit
+    numeric query anchor and at least two query terms. No source is certified by
+    this ordering: the same verification and alias reservation still apply.
+    """
+    if limit <= 2 or len(ranked) <= 2:
+        return ranked
+    rows = [(row, set(re.findall(r'\w{3,}', row['text'].casefold()))) for row in ranked]
+    anchors = {term for term in query_tokens if term.isdecimal()}
+    best_overlap = max((len(tokens & query_tokens) for _, tokens in rows), default=0)
+    selected = rows[:2]
+    remaining = rows[2:]
+    # At most the original verification-attempt bound, even for an unusual
+    # caller supplying a larger result limit. All other rows keep raw order.
+    for _ in range(min(limit, SEARCH_MAX_SOURCE_ATTEMPTS) - 2):
+        if not remaining:
+            break
+        sources = {row['source_id'] for row, _ in selected}
+        prior = [coverage_terms(tokens) for _, tokens in selected]
+        def priority(pair):
+            row, tokens = pair
+            overlap = tokens & query_tokens
+            relevant = (len(overlap) >= 2 and anchors <= overlap and
+                        (len(overlap) == best_overlap or
+                         (anchors and 3 * len(overlap) >= 2 * best_overlap)))
+            if not relevant:
+                return -1.0
+            words = coverage_terms(tokens)
+            similarity = max((len(words & other) / max(1, len(words | other))
+                              for other in prior), default=0.0)
+            return row['score'] - 0.65 * similarity + (0.05 if row['source_id'] not in sources else 0)
+        index = max(range(len(remaining)), key=lambda i: priority(remaining[i]))
+        if priority(remaining[index]) < 0:
+            break
+        selected.append(remaining.pop(index))
+    return [row for row, _ in selected + remaining]
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -1123,6 +1172,7 @@ class DocumentLibrary:
         if context_distinct:
             ranked = sorted(found, key=lambda x: (
                 -x['score'], not bool(x.get('recall_reasons')), x['source_id'], x['chunk_id']))
+            ranked = _coverage_order(ranked, tokens, limit)
         else:
             ranked = sorted(found, key=lambda x: (-x['score'], x['chunk_id']))
         matches = self._verified_matches(

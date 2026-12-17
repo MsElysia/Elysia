@@ -378,3 +378,67 @@ def test_map_plan_to_outstanding():
     )
     assert steps[0].startswith("local.documents.search:")
     assert "catalog" in steps[0]
+
+
+def test_dashboard_replan_is_scoped_to_the_reviewed_revision(store, research_docs, monkeypatch):
+    """Run the real proposal handler with a disposable store and no provider."""
+    import ast
+    import json
+    from types import SimpleNamespace
+    from project_guardian import local_memory_chat
+
+    cid = store.create(objective="Find the catalog entry")["conversation_id"]
+    record = store.commit_operator_task_state(
+        cid, expected_revision=0, outstanding_steps=["Find label"], next_safe_action="Find label",
+    )["conversation"]
+    step = record["task_steps"][0]["step_id"]
+    bound = store.bind_operator_step(
+        cid, expected_revision=record["checkpoint_revision"], step_id=step,
+        capability="local.documents.search", arguments={"query": "nonexistent-widget-xyz"},
+    )
+    with pytest.raises(ContinuityError):
+        store.execute_verified_bound_step(
+            cid, expected_revision=bound["conversation"]["checkpoint_revision"], step_id=step,
+            authorize_record_completion=True, authorize_documents_search=True, documents_folder=str(research_docs),
+        )
+    record = store.get(cid)
+    data = {"conversation_id": cid, "step_id": step, "expected_revision": 0}
+    source = _ROOT / "project_guardian" / "ui_control_panel.py"
+    method = next(n for n in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+                  if isinstance(n, ast.FunctionDef) and n.name == "api_composition_propose_replan")
+    method.decorator_list = []
+    scope = {
+        "request": SimpleNamespace(remote_addr="127.0.0.1", get_json=lambda **kw: dict(data)),
+        "_is_loopback_addr": lambda addr: addr == "127.0.0.1",
+        "self": SimpleNamespace(_conversation_store=lambda: store, _contained_startup_active=lambda: True),
+        "jsonify": lambda payload: payload,
+    }
+    exec(compile(ast.Module([method], type_ignores=[]), str(source), "exec"), scope)
+    propose = scope[method.name]
+    calls = []
+
+    def generate(messages, **kw):
+        calls.append(messages)
+        if len(calls) == 2:
+            store.commit_operator_task_state(
+                cid, expected_revision=record["checkpoint_revision"], outstanding_steps=["Other work"],
+                next_safe_action="Other work",
+            )
+        return json.dumps({"objective": "wrong goal", "revision_reason": "new search",
+                           "steps": [{"capability": "local.documents.search", "expected_outcome": "Check catalog", "notes": "query: Harbor Kelp"}]})
+
+    monkeypatch.setattr(local_memory_chat, "configured_local_model_name", lambda: "fixture")
+    monkeypatch.setattr(local_memory_chat, "LocalOllama", lambda name: SimpleNamespace(generate=generate))
+    assert propose()[1] == 409
+    data["expected_revision"] = True
+    assert propose()[1] == 400
+    assert not calls
+    data["expected_revision"] = record["checkpoint_revision"]
+    result = propose()
+    assert isinstance(result, dict), result
+    assert result["expected_revision"] == record["checkpoint_revision"]
+    assert result["validated"]["objective"] == record["objective"]
+    assert result["authorization_granted"] is False and result["validated"]["executable"] is False
+    assert store.get(cid) == record
+    assert propose()[1] == 409
+    assert store.get(cid)["outstanding_steps"] == ["Other work"]

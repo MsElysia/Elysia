@@ -2221,6 +2221,25 @@ CONTROL_PANEL_TEMPLATE = """
 
         window._taskStateSnapshot = null;
         window._taskStateLoadGeneration = 0;
+        window._clearStepGrants = function() {
+            ['calculator', 'documents', 'assemble', 'draft', 'compose-aggregate',
+             'compose-synthesize', 'compose-extract', 'compose-extract-records', 'record'].forEach(function(name) {
+                var input = document.getElementById('authorize-step-' + name);
+                if (input) input.checked = false;
+            });
+        };
+
+        window._resetStepReview = function(stepId) {
+            window._planEvaluation = window._planReplan = window._replanOwner = null;
+            window._selectedPlanStepId = stepId || '';
+            var selected = document.getElementById('plan-selected-step');
+            if (selected) selected.textContent = window._selectedPlanStepId || 'none';
+            ['plan-eval-view', 'plan-replan-view'].forEach(function(key) {
+                var el = document.getElementById(key);
+                if (el) el.textContent = '';
+            });
+        };
+
         window._estimateReopenPending = new Set();
         window._estimateDraftText = '';
         window._estimateDraftConversationId = null;
@@ -2309,6 +2328,8 @@ CONTROL_PANEL_TEMPLATE = """
             // A late mutation callback for a different conversation cannot clear or restore this one.
             if (conversationId && conversationId !== window._currentTaskConversation()) return;
             var generation = ++window._taskStateLoadGeneration;
+            window._clearStepGrants();
+            window._resetStepReview();
             window._clearEstimatePresentation();
             if (!conversationId) {
                 if (panel) panel.style.display = 'none';
@@ -2439,24 +2460,8 @@ CONTROL_PANEL_TEMPLATE = """
                         }
                     }
                     window._renderEstimatePresentation(conv, conversationId);
-                    var calcAuth = document.getElementById('authorize-step-calculator');
-                    var docsAuth = document.getElementById('authorize-step-documents');
-                    var assembleAuth = document.getElementById('authorize-step-assemble');
-                    var draftAuth = document.getElementById('authorize-step-draft');
-                    var composeAggAuth = document.getElementById('authorize-step-compose-aggregate');
-                    var composeSynAuth = document.getElementById('authorize-step-compose-synthesize');
-                    var composeExtAuth = document.getElementById('authorize-step-compose-extract');
-                    var composeExtRecAuth = document.getElementById('authorize-step-compose-extract-records');
-                    var recAuth = document.getElementById('authorize-step-record');
-                    if (calcAuth) calcAuth.checked = false;
-                    if (docsAuth) docsAuth.checked = false;
-                    if (assembleAuth) assembleAuth.checked = false;
-                    if (draftAuth) draftAuth.checked = false;
-                    if (composeAggAuth) composeAggAuth.checked = false;
-                    if (composeSynAuth) composeSynAuth.checked = false;
-                    if (composeExtAuth) composeExtAuth.checked = false;
-                    if (composeExtRecAuth) composeExtRecAuth.checked = false;
-                    if (recAuth) recAuth.checked = false;
+                    window._clearStepGrants();
+                    window._resetStepReview();
                     if (saveStatus) saveStatus.textContent = '';
                 })
                 .catch(function(err) {
@@ -2756,6 +2761,8 @@ CONTROL_PANEL_TEMPLATE = """
             var authComposeExt = !!(document.getElementById('authorize-step-compose-extract') || {}).checked;
             var authComposeExtRec = !!(document.getElementById('authorize-step-compose-extract-records') || {}).checked;
             var authRec = !!(document.getElementById('authorize-step-record') || {}).checked;
+            // Snapshot once. A rejection or a second click must require fresh checks.
+            window._clearStepGrants();
             var docsFolder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
             if (!authRec || (!authCalc && !authDocs && !authAssemble && !authDraft && !authComposeAgg && !authComposeSyn && !authComposeExt && !authComposeExtRec)) {
@@ -2766,6 +2773,12 @@ CONTROL_PANEL_TEMPLATE = """
                 if (saveStatus) saveStatus.textContent = 'Document search requires an absolute folder path for this request.';
                 return;
             }
+            var generation = window._taskStateLoadGeneration;
+            var current = function() {
+                return id === window._currentTaskConversation() && generation === window._taskStateLoadGeneration;
+            };
+            // A failed execution can change evidence without advancing the revision.
+            window._resetStepReview(window._selectedPlanStepId);
             if (saveStatus) saveStatus.textContent = 'Executing authorized bound step...';
             fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
                 method: 'POST',
@@ -2786,6 +2799,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (!current()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) saveStatus.textContent = 'Execute rejected: ' + (data.error || res.status);
@@ -2800,7 +2814,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window.loadTaskStatePanel(id);
                     window.refreshConversations();
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Execute failed: ' + err; });
+                .catch(function(err) { if (current() && saveStatus) saveStatus.textContent = 'Execute failed: ' + err; });
         };
 
         window.reopenTaskStep = function(stepId) {
@@ -2811,6 +2825,8 @@ CONTROL_PANEL_TEMPLATE = """
             if (window._estimateReopenPending.has(id)) return;
             window._estimateReopenPending.add(id);
             ++window._taskStateLoadGeneration;
+            window._clearStepGrants();
+            window._resetStepReview();
             window._clearEstimatePresentation();
             if (saveStatus) saveStatus.textContent = 'Reopening step...';
             return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/reopen', {
@@ -2954,9 +2970,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.selectPlanStep = function(stepId) {
-            window._selectedPlanStepId = stepId || '';
-            var el = document.getElementById('plan-selected-step');
-            if (el) el.textContent = window._selectedPlanStepId || 'none';
+            window._resetStepReview(stepId);
             window._planStatus('Selected step ' + (window._selectedPlanStepId || 'none') + ' for evaluate/replan.');
         };
 
@@ -3141,6 +3155,25 @@ CONTROL_PANEL_TEMPLATE = """
                 });
         };
 
+        // Even two proposals for the same step and revision have distinct owners.
+        window._beginStepReview = function(id, stepId) {
+            window._resetStepReview(stepId);
+            var revision = function() {
+                return Number((document.getElementById('task-state-expected-revision') || {}).value || 0);
+            };
+            var generation = window._taskStateLoadGeneration;
+            var owner = {
+                revision: revision(),
+                current: function() {
+                    return owner === window._replanOwner && id === window._currentTaskConversation() &&
+                        stepId === window._selectedPlanStepId && generation === window._taskStateLoadGeneration &&
+                        owner.revision === revision();
+                }
+            };
+            window._replanOwner = owner;
+            return owner;
+        };
+
         window.evaluateSelectedPlanStep = function() {
             var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
             var stepId = window._selectedPlanStepId;
@@ -3149,6 +3182,7 @@ CONTROL_PANEL_TEMPLATE = """
                 window._planStatus('Select a conversation step first.');
                 return;
             }
+            var owner = window._beginStepReview(id, stepId);
             window._planStatus('Evaluating selected step (host verification)...');
             fetch('/api/composition/evaluate-step', {
                 method: 'POST',
@@ -3157,6 +3191,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (!owner.current()) return;
                     var data = res.data || {};
                     window._planEvaluation = data.evaluation || null;
                     if (view) {
@@ -3176,12 +3211,13 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus(evMetMessage(data.evaluation));
                 })
                 .catch(function(err) {
-                    window._planStatus('Evaluate failed: ' + err);
+                    if (owner.current()) window._planStatus('Evaluate failed: ' + err);
                 });
         };
 
         function evMetMessage(ev) {
             ev = ev || {};
+            if (ev.review_required === true) return 'Review the saved result against your objective.';
             if (ev.met === true) return 'Step met expected outcome.';
             if (ev.replanning_recommended) return 'Step insufficient — replan recommended (not auto-executed).';
             return 'Step not met.';
@@ -3195,23 +3231,32 @@ CONTROL_PANEL_TEMPLATE = """
                 window._planStatus('Select a conversation step first.');
                 return;
             }
+            var owner = window._beginStepReview(id, stepId);
             window._planStatus('Proposing host-validated replan (will not execute)...');
             fetch('/api/composition/propose-replan', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ conversation_id: id, step_id: stepId })
+                body: JSON.stringify({ conversation_id: id, step_id: stepId, expected_revision: owner.revision })
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (!owner.current()) return;
                     var data = res.data || {};
-                    if (!data.success) {
+                    if (!data.success || res.status >= 400) {
                         window._planReplan = null;
                         if (view) view.textContent = JSON.stringify(data, null, 2);
                         window._planStatus('Replan propose failed: ' + (data.error || ('HTTP ' + res.status)));
                         return;
                     }
+                    if (data.conversation_id !== id || data.step_id !== stepId || data.expected_revision !== owner.revision ||
+                        !data.evaluation || data.evaluation.met !== false || !data.validated || data.validated.ok !== true ||
+                        data.validated.executable === true || data.validated.authorization_granted === true ||
+                        !Array.isArray(data.validated.steps) || !data.validated.steps.length) {
+                        window._planStatus('Replan does not match this step. Propose again.');
+                        return;
+                    }
                     window._planReplan = data;
-                    window._planEvaluation = data.evaluation || window._planEvaluation;
+                    window._planEvaluation = data.evaluation;
                     var lines = [];
                     lines.push('authorization_granted: ' + String(data.authorization_granted === true));
                     lines.push('executable: ' + String((data.validated || {}).executable === true));
@@ -3228,7 +3273,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Replan validated. Apply without executing, then authorize the new step.');
                 })
                 .catch(function(err) {
-                    window._planStatus('Replan propose failed: ' + err);
+                    if (owner.current()) window._planStatus('Replan propose failed: ' + err);
                 });
         };
 
@@ -3236,11 +3281,13 @@ CONTROL_PANEL_TEMPLATE = """
             var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
             var stepId = window._selectedPlanStepId;
             var data = window._planReplan;
-            var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
-            if (!id || !stepId || !data || !data.validated) {
+            var owner = window._replanOwner;
+            if (!data || !owner || !owner.current()) {
                 window._planStatus('Propose a replan first.');
                 return;
             }
+            window._planReplan = null;
+            window._clearStepGrants();
             window._planStatus('Applying replan to task state (no execution)...');
             fetch('/api/composition/apply-replan', {
                 method: 'POST',
@@ -3248,15 +3295,16 @@ CONTROL_PANEL_TEMPLATE = """
                 body: JSON.stringify({
                     conversation_id: id,
                     step_id: stepId,
-                    expected_revision: expected,
+                    expected_revision: owner.revision,
                     validated: data.validated,
-                    evaluation: data.evaluation || window._planEvaluation || {}
+                    evaluation: data.evaluation
                 })
             })
                 .then(function(r) { return r.json().then(function(body) { return { status: r.status, data: body }; }); })
                 .then(function(res) {
+                    if (!owner.current()) return;
                     var body = res.data || {};
-                    if (!body.success) {
+                    if (!body.success || res.status >= 400) {
                         window._planStatus('Apply replan failed: ' + (body.error || ('HTTP ' + res.status)));
                         return;
                     }
@@ -3268,7 +3316,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (typeof window.loadTaskStatePanel === 'function') window.loadTaskStatePanel(id);
                 })
                 .catch(function(err) {
-                    window._planStatus('Apply replan failed: ' + err);
+                    if (owner.current()) window._planStatus('Apply replan failed: ' + err);
                 });
         };
 
@@ -5260,6 +5308,13 @@ class UIControlPanel:
 
             try:
                 store = self._conversation_store()
+                record = store.get(conversation_id)
+                revision = int(record.get("checkpoint_revision") or 0)
+                expected = data.get("expected_revision", revision)
+                if type(expected) is not int or expected < 0:
+                    return jsonify({"success": False, "error": "expected_revision invalid"}), 400
+                if expected != revision:
+                    return jsonify({"success": False, "error": "Refresh the task before replanning."}), 409
                 evaluated = store.evaluate_bound_step(
                     conversation_id,
                     step_id=step_id,
@@ -5287,7 +5342,6 @@ class UIControlPanel:
                     "blocker": True,
                 }), 409
 
-            record = store.get(conversation_id)
             steps = record.get("task_steps") or []
             failed = next((s for s in steps if s.get("step_id") == step_id), {})
             adaptive = (
@@ -5362,6 +5416,14 @@ class UIControlPanel:
                     "detail": str(exc)[:200],
                     "evaluation": evaluation,
                 }), 503
+            # A failed action may change step evidence at the same revision.
+            try:
+                current = store.get(conversation_id)
+            except ContinuityError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
+            if any(record.get(key) != current.get(key) for key in
+                   ("checkpoint_revision", "task_steps", "objective", "constraints", "completion_condition")):
+                return jsonify({"success": False, "error": "Task changed during replanning. Refresh and retry."}), 409
             proposed = parse_model_plan_json(raw)
             if proposed is None:
                 return jsonify({
@@ -5408,6 +5470,7 @@ class UIControlPanel:
                 }), 422
             return jsonify({
                 "success": True,
+                "expected_revision": revision,
                 "conversation_id": conversation_id,
                 "step_id": step_id,
                 "evaluation": evaluation,

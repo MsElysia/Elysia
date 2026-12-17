@@ -2103,6 +2103,7 @@ CONTROL_PANEL_TEMPLATE = """
                 .catch(function(err) { result.textContent = 'Search failed: ' + err; });
         };
         window.loadChatHistory = function(id) {
+            var epoch = window._conversationEpoch;
             var view = document.getElementById('chat-history');
             var active = window._activeConversationId;
             if (!view || (id && active && id !== active)) return;
@@ -2110,7 +2111,8 @@ CONTROL_PANEL_TEMPLATE = """
             var generation = (window._chatHistoryGeneration || 0) + 1;
             window._chatHistoryGeneration = generation;
             var current = function() {
-                return generation === window._chatHistoryGeneration && active === window._activeConversationId;
+                return generation === window._chatHistoryGeneration && epoch === window._conversationEpoch
+                    && id === window._activeConversationId;
             };
             if (!id) { view.textContent = ''; return; }
             view.textContent = 'Loading saved history...';
@@ -2147,9 +2149,15 @@ CONTROL_PANEL_TEMPLATE = """
             var sel = document.getElementById('conversation-select');
             var status = document.getElementById('conversation-continuity-status');
             if (!sel) return;
+            var epoch = window._conversationEpoch;
+            var request = ++window._conversationListRequest;
+            var currentList = function() {
+                return epoch === window._conversationEpoch && request === window._conversationListRequest;
+            };
             fetch('/api/conversations')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
+                    if (!currentList()) return;
                     var rows = (data && data.conversations) || [];
                     var current = window._activeConversationId || '';
                     sel.innerHTML = '<option value="">New conversation</option>';
@@ -2164,6 +2172,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (status && !current) status.textContent = 'No conversation selected.';
                 })
                 .catch(function(err) {
+                    if (!currentList()) return;
                     if (status) status.textContent = 'Could not load conversations: ' + err;
                 });
         };
@@ -2171,6 +2180,8 @@ CONTROL_PANEL_TEMPLATE = """
         window.startNewConversation = function() {
             var status = document.getElementById('conversation-continuity-status');
             var view = document.getElementById('conversation-checkpoint-view');
+            var navigation = ++window._navigationRequest;
+            window._navigationPending = true;
             fetch('/api/conversations', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -2178,18 +2189,25 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
-                    if (!data || !data.success) {
+                    if (navigation !== window._navigationRequest) return;
+                    if (!data || !data.success || !data.conversation_id) {
                         if (status) status.textContent = (data && data.error) || 'Create failed';
                         return;
                     }
-                    window._activeConversationId = data.conversation_id;
+                    window._activateConversation(data.conversation_id);
                     window.loadChatHistory(data.conversation_id);
                     if (status) status.textContent = 'Started ' + data.conversation_id + ' (no authorization carried).';
                     if (view) view.textContent = '';
                     window.refreshConversations();
                     window.loadTaskStatePanel(data.conversation_id);
                 })
-                .catch(function(err) { if (status) status.textContent = 'Create error: ' + err; });
+                .catch(function(err) {
+                    if (navigation !== window._navigationRequest) return;
+                    if (status) status.textContent = 'Create error: ' + err;
+                })
+                .finally(function() {
+                    if (navigation === window._navigationRequest) window._navigationPending = false;
+                });
         };
 
         window.resumeSelectedConversation = function() {
@@ -2201,14 +2219,17 @@ CONTROL_PANEL_TEMPLATE = """
                 if (status) status.textContent = 'Select a saved conversation to resume.';
                 return;
             }
+            var navigation = ++window._navigationRequest;
+            window._navigationPending = true;
             fetch('/api/conversations/' + encodeURIComponent(id) + '/resume', { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
-                    if (!data || !data.success) {
+                    if (navigation !== window._navigationRequest) return;
+                    if (!data || !data.success || data.conversation_id !== id) {
                         if (status) status.textContent = (data && data.error) || 'Resume failed';
                         return;
                     }
-                    window._activeConversationId = id;
+                    window._activateConversation(id);
                     window.loadChatHistory(id);
                     var recovered = data.continuity_recovered ? 'recovered' : 'partial';
                     var missing = (data.missing || []).join(', ') || 'none';
@@ -2218,17 +2239,22 @@ CONTROL_PANEL_TEMPLATE = """
                             ' · authorization not inherited.';
                     }
                     if (view) view.textContent = JSON.stringify(data.checkpoint || { note: 'No checkpoint yet' }, null, 2);
-                    var calc = document.getElementById('allow-labor-calculator');
-                    if (calc) calc.checked = false;
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (status) status.textContent = 'Resume error: ' + err; });
+                .catch(function(err) {
+                    if (navigation !== window._navigationRequest) return;
+                    if (status) status.textContent = 'Resume error: ' + err;
+                })
+                .finally(function() {
+                    if (navigation === window._navigationRequest) window._navigationPending = false;
+                });
         };
 
         window.saveConversationCheckpoint = function() {
+            if (window._navigationPending) return;
             var status = document.getElementById('conversation-continuity-status');
             var view = document.getElementById('conversation-checkpoint-view');
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
             if (!id) {
                 if (status) status.textContent = 'No active conversation to checkpoint.';
                 return;
@@ -2236,6 +2262,7 @@ CONTROL_PANEL_TEMPLATE = """
             fetch('/api/conversations/' + encodeURIComponent(id) + '/checkpoint', { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
+                    if (id !== window._currentTaskConversation()) return;
                     if (!data || !data.success) {
                         if (status) status.textContent = (data && data.error) || 'Checkpoint failed';
                         return;
@@ -2244,11 +2271,75 @@ CONTROL_PANEL_TEMPLATE = """
                     if (view) view.textContent = JSON.stringify(data.checkpoint || {}, null, 2);
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (status) status.textContent = 'Checkpoint error: ' + err; });
+                .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
+                    if (status) status.textContent = 'Checkpoint error: ' + err;
+                });
         };
 
         window._taskStateSnapshot = null;
+        // Navigation requests can finish out of order. Each successful activation
+        // starts a new UI lifetime, even when returning to the same saved ID.
+        window._navigationRequest = 0;
+        window._conversationListRequest = 0;
+        window._conversationEpoch = 0;
+        window._navigationPending = false;
+        window._conversationReady = function() {
+            var sel = document.getElementById('conversation-select');
+            if (!window._navigationPending && (!sel || sel.value === (window._activeConversationId || ''))) return true;
+            var status = document.getElementById('conversation-continuity-status');
+            if (status) status.textContent = 'Start or resume the selected conversation first.';
+            return false;
+        };
+        window._activateConversation = function(id, sentMessage) {
+            window._navigationPending = false;
+            ++window._conversationEpoch;
+            window._chatPending = false;
+            window._activeConversationId = id;
+            window._taskStateSnapshot = null;
+            window._planValidated = window._planReplan = window._planEvaluation = null;
+            window._planOwner = window._replanOwner = null;
+            window._selectedPlanStepId = '';
+            window._clearStepGrants();
+            ['allow-labor-calculator', 'allow-documents-search'].forEach(function(key) {
+                var box = document.getElementById(key);
+                if (box) box.checked = false;
+            });
+            ['documents-search-folder', 'plan-goal-input', 'task-state-outstanding',
+             'task-state-next-action', 'task-state-expected-revision'].forEach(function(key) {
+                var input = document.getElementById(key);
+                if (input) input.value = '';
+            });
+            ['chat-history', 'api-chat-result', 'conversation-checkpoint-view', 'task-state-objective',
+             'task-steps-list', 'task-state-save-status', 'plan-validated-view', 'plan-eval-view',
+             'plan-replan-view', 'plan-ranking-view', 'plan-selected-step', 'plan-progress-status'].forEach(function(key) {
+                var view = document.getElementById(key);
+                if (view) view.textContent = '';
+            });
+            var panel = document.getElementById('task-state-panel');
+            if (panel) panel.style.display = 'none';
+            var sel = document.getElementById('conversation-select');
+            if (sel) {
+                sel.value = id;
+                if (sel.value !== id) {
+                    var option = document.createElement('option');
+                    option.value = option.textContent = id;
+                    sel.appendChild(option);
+                    sel.value = id;
+                }
+            }
+            var message = document.getElementById('api-chat-message');
+            if (message && (sentMessage === undefined || message.value === sentMessage)) message.value = '';
+        };
+
         window._taskStateLoadGeneration = 0;
+        window._clearStepGrants = function() {
+            ['calculator', 'documents', 'assemble', 'draft', 'compose-aggregate',
+             'compose-synthesize', 'compose-extract', 'compose-extract-records', 'record'].forEach(function(name) {
+                var input = document.getElementById('authorize-step-' + name);
+                if (input) input.checked = false;
+            });
+        };
         window._estimateReopenPending = new Set();
         window._estimateDraftText = '';
         window._estimateDraftConversationId = null;
@@ -2467,24 +2558,7 @@ CONTROL_PANEL_TEMPLATE = """
                         }
                     }
                     window._renderEstimatePresentation(conv, conversationId);
-                    var calcAuth = document.getElementById('authorize-step-calculator');
-                    var docsAuth = document.getElementById('authorize-step-documents');
-                    var assembleAuth = document.getElementById('authorize-step-assemble');
-                    var draftAuth = document.getElementById('authorize-step-draft');
-                    var composeAggAuth = document.getElementById('authorize-step-compose-aggregate');
-                    var composeSynAuth = document.getElementById('authorize-step-compose-synthesize');
-                    var composeExtAuth = document.getElementById('authorize-step-compose-extract');
-                    var composeExtRecAuth = document.getElementById('authorize-step-compose-extract-records');
-                    var recAuth = document.getElementById('authorize-step-record');
-                    if (calcAuth) calcAuth.checked = false;
-                    if (docsAuth) docsAuth.checked = false;
-                    if (assembleAuth) assembleAuth.checked = false;
-                    if (draftAuth) draftAuth.checked = false;
-                    if (composeAggAuth) composeAggAuth.checked = false;
-                    if (composeSynAuth) composeSynAuth.checked = false;
-                    if (composeExtAuth) composeExtAuth.checked = false;
-                    if (composeExtRecAuth) composeExtRecAuth.checked = false;
-                    if (recAuth) recAuth.checked = false;
+                    window._clearStepGrants();
                     if (saveStatus) saveStatus.textContent = '';
                 })
                 .catch(function(err) {
@@ -2518,7 +2592,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.bindLaborStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2534,6 +2609,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) saveStatus.textContent = 'Bind rejected: ' + (data.error || res.status);
@@ -2542,11 +2618,15 @@ CONTROL_PANEL_TEMPLATE = """
                     if (saveStatus) saveStatus.textContent = 'Bound calculator.labor · r' + ((data.checkpoint || {}).revision || '?');
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
+                .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
+                    if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err;
+                });
         };
 
         window.bindDocumentsStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             var folder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
@@ -2574,6 +2654,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) saveStatus.textContent = 'Bind rejected: ' + (data.error || res.status);
@@ -2582,11 +2663,15 @@ CONTROL_PANEL_TEMPLATE = """
                     if (saveStatus) saveStatus.textContent = 'Bound local.documents.search · r' + ((data.checkpoint || {}).revision || '?');
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
+                .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
+                    if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err;
+                });
         };
 
         window.bindAssembleStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2615,6 +2700,7 @@ CONTROL_PANEL_TEMPLATE = """
                     }).then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); });
                 })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     if (!res) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
@@ -2624,11 +2710,15 @@ CONTROL_PANEL_TEMPLATE = """
                     if (saveStatus) saveStatus.textContent = 'Bound estimate.assemble · r' + ((data.checkpoint || {}).revision || '?');
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
+                .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
+                    if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err;
+                });
         };
 
         window.bindDraftStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2656,6 +2746,7 @@ CONTROL_PANEL_TEMPLATE = """
                     }).then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); });
                 })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     if (!res) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
@@ -2665,11 +2756,15 @@ CONTROL_PANEL_TEMPLATE = """
                     if (saveStatus) saveStatus.textContent = 'Bound estimate.draft · r' + ((data.checkpoint || {}).revision || '?');
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
+                .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
+                    if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err;
+                });
         };
 
         window.bindComposeAggregateStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2699,6 +2794,7 @@ CONTROL_PANEL_TEMPLATE = """
                     }).then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); });
                 })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     if (!res) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
@@ -2708,11 +2804,15 @@ CONTROL_PANEL_TEMPLATE = """
                     if (saveStatus) saveStatus.textContent = 'Bound compose.aggregate_usd · r' + ((data.checkpoint || {}).revision || '?');
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
+                .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
+                    if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err;
+                });
         };
 
         window.bindComposeSynthesizeStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2759,6 +2859,7 @@ CONTROL_PANEL_TEMPLATE = """
                     }).then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); });
                 })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     if (!res) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
@@ -2768,11 +2869,15 @@ CONTROL_PANEL_TEMPLATE = """
                     if (saveStatus) saveStatus.textContent = 'Bound compose.synthesize · r' + ((data.checkpoint || {}).revision || '?');
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
+                .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
+                    if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err;
+                });
         };
 
         window.executeBoundStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (!window._conversationReady()) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             var authCalc = !!(document.getElementById('authorize-step-calculator') || {}).checked;
@@ -2794,6 +2899,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (saveStatus) saveStatus.textContent = 'Document search requires an absolute folder path for this request.';
                 return;
             }
+            window._clearStepGrants();
             if (saveStatus) saveStatus.textContent = 'Executing authorized bound step...';
             fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
                 method: 'POST',
@@ -2814,6 +2920,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) saveStatus.textContent = 'Execute rejected: ' + (data.error || res.status);
@@ -2828,11 +2935,15 @@ CONTROL_PANEL_TEMPLATE = """
                     window.loadTaskStatePanel(id);
                     window.refreshConversations();
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Execute failed: ' + err; });
+                .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
+                    if (saveStatus) saveStatus.textContent = 'Execute failed: ' + err;
+                });
         };
 
         window.reopenTaskStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
@@ -2866,7 +2977,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.completeTaskStep = function(stepId) {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (window._navigationPending) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) {
@@ -2881,6 +2993,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) saveStatus.textContent = 'Completion rejected: ' + (data.error || ('HTTP ' + res.status));
@@ -2900,6 +3013,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window.refreshConversations();
                 })
                 .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
                     if (saveStatus) saveStatus.textContent = 'Completion failed: ' + err;
                 });
         };
@@ -2921,7 +3035,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.saveTaskState = function() {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (!window._conversationReady()) return;
+            var id = window._activeConversationId;
             var saveStatus = document.getElementById('task-state-save-status');
             var view = document.getElementById('conversation-checkpoint-view');
             if (!id) {
@@ -2948,6 +3063,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (id !== window._currentTaskConversation()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) {
@@ -2967,6 +3083,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window.refreshConversations();
                 })
                 .catch(function(err) {
+                    if (id !== window._currentTaskConversation()) return;
                     if (saveStatus) saveStatus.textContent = 'Save failed: ' + err;
                 });
         };
@@ -2976,12 +3093,26 @@ CONTROL_PANEL_TEMPLATE = """
         window._planEvaluation = null;
         window._selectedPlanStepId = '';
 
+        // A proposal is advisory and belongs to one goal or one step at one revision.
+        window._planScope = function(forStep) {
+            var objective = (document.getElementById('task-state-objective') || {}).textContent;
+            var goal = (document.getElementById('plan-goal-input') || {}).value || objective || '';
+            return JSON.stringify([window._conversationEpoch, window._activeConversationId || '',
+                (document.getElementById('task-state-expected-revision') || {}).value,
+                forStep ? window._selectedPlanStepId : goal.trim()]);
+        };
+
         window._planStatus = function(msg) {
             var el = document.getElementById('plan-progress-status');
             if (el) el.textContent = msg || '';
         };
 
         window.selectPlanStep = function(stepId) {
+            window._planEvaluation = window._planReplan = window._replanOwner = null;
+            ['plan-eval-view', 'plan-replan-view'].forEach(function(key) {
+                var el = document.getElementById(key);
+                if (el) el.textContent = '';
+            });
             window._selectedPlanStepId = stepId || '';
             var el = document.getElementById('plan-selected-step');
             if (el) el.textContent = window._selectedPlanStepId || 'none';
@@ -2998,6 +3129,9 @@ CONTROL_PANEL_TEMPLATE = """
                 window._planStatus('Enter a goal before proposing a plan.');
                 return;
             }
+            var owner = {scope: window._planScope(false)};
+            window._planOwner = owner;
+            window._planValidated = null;
             window._planStatus('Proposing plan via local model (not an execution grant)...');
             if (view) view.textContent = 'Working...';
             fetch('/api/composition/propose', {
@@ -3007,6 +3141,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (owner !== window._planOwner || owner.scope !== window._planScope(false)) return;
                     var data = res.data || {};
                     if (!data.success) {
                         window._planValidated = null;
@@ -3050,11 +3185,13 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Plan validated. Apply to task state, then authorize each step separately.');
                 })
                 .catch(function(err) {
+                    if (owner !== window._planOwner || owner.scope !== window._planScope(false)) return;
                     window._planStatus('Propose failed: ' + err);
                 });
         };
 
         window.rankCapabilitiesForGoal = function() {
+            var scope = window._planScope(false);
             var rankView = document.getElementById('plan-ranking-view');
             var validated = window._planValidated || {};
             var candidates = (validated.steps || []).map(function(s) {
@@ -3075,6 +3212,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (scope !== window._planScope(false)) return;
                     var data = res.data || {};
                     if (res.status >= 400 || data.success === false) {
                         if (rankView) rankView.textContent = JSON.stringify(data, null, 2);
@@ -3100,21 +3238,24 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Ranking refreshed (still not an execution grant).');
                 })
                 .catch(function(err) {
+                    if (scope !== window._planScope(false)) return;
                     window._planStatus('Ranking failed: ' + err);
                 });
         };
 
         window.applyValidatedPlanToTaskState = function() {
+            if (!window._conversationReady()) return;
             var validated = window._planValidated;
             var saveStatus = document.getElementById('task-state-save-status');
             var outEl = document.getElementById('task-state-outstanding');
             var nextEl = document.getElementById('task-state-next-action');
             var goalEl = document.getElementById('plan-goal-input');
-            if (!validated || !(validated.steps || []).length) {
+            if (!validated || !(validated.steps || []).length ||
+                !window._planOwner || window._planOwner.scope !== window._planScope(false)) {
                 window._planStatus('Propose and validate a plan first.');
                 return;
             }
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
             var goal = ((goalEl && goalEl.value) || '').trim();
             var createThen = function(conversationId) {
                 var steps = (validated.steps || []).map(function(s) {
@@ -3127,7 +3268,6 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Start or resume a conversation, then save task state.');
                     return;
                 }
-                window._activeConversationId = conversationId;
                 if (typeof window.saveTaskState === 'function') window.saveTaskState();
                 else if (saveStatus) saveStatus.textContent = 'Task state helper unavailable.';
             };
@@ -3135,6 +3275,9 @@ CONTROL_PANEL_TEMPLATE = """
                 createThen(id);
                 return;
             }
+            var owner = window._planOwner;
+            var navigation = ++window._navigationRequest;
+            window._navigationPending = true;
             fetch('/api/conversations', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -3146,31 +3289,29 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (navigation !== window._navigationRequest || owner !== window._planOwner || owner.scope !== window._planScope(false)) return;
                     var data = res.data || {};
                     var cid = data.conversation_id;
                     if (!cid) {
                         window._planStatus('Could not create conversation: ' + (data.error || ('HTTP ' + res.status)));
                         return;
                     }
-                    window._activeConversationId = cid;
-                    var sel = document.getElementById('conversation-select');
-                    if (sel) {
-                        var opt = document.createElement('option');
-                        opt.value = cid;
-                        opt.textContent = data.title || cid;
-                        sel.appendChild(opt);
-                        sel.value = cid;
-                    }
+                    window._activateConversation(cid);
                     createThen(cid);
                     if (typeof window.refreshConversations === 'function') window.refreshConversations();
                 })
                 .catch(function(err) {
+                    if (navigation !== window._navigationRequest || owner !== window._planOwner || owner.scope !== window._planScope(false)) return;
                     window._planStatus('Conversation create failed: ' + err);
+                })
+                .finally(function() {
+                    if (navigation === window._navigationRequest) window._navigationPending = false;
                 });
         };
 
         window.evaluateSelectedPlanStep = function() {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
+            var scope = window._planScope(true);
             var stepId = window._selectedPlanStepId;
             var view = document.getElementById('plan-eval-view');
             if (!id || !stepId) {
@@ -3185,6 +3326,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (scope !== window._planScope(true)) return;
                     var data = res.data || {};
                     window._planEvaluation = data.evaluation || null;
                     if (view) {
@@ -3204,6 +3346,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus(evMetMessage(data.evaluation));
                 })
                 .catch(function(err) {
+                    if (scope !== window._planScope(true)) return;
                     window._planStatus('Evaluate failed: ' + err);
                 });
         };
@@ -3216,13 +3359,16 @@ CONTROL_PANEL_TEMPLATE = """
         }
 
         window.proposeReplanForSelectedStep = function() {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var id = window._activeConversationId;
             var stepId = window._selectedPlanStepId;
             var view = document.getElementById('plan-replan-view');
             if (!id || !stepId) {
                 window._planStatus('Select a conversation step first.');
                 return;
             }
+            var owner = {scope: window._planScope(true)};
+            window._replanOwner = owner;
+            window._planReplan = null;
             window._planStatus('Proposing host-validated replan (will not execute)...');
             fetch('/api/composition/propose-replan', {
                 method: 'POST',
@@ -3231,6 +3377,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (owner !== window._replanOwner || owner.scope !== window._planScope(true)) return;
                     var data = res.data || {};
                     if (!data.success) {
                         window._planReplan = null;
@@ -3256,16 +3403,20 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Replan validated. Apply without executing, then authorize the new step.');
                 })
                 .catch(function(err) {
+                    if (owner !== window._replanOwner || owner.scope !== window._planScope(true)) return;
                     window._planStatus('Replan propose failed: ' + err);
                 });
         };
 
         window.applyProposedReplan = function() {
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            if (!window._conversationReady()) return;
+            var id = window._activeConversationId;
+            var scope = window._planScope(true);
             var stepId = window._selectedPlanStepId;
             var data = window._planReplan;
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
-            if (!id || !stepId || !data || !data.validated) {
+            if (!id || !stepId || !data || !data.validated ||
+                !window._replanOwner || window._replanOwner.scope !== scope) {
                 window._planStatus('Propose a replan first.');
                 return;
             }
@@ -3283,6 +3434,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(body) { return { status: r.status, data: body }; }); })
                 .then(function(res) {
+                    if (scope !== window._planScope(true)) return;
                     var body = res.data || {};
                     if (!body.success) {
                         window._planStatus('Apply replan failed: ' + (body.error || ('HTTP ' + res.status)));
@@ -3296,12 +3448,14 @@ CONTROL_PANEL_TEMPLATE = """
                     if (typeof window.loadTaskStatePanel === 'function') window.loadTaskStatePanel(id);
                 })
                 .catch(function(err) {
+                    if (scope !== window._planScope(true)) return;
                     window._planStatus('Apply replan failed: ' + err);
                 });
         };
 
         window.lookupSavedFacts = async function() {
-            if (!CONTAINED_DASHBOARD || window._chatPending) return;
+            if (!CONTAINED_DASHBOARD || window._chatPending || !window._conversationReady()) return;
+            const epoch = window._conversationEpoch;
             const generation = window._factCorrectionGeneration;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
@@ -3320,7 +3474,7 @@ CONTROL_PANEL_TEMPLATE = """
                     body: JSON.stringify({message: msg, use_local_model: false, saved_facts_only: true})
                 });
                 const data = await response.json();
-                if (generation !== window._factCorrectionGeneration) return;
+                if (generation !== window._factCorrectionGeneration || epoch !== window._conversationEpoch) return;
                 if (!response.ok || !data.success || data.error) {
                     if (el) el.textContent = 'Saved-fact lookup unavailable: ' + (data.error || ('HTTP ' + response.status));
                 } else if (data.provider !== 'restricted-memory' || typeof data.reply !== 'string') {
@@ -3329,23 +3483,27 @@ CONTROL_PANEL_TEMPLATE = """
                     if (el) el.textContent = 'Saved facts (no model): ' + data.reply;
                 }
             } catch (err) {
-                if (el && generation === window._factCorrectionGeneration) el.textContent = 'Saved-fact lookup unavailable: ' + err;
+                if (generation !== window._factCorrectionGeneration || epoch !== window._conversationEpoch) return;
+                if (el) el.textContent = 'Saved-fact lookup unavailable: ' + err;
             } finally {
-                window._chatPending = false;
+                if (epoch === window._conversationEpoch) window._chatPending = false;
             }
         };
 
         window.sendLocalModelChat = function() {
             if (window._chatPending) return;
+            const epoch = window._conversationEpoch;
             const generation = window._factCorrectionGeneration;
-            const active = window._activeConversationId;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             const calculatorGrant = document.getElementById('allow-labor-calculator');
             const documentsGrant = document.getElementById('allow-documents-search');
             const docsFolder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
-            const sel = document.getElementById('conversation-select');
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a message first.'; return; }
+            if (!window._conversationReady()) {
+                if (el) el.textContent = 'Start or resume the selected conversation before sending.';
+                return;
+            }
             window._chatPending = true;
             if (el) el.textContent = 'Asking local model...';
             var body = {
@@ -3353,9 +3511,9 @@ CONTROL_PANEL_TEMPLATE = """
                 use_local_model: true,
                 allow_calculator: !!(calculatorGrant && calculatorGrant.checked),
                 allow_documents_search: !!(documentsGrant && documentsGrant.checked),
-                documents_folder: docsFolder || null
+                documents_folder: (documentsGrant && documentsGrant.checked && docsFolder) || null
             };
-            var convId = window._activeConversationId || (sel && sel.value) || '';
+            var convId = window._activeConversationId || '';
             if (convId) body.conversation_id = convId;
             if (calculatorGrant) calculatorGrant.checked = false;
             if (documentsGrant) documentsGrant.checked = false;
@@ -3366,13 +3524,17 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
-                    if (generation !== window._factCorrectionGeneration || active !== window._activeConversationId) return;
+                    if (generation !== window._factCorrectionGeneration || epoch !== window._conversationEpoch || window._navigationPending) return;
                     var data = res.data || {};
                     if (data.conversation_id) {
-                        var changedConversation = data.conversation_id !== window._activeConversationId;
-                        window._activeConversationId = data.conversation_id;
-                        if (sel) sel.value = data.conversation_id;
-                        if (changedConversation) window.loadTaskStatePanel(data.conversation_id);
+                        if (convId && data.conversation_id !== convId) {
+                            if (el) el.textContent = 'Unexpected conversation. Resume and check saved history.';
+                            return;
+                        }
+                        if (!convId) {
+                            window._activateConversation(data.conversation_id, msg);
+                            window.loadTaskStatePanel(data.conversation_id);
+                        }
                     }
                     var text = data.reply || data.error || JSON.stringify(data);
                     if (data.rolled_over) text += '\\n\\n[context rollover used continuity checkpoint]';
@@ -3400,14 +3562,17 @@ CONTROL_PANEL_TEMPLATE = """
                     addLog(failed ? ('Local model chat failed: ' + (data.error || text)) : 'Local model reply received', failed ? 'error' : 'info');
                 })
                 .catch(function(err) {
-                    if (generation !== window._factCorrectionGeneration || active !== window._activeConversationId) return;
-                    if (el) el.textContent = 'Error: ' + err;
-                    addLog('Local model chat error: ' + err, 'error');
+                    if (generation !== window._factCorrectionGeneration || epoch !== window._conversationEpoch) return;
+                    if (el) el.textContent = 'Error: ' + err; addLog('Local model chat error: ' + err, 'error');
                 })
-                .finally(function() { window._chatPending = false; });
+                .finally(function() {
+                    if (epoch === window._conversationEpoch) window._chatPending = false;
+                });
         };
 
         window.runLocalDocumentsSearch = function() {
+            if (!window._conversationReady()) return;
+            const epoch = window._conversationEpoch;
             const generation = window._factCorrectionGeneration;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
@@ -3430,7 +3595,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
-                    if (generation !== window._factCorrectionGeneration) return;
+                    if (generation !== window._factCorrectionGeneration || epoch !== window._conversationEpoch) return;
                     var data = res.data || {};
                     var text = data.answer || data.error || JSON.stringify(data);
                     if (data.match_count != null) text += '\\n\\nmatches: ' + data.match_count;
@@ -3438,7 +3603,8 @@ CONTROL_PANEL_TEMPLATE = """
                     if (el) el.textContent = text;
                 })
                 .catch(function(err) {
-                    if (el && generation === window._factCorrectionGeneration) el.textContent = 'Error: ' + err;
+                    if (generation !== window._factCorrectionGeneration || epoch !== window._conversationEpoch) return;
+                    if (el) el.textContent = 'Error: ' + err;
                 });
         };
 

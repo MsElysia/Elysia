@@ -392,7 +392,7 @@ def test_saved_fact_lookup_rendered_handler(tmp_path):
     assert 'id="saved-facts-lookup"' not in wide.app.test_client().get("/").get_data(as_text=True)
     script = re.search(r"<script>(.*?)</script>", html, flags=re.S).group(1)
     handlers = []
-    for name in ("lookupSavedFacts", "sendLocalModelChat", "sendHomeChat"):
+    for name in ("_conversationReady", "lookupSavedFacts", "sendLocalModelChat", "sendHomeChat"):
         match = re.search(r"^        window\." + name + r" = (?:async )?function\(\) \{.*?^        \};", script, flags=re.S | re.M)
         assert match, name
         handlers.append(match.group(0))

@@ -149,6 +149,12 @@ class SearchLimits:
     deadline_seconds: float = DEFAULT_DEADLINE_SECONDS
 
 
+def _read_bounded(path: Path, limit: int) -> bytes:
+    """Read at most limit plus one overflow-detection byte."""
+    with path.open("rb") as stream:
+        return stream.read(limit + 1)
+
+
 def search_local_documents(
     folder: str,
     query: str,
@@ -229,16 +235,23 @@ def search_local_documents(
             if size > lim.max_file_bytes:
                 skipped.append({"path": _safe_relative(root, entry_path), "reason": "oversized"})
                 continue
-            if bytes_read + size > lim.max_total_bytes:
+            remaining = lim.max_total_bytes - bytes_read
+            if size > remaining:
                 skipped.append({"path": _safe_relative(root, entry_path), "reason": "total_byte_cap"})
                 continue
             files_examined += 1
+            read_limit = min(lim.max_file_bytes, remaining)
             try:
-                # Binary-safe decode; reject NULs as non-text.
-                data = entry_path.read_bytes()[: lim.max_file_bytes]
+                # Stat is only a preliminary filter: enforce limits on the actual read.
+                data = _read_bounded(entry_path, read_limit)
             except OSError:
                 skipped.append({"path": _safe_relative(root, entry_path), "reason": "read_failed"})
                 continue
+            if len(data) > read_limit:
+                reason = "oversized" if read_limit == lim.max_file_bytes else "total_byte_cap"
+                skipped.append({"path": _safe_relative(root, entry_path), "reason": reason})
+                continue
+            # Count admitted complete capture bytes, not rejected probes or verification rereads.
             bytes_read += len(data)
             if b"\x00" in data:
                 skipped.append({"path": _safe_relative(root, entry_path), "reason": "binary"})
@@ -370,19 +383,24 @@ def search_local_documents(
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     receipt_id = "dsearch_" + uuid.uuid4().hex[:16]
-    # Verify excerpts still match source bytes for returned text matches (sample).
+    # Verify the captured source digest for every match, including filenames.
     verified_excerpts = 0
     for m in matches:
-        if m["match_kind"] not in {"text", "token_and"}:
-            verified_excerpts += 1
-            continue
         src = root / Path(m["relative_path"])
         if not _is_within_root(root, src) or _is_reparse_point(src):
             raise DocumentSearchError("result path escaped authorized root")
         try:
-            body = src.read_text(encoding="utf-8", errors="replace")
+            data = _read_bounded(src, lim.max_file_bytes)
         except OSError as exc:
             raise DocumentSearchError("could not verify match against source") from exc
+        if len(data) > lim.max_file_bytes:
+            raise DocumentSearchError("source exceeds file limit during verification")
+        if hashlib.sha256(data).hexdigest() != m["source_sha256"]:
+            raise DocumentSearchError("source changed between retrieval and verification; refusing stale result")
+        if m["match_kind"] not in {"text", "token_and"}:
+            verified_excerpts += 1
+            continue
+        body = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         core = m["excerpt"].replace("…", "").replace("...", "").strip()
         body_l = body.casefold()
         if core and core.casefold() not in body_l:
@@ -505,9 +523,11 @@ def verify_document_matches(
         if src.suffix.casefold() not in SUPPORTED_EXTENSIONS:
             raise DocumentSearchError("unsupported source type during verification")
         try:
-            data = src.read_bytes()[: DEFAULT_MAX_FILE_BYTES]
+            data = _read_bounded(src, DEFAULT_MAX_FILE_BYTES)
         except OSError as exc:
             raise DocumentSearchError("could not re-read source for verification") from exc
+        if len(data) > DEFAULT_MAX_FILE_BYTES:
+            raise DocumentSearchError("source exceeds file limit during verification")
         digest = hashlib.sha256(data).hexdigest()
         expected = raw.get("source_sha256")
         if isinstance(expected, str) and expected and expected != digest:

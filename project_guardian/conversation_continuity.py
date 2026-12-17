@@ -43,6 +43,50 @@ class StaleTaskEditError(ContinuityError):
 NO_OUTSTANDING_STEPS = "No outstanding steps"
 
 
+_BUDGET_CEILING = re.compile(
+    r"budget ceiling(?:\s*:\s*|\s+)(?:(USD\s+|\$\s*))?"
+    r"([0-9]{1,12}|[0-9]{1,3}(?:,[0-9]{3}){1,3})(?:\.([0-9]{1,2}))?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def task_review(record: Mapping[str, Any], *, amount_usd: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Compare a host result with explicit limits. Never infer overall success from prose."""
+    rules = record.get("constraints")
+    if not rules and not record.get("completion_condition"):
+        return None
+    review = {
+        "status": "review_required",
+        "message": "Check the result against the saved requirements. Task completion and approval remain unverified.",
+        "completion_condition_met": None,
+        "authorization_granted": False,
+    }
+    if not (isinstance(rules, list) and isinstance(amount_usd, str)
+            and re.fullmatch(r"[0-9]{1,16}(?:\.[0-9]{1,2})?", amount_usd)):
+        return review
+    # Only compare whole, single-purpose constraints with an exact USD amount.
+    # Different ceilings may apply to different scopes. Ask instead of guessing.
+    matches = [m for rule in rules if isinstance(rule, str)
+               and (m := _BUDGET_CEILING.fullmatch(rule.strip()))]
+    if len(matches) != 1:
+        return review
+    currency, whole, fraction = matches[0].groups()
+    limit = Decimal(whole.replace(",", "") + "." + (fraction or "00"))
+    amount = Decimal(amount_usd)
+    if amount > limit:
+        difference = f"USD {amount - limit:,.2f}"
+        if currency:
+            review.update(status="limit_exceeded", message=(
+                f"The recorded USD {amount:,.2f} exceeds the saved USD {limit:,.2f} ceiling by {difference}. "
+                "Review the inputs or revise the plan before proceeding."
+            ))
+        else:
+            review["message"] = (
+                f"Confirm the budget currency. If the ceiling is in USD, this result is {difference} over it."
+            )
+    return review
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -1022,6 +1066,41 @@ class ConversationStore:
         documents_folder: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Project saved computations for this request without changing task history."""
+        return self._summaries_from_record(
+            self.review_record(conversation_id), authorize_documents_search=authorize_documents_search,
+            documents_folder=documents_folder)
+
+    def review_result(self, record: Mapping[str, Any], step=None) -> Optional[Dict[str, Any]]:
+        """Review a recorded step, or the most recently completed step for the dashboard."""
+        generic = task_review(record)
+        if not generic:
+            return None
+        steps = _normalize_task_steps(record.get("task_steps"))
+        if step is None:
+            completed = [s for s in steps if s["status"] == "completed"]
+            if not completed:
+                return generic if record.get("messages") else None
+            step = max(completed, key=lambda s: s.get("completed_at_revision")
+                       if type(s.get("completed_at_revision")) is int else 0)
+        ref = step.get("result_reference") or {}
+        if (step.get("capability") not in {"calculator.labor", "estimate.assemble", "compose.aggregate_usd"}
+                or step.get("completion_source") != "operator_verified_execution"
+                or step.get("status") != "completed" or step.get("rate_review_required")
+                or ref.get("currency") != "USD" or len({s["step_id"] for s in steps}) != len(steps)):
+            return generic
+        # Reuse the normal dependency, receipt and freshness checks. An aggregate
+        # can have a brand-new receipt even though its input documents changed.
+        # This read-only path has no folder grant and must not recover one.
+        summaries = self._summaries_from_record(record)
+        if step["step_id"] in summaries["stale_step_ids"]:
+            return generic
+        return task_review(record, amount_usd=ref.get("amount_usd"))
+
+    @staticmethod
+    def _summaries_from_record(
+        record: Mapping[str, Any], *, authorize_documents_search: bool = False,
+        documents_folder: Optional[str] = None,
+    ) -> Dict[str, Any]:
         from project_guardian.capability_composition import (
             _dependency_ids, CompositionError, DOMAIN_TEMPLATES,
             aggregate_usd_amounts, assemble_estimate_subtotal,
@@ -1034,7 +1113,6 @@ class ConversationStore:
             DocumentSearchError, folder_fingerprint, meets_evidence_criteria, verify_document_matches,
         )
 
-        record = self.review_record(conversation_id)
         steps = _normalize_task_steps(record.get("task_steps"))
         by_id = {s["step_id"]: s for s in steps}
         checked = {}
@@ -1157,7 +1235,10 @@ class ConversationStore:
                                 and ref.get("assemble_step_id") == source["step_id"]
                                 and ref.get("subtotal_usd") == source["result_reference"].get("amount_usd"))
                     elif capability == "calculator.labor":
-                        checked[step_id] = ref.get("amount_usd") == ref.get("result")
+                        expected = (Decimal(args["hourly_rate_usd"]) * args["painters"]
+                                    * args["days"] * args["hours_per_day"])
+                        checked[step_id] = (ref.get("amount_usd") == ref.get("result")
+                                            == format(expected.normalize(), "f"))
                     else:
                         checked[step_id] = True
             except (ContinuityError, CompositionError, ExtractionError, KeyError, TypeError, ValueError, ArithmeticError):
@@ -1483,6 +1564,8 @@ class ConversationStore:
             expected_outcome=expected,
             available_capabilities=list_composable_capabilities(),
         )
+        evaluation["scope"] = "step"
+        evaluation["task_review"] = self.review_result(record, target)
         return {
             "conversation_id": conversation_id,
             "step_id": step_id,
@@ -2011,7 +2094,7 @@ class ConversationStore:
         )
         EstimateWorkflowError = CompositionError
 
-        if not authorize_record_completion:
+        if authorize_record_completion is not True:
             raise ContinuityError("recording completion not authorized for this request")
         if not isinstance(step_id, str) or not re.fullmatch(r"step_[a-f0-9]{12}", step_id):
             raise ContinuityError("invalid step_id")
@@ -2038,36 +2121,60 @@ class ConversationStore:
             steps = _normalize_task_steps(record.get("task_steps"))
             if step_id in _rate_review_ids(steps, self._linked_facts(steps)):
                 raise ContinuityError("Linked rate requires review. Reopen and rebind before execution.")
+            target = next((s for s in steps if s["step_id"] == step_id), None)
+            if target is None:
+                raise ContinuityError("step not found")
+            capability = target.get("capability")
+            if capability not in SUPPORTED_STEP_CAPABILITIES:
+                raise ContinuityError("step has no supported capability binding")
+
+            # A retry may return a prior receipt but cannot inherit a tool grant.
+            grants = {
+                "calculator.labor": (authorize_calculator, "calculator execution not authorized for this request"),
+                "local.documents.search": (authorize_documents_search, "document search not authorized for this request"),
+                CAPABILITY_ASSEMBLE: (authorize_estimate_assemble, "estimate assembly not authorized for this request"),
+                CAPABILITY_DRAFT: (authorize_estimate_draft, "estimate draft generation not authorized for this request"),
+                CAPABILITY_EXTRACT: (authorize_compose_extract, "compose.extract_fields not authorized for this request"),
+                CAPABILITY_EXTRACT_RECORDS: (authorize_compose_extract_records, "compose.extract_records not authorized for this request"),
+                CAPABILITY_AGGREGATE: (authorize_compose_aggregate, "compose.aggregate_usd not authorized for this request"),
+                CAPABILITY_SYNTHESIZE: (authorize_compose_synthesize, "compose.synthesize not authorized for this request"),
+            }
+            granted, denial = grants[capability]
+            if granted is not True:
+                raise ContinuityError(denial)
             if record.get("_idempotent_hit"):
                 clean = {k: v for k, v in record.items() if k != "_idempotent_hit"}
+                receipt = existing["last_execution_receipt"]
+                if (receipt.get("capability") != capability or receipt.get("verified") is not True
+                        or target.get("execution_receipt_id") != execution_id
+                        or target.get("status") != "completed"):
+                    raise ContinuityError("prior execution no longer matches the bound step")
+                if capability == "local.documents.search":
+                    if not isinstance(documents_folder, str) or not documents_folder.strip():
+                        raise ContinuityError("documents_folder is required for this request (not inherited)")
+                    try:
+                        if folder_fingerprint(documents_folder) != receipt.get("folder_fingerprint"):
+                            raise ContinuityError("documents_folder fingerprint does not match prior receipt")
+                    except DocumentSearchError as exc:
+                        raise ContinuityError(str(exc)) from exc
                 return {
                     "conversation": clean,
+                    "task_review": self.review_result(clean, target),
                     "checkpoint": existing,
                     "idempotent": True,
                     "saved": True,
                     "executed": True,
                     "verified": True,
-                    "receipt": existing.get("last_execution_receipt") if existing else None,
+                    "receipt": receipt,
                     "advanced": bool((existing or {}).get("advanced_next_action")),
                     "advancement_needs_review": bool(
                         (existing or {}).get("advancement_needs_review")
                     ),
                 }
 
-            target = next((s for s in steps if s["step_id"] == step_id), None)
-            if target is None:
-                raise ContinuityError("step not found")
             if target.get("status") != "pending":
                 raise ContinuityError("step is not pending")
-            capability = target.get("capability")
-            if capability not in SUPPORTED_STEP_CAPABILITIES:
-                raise ContinuityError("step has no supported capability binding")
-
             if capability == "calculator.labor":
-                if not authorize_calculator:
-                    raise ContinuityError(
-                        "calculator execution not authorized for this request"
-                    )
                 try:
                     args = _normalize_labor_arguments(target.get("arguments") or {})
                 except ContinuityError as exc:
@@ -2142,10 +2249,6 @@ class ConversationStore:
                         item["rate_source"] = dict(args["rate_source"])
                 persist_failure_prefix = "calculation succeeded but completion was not durably recorded"
             elif capability == "local.documents.search":
-                if not authorize_documents_search:
-                    raise ContinuityError(
-                        "document search not authorized for this request"
-                    )
                 if not isinstance(documents_folder, str) or not documents_folder.strip():
                     raise ContinuityError(
                         "documents_folder is required for this request (not inherited)"
@@ -2328,10 +2431,6 @@ class ConversationStore:
                 )
                 args = dict(args)  # durable bind args only; no absolute folder
             elif capability == CAPABILITY_ASSEMBLE:
-                if not authorize_estimate_assemble:
-                    raise ContinuityError(
-                        "estimate assembly not authorized for this request"
-                    )
                 try:
                     args = _normalize_estimate_assemble_arguments(
                         target.get("arguments") or {}
@@ -2428,10 +2527,6 @@ class ConversationStore:
                     "approved": False,
                 }
             elif capability == CAPABILITY_DRAFT:
-                if not authorize_estimate_draft:
-                    raise ContinuityError(
-                        "estimate draft generation not authorized for this request"
-                    )
                 if draft_model is None:
                     raise ContinuityError(
                         "local draft model is required for estimate.draft"
@@ -2641,10 +2736,6 @@ class ConversationStore:
                     "updated_utc": now,
                 }
             elif capability == CAPABILITY_EXTRACT:
-                if not authorize_compose_extract:
-                    raise ContinuityError(
-                        "compose.extract_fields not authorized for this request"
-                    )
                 try:
                     args = _normalize_compose_extract_arguments(
                         target.get("arguments") or {}
@@ -2786,10 +2877,6 @@ class ConversationStore:
                     "capability": CAPABILITY_EXTRACT,
                 }
             elif capability == CAPABILITY_EXTRACT_RECORDS:
-                if not authorize_compose_extract_records:
-                    raise ContinuityError(
-                        "compose.extract_records not authorized for this request"
-                    )
                 try:
                     args = _normalize_compose_extract_records_arguments(
                         target.get("arguments") or {}
@@ -2941,10 +3028,6 @@ class ConversationStore:
                     "capability": CAPABILITY_EXTRACT_RECORDS,
                 }
             elif capability == CAPABILITY_AGGREGATE:
-                if not authorize_compose_aggregate:
-                    raise ContinuityError(
-                        "compose.aggregate_usd not authorized for this request"
-                    )
                 try:
                     args = _normalize_compose_aggregate_arguments(
                         target.get("arguments") or {}
@@ -3129,10 +3212,6 @@ class ConversationStore:
                     "capability": CAPABILITY_AGGREGATE,
                 }
             elif capability == CAPABILITY_SYNTHESIZE:
-                if not authorize_compose_synthesize:
-                    raise ContinuityError(
-                        "compose.synthesize not authorized for this request"
-                    )
                 if draft_model is None:
                     raise ContinuityError(
                         "local draft model is required for compose.synthesize"
@@ -3470,11 +3549,6 @@ class ConversationStore:
                 step=target,
                 conversation_id=conversation_id,
                 conversation=record,
-                evaluation={
-                    "met": True,
-                    "category": "verified_success",
-                    "reason": "host-verified execution with durable receipt",
-                },
             )
 
             result.update(
@@ -3482,6 +3556,7 @@ class ConversationStore:
                     "executed": True,
                     "verified": True,
                     "receipt": receipt,
+                    "task_review": self.review_result(record, target),
                     "advanced": advanced,
                     "advancement_needs_review": needs_review,
                     "completed_step": {
@@ -3696,7 +3771,6 @@ class ConversationStore:
         step: Optional[Mapping[str, Any]] = None,
         conversation_id: Optional[str] = None,
         duration_ms: Optional[int] = None,
-        evaluation: Optional[Mapping[str, Any]] = None,
         conversation: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """Best-effort host outcome ingest after real authorized execution."""
@@ -3717,32 +3791,17 @@ class ConversationStore:
                 except Exception:
                     conv = None
             step_obj = step if isinstance(step, Mapping) else {}
-            # Host evaluates completion against the step/objective when possible.
-            eval_payload = evaluation
-            if eval_payload is None and step_obj:
-                try:
-                    eval_payload = evaluate_step_outcome(
-                        step_obj,
-                        expected_outcome=str(step_obj.get("description") or "")[:400],
-                    )
-                except Exception:
-                    eval_payload = {
-                        "met": receipt.get("verified") is True,
-                        "category": (
-                            "verified_success"
-                            if receipt.get("verified") is True
-                            else step_obj.get("last_failure_category")
-                        ),
-                    }
+            # Evaluate the actual step. Missing context or an evaluator failure
+            # must never manufacture a successful learning observation.
+            if not isinstance(conv, Mapping) or not step_obj:
+                return
+            eval_payload = evaluate_step_outcome(
+                step_obj, expected_outcome=str(step_obj.get("description") or "")[:400]
+            )
             ctx = build_strategy_context(
                 str(receipt.get("capability") or step_obj.get("capability") or ""),
                 step=step_obj,
                 conversation=conv if isinstance(conv, Mapping) else None,
-                completion_condition_met=(
-                    bool(eval_payload.get("met"))
-                    if isinstance(eval_payload, Mapping) and "met" in eval_payload
-                    else None
-                ),
             )
             # Enrich outcome task_class from comparable context.
             enriched = dict(receipt)

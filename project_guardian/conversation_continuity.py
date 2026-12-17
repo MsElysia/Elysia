@@ -662,6 +662,7 @@ def _safe_title(text: str) -> str:
 class ConversationStore:
     root: Path
     outcome_store: Any = None
+    current_facts: Any = None  # Host callback only, never persisted.
 
     def __post_init__(self) -> None:
         self.root = Path(self.root)
@@ -3674,6 +3675,12 @@ class ConversationStore:
             self._upsert_index(record)
             return checkpoint
 
+    def reviewed_messages(self, messages, *, memory_bundle=None):
+        from project_guardian.local_memory_chat import review_fact_history
+
+        return review_fact_history(messages, self.current_facts,
+                                   window=MAX_RECENT_RAW_MESSAGES, bundle=memory_bundle)
+
     def assemble_model_context(
         self,
         conversation_id: str,
@@ -3713,8 +3720,15 @@ class ConversationStore:
         if checkpoint is not None:
             base += estimate_tokens(_canonical(self._model_facing_checkpoint(checkpoint)))
         remaining = max(0, usable - base)
-        for msg in reversed(messages):
-            if msg.get("role") not in {"user", "assistant"}:
+        # Review exactly the eligible window, before clipping away a citation.
+        # Skipping an unsafe turn must never pull in an older unreviewed one.
+        turns = [m for m in messages if m.get("role") in {"user", "assistant"}]
+        # Look back one additional window for echoes of recently displaced facts.
+        scope = dict(memory_bundle or {})
+        scope["query"] = f"{user_message} {scope.get('query', '')}"
+        reviewed = self.reviewed_messages(turns[-2 * MAX_RECENT_RAW_MESSAGES:], memory_bundle=scope)
+        for msg in reversed(reviewed[-MAX_RECENT_RAW_MESSAGES:]):
+            if msg.get("fact_history_status"):
                 continue
             piece = {"role": str(msg["role"]), "content": str(msg.get("content") or "")[:1500]}
             cost = estimate_tokens(piece["content"]) + 4

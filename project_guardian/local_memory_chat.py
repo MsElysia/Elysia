@@ -1138,6 +1138,116 @@ _CITATION = re.compile(
 )
 
 
+def _fact_versions(current_facts, wanted):
+    """Index only requested facts. Missing, malformed or duplicate rows prove nothing."""
+    versions = {}
+    if not wanted or current_facts is None:
+        return versions
+    try:
+        for row in current_facts():
+            source = row.get("fact_id")
+            if source not in wanted:
+                continue
+            revision = row.get("revision")
+            if (source in versions or row.get("current", True) is not True
+                    or type(revision) is not int or revision < 1):
+                versions[source] = None
+                continue
+            digest = hashlib.sha256(row["statement"].encode("utf-8")).hexdigest()
+            versions[source] = (str(revision), digest)
+    except Exception:
+        return {}
+    return versions
+
+
+def _history_fact_links(message):
+    """Read the full message before clipping. Bind text and stored references together."""
+    links = {}
+    rows = message.get("source_references", [])
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if not isinstance(row, Mapping) or not isinstance(row.get("source_id"), str):
+            return None
+        key = row["source_id"]
+        if key.startswith("doc_"):
+            continue
+        if (not re.fullmatch(r"fact_[0-9a-f]{16}", key) or key in links
+                or row.get("chunk_id") != key
+                or not re.fullmatch(r"[1-9][0-9]{0,15}", str(row.get("revision")))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("source_sha256")))):
+            return None
+        links[key] = (str(row["revision"]), row["source_sha256"])
+    text = str(message.get("content", ""))
+    cited = set()
+    for token in _SOURCE_TOKEN.finditer(text):
+        if text[token.end():token.end() + 5].lower() != "fact_":
+            continue
+        citation = _CITATION.match(text, token.end())
+        if not citation or links.get(citation["id"], (None,))[0] != citation["rev"]:
+            return None
+        cited.add(citation["id"])
+    return links if cited == links.keys() else None
+
+
+def _printed_literals(message):
+    text = _CITATION.sub(" ", str(message.get("content", "")))
+    # Keep room 125 distinct from $125. Normalize only explicit dollar
+    # labels and conventional cents, without assuming units for plain numbers.
+    text = re.sub(r"\bUSD\s+(?=\d)", "$", text, flags=re.I)
+    text = re.sub(r"\b(\d+(?:\.\d{1,2})?)\s+(?:dollars?|USD)\b", r"$\1", text, flags=re.I)
+    tokens = set()
+    for match in _PRINTED_NUMBER.finditer(text):
+        literal = match[0]
+        if re.fullmatch(r"\$\d+\.\d{1,2}", literal):
+            literal = literal.rstrip("0").rstrip(".")
+        tokens.add(literal)
+    return tokens
+
+
+def review_fact_history(messages, current_facts, *, window, bundle=None):
+    """Read-only history view. Keep transcript text, but mark unfit replies before replay."""
+    turns = ((i, m) for i, m in enumerate(messages) if m.get("role") in {"user", "assistant"})
+    pending = [(turn, i, _history_fact_links(m)) for turn, (i, m) in enumerate(turns)
+               if m["role"] == "assistant"]
+    versions = _fact_versions(current_facts, {k for _, _, refs in pending for k in refs or ()})
+    # Never reintroduce excluded project evidence or omitted excerpts via history.
+    context = bundle or {}
+    selected = [item for item in context.get("evidence") or [] if isinstance(item, Mapping)]
+    scoped = bool(re.search(r"\bprojects?\b", str(context.get("query", "")), re.I)
+                  or any(row.get("project_ids") or row.get("project_id") for row in selected))
+    visible = {row.get("source_id"): (str(row.get("revision")), row.get("source_sha256"))
+               for row in selected if isinstance(row.get("source_id"), str)}
+    restricted = (context.get("project_ambiguity") or context.get("evidence_budget")
+                  or any(_approved_alias_only(row) for row in selected))
+    reviewed = list(messages)
+    # A later uncited draft can repeat a superseded literal. Flag possible
+    # echoes in the following prompt window, never infer a new fact or edit
+    # history. A separately cited current answer has its own provenance.
+    suspect_until = {}
+    for turn, index, links in pending:
+        if links == {}:
+            if (not suspect_until or messages[index].get("source_references")
+                    or not any(suspect_until.get(n, -1) >= turn
+                               for n in _printed_literals(messages[index]))):
+                continue
+            status = "unverified"
+        elif not links or any(not versions.get(key) for key in links):
+            status = "unverified"
+        elif any(versions[key] != value for key, value in links.items()):
+            status = "changed"
+        elif restricted or any(visible.get(k) != value for k, value in links.items()
+                               if scoped or k in visible):
+            status = "out_of_scope"
+        else:
+            continue
+        if links != {}:
+            for literal in _printed_literals(messages[index]):
+                suspect_until[literal] = turn + window
+        reviewed[index] = {**messages[index], "fact_history_status": status}
+    return reviewed
+
+
 def _answer_references(answer, evidence, current_facts):
     """Return exact supplied sources, [] for no citation, or None if any is invalid."""
     refs = {}
@@ -1166,20 +1276,10 @@ def _answer_references(answer, evidence, current_facts):
     # that became visible during generation as support for the previous revision.
     facts = [key for key in refs if key[0].startswith("fact_")]
     if facts and current_facts is not None:
-        try:
-            latest = list(current_facts())
-            for key in facts:
-                matches = [r for r in latest if r.get("fact_id") == key[0]]
-                if len(matches) != 1:
-                    return None
-                fact = matches[0]
-                if (type(fact.get("revision")) is not int or fact["revision"] != key[1]
-                        or fact.get("current") is False
-                        or hashlib.sha256(fact["statement"].encode("utf-8")).hexdigest()
-                        != refs[key].get("source_sha256")):
-                    return None
-        except Exception:
-            return None
+        versions = _fact_versions(current_facts, {source for source, _ in facts})
+        for key in facts:
+            if versions.get(key[0]) != (str(key[1]), refs[key].get("source_sha256")):
+                return None
     return list(refs.values())
 
 

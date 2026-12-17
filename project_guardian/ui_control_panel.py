@@ -1819,16 +1819,22 @@ CONTROL_PANEL_TEMPLATE = """
         window.sendApiChat = function() {
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
+            const generation = window._factCorrectionGeneration;
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a message first.'; return; }
             if (el) el.textContent = 'Sending...';
             fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: msg }) })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
+                    if (generation !== window._factCorrectionGeneration) return;
                     if (el) el.textContent = data.reply || data.error || JSON.stringify(data);
                     var failed = !data.success || data.error || /^Error:/i.test(data.reply || '');
                     addLog(failed ? ('Chat unavailable: ' + (data.error || data.reply || 'No reply')) : 'Chat reply received', failed ? 'error' : 'info');
                 })
-                .catch(function(err) { if (el) el.textContent = 'Error: ' + err; addLog('Chat error: ' + err, 'error'); });
+                .catch(function(err) {
+                    if (generation !== window._factCorrectionGeneration) return;
+                    if (el) el.textContent = 'Error: ' + err;
+                    addLog('Chat error: ' + err, 'error');
+                });
         };
 
         window.refreshCapabilities = function() {
@@ -2098,23 +2104,44 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.loadChatHistory = function(id) {
             var view = document.getElementById('chat-history');
+            var active = window._activeConversationId;
+            if (!view || (id && active && id !== active)) return;
+            // A correction can trigger another read of the same conversation.
+            var generation = (window._chatHistoryGeneration || 0) + 1;
+            window._chatHistoryGeneration = generation;
+            var current = function() {
+                return generation === window._chatHistoryGeneration && active === window._activeConversationId;
+            };
             if (!id) { view.textContent = ''; return; }
-            fetch('/api/conversations/' + encodeURIComponent(id))
+            view.textContent = 'Loading saved history...';
+            return fetch('/api/conversations/' + encodeURIComponent(id))
                 .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
                 .then(function(data) {
-                    if (!data.success) throw new Error(data.error || 'History unavailable');
-                    view.textContent = ((data.conversation || {}).messages || []).map(function(m) {
-                        var text = (m.role === 'user' ? 'You' : 'Elysia') + ': ' + m.content;
-                        (m.source_references || []).forEach(function(source) {
+                    if (!current()) return;
+                    if (!data.success || !data.conversation || data.conversation.conversation_id !== id)
+                        throw new Error(data.error || 'History unavailable');
+                    view.textContent = (data.conversation.messages || []).map(function(m) {
+                        var speaker = m.role === 'user' ? 'You' : 'Elysia';
+                        if (m.role === 'assistant' && m.fact_history_status === 'changed')
+                            speaker += ' [Historical reply — saved fact changed]';
+                        if (m.role === 'assistant' && m.fact_history_status === 'unverified')
+                            speaker += ' [Historical reply — saved fact unverified]';
+                        var text = speaker + ': ' + m.content;
+                        var sources = Array.isArray(m.source_references) ? m.source_references : [];
+                        sources.forEach(function(source) {
+                            if (!source || !(source.filename || source.source_id)) return;
                             text += '\\nSource: ' + (source.filename || source.source_id) +
                                 (source.revision ? ' · revision ' + source.revision : '') +
-                                (source.page ? ' · page/location ' + source.page : '') + ' · ' + source.chunk_id;
+                                (source.page ? ' · page/location ' + source.page : '') +
+                                (source.chunk_id ? ' · ' + source.chunk_id : '');
                         });
                         return text;
                     }).join('\\n\\n');
                     view.scrollTop = view.scrollHeight;
                 })
-                .catch(function(err) { view.textContent = 'Could not load saved history: ' + err; });
+                .catch(function(err) {
+                    if (current()) view.textContent = 'Could not load saved history: ' + err;
+                });
         };
         window.refreshConversations = function() {
             var sel = document.getElementById('conversation-select');
@@ -3275,6 +3302,7 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.lookupSavedFacts = async function() {
             if (!CONTAINED_DASHBOARD || window._chatPending) return;
+            const generation = window._factCorrectionGeneration;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             if (!restrictedReady()) { if (el) el.textContent = 'Saved-fact lookup unavailable: operator authentication required.'; return; }
@@ -3292,6 +3320,7 @@ CONTROL_PANEL_TEMPLATE = """
                     body: JSON.stringify({message: msg, use_local_model: false, saved_facts_only: true})
                 });
                 const data = await response.json();
+                if (generation !== window._factCorrectionGeneration) return;
                 if (!response.ok || !data.success || data.error) {
                     if (el) el.textContent = 'Saved-fact lookup unavailable: ' + (data.error || ('HTTP ' + response.status));
                 } else if (data.provider !== 'restricted-memory' || typeof data.reply !== 'string') {
@@ -3300,7 +3329,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (el) el.textContent = 'Saved facts (no model): ' + data.reply;
                 }
             } catch (err) {
-                if (el) el.textContent = 'Saved-fact lookup unavailable: ' + err;
+                if (el && generation === window._factCorrectionGeneration) el.textContent = 'Saved-fact lookup unavailable: ' + err;
             } finally {
                 window._chatPending = false;
             }
@@ -3308,6 +3337,8 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.sendLocalModelChat = function() {
             if (window._chatPending) return;
+            const generation = window._factCorrectionGeneration;
+            const active = window._activeConversationId;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             const calculatorGrant = document.getElementById('allow-labor-calculator');
@@ -3335,6 +3366,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (generation !== window._factCorrectionGeneration || active !== window._activeConversationId) return;
                     var data = res.data || {};
                     if (data.conversation_id) {
                         var changedConversation = data.conversation_id !== window._activeConversationId;
@@ -3367,11 +3399,16 @@ CONTROL_PANEL_TEMPLATE = """
                     if (data.conversation_id) { window.loadChatHistory(data.conversation_id); window.refreshConversations(); }
                     addLog(failed ? ('Local model chat failed: ' + (data.error || text)) : 'Local model reply received', failed ? 'error' : 'info');
                 })
-                .catch(function(err) { if (el) el.textContent = 'Error: ' + err; addLog('Local model chat error: ' + err, 'error'); })
+                .catch(function(err) {
+                    if (generation !== window._factCorrectionGeneration || active !== window._activeConversationId) return;
+                    if (el) el.textContent = 'Error: ' + err;
+                    addLog('Local model chat error: ' + err, 'error');
+                })
                 .finally(function() { window._chatPending = false; });
         };
 
         window.runLocalDocumentsSearch = function() {
+            const generation = window._factCorrectionGeneration;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             const documentsGrant = document.getElementById('allow-documents-search');
@@ -3393,13 +3430,16 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (generation !== window._factCorrectionGeneration) return;
                     var data = res.data || {};
                     var text = data.answer || data.error || JSON.stringify(data);
                     if (data.match_count != null) text += '\\n\\nmatches: ' + data.match_count;
                     if (data.receipt) text += '\\n\\nreceipt: ' + JSON.stringify(data.receipt, null, 2);
                     if (el) el.textContent = text;
                 })
-                .catch(function(err) { if (el) el.textContent = 'Error: ' + err; });
+                .catch(function(err) {
+                    if (el && generation === window._factCorrectionGeneration) el.textContent = 'Error: ' + err;
+                });
         };
 
         window.refreshWalletAccounts = function() {
@@ -3711,11 +3751,17 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(parseRestricted)
                 .then(function(res) {
-                    if (!res.data || !res.data.ok) {
+                    if (res.status < 200 || res.status >= 300 || !res.data || res.data.ok !== true || !res.data.fact) {
                         setRestrictedStatus((res.data && (res.data.detail || res.data.error)) || ('HTTP ' + res.status), true);
                         return;
                     }
                     setRestrictedStatus('Corrected ' + factId + ' to revision ' + res.data.fact.revision, false);
+                    // Invalidate pending replies without resubmitting a chat or replaying tool grants.
+                    window._factCorrectionGeneration = (window._factCorrectionGeneration || 0) + 1;
+                    var result = document.getElementById('api-chat-result');
+                    if (result && result.textContent)
+                        result.textContent = 'A saved fact changed. Ask again for a current answer.';
+                    if (window._activeConversationId) window.loadChatHistory(window._activeConversationId);
                     document.getElementById('restricted-fact-matches').textContent = '';
                     addLog('Restricted fact corrected ' + factId, 'info');
                     window.showRestrictedFactHistory();
@@ -5534,6 +5580,7 @@ class UIControlPanel:
                 store = self._conversation_store()
                 if request.method == "GET":
                     record = store.get(conversation_id)
+                    record["messages"] = store.reviewed_messages(record.get("messages") or [])
                     checkpoint = store.get_checkpoint(conversation_id)
                     return jsonify({
                         "success": True,
@@ -7204,7 +7251,10 @@ class UIControlPanel:
         disposable = config.get("disposable_root")
         if not disposable:
             raise ContinuityError("disposable_root required for conversation continuity")
-        return ConversationStore(resolve_conversation_root(disposable))
+        return ConversationStore(
+            resolve_conversation_root(disposable),
+            current_facts=lambda: self._restricted_adapter().current_fact_snapshots(),
+        )
 
     def _deny_privileged_control_if_blocked(self, *, kind: str):
         """

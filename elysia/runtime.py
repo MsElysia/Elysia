@@ -149,7 +149,7 @@ class ElysiaRuntime:
             # made GET /api/status report running=true during a launch that
             # then failed (Issue #254 Vega 2026-12-15). The heartbeat loop
             # waits for this commit so the first sample is still True.
-            self._start_heartbeat()
+            launched_heartbeat, launched_stop = self._start_heartbeat()
             # A concurrent stop() can join the just-launched emitter while
             # Thread.start is still returning (Issue #254 Vega 2026-12-16).
             # That stop bumps the generation so this attempt must not claim
@@ -161,9 +161,10 @@ class ElysiaRuntime:
                     self._running = True
                     superseded = False
             if superseded:
-                self._rollback_partial_start(
-                    stop_watcher=watcher_started_here or initialized_here
-                )
+                # Do not call _rollback_partial_start: stop() already owns
+                # shared workers, and a successor start may already have
+                # committed (Issue #254 Vega 2026-12-17).
+                self._abandon_superseded_start(launched_heartbeat, launched_stop)
                 return
         except BaseException:
             # Embedding start() has no finally. Roll back workers this attempt
@@ -171,7 +172,8 @@ class ElysiaRuntime:
             # and keep the original exception. _rollback_partial_start clears
             # _running so a failed heartbeat start does not block retry.
             self._rollback_partial_start(
-                stop_watcher=watcher_started_here or initialized_here
+                stop_watcher=watcher_started_here or initialized_here,
+                generation=generation,
             )
             raise
 
@@ -195,14 +197,42 @@ class ElysiaRuntime:
             and watcher._thread.is_alive()
         )
 
-    def _rollback_partial_start(self, stop_watcher: bool = False) -> None:
+    def _abandon_superseded_start(
+        self,
+        heartbeat_thread: Optional[threading.Thread],
+        stop_event: threading.Event,
+    ) -> None:
+        """Drop a cancelled start without tearing down a newer generation.
+
+        stop() already bumped _start_generation and is responsible for shared
+        workers. If a successor replaced the emitter, only the orphaned thread
+        from this attempt is joined.
+        """
+        with self._lifecycle_lock:
+            current = self._heartbeat_thread
+        if heartbeat_thread is None or heartbeat_thread is current:
+            return
+        stop_event.set()
+        if heartbeat_thread.is_alive():
+            heartbeat_thread.join(timeout=2)
+
+    def _rollback_partial_start(
+        self,
+        stop_watcher: bool = False,
+        generation: Optional[int] = None,
+    ) -> None:
         """Stop workers launched by a failed start() without claiming a stop event.
 
         stop_watcher covers a watcher this start() launched and a watcher that
         init() started because this start() invoked init() (cold start),
         including when that implicit init raises before _initialized is set.
+        A concurrent stop()/successor start that advanced the generation owns
+        the live workers; this rollback must not clear that generation.
         """
-        self._running = False
+        with self._lifecycle_lock:
+            if generation is not None and generation != self._start_generation:
+                return
+            self._running = False
 
         if self.webscout:
             try:
@@ -347,7 +377,7 @@ class ElysiaRuntime:
             architect=self.architect,
         )
 
-    def _start_heartbeat(self) -> None:
+    def _start_heartbeat(self) -> tuple[threading.Thread, threading.Event]:
         if self._heartbeat_thread and self._heartbeat_thread.is_alive():
             raise RuntimeError(
                 "Heartbeat previous generation is still stopping"
@@ -378,8 +408,10 @@ class ElysiaRuntime:
                 if stop_event.wait(timeout=60):
                     break
 
-        self._heartbeat_thread = threading.Thread(target=_loop, daemon=True)
-        self._heartbeat_thread.start()
+        thread = threading.Thread(target=_loop, daemon=True)
+        self._heartbeat_thread = thread
+        thread.start()
+        return thread, stop_event
 
     # ------------------------------------------------------------------
     # Status helpers

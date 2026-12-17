@@ -102,10 +102,12 @@ class DurableFactFreshnessChat(unittest.TestCase):
                 evidence=bundle["evidence"]
                 answer=("No matching memory evidence." if question==LOOKUP else
                         "source_id: int declares an integer identifier.")
+                proposal={"answer":answer}
                 if evidence:
                     row=evidence[0]
-                    answer=f'{row["highlights"][0]["text"]} Source {row["source_id"]} revision {row["revision"]}.'
-                return {"done":True,"model":"fixture","message":{"content":json.dumps({"answer":answer})}}
+                    proposal={"answer":row["highlights"][0]["text"], "citations":[
+                        {key:row[key] for key in ("source_id","revision","chunk_id")}]}
+                return {"done":True,"model":"fixture","message":{"content":json.dumps(proposal)}}
             raise AssertionError((method,path))
         with patch.object(self.model,"_request",side_effect=offline):
             result=self.scope["_contained_local_model_chat"](
@@ -123,6 +125,8 @@ class DurableFactFreshnessChat(unittest.TestCase):
         self.assertIn(str(expected),result["reply"])
         self.assertEqual(prompt[0]["evidence"][0]["revision"],revision)
         self.assertEqual(saved[-1]["content"],result["reply"])
+        self.assertEqual(result["answer_sources"][0]["revision"],revision)
+        self.assertEqual(saved[-1]["source_references"][0]["revision"],str(revision))
         return result
 
     def check_unavailable(self, **options):
@@ -179,9 +183,13 @@ class DurableFactFreshnessChat(unittest.TestCase):
         for question, answer in [(LOOKUP,"No matching memory evidence."),("Explain Python annotation source_id: int","source_id: int declares an integer identifier.")]:
             result,saved,prompt=self.ask_wire(question)
             self.assertTrue(result["success"])
-            self.assertEqual(result["reply"],answer)
+            if question==LOOKUP:
+                self.assertEqual(result["kind"],"memory_abstention")
+                self.assertFalse(result["answer_sources"])
+            else:
+                self.assertEqual(result["reply"],answer)
             self.assertEqual(prompt[0]["evidence"],[])
-            self.assertEqual(saved[-1]["content"],answer)
+            self.assertEqual(saved[-1]["content"],result["reply"])
 
     def test_corrupt_missing_blocked_and_lock_unavailable(self):
         source=self.save(125)
@@ -272,8 +280,12 @@ class DurableFactFreshnessChat(unittest.TestCase):
             self.assertTrue(result["success"], result)
             self.assertEqual(len(prompt), 1)
             self.assertEqual(prompt[0]["evidence"], [])
-            self.assertEqual(result["reply"], answer)
-            self.assertEqual(saved[-1]["content"], answer)
+            if question==LOOKUP:
+                self.assertEqual(result["kind"],"memory_abstention")
+                self.assertFalse(result["answer_sources"])
+            else:
+                self.assertEqual(result["reply"], answer)
+            self.assertEqual(saved[-1]["content"], result["reply"])
             self.assertFalse(saved[-1].get("source_references"))
 
     def test_intentional_clear_empty_chat_reload_and_restart(self):

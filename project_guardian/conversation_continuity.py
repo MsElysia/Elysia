@@ -3601,7 +3601,7 @@ class ConversationStore:
                 # Provenance is untrusted context, never a stored tool grant.
                 msg['source_references'] = [
                     {key: str(row[key])[:240] for key in
-                     ('source_id', 'chunk_id', 'filename', 'page', 'source_sha256') if key in row}
+                     ('source_id', 'revision', 'chunk_id', 'filename', 'page', 'source_sha256') if key in row}
                     for row in list(source_references)[:6] if isinstance(row, Mapping)
                 ]
             messages.append(msg)

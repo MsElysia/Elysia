@@ -139,6 +139,30 @@ def _excerpt_around(text: str, start: int, end: int, *, limit: int) -> str:
     return chunk[: limit + 2]
 
 
+def _casefold_match_span(text: str, folded_needle: str) -> Optional[Tuple[int, int]]:
+    """Return an original-text span for the first casefolded literal match.
+
+    Casefolding can expand one source character (for example, ß -> ss), so a
+    folded-string index cannot safely be used to slice the original text.
+    """
+    folded_parts: List[str] = []
+    starts: List[int] = []
+    ends: List[int] = []
+    for offset, char in enumerate(text):
+        folded = char.casefold()
+        folded_parts.append(folded)
+        starts.extend([offset] * len(folded))
+        ends.extend([offset + 1] * len(folded))
+    folded_text = "".join(folded_parts)
+    index = folded_text.find(folded_needle)
+    if index < 0:
+        return None
+    last = index + len(folded_needle) - 1
+    if not starts or last >= len(ends):
+        return None
+    return starts[index], ends[last]
+
+
 @dataclass(frozen=True)
 class SearchLimits:
     max_files: int = DEFAULT_MAX_FILES
@@ -276,20 +300,19 @@ def search_local_documents(
             for line_no, line in enumerate(lines, start=1):
                 if len(matches) >= lim.max_matches:
                     break
-                idx = line.casefold().find(query_l)
-                if idx < 0:
+                line_span = _casefold_match_span(line, query_l)
+                if line_span is None:
                     continue
                 phrase_hits += 1
                 # Keep nearby labeled fields available for structured extraction.
                 lo = max(0, line_no - 5)
                 hi = min(len(lines), line_no + 5)
-                window = "\n".join(lines[lo:hi])
-                widx = window.casefold().find(query_l)
-                if widx < 0:
-                    widx = 0
-                    wend = min(len(window), lim.max_excerpt_chars)
-                else:
-                    wend = widx + len(q)
+                window_lines = lines[lo:hi]
+                window = "\n".join(window_lines)
+                line_index = (line_no - 1) - lo
+                line_offset = sum(len(part) + 1 for part in window_lines[:line_index])
+                widx = line_offset + line_span[0]
+                wend = line_offset + line_span[1]
                 excerpt = _excerpt_around(window, widx, wend, limit=lim.max_excerpt_chars)
                 matches.append(
                     {

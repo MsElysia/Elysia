@@ -72,6 +72,30 @@ class OutcomeFeedbackError(ValueError):
     pass
 
 
+def _synthesis_generation(value: Any, *, success: bool) -> Optional[Dict[str, Any]]:
+    """Validate bounded host provenance; never store model text or raw errors."""
+    if value is None:
+        return None
+    if (not isinstance(value, Mapping)
+            or set(value) != {"source", "model_attempts", "model_failures"}):
+        raise OutcomeFeedbackError("invalid generation metadata")
+    source = value.get("source")
+    attempts = value.get("model_attempts")
+    failures = value.get("model_failures")
+    if (not isinstance(source, str) or source not in {"local_model", "host_fallback"}
+            or type(attempts) is not int or not 0 <= attempts <= 2
+            or not isinstance(failures, list)
+            or any(not isinstance(f, str) or f not in {"generation_failed", "output_rejected"}
+                   for f in failures)):
+        raise OutcomeFeedbackError("invalid generation metadata")
+    expected_failures = attempts - 1 if source == "local_model" and success else attempts
+    if (len(failures) != expected_failures
+            or (source == "host_fallback" and attempts != 2)
+            or (source == "local_model" and success and attempts == 0)):
+        raise OutcomeFeedbackError("inconsistent generation metadata")
+    return {"source": source, "model_attempts": attempts, "model_failures": list(failures)}
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -440,6 +464,7 @@ class OutcomeFeedbackStore:
             )
         if outcome.get("provenance") == "model_claim":
             raise OutcomeFeedbackError("model-generated outcome claims are rejected")
+        generation = _synthesis_generation(receipt.get("generation"), success=bool(success_flag))
         # Successful task learning requires completion evaluation when a condition exists.
         completion_met = None
         if isinstance(evaluation, Mapping) and "met" in evaluation:
@@ -497,12 +522,26 @@ class OutcomeFeedbackStore:
             if not isinstance(dur, int) or dur < 0 or dur > 3_600_000:
                 raise OutcomeFeedbackError("duration_ms out of bounds")
 
-        # Strategy success for ranking: host verified AND completion not explicitly unmet.
-        strategy_success = bool(success_flag and verified and completion_met is not False)
+        # Preserve useful recovered output separately from the strategy that failed.
+        output_success = bool(success_flag and verified and completion_met is not False)
+        strategy_success = output_success
+        if capability == "compose.synthesize":
+            if generation is None and output_success:
+                # Historical successes may be fallback. Keep their history, but do
+                # not manufacture attribution for current reliability estimates.
+                counts_toward_reliability = False
+                strategy_success = None
+            elif generation is not None and generation["source"] == "host_fallback":
+                strategy_success = False
+                # A rejected output is quality evidence even if another call was
+                # unavailable. Outage-only recovery is not a model-quality
+                # observation, even when the host fallback also fails its checks.
+                if "output_rejected" not in generation["model_failures"]:
+                    counts_toward_reliability = False
 
         entry = {
             "entry_id": _entry_id(
-                receipt_id, capability, tc, strategy_success, comparison_key=ck
+                receipt_id, capability, tc, output_success, comparison_key=ck
             ),
             "receipt_id": receipt_id,
             "capability": capability,
@@ -517,7 +556,8 @@ class OutcomeFeedbackStore:
                 "context_complete": ctx.get("context_complete"),
             },
             "task_instance_id": task_instance,
-            "success": strategy_success,
+            "success": output_success,
+            "strategy_success": strategy_success,
             "verification_status": "verified" if verified else "failed",
             "failure_category": str(failure_category)[:80] if failure_category else None,
             "failure_class": failure_class,
@@ -532,6 +572,8 @@ class OutcomeFeedbackStore:
             "host_execution_path": True,
             "created_utc": _utc_now(),
         }
+        if generation is not None:
+            entry["generation"] = generation
 
         with self._lock:
             store = self._load()
@@ -611,14 +653,34 @@ class OutcomeFeedbackStore:
             # Without a comparison key, task-class alone is insufficient for measured
             # cross-capability ranking; still allow scoped diagnostics.
             entries = [e for e in entries if e.get("task_class") == task_class]
-        quality = [
-            e
-            for e in entries
-            if e.get("counts_toward_reliability") is not False
-        ]
+        quality = []
+        recovered_output_count = 0
+        unattributed_success_count = 0
+        for entry in entries:
+            eligible = entry.get("counts_toward_reliability") is not False
+            strategy_success = entry.get("strategy_success", entry.get("success"))
+            if capability == "compose.synthesize" and entry.get("success") is True:
+                try:
+                    generation = _synthesis_generation(entry.get("generation"), success=True)
+                except OutcomeFeedbackError:
+                    generation = None
+                if generation is None:
+                    unattributed_success_count += 1
+                    eligible = False
+                elif generation["source"] == "host_fallback":
+                    recovered_output_count += 1
+                    strategy_success = False
+                    if "output_rejected" not in generation["model_failures"]:
+                        eligible = False
+                else:
+                    strategy_success = True
+            if eligible:
+                # This is a scoring view only. Historical output receipts remain
+                # unchanged, including recovered success and unknown provenance.
+                quality.append({**entry, "strategy_success": strategy_success})
         quality = self._independent_observations(quality)
-        successes = [e for e in quality if e.get("success") is True]
-        failures = [e for e in quality if e.get("success") is not True]
+        successes = [e for e in quality if e.get("strategy_success") is True]
+        failures = [e for e in quality if e.get("strategy_success") is not True]
         instances = {
             e.get("task_instance_id")
             for e in quality
@@ -644,6 +706,8 @@ class OutcomeFeedbackStore:
             "comparison_key": ck,
             "sample_size": sample_size,
             "raw_entry_count": len(entries),
+            "recovered_output_count": recovered_output_count,
+            "unattributed_success_count": unattributed_success_count,
             "verified_success_count": len(successes),
             "failure_count": len(failures),
             "task_instance_count": len(instances),

@@ -2827,6 +2827,26 @@ class ConversationStore:
                     raise ContinuityError(
                         "compose.synthesize not authorized for this request"
                     )
+                previous_failures = [
+                    h for s in steps for h in (s.get("execution_history") or [])
+                    if isinstance(h, dict) and h.get("verified") is False
+                ]
+                adaptive = record.get("adaptive_replan")
+                if adaptive is not None:
+                    if not isinstance(adaptive, dict) or not isinstance(adaptive.get("failed_attempts", []), list):
+                        raise ContinuityError("malformed adaptive failure history; review required before retry")
+                    for row in adaptive.get("failed_attempts", []):
+                        if not isinstance(row, dict):
+                            raise ContinuityError("malformed adaptive failure history; review required before retry")
+                        reference = row.get("result_reference")
+                        if reference is not None and not isinstance(reference, dict):
+                            raise ContinuityError("malformed adaptive failure history; review required before retry")
+                        if reference is not None:
+                            previous_failures.append(reference)
+                if any(row.get("execution_id") == execution_id for row in previous_failures):
+                    raise ContinuityError(
+                        "execution_id already failed; review the failure and use a new execution_id to retry"
+                    )
                 if draft_model is None:
                     raise ContinuityError(
                         "local draft model is required for compose.synthesize"
@@ -2903,6 +2923,13 @@ class ConversationStore:
                     banner=banner,
                     scope_notes=str(args.get("scope_notes") or ""),
                 )
+                # Host-authored provenance survives restart without retaining rejected
+                # drafts or exception messages in task/learning records.
+                generation = {
+                    "source": "local_model",
+                    "model_attempts": 0,
+                    "model_failures": [],
+                }
                 try:
                     from project_guardian.local_memory_chat import canonical
 
@@ -2920,44 +2947,14 @@ class ConversationStore:
                     phrases = args.get("required_phrases") or []
                     draft_text = None
                     draft_check = None
-                    try:
-                        raw_out = draft_model.generate(messages, json_mode=True)
-                        draft_text = parse_model_draft(raw_out)
-                        draft_check = verify_synthesize_output(
-                            draft_text,
-                            banner=banner,
-                            required_amounts=required_amounts,
-                            required_phrases=phrases,
-                        )
-                    except Exception:
+                    attempt_messages = messages
+                    for attempt in range(2):
+                        raw_out = None
+                        model_returned = False
+                        generation["model_attempts"] += 1
                         try:
-                            retry_messages = messages + (
-                                [
-                                    {"role": "assistant", "content": raw_out},
-                                    {
-                                        "role": "user",
-                                        "content": (
-                                            "Rejected: keep the exact banner, include required "
-                                            f"source phrases {phrases}, and include these exact "
-                                            f"amounts with no other totals over 100: "
-                                            f"{required_amounts}. "
-                                            'Return JSON {"draft":"..."} only.'
-                                        ),
-                                    },
-                                ]
-                                if "raw_out" in locals()
-                                else [
-                                    {
-                                        "role": "user",
-                                        "content": (
-                                            "Retry once. Keep the banner and use only verified "
-                                            f"amounts {required_amounts} and phrases {phrases}. "
-                                            'Return JSON {"draft":"..."} only.'
-                                        ),
-                                    }
-                                ]
-                            )
-                            raw_out = draft_model.generate(retry_messages, json_mode=True)
+                            raw_out = draft_model.generate(attempt_messages, json_mode=True)
+                            model_returned = True
                             draft_text = parse_model_draft(raw_out)
                             draft_check = verify_synthesize_output(
                                 draft_text,
@@ -2965,11 +2962,29 @@ class ConversationStore:
                                 required_amounts=required_amounts,
                                 required_phrases=phrases,
                             )
+                            break
                         except Exception:
+                            generation["model_failures"].append(
+                                "output_rejected" if model_returned else "generation_failed"
+                            )
                             draft_text = None
                             draft_check = None
+                            if attempt == 0:
+                                attempt_messages = messages + (
+                                    [{"role": "assistant", "content": raw_out}]
+                                    if isinstance(raw_out, str) else []
+                                ) + [{
+                                    "role": "user",
+                                    "content": (
+                                        "Retry once. Keep the exact banner, required source "
+                                        f"phrases {phrases}, and these verified amounts with "
+                                        f"no other totals over 100: {required_amounts}. "
+                                        'Return JSON {"draft":"..."} only.'
+                                    ),
+                                }]
                     if draft_check is None:
                         # Host-grounded fallback: verified evidence only, no invented totals.
+                        generation["source"] = "host_fallback"
                         draft_text = host_grounded_summary_draft(
                             banner=banner,
                             evidence=evidence,
@@ -2977,24 +2992,51 @@ class ConversationStore:
                             required_phrases=phrases,
                             required_amounts=required_amounts,
                         )
-                        try:
-                            draft_check = verify_synthesize_output(
-                                draft_text,
-                                banner=banner,
-                                required_amounts=required_amounts,
-                                required_phrases=phrases,
-                            )
-                        except CompositionError as exc:
-                            raise ContinuityError(
-                                f"compose.synthesize rejected: {exc}"
-                            ) from exc
-                except ContinuityError:
-                    raise
-                except CompositionError as exc:
-                    raise ContinuityError(f"compose.synthesize rejected: {exc}") from exc
+                        draft_check = verify_synthesize_output(
+                            draft_text,
+                            banner=banner,
+                            required_amounts=required_amounts,
+                            required_phrases=phrases,
+                        )
                 except Exception as exc:
+                    failure_category = (
+                        "incorrect_result" if isinstance(exc, CompositionError) else "tool_exception"
+                    )
+                    target["execution_status"] = "failed"
+                    target["verification_status"] = "failed"
+                    target["last_failure_category"] = failure_category
+                    target["result_reference"] = {
+                        "execution_id": execution_id,
+                        "result": "synthesize_failed",
+                        "result_type": "composed_synthesis",
+                        "generation": generation,
+                        "stale": False,
+                    }
+                    target["execution_history"] = (list(target.get("execution_history") or []) + [{
+                        "execution_id": execution_id,
+                        "verified": False,
+                        "failure_category": failure_category,
+                        "generation": generation,
+                        "created_utc": _utc_now(),
+                        "checkpoint_revision": current_rev,
+                    }])[-12:]
+                    record["task_steps"] = steps
+                    record["advancement_needs_review"] = True
+                    try:
+                        self._persist_step_failure_unlocked(
+                            record, step=target, execution_id=execution_id,
+                            generation=generation,
+                        )
+                    except ContinuityError:
+                        raise
+                    except Exception as persistence_error:
+                        raise ContinuityError(
+                            "compose.synthesize failed; failure state could not be durably recorded"
+                        ) from persistence_error
+                    if isinstance(exc, CompositionError):
+                        raise ContinuityError(f"compose.synthesize rejected: {exc}") from exc
                     raise ContinuityError(
-                        f"compose.synthesize generation failed: {exc}"
+                        "compose.synthesize generation failed; inspect the recorded failure category"
                     ) from exc
                 now = _utc_now()
                 next_rev = current_rev + 1
@@ -3009,10 +3051,14 @@ class ConversationStore:
                     "checkpoint_revision": next_rev,
                     "created_utc": now,
                     "verification_rule": "synthesize_postcheck",
+                    "generation": generation,
                     "outcome": recordable_outcome(
                         capability=CAPABILITY_SYNTHESIZE,
                         task_class=str(args.get("domain_template") or mode or "compose"),
                         success=True,
+                        recovery=(
+                            "host_grounded_summary" if generation["source"] == "host_fallback" else None
+                        ),
                     ),
                 }
                 result_reference = {
@@ -3021,6 +3067,7 @@ class ConversationStore:
                     "result_type": "composed_synthesis",
                     "draft_sha256": draft_check["draft_sha256"],
                     "mode": mode,
+                    "generation": generation,
                     "stale": False,
                 }
                 history_entry = {
@@ -3028,6 +3075,7 @@ class ConversationStore:
                     "result": "synthesize_verified",
                     "draft_sha256": draft_check["draft_sha256"],
                     "verified": True,
+                    "generation": generation,
                     "created_utc": now,
                     "checkpoint_revision": next_rev,
                 }
@@ -3044,6 +3092,7 @@ class ConversationStore:
                     "approved": False,
                     "updated_utc": now,
                     "capability": CAPABILITY_SYNTHESIZE,
+                    "generation": generation,
                 }
             else:
                 raise ContinuityError("unsupported bound capability")
@@ -3465,6 +3514,7 @@ class ConversationStore:
         step: Optional[Mapping[str, Any]] = None,
         execution_id: Optional[str] = None,
         duration_ms: Optional[int] = None,
+        generation: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """Durably record a failed/incomplete execution without advancing revision.
 
@@ -3474,6 +3524,29 @@ class ConversationStore:
         conversation_id = record["conversation_id"]
         record["updated_utc"] = _utc_now()
         _atomic_write_json(self._conv_path(conversation_id), record)
+        if generation is not None:
+            # Failed execution is not a new operator edit. Refresh the existing
+            # checkpoint at the same revision so restart/context sees the failure.
+            # The conversation is authoritative if this secondary write fails.
+            cpath = self._checkpoint_path(conversation_id)
+            try:
+                previous = json.loads(cpath.read_text(encoding="utf-8")) if cpath.is_file() else {}
+                checkpoint = {
+                    **previous,
+                    **self._build_checkpoint(record, reason="operator_execution_failed"),
+                    "revision": int(record.get("checkpoint_revision") or 0),
+                }
+                checkpoint["content_sha256"] = hashlib.sha256(_canonical({
+                    k: v for k, v in checkpoint.items()
+                    if k not in {"created_utc", "revision", "reason", "content_sha256"}
+                }).encode("utf-8")).hexdigest()
+                if len(_canonical(checkpoint).encode("utf-8")) > MAX_CHECKPOINT_BYTES:
+                    raise ContinuityError("failure checkpoint too large")
+                _atomic_write_json(cpath, checkpoint)
+            except Exception as exc:
+                raise ContinuityError(
+                    "failure saved in conversation; recovery checkpoint could not be refreshed"
+                ) from exc
         self._upsert_index(record)
         if step is not None and isinstance(execution_id, str):
             self._record_outcome_feedback(
@@ -3481,6 +3554,7 @@ class ConversationStore:
                     "execution_id": execution_id,
                     "capability": step.get("capability"),
                     "verified": False,
+                    **({"generation": dict(generation)} if generation is not None else {}),
                     "outcome": {
                         "capability": step.get("capability"),
                         "task_class": "general_composition",
@@ -3689,6 +3763,15 @@ class ConversationStore:
         usable = max(64, budget - reserve)
         record = self.get(conversation_id)
         checkpoint = self.get_checkpoint(conversation_id)
+        if checkpoint is not None and checkpoint.get("revision") == record.get("checkpoint_revision"):
+            # Failure persistence may precede a failed checkpoint refresh. Current
+            # task records remain authoritative; do not resurrect a not-executed
+            # status from an older checkpoint at the same edit revision.
+            checkpoint = {
+                **checkpoint,
+                "task_steps": _normalize_task_steps(record.get("task_steps")),
+                "advancement_needs_review": bool(record.get("advancement_needs_review")),
+            }
         messages = list(record.get("messages") or [])
         # Threshold: create checkpoint before rollover if approaching budget.
         projected = self._project_tokens(

@@ -33,7 +33,12 @@ COMPOSITION_CAPABILITIES = frozenset(
 )
 
 DEFAULT_DRAFT_BANNER = "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY"
-_MONEY_RE = re.compile(r"(?<![0-9.])([0-9]{1,7}(?:\.[0-9]{1,2})?)(?![0-9])")
+_NUMBER = r"(?:[0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?|\.[0-9]+)"
+_MONEY_RE = re.compile(rf"(?<![\w.]){_NUMBER}(?!\w|\.[0-9])")
+_MONEY_MARKER = re.compile(
+    rf"[-−]?(?:\$|\bUSD)\s*(?:[-−]\s*)?({_NUMBER})"
+    rf"|(?<![\w.])[-−]?({_NUMBER})\s*(?:USD|dollars?)\b", re.I
+)
 _STEP_ID_RE = re.compile(r"^step_[a-f0-9]{12}$")
 
 # Optional domain templates — configuration, not orchestration.
@@ -400,7 +405,7 @@ def synthesize_system_prompt(
     if required_amounts:
         listed = ", ".join(str(a) for a in required_amounts)
         amount_rule = (
-            f" Include these exact USD amounts and no other totals over 100: {listed}."
+            f" Include these exact USD amounts and no other prices: {listed}."
         )
     return (
         f"{task} Every output must begin with the exact banner line: {banner}."
@@ -462,12 +467,42 @@ def build_draft_user_payload(
     )
 
 
-def _amount_present(text: str, amount: str) -> bool:
-    if amount in text:
-        return True
-    if amount.endswith(".00") and amount[:-3] in text:
-        return True
-    return False
+def _draft_number(token: str) -> str:
+    if "," in token and not re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{1,2})?", token):
+        raise CompositionError("invalid USD grouping")
+    return money_str(_dec(("0" if token.startswith(".") else "") + token.replace(",", "")))
+
+
+def _verify_draft_numbers(text, needed_amounts, allow_large_invented):
+    """An explicit price always needs a source. Ordinary small counts may be unrelated."""
+    allowed = set(needed_amounts)
+    found = set()
+    invented = set()
+    for match in _MONEY_MARKER.finditer(text):
+        try:
+            amount = _draft_number(match[1] or match[2])
+        except CompositionError as exc:
+            raise CompositionError("draft introduced an unsupported figure") from exc
+        if amount not in allowed or "-" in match[0] or "−" in match[0]:
+            invented.add(amount)
+        found.add(amount)
+    if allowed:
+        for match in _MONEY_RE.finditer(text):
+            try:
+                amount = _draft_number(match[0])
+            except CompositionError:
+                continue
+            found.add(amount)
+            if not allow_large_invented and amount not in allowed and Decimal(amount) >= 100:
+                invented.add(amount)
+    if invented:
+        raise CompositionError(
+            "draft introduced unsupported figure(s): " + ", ".join(sorted(invented)[:8])
+        )
+    if allowed - found:
+        raise CompositionError(
+            "draft omitted verified amount(s): " + ", ".join(sorted(allowed - found))
+        )
 
 
 def verify_synthesize_output(
@@ -484,11 +519,7 @@ def verify_synthesize_output(
     if banner not in text:
         raise CompositionError("draft missing required banner")
     needed_amounts = [money_str(_dec(a)) for a in (required_amounts or [])]
-    missing_amt = [a for a in needed_amounts if not _amount_present(text, a)]
-    if missing_amt:
-        raise CompositionError(
-            "draft omitted verified amount(s): " + ", ".join(missing_amt)
-        )
+    _verify_draft_numbers(text, needed_amounts, allow_large_invented)
     missing_phrases = []
     for phrase in required_phrases or []:
         if not isinstance(phrase, str) or not phrase.strip():
@@ -499,25 +530,6 @@ def verify_synthesize_output(
         raise CompositionError(
             "draft omitted required source phrase(s): " + ", ".join(missing_phrases[:8])
         )
-    if needed_amounts and not allow_large_invented:
-        allowed = set(needed_amounts)
-        for v in list(allowed):
-            if v.endswith(".00"):
-                allowed.add(v[:-3])
-        allowed_norms = {money_str(_dec(a)) for a in allowed}
-        invented = []
-        for token in _MONEY_RE.findall(text.replace(",", "")):
-            norm = money_str(_dec(token))
-            if norm in allowed_norms:
-                continue
-            if Decimal(token) < Decimal("100"):
-                continue
-            invented.append(norm)
-        invented = sorted(set(invented))
-        if invented:
-            raise CompositionError(
-                "draft introduced unsupported figure(s): " + ", ".join(invented[:8])
-            )
     return {
         "ok": True,
         "verified_amounts_present": {

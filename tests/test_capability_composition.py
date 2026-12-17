@@ -516,3 +516,77 @@ def test_monetary_edges_exclude_shared_evidence_and_include_only_the_selected_fi
     steps[-1].update(capability="estimate.assemble", arguments={"material_step_id": e, "labor_step_id": a})
     with pytest.raises(ContinuityError, match="overlap"):
         _check_aggregate_sources(steps, d, {"source_step_ids": [c, e]})
+
+
+@pytest.mark.parametrize("extra", ["$89", "USD 89.00", "89 USD", "89 dollars", "$.25",
+                                    "$0.99", "-$8", "USD -8", "$89.999", "$1,089.00"])
+def test_explicit_prices_have_no_minimum_for_verification(extra):
+    with pytest.raises(CompositionError, match="unsupported figure"):
+        verify_synthesize_output(f"DRAFT labor $8, plus {extra}", banner="DRAFT", required_amounts=["8"])
+
+
+def test_amount_presence_requires_a_whole_number_token_and_counts_remain_counts():
+    with pytest.raises(CompositionError, match="omitted"):
+        verify_synthesize_output("DRAFT 18 people", banner="DRAFT", required_amounts=["8"])
+    with pytest.raises(CompositionError, match="unsupported figure"):
+        verify_synthesize_output("DRAFT invented USD 5", banner="DRAFT", required_amounts=[])
+    assert verify_synthesize_output(
+        "DRAFT 89 tickets, 2 days, 8 hours.\n- $1,240.00\n- 8.50 USD.",
+        banner="DRAFT", required_amounts=["1240", "8.50"],
+    )["ok"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unverified_small_fee_cannot_reach_dashboard_chat_or_retry(store, tmp_path, monkeypatch, legacy):
+    import json
+    import re
+    from project_guardian import capability_composition as composition
+
+    cid = store.create(objective="Summarize event labor")["conversation_id"]
+    state = store.commit_operator_task_state(
+        cid, expected_revision=0, outstanding_steps=["Staff", "Summary"], next_safe_action="Staff",
+    )["conversation"]
+    labor, summary = [s["step_id"] for s in state["task_steps"]]
+    bound = store.bind_operator_step(
+        cid, expected_revision=state["checkpoint_revision"], step_id=labor, capability="calculator.labor",
+        arguments={"hourly_rate_usd": "46", "painters": 1, "hours_per_day": 4, "days": 1},
+    )
+    done = store.execute_verified_bound_step(
+        cid, expected_revision=bound["conversation"]["checkpoint_revision"], step_id=labor,
+        authorize_calculator=True, authorize_record_completion=True,
+    )
+    bound = store.bind_operator_step(
+        cid, expected_revision=done["conversation"]["checkpoint_revision"], step_id=summary,
+        capability="compose.synthesize", arguments={"evidence_step_ids": [labor]},
+    )
+
+    class Model:
+        calls = 0
+
+        def generate(self, messages, **kwargs):
+            self.calls += 1
+            return json.dumps({"draft": composition.DEFAULT_DRAFT_BANNER + "\nLabor $184, extra fee $89."})
+
+    model = Model()
+    options = dict(step_id=summary, expected_revision=bound["conversation"]["checkpoint_revision"],
+                   authorize_record_completion=True, authorize_compose_synthesize=True, draft_model=model)
+    with monkeypatch.context() as old:
+        if legacy:
+            old.setattr(composition, "_MONEY_MARKER", re.compile(r"(?!)"))
+        result = store.execute_verified_bound_step(cid, **options)
+    store = ConversationStore(resolve_conversation_root(tmp_path))
+    saved = store.get(cid)
+    retry = result["receipt"]["execution_id"]
+    if legacy:
+        assert model.calls == 1 and "$89" in saved["estimate_draft"]["text"]
+        assert store.chat_summaries(cid)["estimate_draft"] == {"stale": True}
+        assert store.dashboard_record(saved)["estimate_draft"] == {"stale": True}
+        with pytest.raises(ContinuityError, match="receipt needs review"):
+            store.execute_verified_bound_step(cid, execution_id=retry, **options)
+    else:
+        assert model.calls == 2
+        text = store.chat_summaries(cid)["estimate_draft"]["text"]
+        assert "Host-assembled" in text and "184" in text and "89" not in text
+        assert store.execute_verified_bound_step(cid, execution_id=retry, **options)["idempotent"]
+        assert model.calls == 2
+    assert store.get(cid) == saved

@@ -1002,7 +1002,9 @@ class ConversationStore:
     @staticmethod
     def _summaries_from_record(record, *, saved_only=False, authorize_documents_search=False,
                                documents_folder=None):
-        from project_guardian.capability_composition import DOMAIN_TEMPLATES
+        from project_guardian.capability_composition import (
+            DEFAULT_DRAFT_BANNER, DOMAIN_TEMPLATES, verify_synthesize_output,
+        )
 
         steps = _normalize_task_steps(record.get("task_steps"))
         by_id = {s["step_id"]: s for s in steps}
@@ -1029,16 +1031,34 @@ class ConversationStore:
                     or hashlib.sha256(text.encode("utf-8")).hexdigest() != ref.get("draft_sha256")
                     or value.get("draft_sha256") != ref.get("draft_sha256")):
                 return False
+            # A matching hash authenticates the saved text, not its claims.
+            # Reapply the current postcheck using only the selected, verified inputs.
+            if capability not in ("estimate.draft", "compose.synthesize"):
+                return False
+            try:
+                args = _normalize_step_capability_arguments(capability, owner["arguments"])
+                bundle_id = args.get("assemble_step_id") or args.get("aggregate_step_id")
+                amounts = []
+                if bundle_id:
+                    bundle = by_id[bundle_id]["result_reference"]
+                    amounts.append(bundle["amount_usd"])
+                    amounts.extend(bundle["components"].values())
+                for sid in args.get("evidence_step_ids", []):
+                    amount = (by_id[sid]["result_reference"] or {}).get("amount_usd")
+                    if amount:
+                        amounts.append(amount)
+                tmpl = DOMAIN_TEMPLATES.get(args.get("domain_template") or "", {})
+                banner = str(args.get("banner") or tmpl.get("banner") or DEFAULT_DRAFT_BANNER)
+                verify_synthesize_output(text, banner=banner, required_amounts=amounts,
+                                         required_phrases=args.get("required_phrases"))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return False
             if capability == "estimate.draft":
                 return (value.get("schema") == "elysia.estimate-draft.v1"
                         and value.get("subtotal_usd") == ref.get("subtotal_usd")
                         and value.get("assemble_step_id") == ref.get("assemble_step_id")
                         and value.get("banner") == "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY")
             if capability == "compose.synthesize":
-                args = _normalize_step_capability_arguments(capability, owner["arguments"])
-                tmpl = DOMAIN_TEMPLATES.get(args.get("domain_template") or "", {})
-                banner = str(args.get("banner") or tmpl.get("banner")
-                             or "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY")
                 mode = str(args.get("mode") or tmpl.get("draft_mode") or "summary")
                 return (value.get("schema") == "elysia.compose-synthesis.v1"
                         and value.get("capability") == capability
@@ -1843,6 +1863,7 @@ class ConversationStore:
                     CAPABILITY_EXTRACT_RECORDS: authorize_compose_extract_records,
                     CAPABILITY_AGGREGATE: authorize_compose_aggregate,
                     CAPABILITY_SYNTHESIZE: authorize_compose_synthesize,
+                    CAPABILITY_DRAFT: authorize_estimate_draft,
                 }
                 if receipt.get("capability") in compose_grants:
                     if compose_grants[receipt["capability"]] is not True:
@@ -1855,6 +1876,10 @@ class ConversationStore:
                             or (owner["capability"] == CAPABILITY_AGGREGATE and
                                 receipt.get("subtotal_usd") != owner["result_reference"].get("amount_usd"))):
                         raise ContinuityError("Saved receipt needs review before reuse.")
+                    if owner["capability"] in (CAPABILITY_DRAFT, CAPABILITY_SYNTHESIZE):
+                        draft = self._summaries_from_record(record, saved_only=True)["estimate_draft"]
+                        if not draft or draft.get("execution_id") != execution_id:
+                            raise ContinuityError("Saved receipt needs review before reuse.")
                 clean = {k: v for k, v in record.items() if k != "_idempotent_hit"}
                 return {
                     "conversation": clean,
@@ -2353,7 +2378,7 @@ class ConversationStore:
                                     "role": "user",
                                     "content": (
                                         "Rejected: keep the banner and include these exact amounts "
-                                        f"with no other totals over 100: materials={material_usd}, "
+                                        f"with no other prices: materials={material_usd}, "
                                         f"labor={labor_usd}, subtotal={subtotal_usd}. "
                                         'Return JSON {"draft":"..."} only.'
                                     ),
@@ -3049,7 +3074,7 @@ class ConversationStore:
                                         "content": (
                                             "Rejected: keep the exact banner, include required "
                                             f"source phrases {phrases}, and include these exact "
-                                            f"amounts with no other totals over 100: "
+                                            f"amounts with no other prices: "
                                             f"{required_amounts}. "
                                             'Return JSON {"draft":"..."} only.'
                                         ),

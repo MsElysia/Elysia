@@ -585,11 +585,17 @@ class MemoryCore:
                 if self.persistence_blocked:
                     raise RuntimeError("MemoryCore persistence blocked: cannot delete unreadable history")
                 self._assert_primary_unchanged()
-                # Do not publish an empty in-memory state if deletion fails.
-                if os.path.exists(self.filepath):
+                # Only clear an existing primary covered by this writer's
+                # unchanged generation. Never infer a clear from a missing
+                # previously observed file, or publish empty state if removal
+                # failed (including a removal that did not remove the file).
+                if self._primary_digest is not None:
                     os.remove(self.filepath)
+                if os.path.lexists(self.filepath) or self._current_primary_digest() is not None:
+                    raise RuntimeError("MemoryCore clear did not remove the primary")
                 self.memory_log = []
                 self._primary_digest = None
+                self._observed_primary_present = False
         print("[Guardian Memory] All memories cleared.")
         
 
@@ -704,8 +710,8 @@ class MemoryCore:
 
         Never change the loaded cache or its write-generation receipt. The
         sidecar is held only while reading; cooperating writers may commit
-        again after this observation. Initially absent is empty, previously
-        observed missing/unreadable or blocked is unavailable.
+        again after this observation. Initially absent or a verified local
+        clear is empty; unexplained missing/unreadable or blocked is unavailable.
         """
         self.load_if_needed()
         with self._save_file_lock:
@@ -748,7 +754,9 @@ class MemoryCore:
                 reason = (
                     "MemoryCore primary changed since load; stale writer blocked "
                     "until explicit reload"
-                    if current_digest != self._primary_digest else None
+                    if (current_digest != self._primary_digest
+                        or (current_digest is None and self._observed_primary_present))
+                    else None
                 )
         if reason:
             self.persistence_blocked = True
@@ -891,7 +899,8 @@ class MemoryCore:
             try:
                 with self._primary_process_lock():
                     if not os.path.exists(self.filepath):
-                        if self.persistence_blocked or self._primary_digest is not None:
+                        if (self.persistence_blocked or self._primary_digest is not None
+                                or self._observed_primary_present):
                             self.persistence_blocked = True
                             self.last_load_error = (
                                 "Previously loaded primary missing; restore original before explicit reload"

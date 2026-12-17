@@ -264,5 +264,140 @@ class DurableFactFreshnessChat(unittest.TestCase):
         self.assertEqual(self.other().current_fact_snapshots()[0]["revision"],2)
         self.check_unavailable()
 
+    def assert_empty_chat(self):
+        for question, answer in [(LOOKUP, "No matching memory evidence."),
+                                 ("Explain Python annotation source_id: int",
+                                  "source_id: int declares an integer identifier.")]:
+            result, saved, prompt = self.ask_wire(question)
+            self.assertTrue(result["success"], result)
+            self.assertEqual(len(prompt), 1)
+            self.assertEqual(prompt[0]["evidence"], [])
+            self.assertEqual(result["reply"], answer)
+            self.assertEqual(saved[-1]["content"], answer)
+            self.assertFalse(saved[-1].get("source_references"))
+
+    def test_intentional_clear_empty_chat_reload_and_restart(self):
+        self.save(125)
+        self.check_healthy(125, 1)
+        memory = self.adapter.memory
+        primary = Path(memory.filepath)
+        # Explicit existing lifecycle operation on this test-only temporary store.
+        memory.forget()
+        self.assertFalse(primary.exists())
+        self.assertEqual(memory.memory_log, [])
+        self.assertIsNone(memory._primary_digest)
+        self.assertFalse(memory.persistence_blocked)
+        self.assert_empty_chat()
+        memory.load()
+        self.assertFalse(memory.persistence_blocked)
+        self.assert_empty_chat()
+        memory.forget()  # idempotent absent-primary clear
+        self.assert_empty_chat()
+        self.adapter = self.other()
+        self.assert_empty_chat()
+        self.save(275)
+        self.check_healthy(275, 1)
+        self.adapter.memory.forget()
+        self.assert_empty_chat()
+
+    def test_failed_clear_preserves_observation_and_primary(self):
+        self.save(125)
+        self.check_healthy(125, 1)
+        memory = self.adapter.memory
+        path = Path(memory.filepath)
+        before = path.read_bytes()
+        digest = memory._primary_digest
+        with patch("project_guardian.memory.os.remove", side_effect=PermissionError("fixture denied")):
+            with self.assertRaises(PermissionError):
+                memory.forget()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(memory._primary_digest, digest)
+        self.assertTrue(memory._observed_primary_present)
+        self.check_healthy(125, 1)
+        # Even a false-success remove must not publish a clear.
+        with patch("project_guardian.memory.os.remove", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "clear"):
+                memory.forget()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(memory._primary_digest, digest)
+        self.assertTrue(memory._observed_primary_present)
+        self.check_healthy(125, 1)
+
+    def test_observed_then_missing_cannot_be_reclassified_by_clear_or_reload(self):
+        primary = Path(self.adapter.memory.filepath)
+        self.assertFalse(primary.exists())
+        creator = self.other()
+        res = creator.handle("POST", self.facts,
+                             {"X-Elysia-Identity":"dashboard-operator","X-Elysia-Token":"offline"},
+                             {"statement":"The saved price for Atlas was $125."})
+        self.assertEqual(res.status, 201)
+        self.check_healthy(125, 1)
+        memory = self.adapter.memory
+        self.assertIsNone(memory._primary_digest)
+        self.assertTrue(memory._observed_primary_present)
+        primary.unlink()  # unexplained disappearance on disposable fixture
+        with self.assertRaises(RuntimeError):
+            memory.forget()
+        self.assertTrue(memory._observed_primary_present)
+        self.assertEqual(self.check_unavailable(), [])
+        memory.load()
+        self.assertTrue(memory.persistence_blocked)
+        self.assertTrue(memory._observed_primary_present)
+        self.assertEqual(self.check_unavailable(), [])
+
+    def test_stale_clear_cannot_delete_newer_primary(self):
+        source = self.save(125)
+        self.check_healthy(125, 1)
+        self.correct(self.other(), source)
+        memory = self.adapter.memory
+        primary = Path(memory.filepath)
+        before = primary.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "stale writer blocked"):
+            memory.forget()
+        self.assertTrue(memory.persistence_blocked)
+        self.assertTrue(memory._observed_primary_present)
+        self.assertEqual(primary.read_bytes(), before)
+        self.assertEqual(self.check_unavailable(), [])
+        self.assertEqual(self.other().current_fact_snapshots()[0]["revision"], 2)
+
+
+    def test_local_clear_during_generation_rejects_old_reply(self):
+        self.save(125)
+        self.check_healthy(125, 1)
+        prompt = self.check_unavailable(during=self.adapter.memory.forget)
+        self.assertEqual(prompt[0]["evidence"][0]["revision"], 1)
+        self.assert_empty_chat()
+
+    def test_other_adapter_clear_is_unexplained_to_stale_reader(self):
+        self.save(125)
+        self.check_healthy(125, 1)
+        peer = self.other()
+        peer.memory.forget()
+        self.assertEqual(self.check_unavailable(), [])
+        self.assertTrue(self.adapter.memory._observed_primary_present)
+        self.adapter = peer
+        self.assert_empty_chat()
+        self.adapter = self.other()
+        self.assert_empty_chat()
+
+    def test_detached_observed_disappearance_fences_stale_creation(self):
+        primary = Path(self.adapter.memory.filepath)
+        creator = self.other()
+        res = creator.handle("POST", self.facts,
+                             {"X-Elysia-Identity":"dashboard-operator","X-Elysia-Token":"offline"},
+                             {"statement":"The saved price for Atlas was $125."})
+        self.assertEqual(res.status, 201)
+        self.check_healthy(125, 1)
+        self.assertIsNone(self.adapter.memory._primary_digest)
+        primary.unlink()
+        with self.assertRaisesRegex(RuntimeError,"stale writer blocked"):
+            self.adapter.handle("POST", self.facts,
+                                {"X-Elysia-Identity":"dashboard-operator","X-Elysia-Token":"offline"},
+                                {"statement":"Must not recreate missing primary."})
+        self.assertFalse(primary.exists())
+        self.assertTrue(self.adapter.memory.persistence_blocked)
+        self.assertEqual(self.check_unavailable(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

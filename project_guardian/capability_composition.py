@@ -161,6 +161,57 @@ def collect_verified_links(
     return links
 
 
+def recheck_extraction(steps: Sequence[Mapping[str, Any]], source: Mapping[str, Any]) -> Dict[str, Any]:
+    """Reproduce numeric evidence from bound excerpts, including older receipts.
+
+    Use the same parser for execution and restart. Never open a file or invoke
+    a model here. Fresh folder authorization and file checks belong to the
+    caller. A changed reading requires review, never a silent recalculation.
+    """
+    from project_guardian.structured_field_extraction import extract_fields, extract_records
+
+    try:
+        args = source["arguments"]
+        ref = source["result_reference"]
+        excerpts = []
+        for sid in args["evidence_step_ids"]:
+            evidence = resolve_upstream_evidence(steps, sid)
+            if evidence["capability"] != "local.documents.search" or not evidence["excerpts"]:
+                raise CompositionError("missing verified extraction evidence")
+            excerpts.extend(evidence["excerpts"])
+        options = dict(schema=args["schema"], excerpts=excerpts,
+                       require_verified_required=args.get("require_verified_required", True))
+        if source["capability"] == CAPABILITY_EXTRACT_RECORDS:
+            fresh = extract_records(**options, structures=args.get("structures"))
+            saved_rows, rows = ref["records"], fresh["records"]
+        elif source["capability"] == CAPABILITY_EXTRACT:
+            fresh = extract_fields(**options)
+            saved_rows, rows = [ref], [fresh]
+        else:
+            raise CompositionError("expected a structured extraction")
+
+        if not fresh["ok"] or len(saved_rows) != len(rows):
+            raise CompositionError("extraction changed, review the source and extract again")
+        for saved, row in zip(saved_rows, rows):
+            for key in ("record_id", "status", "source_document", "row_source_span", "amount_usd"):
+                if saved.get(key) != row.get(key):
+                    raise CompositionError("extracted row or amount changed")
+            if saved["fields"].keys() != row["fields"].keys():
+                raise CompositionError("extraction schema changed")
+            for fid, field in row["fields"].items():
+                if field["field_type"] not in {"integer", "decimal", "quantity", "currency_amount"}:
+                    continue
+                previous = saved["fields"][fid]
+                for key in ("status", "normalized_value", "source_span", "source_document", "excerpt_sha256"):
+                    if previous.get(key) != field.get(key):
+                        raise CompositionError(f"review changed extraction for {fid}")
+        return fresh
+    except CompositionError:
+        raise
+    except (KeyError, AttributeError, TypeError, ValueError, ArithmeticError) as exc:
+        raise CompositionError("cannot reproduce saved extraction, review the source") from exc
+
+
 def resolve_upstream_amount(
     steps: Sequence[Mapping[str, Any]],
     step_id: str,
@@ -188,14 +239,26 @@ def resolve_upstream_amount(
     amount = None
     label = ref.get("component_label") or ref.get("result_type")
     source_ref = ref.get("top_relative_path") or ref.get("folder_label")
-    if field_id and target.get("capability") == CAPABILITY_EXTRACT:
-        fields = ref.get("fields") if isinstance(ref.get("fields"), dict) else {}
-        entry = fields.get(field_id)
-        if not isinstance(entry, dict) or entry.get("status") != "verified":
-            raise CompositionError(f"extracted field not verified: {field_id}")
-        amount = entry.get("normalized_value")
-        label = field_id
-        source_ref = entry.get("source_document") or source_ref
+    if field_id and target.get("capability") != CAPABILITY_EXTRACT:
+        raise CompositionError("a field selection requires a structured field step")
+    if target.get("capability") == CAPABILITY_EXTRACT:
+        from project_guardian.structured_field_extraction import ExtractionError, get_verified_field_amount
+
+        fresh = recheck_extraction(steps, target)
+        fields = fresh["fields"]
+        chosen = field_id
+        if not chosen:
+            prices = [fid for fid, field in fields.items() if field["field_type"] == "currency_amount"]
+            if len(prices) != 1:
+                raise CompositionError("select one explicit USD field for this component")
+            chosen = prices[0]
+        try:
+            amount = get_verified_field_amount(fresh, chosen)
+        except ExtractionError as exc:
+            raise CompositionError(str(exc)) from exc
+        if field_id:
+            label = field_id
+            source_ref = fields[chosen].get("source_document") or source_ref
     if amount is None:
         amount = ref.get("amount_usd")
     if amount is None and target.get("capability") == "calculator.labor":
@@ -205,8 +268,6 @@ def resolve_upstream_amount(
         CAPABILITY_ASSEMBLE,
     }:
         amount = ref.get("result") or ref.get("subtotal_usd")
-    if amount is None and target.get("capability") == CAPABILITY_EXTRACT and not field_id:
-        amount = ref.get("amount_usd")
     if amount is None:
         raise CompositionError(f"upstream step has no verified amount_usd: {step_id}")
     return money_str(_dec(amount)), {

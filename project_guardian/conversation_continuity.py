@@ -766,15 +766,19 @@ class ConversationStore:
                 raise ContinuityError("conversation identity mismatch")
             return data
 
-    def chat_summaries(
-        self, conversation_id: str, *, authorize_documents_search: bool = False,
-        documents_folder: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Project saved computations for this request without changing task history."""
+    @staticmethod
+    def _step_verifier(steps, *, saved_only=False, authorize_documents_search=False,
+                       documents_folder=None):
+        """Memoize the dependency check for one immutable task snapshot.
+
+        Reusing a saved receipt checks its arithmetic against the evidence
+        captured then. Presenting it as current in chat also requires a new
+        folder grant and a live file check. No grants are replayed.
+        """
         from project_guardian.capability_composition import (
             _dependency_ids, CompositionError, DOMAIN_TEMPLATES,
             aggregate_usd_amounts, assemble_estimate_subtotal,
-            extract_amount_usd_from_required, resolve_upstream_amount,
+            extract_amount_usd_from_required, recheck_extraction, resolve_upstream_amount,
         )
         from project_guardian.structured_field_extraction import (
             ExtractionError, aggregate_record_line_items,
@@ -783,8 +787,6 @@ class ConversationStore:
             DocumentSearchError, folder_fingerprint, meets_evidence_criteria, verify_document_matches,
         )
 
-        record = self.get(conversation_id)
-        steps = _normalize_task_steps(record.get("task_steps"))
         by_id = {s["step_id"]: s for s in steps}
         checked = {}
 
@@ -835,7 +837,7 @@ class ConversationStore:
                 if source["capability"] != "compose.extract_records":
                     raise CompositionError("invalid line-item source")
                 assembled = aggregate_record_line_items(
-                    source["result_reference"].get("records") or [],
+                    recheck_extraction(steps, source)["records"],
                     quantity_field=li["quantity_field"], unit_price_field=li["unit_price_field"])
                 return {
                     "subtotal_usd": assembled["subtotal_usd"],
@@ -861,6 +863,8 @@ class ConversationStore:
             return aggregate_usd_amounts(components=components, missing_categories=missing)
 
         def current(step_id):
+            if len(by_id) != len(steps):
+                return False
             if step_id in checked:
                 return checked[step_id]
             checked[step_id] = False  # cycles and missing prerequisites fail closed
@@ -886,7 +890,7 @@ class ConversationStore:
                         history[0].get("amount_usd") == ref.get("amount_usd")
                         == extract_amount_usd_from_required(args.get("required_substring"))
                         and history[0].get("match_count") == ref.get("match_count")
-                        and current_document(step, args))
+                        and (saved_only or current_document(step, args)))
                 elif all(current(dep) for dep in _dependency_ids(args)):
                     if capability in ("estimate.assemble", "compose.aggregate_usd"):
                         expected = expected_bundle(step, args)
@@ -905,6 +909,8 @@ class ConversationStore:
                                 and source["capability"] == "estimate.assemble"
                                 and ref.get("assemble_step_id") == source["step_id"]
                                 and ref.get("subtotal_usd") == source["result_reference"].get("amount_usd"))
+                    elif capability in ("compose.extract_fields", "compose.extract_records"):
+                        checked[step_id] = recheck_extraction(steps, step)["ok"]
                     elif capability == "calculator.labor":
                         checked[step_id] = ref.get("amount_usd") == ref.get("result")
                     else:
@@ -912,6 +918,23 @@ class ConversationStore:
             except (ContinuityError, CompositionError, ExtractionError, KeyError, TypeError, ValueError, ArithmeticError):
                 return False
             return checked[step_id]
+
+        return current
+
+    def chat_summaries(
+        self, conversation_id: str, *, authorize_documents_search: bool = False,
+        documents_folder: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Project saved computations for this request without changing task history."""
+        from project_guardian.capability_composition import DOMAIN_TEMPLATES
+
+        record = self.get(conversation_id)
+        steps = _normalize_task_steps(record.get("task_steps"))
+        by_id = {s["step_id"]: s for s in steps}
+        current = self._step_verifier(
+            steps, authorize_documents_search=authorize_documents_search,
+            documents_folder=documents_folder,
+        )
 
         def matches_summary(key, value, owner):
             ref = owner["result_reference"]
@@ -1697,6 +1720,7 @@ class ConversationStore:
             host_grounded_summary_draft,
             parse_model_draft,
             recordable_outcome,
+            recheck_extraction,
             resolve_upstream_amount,
             resolve_upstream_evidence,
             synthesize_system_prompt,
@@ -1732,9 +1756,28 @@ class ConversationStore:
                 idempotent_match=lambda ckpt: (
                     isinstance(ckpt.get("last_execution_receipt"), dict)
                     and ckpt["last_execution_receipt"].get("execution_id") == execution_id
+                    and ckpt["last_execution_receipt"].get("step_id") == step_id
                 ),
             )
             if record.get("_idempotent_hit"):
+                receipt = existing["last_execution_receipt"]
+                compose_grants = {
+                    CAPABILITY_EXTRACT: authorize_compose_extract,
+                    CAPABILITY_EXTRACT_RECORDS: authorize_compose_extract_records,
+                    CAPABILITY_AGGREGATE: authorize_compose_aggregate,
+                    CAPABILITY_SYNTHESIZE: authorize_compose_synthesize,
+                }
+                if receipt.get("capability") in compose_grants:
+                    if compose_grants[receipt["capability"]] is not True:
+                        raise ContinuityError("Receipt replay not authorized for this request.")
+                    steps = _normalize_task_steps(record.get("task_steps"))
+                    owner = next((s for s in steps if s["step_id"] == step_id), None)
+                    if (not owner or owner.get("execution_receipt_id") != execution_id
+                            or owner["capability"] != receipt["capability"]
+                            or not self._step_verifier(steps, saved_only=True)(step_id)
+                            or (owner["capability"] == CAPABILITY_AGGREGATE and
+                                receipt.get("subtotal_usd") != owner["result_reference"].get("amount_usd"))):
+                        raise ContinuityError("Saved receipt needs review before reuse.")
                 clean = {k: v for k, v in record.items() if k != "_idempotent_hit"}
                 return {
                     "conversation": clean,
@@ -1759,6 +1802,21 @@ class ConversationStore:
             capability = target.get("capability")
             if capability not in SUPPORTED_STEP_CAPABILITIES:
                 raise ContinuityError("step has no supported capability binding")
+
+            # A new wrapper total or draft must not certify a legacy error.
+            if capability in {CAPABILITY_AGGREGATE, CAPABILITY_SYNTHESIZE}:
+                from project_guardian.capability_composition import _dependency_ids
+
+                dependencies = _dependency_ids(target.get("arguments") or {})
+                upstream = {CAPABILITY_AGGREGATE, CAPABILITY_SYNTHESIZE}
+                if capability == CAPABILITY_SYNTHESIZE:
+                    upstream.update({CAPABILITY_EXTRACT, CAPABILITY_EXTRACT_RECORDS})
+                check = self._step_verifier(steps, saved_only=True)
+                for source in steps:
+                    if (source["step_id"] in dependencies
+                            and source["capability"] in upstream
+                            and not check(source["step_id"])):
+                        raise ContinuityError("Review the saved subtotal before using it again.")
 
             if capability == "calculator.labor":
                 if not authorize_calculator:
@@ -2540,7 +2598,7 @@ class ConversationStore:
                         record, step=target, execution_id=execution_id
                     )
                     raise ContinuityError(
-                        "compose.extract_records incomplete: no verified records"
+                        "compose.extract_records incomplete: review missing or unverified rows"
                     )
                 # Compact records for durable storage (no full excerpt bodies).
                 compact_records = []
@@ -2680,7 +2738,7 @@ class ConversationStore:
                             raise CompositionError("record extraction is stale")
                         try:
                             assembled = aggregate_record_line_items(
-                                ref.get("records") or [],
+                                recheck_extraction(steps, rec_step)["records"],
                                 quantity_field=li["quantity_field"],
                                 unit_price_field=li["unit_price_field"],
                             )

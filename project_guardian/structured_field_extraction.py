@@ -52,14 +52,17 @@ MAX_LABELS = 8
 
 _ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _US_DATE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
+# A numeric cell is a complete value. Searching for a numeric substring
+# silently drops signs, currencies, denominators and conflicting units.
+_NUMERIC_TYPES = frozenset({"integer", "decimal", "currency_amount", "quantity"})
+_GROUPED = re.compile(r"-?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?")
 _MONEY = re.compile(
-    r"(?<![0-9.])\$?\s*([0-9]{1,7}(?:\.[0-9]{1,2})?)(?![0-9])"
+    r"(?:USD[ \t]+)?\$?[ \t]*([0-9]{1,7}(?:\.[0-9]{1,2})?)"
+    r"|([0-9]{1,7}(?:\.[0-9]{1,2})?)[ \t]+USD", re.I
 )
-_INT = re.compile(r"(?<![0-9.])(-?[0-9]{1,9})(?![0-9.])")
-_DEC = re.compile(r"(?<![0-9.])(-?[0-9]{1,9}(?:\.[0-9]{1,6})?)(?![0-9])")
-_QTY = re.compile(
-    r"(?<![0-9.])([0-9]{1,9}(?:\.[0-9]{1,4})?)\s*([A-Za-z%]{1,12})\b"
-)
+_INT = re.compile(r"(-?[0-9]{1,9})")
+_DEC = re.compile(r"(-?[0-9]{1,9}(?:\.[0-9]{1,6})?)")
+_QTY = re.compile(r"([0-9]{1,9}(?:\.[0-9]{1,4})?)[ \t]*([A-Za-z%]{1,16})")
 _BOOL_TRUE = frozenset({"true", "yes", "y", "1"})
 _BOOL_FALSE = frozenset({"false", "no", "n", "0"})
 
@@ -219,9 +222,9 @@ def _find_labeled_spans(
     for ex in excerpts:
         body = ex["excerpt"]
         for label in labels:
-            # Label then optional colon then value to end of line.
+            # Never treat a longer label or the next line as this field's value.
             pat = re.compile(
-                rf"(?im)(?:^|\n)\s*{re.escape(label)}\s*:?\s*(.+?)(?:\n|$)"
+                rf"(?im)^[ \t]*{re.escape(label)}(?:[ \t]*[:=][ \t]*|[ \t]+)([^\r\n]+)"
             )
             for m in pat.finditer(body):
                 value_raw = m.group(1).strip()
@@ -252,6 +255,12 @@ def _normalize_scalar(
 ) -> Tuple[Any, str, Optional[str]]:
     """Return (normalized, status_or_ok, note). status 'ok' means ready for verified."""
     text = raw.strip()
+    if ftype in _NUMERIC_TYPES and "," in text:
+        number = re.search(r"-?[0-9.,]+", text)
+        if (not number or not _GROUPED.fullmatch(number.group())
+                or text.count(",") != number.group().count(",")):
+            return None, FIELD_STATUS_INVALID, "invalid digit grouping"
+        text = text.replace(",", "")
     if ftype == "string":
         max_len = int(field.get("max_length") or 120)
         if not text or len(text) > max_len:
@@ -265,7 +274,7 @@ def _normalize_scalar(
             return False, "ok", None
         return None, FIELD_STATUS_INVALID, "boolean not recognized"
     if ftype == "integer":
-        m = _INT.search(text.replace(",", ""))
+        m = _INT.fullmatch(text)
         if not m:
             return None, FIELD_STATUS_INVALID, "integer not found"
         try:
@@ -278,44 +287,45 @@ def _normalize_scalar(
             return None, FIELD_STATUS_INVALID, "above max"
         return val, "ok", None
     if ftype == "decimal":
-        m = _DEC.search(text.replace(",", ""))
+        m = _DEC.fullmatch(text)
         if not m:
             return None, FIELD_STATUS_INVALID, "decimal not found"
         try:
             d = Decimal(m.group(1))
         except InvalidOperation:
             return None, FIELD_STATUS_INVALID, "decimal parse failed"
-        places = int(field.get("decimal_places") or 2)
+        places = int(field.get("decimal_places", 2))
         return format(d.quantize(Decimal(10) ** -places), "f"), "ok", None
     if ftype == "currency_amount":
-        m = _MONEY.search(text.replace(",", ""))
+        m = _MONEY.fullmatch(text)
         if not m:
             return None, FIELD_STATUS_INVALID, "currency amount not found"
         try:
-            d = Decimal(m.group(1))
+            d = Decimal(m.group(1) or m.group(2))
         except InvalidOperation:
             return None, FIELD_STATUS_INVALID, "currency parse failed"
         if d < 0 or d >= Decimal("10000000"):
             return None, FIELD_STATUS_INVALID, "currency out of range"
         return format(d.quantize(Decimal("0.01")), "f"), "ok", None
     if ftype == "quantity":
-        m = _QTY.search(text.replace(",", ""))
-        units = [u.casefold() for u in (field.get("units") or [])]
+        m = _QTY.fullmatch(text)
+        # SI prefixes are case-sensitive (mW vs MW). Accept aliases only
+        # when explicitly listed in the schema.
+        units = field.get("units") or []
         if m:
             num_s, unit = m.group(1), m.group(2)
-            if unit.casefold() not in units:
-                if field.get("require_unit", True):
-                    return None, FIELD_STATUS_INVALID, f"unit not accepted: {unit}"
+            if unit not in units:
+                return None, FIELD_STATUS_INVALID, f"unit not accepted: {unit}"
             try:
                 d = Decimal(num_s)
             except InvalidOperation:
                 return None, FIELD_STATUS_INVALID, "quantity parse failed"
             return {
                 "value": format(d.normalize(), "f"),
-                "unit": unit if unit.casefold() in units else unit,
+                "unit": unit,
             }, "ok", None
         # Number without unit
-        m2 = _DEC.search(text.replace(",", ""))
+        m2 = _DEC.fullmatch(text)
         if m2 and not field.get("require_unit", True):
             return {
                 "value": m2.group(1),
@@ -468,7 +478,7 @@ def extract_field_deterministic(
     if not parsed:
         return _field_result(
             field_id=fid,
-            status=FIELD_STATUS_MISSING,
+            status=FIELD_STATUS_INVALID,
             method="deterministic_label",
             note="label found but value failed type validation",
             candidates=[
@@ -604,27 +614,18 @@ def apply_model_candidate(
     if not span or not value:
         return None
     rel = str(candidate.get("relative_path") or "")
-    matched_ex = None
-    for ex in excerpts:
-        if rel and ex.get("relative_path") == rel and _verify_span_in_excerpt(span, ex["excerpt"]):
-            matched_ex = ex
-            break
-    if matched_ex is None:
-        for ex in excerpts:
-            if _verify_span_in_excerpt(span, ex["excerpt"]):
-                matched_ex = ex
-                break
-    if matched_ex is None:
-        return None  # invented span
-    # Value must appear in the span or excerpt (transformation still host-validated).
-    if (
-        value.casefold() not in span.casefold()
-        and value.casefold() not in matched_ex["excerpt"].casefold()
-    ):
-        # Allow currency without $ in value.
-        digits = re.sub(r"[^0-9.]", "", value)
-        if not digits or digits not in span.replace(",", ""):
-            return None
+    matched_ex = next((ex for ex in excerpts
+                       if (not rel or ex.get("relative_path") == rel) and span in ex["excerpt"]), None)
+    if matched_ex is None or value not in span:
+        return None
+    # A copied number alone cannot establish its role. The deterministic
+    # pass has already tried the declared labels against the complete source.
+    if field["type"] in _NUMERIC_TYPES:
+        return _field_result(
+            field_id=field["id"], status=FIELD_STATUS_UNCERTAIN,
+            original=value, source_span=span, excerpt=matched_ex,
+            method="model_candidate", note="numeric field needs a matching source label",
+        )
     ftype = field["type"]
     if ftype == "list":
         return None  # lists stay deterministic for now
@@ -697,6 +698,8 @@ def extract_fields(
             # Model failure does not invent values; keep deterministic outcomes.
             pass
 
+    for field in schema_v["fields"]:
+        results[field["id"]]["field_type"] = field["type"]
     verified_count = sum(
         1 for r in results.values() if r["status"] == FIELD_STATUS_VERIFIED
     )
@@ -751,6 +754,8 @@ def get_verified_field_amount(
         raise ExtractionError(f"field not found: {field_id}")
     if entry.get("status") != FIELD_STATUS_VERIFIED:
         raise ExtractionError(f"field not verified: {field_id}")
+    if entry.get("field_type") != "currency_amount":
+        raise ExtractionError(f"field is not a USD amount: {field_id}")
     val = entry.get("normalized_value")
     if not isinstance(val, str) or not re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,2})?", val):
         raise ExtractionError(f"field is not a currency amount: {field_id}")
@@ -837,8 +842,8 @@ def parse_markdown_tables(text: str) -> List[Dict[str, Any]]:
                         "cells": cells,
                     }
                 )
-                if len(rows) >= MAX_RECORDS:
-                    break
+                if len(rows) > MAX_RECORDS:
+                    raise ExtractionError("table exceeds the record limit, narrow the search")
                 j += 1
             if malformed:
                 tables.append(
@@ -869,28 +874,20 @@ def _header_to_field_map(
     headers: Sequence[str],
     fields: Sequence[Mapping[str, Any]],
 ) -> Dict[int, str]:
-    mapping: Dict[int, str] = {}
-    used_fields: set = set()
-    for idx, header in enumerate(headers):
-        h = header.strip().casefold()
-        if not h:
-            continue
-        best = None
-        for field in fields:
-            fid = field["id"]
-            if fid in used_fields:
-                continue
-            labels = [fid.replace("_", " ")] + list(field.get("labels") or [])
-            for lab in labels:
-                if lab.casefold() == h or lab.casefold() in h or h in lab.casefold():
-                    best = fid
-                    break
-            if best:
-                break
-        if best:
-            mapping[idx] = best
-            used_fields.add(best)
-    return mapping
+    # A canonical name outranks an alias, regardless of column order.
+    # A tie (two identical headers or a shared alias) needs review.
+    names = [header.strip().casefold() for header in headers]
+    direct = {field["id"].replace("_", " "): field["id"] for field in fields}
+    mapping = {}
+    for field in fields:
+        fid = field["id"]
+        keys = {fid.replace("_", " ")}
+        if not keys.intersection(names):
+            keys = {label.casefold() for label in field.get("labels", [])} - direct.keys()
+        matches = [i for i, name in enumerate(names) if name in keys]
+        if len(matches) == 1:
+            mapping.setdefault(matches[0], []).append(fid)
+    return {idx: ids[0] for idx, ids in mapping.items() if len(ids) == 1}
 
 
 def _row_excluded(cells: Sequence[str], exclude: Sequence[str]) -> bool:
@@ -1045,8 +1042,8 @@ def extract_records_from_tables(
                         "structure": "markdown_table",
                     }
                 )
-                if len(records) >= MAX_RECORDS:
-                    return records
+                if len(records) > MAX_RECORDS:
+                    raise ExtractionError("too many records, narrow the search")
     return records
 
 
@@ -1156,8 +1153,8 @@ def extract_records_from_labeled_blocks(
                     "structure": "labeled_block",
                 }
             )
-            if len(records) >= MAX_RECORDS:
-                return records
+            if len(records) > MAX_RECORDS:
+                raise ExtractionError("too many records, narrow the search")
     return records
 
 
@@ -1190,7 +1187,7 @@ def extract_records_from_bullets(
                 )
                 fields_out = single["fields"]
             else:
-                parts = [p.strip() for p in re.split(r"\s*\|\s*", body) if p.strip()]
+                parts = _split_table_row(body)
                 if len(parts) < 1:
                     continue
                 fields_out = {}
@@ -1248,8 +1245,8 @@ def extract_records_from_bullets(
                     "structure": "bullet_list",
                 }
             )
-            if len(records) >= MAX_RECORDS:
-                return records
+            if len(records) > MAX_RECORDS:
+                raise ExtractionError("too many records, narrow the search")
     return records
 
 
@@ -1263,11 +1260,18 @@ def extract_records(
 ) -> Dict[str, Any]:
     """Extract multiple typed records from tables, labeled blocks, and/or bullets."""
     schema_v = validate_record_schema(schema)
+    # Filename and body matches can return the same evidence window.
+    # Deduplicate windows, never equal-valued rows within a window.
+    unique = {}
+    for ex in normalize_excerpts(list(excerpts)):
+        key = (ex["folder_fingerprint"], ex["relative_path"], ex["source_sha256"], ex["excerpt_sha256"])
+        unique.setdefault(key, ex)
+    excerpts = list(unique.values())
     allowed = set(structures or ("markdown_table", "labeled_block", "bullet_list"))
     records: List[Dict[str, Any]] = []
     if "markdown_table" in allowed:
         records.extend(extract_records_from_tables(schema_v, excerpts))
-    if "labeled_block" in allowed and len(records) < MAX_RECORDS:
+    if "labeled_block" in allowed:
         more = extract_records_from_labeled_blocks(schema_v, excerpts)
         # Avoid duplicates by record_id
         seen = {r["record_id"] for r in records}
@@ -1275,7 +1279,7 @@ def extract_records(
             if r["record_id"] not in seen:
                 records.append(r)
                 seen.add(r["record_id"])
-    if "bullet_list" in allowed and len(records) < MAX_RECORDS:
+    if "bullet_list" in allowed:
         more = extract_records_from_bullets(schema_v, excerpts)
         seen = {r["record_id"] for r in records}
         for r in more:
@@ -1283,20 +1287,10 @@ def extract_records(
                 records.append(r)
                 seen.add(r["record_id"])
 
-    # Optional model assist only fills missing required fields on incomplete records
-    # when deterministic extraction found a row/block but left gaps — still span-checked.
+    if len(records) > MAX_RECORDS:
+        raise ExtractionError("too many records, narrow the search")
+    # Record structure and numeric roles always come from the source.
     model_attempted = False
-    if model is not None:
-        incomplete = [
-            r
-            for r in records
-            if r["status"] != FIELD_STATUS_VERIFIED
-        ]
-        if incomplete and not records:
-            model_attempted = True
-            # Model may propose candidate table rows only as hints; host still parses source.
-            # We intentionally do not accept invented rows without host table/list structure.
-            pass
 
     # Deduplicate by key field value when conflicting duplicates appear.
     key_field = schema_v.get("record_key_field")
@@ -1327,17 +1321,12 @@ def extract_records(
                     g["status"] = FIELD_STATUS_CONFLICTING
                     g["uncertainty"] = "duplicate record key with differing values"
 
+    types = {f["id"]: f["type"] for f in schema_v["fields"]}
+    for record in records:
+        for fid, entry in record["fields"].items():
+            entry["field_type"] = types[fid]
     verified_records = [r for r in records if r["status"] == FIELD_STATUS_VERIFIED]
-    if require_verified_required:
-        ok = len(verified_records) >= 1 and all(
-            r["status"] == FIELD_STATUS_VERIFIED for r in records if r["status"] not in {
-                FIELD_STATUS_AMBIGUOUS  # allow ambiguous-only extras? no — require verified set non-empty
-            }
-        )
-        # Success means at least one verified record; incomplete rows may remain flagged.
-        ok = len(verified_records) >= 1
-    else:
-        ok = len(records) >= 1
+    ok = bool(records) and (not require_verified_required or len(verified_records) == len(records))
 
     return {
         "ok": ok,
@@ -1362,7 +1351,7 @@ def _numeric_from_field(entry: Mapping[str, Any]) -> Decimal:
     val = entry.get("normalized_value")
     if isinstance(val, dict) and "value" in val:
         return Decimal(str(val["value"]))
-    if isinstance(val, int):
+    if type(val) is int:
         return Decimal(val)
     if isinstance(val, str) and re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,4})?", val):
         return Decimal(val)
@@ -1379,17 +1368,25 @@ def aggregate_record_line_items(
     if not records:
         raise ExtractionError("no records to aggregate")
     total = Decimal("0.00")
+    if quantity_field == unit_price_field:
+        raise ExtractionError("quantity and price require distinct fields")
     lines = []
+    seen = set()
     for rec in records:
         if rec.get("status") != FIELD_STATUS_VERIFIED:
-            continue
+            raise ExtractionError("cannot total partially verified records")
+        if not rec.get("record_id") or rec["record_id"] in seen:
+            raise ExtractionError("missing or ambiguous record identity")
+        seen.add(rec["record_id"])
         fields = rec.get("fields") if isinstance(rec.get("fields"), dict) else {}
         q_entry = fields.get(quantity_field)
         p_entry = fields.get(unit_price_field)
         if not isinstance(q_entry, dict) or not isinstance(p_entry, dict):
             raise ExtractionError("line-item fields missing on verified record")
+        if q_entry.get("field_type") not in {"integer", "decimal", "quantity"}:
+            raise ExtractionError("line-item quantity requires a numeric count or measure")
         qty = _numeric_from_field(q_entry)
-        price = _numeric_from_field(p_entry)
+        price = Decimal(get_verified_field_amount(rec, unit_price_field))
         ext = (qty * price).quantize(Decimal("0.01"))
         total += ext
         lines.append(

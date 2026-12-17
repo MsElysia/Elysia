@@ -483,11 +483,37 @@ class RestrictedRuntimeAdapter:
             statement = _clean_statement(body.get("statement"))
         except ValueError as exc:
             return _error(400, "invalid_request", str(exc))
+        # A reviewed dashboard correction carries the fact revision it was
+        # approved against. Keep legacy authenticated API requests compatible.
+        conditional = "expected_revision" in body
+        expected_revision = body.get("expected_revision")
+        expected_statement = body.get("expected_statement")
+        if (conditional and (type(expected_revision) is not int or expected_revision < 1)
+                or "expected_statement" in body and
+                (not conditional or not isinstance(expected_statement, str)
+                 or len(expected_statement) > _STATEMENT_MAX)):
+            return _error(400, "invalid_request", "invalid correction review identity")
         with self._lock:
             revisions = self._revisions_for(fact_id)
             if not revisions:
                 return _error(404, "not_found", "fact not found")
             current = revisions[-1]
+            if conditional:
+                # Observe the durable current revision without refreshing the
+                # writer's generation. The existing write fence still checks
+                # for concurrent changes between this observation and append.
+                try:
+                    primary, _ = self.memory.verified_primary_snapshot()
+                    durable = next((row for row in self._current_facts(
+                        self._fact_records(primary)) if row["fact_id"] == fact_id), None)
+                except Exception:
+                    return _error(503, "persistence_unavailable",
+                                  "durable fact evidence unavailable; retry after checking memory storage")
+                if (durable is None or durable["revision"] != expected_revision
+                        or current["revision"] != expected_revision
+                        or durable["statement"] != current["statement"]
+                        or ("expected_statement" in body and expected_statement != durable["statement"])):
+                    return _error(409, "revision_conflict", "fact changed; retrieve and review the current revision")
             if statement == current["statement"]:
                 return _error(400, "invalid_request", "statement is unchanged")
             prior_revision = int(current["revision"])

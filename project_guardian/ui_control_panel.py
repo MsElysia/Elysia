@@ -932,9 +932,19 @@ CONTROL_PANEL_TEMPLATE = """
                 <p id="restricted-memory-store" style="font-size: 12px; color: var(--text-secondary);">Memory file: not checked</p>
                 <div class="input-group">
                     <label>Fact:</label>
-                    <input type="text" id="restricted-fact-statement" placeholder="Fictional fact, 12 or more characters" autocomplete="off">
+                    <input type="text" id="restricted-fact-statement" oninput="invalidateRestrictedFactApproval('save')" placeholder="Fictional fact, 12 or more characters" autocomplete="off">
                     <button type="button" id="save-restricted-fact" onclick="saveRestrictedFact()">Save fact</button>
                 </div>
+                <fieldset>
+                    <legend>Optional save association</legend>
+                    <p style="font-size: 12px;">Approve recall phrases for this exact statement. Corrections require fresh approval; old associations are not inherited.</p>
+                    <label>Concept <input id="restricted-fact-save-concept" maxlength="49" placeholder="packaging_choice" oninput="invalidateRestrictedFactApproval('save')"></label>
+                    <label>Recall phrases <input id="restricted-fact-save-aliases" maxlength="512" placeholder="shipping wrap, packing material" oninput="invalidateRestrictedFactApproval('save')"></label>
+                    <label>Project ID (optional) <input id="restricted-fact-save-project" maxlength="49" oninput="invalidateRestrictedFactApproval('save')"></label>
+                    <label><input type="checkbox" id="restricted-fact-save-approve" onchange="reviewRestrictedFactAssociation('save')"> I approve these associations for this exact statement.</label>
+                    <button type="button" id="restricted-fact-save-clear" onclick="clearRestrictedFactApproval('save')">Clear association (save untagged)</button>
+                    <p id="restricted-fact-save-review-status" role="status"></p>
+                </fieldset>
                 <div class="input-group">
                     <label>Retrieve with different wording:</label>
                     <input type="text" id="restricted-fact-query" placeholder="Different wording than the saved fact" autocomplete="off">
@@ -942,11 +952,22 @@ CONTROL_PANEL_TEMPLATE = """
                 </div>
                 <div id="restricted-fact-matches" style="margin: 8px 0;"></div>
                 <p style="font-size: 12px; color: var(--text-secondary);">Selected fact: <span id="restricted-fact-id">none</span></p>
+                <p id="restricted-fact-selected-statement"></p>
                 <div class="input-group">
                     <label>Correction:</label>
-                    <input type="text" id="restricted-fact-correction" placeholder="Replacement statement" autocomplete="off">
-                    <button type="button" onclick="correctRestrictedFact()">Correct fact</button>
+                    <input type="text" id="restricted-fact-correction" oninput="invalidateRestrictedFactApproval('correct')" placeholder="Replacement statement" autocomplete="off">
+                    <button type="button" id="correct-restricted-fact" onclick="correctRestrictedFact()">Correct fact</button>
                 </div>
+                <fieldset>
+                    <legend>Optional correct association</legend>
+                    <p style="font-size: 12px;">Approve recall phrases for this exact statement. Corrections require fresh approval; old associations are not inherited.</p>
+                    <label>Concept <input id="restricted-fact-correct-concept" maxlength="49" placeholder="packaging_choice" oninput="invalidateRestrictedFactApproval('correct')"></label>
+                    <label>Recall phrases <input id="restricted-fact-correct-aliases" maxlength="512" placeholder="shipping wrap, packing material" oninput="invalidateRestrictedFactApproval('correct')"></label>
+                    <label>Project ID (optional) <input id="restricted-fact-correct-project" maxlength="49" oninput="invalidateRestrictedFactApproval('correct')"></label>
+                    <label><input type="checkbox" id="restricted-fact-correct-approve" onchange="reviewRestrictedFactAssociation('correct')"> I approve these associations for this exact statement.</label>
+                    <button type="button" id="restricted-fact-correct-clear" onclick="clearRestrictedFactApproval('correct')">Clear association (save untagged)</button>
+                    <p id="restricted-fact-correct-review-status" role="status"></p>
+                </fieldset>
                 <div class="input-group">
                     <button type="button" onclick="showRestrictedFactHistory()">Show history</button>
                 </div>
@@ -3683,14 +3704,109 @@ CONTROL_PANEL_TEMPLATE = """
             });
         }
 
-        function selectRestrictedFact(factId) {
-            if (window._restrictedFactId !== (factId || '')) {
+        window._restrictedFactApprovals = {};
+        function factReviewField(mode, name) {
+            return document.getElementById('restricted-fact-' + mode + '-' + name);
+        }
+        function factReviewValue(mode, name) {
+            var field = factReviewField(mode, name);
+            return field ? field.value || '' : '';
+        }
+        function factStatement(mode) {
+            var field = document.getElementById('restricted-fact-' + (mode === 'save' ? 'statement' : 'correction'));
+            return field ? field.value.trim() : '';
+        }
+        function factReviewStatus(mode, message) {
+            var field = factReviewField(mode, 'review-status');
+            if (field) field.textContent = message;
+        }
+        window.invalidateRestrictedFactApproval = function(mode) {
+            delete window._restrictedFactApprovals[mode];
+            var check = factReviewField(mode, 'approve');
+            if (check) check.checked = false;
+            factReviewStatus(mode, 'Review again to approve, or clear the association to save untagged.');
+        };
+        window.clearRestrictedFactApproval = function(mode) {
+            ['concept', 'aliases', 'project'].forEach(function(name) {
+                var field = factReviewField(mode, name);
+                if (field) field.value = '';
+            });
+            window.invalidateRestrictedFactApproval(mode);
+            factReviewStatus(mode, 'Will save without associations.');
+        };
+        function factReviewSnapshot(mode) {
+            return {statement: factStatement(mode),
+                    factId: mode === 'correct' ? window._restrictedFactId : null,
+                    revision: mode === 'correct' ? window._restrictedFactRevision : null,
+                    prior: mode === 'correct' ? window._restrictedFactStatement : null,
+                    concept: factReviewValue(mode, 'concept'), aliases: factReviewValue(mode, 'aliases'),
+                    project: factReviewValue(mode, 'project')};
+        }
+        window.reviewRestrictedFactAssociation = function(mode) {
+            delete window._restrictedFactApprovals[mode];
+            var check = factReviewField(mode, 'approve');
+            if (!check || !check.checked) { window.invalidateRestrictedFactApproval(mode); return; }
+            var review = factReviewSnapshot(mode);
+            var concept = review.concept.trim();
+            var aliases = review.aliases.split(',').map(function(a) { return a.trim(); });
+            var project = review.project.trim();
+            if (review.statement.length < 12 || review.statement.length > 2000 ||
+                !/^#?[a-zA-Z][a-zA-Z0-9_]{1,47}$/.test(concept) ||
+                aliases.length > 8 || aliases.some(function(a) { return !a || a.length > 56; }) ||
+                (project && !/^#?[a-zA-Z][a-zA-Z0-9_]{1,47}$/.test(project)) ||
+                (mode === 'correct' && (!review.factId || !Number.isInteger(review.revision) || typeof review.prior !== 'string'))) {
+                window.invalidateRestrictedFactApproval(mode);
+                factReviewStatus(mode, 'Select a current fact for correction and enter a valid statement, concept and recall phrases.');
+                return;
+            }
+            var link = {concept: concept, aliases: aliases, state: 'selected_existing'};
+            if (project) link.project_id = project;
+            window._restrictedFactApprovals[mode] = {review: JSON.stringify(review), links: [link]};
+            factReviewStatus(mode, 'Approved for this exact statement' + (mode === 'correct' ? ' and selected revision ' + review.revision : '') + '. Save or Correct to commit.');
+        };
+        function setFactReviewPending(mode, pending) {
+            var field = document.getElementById('restricted-fact-' + (mode === 'save' ? 'statement' : 'correction'));
+            if (field) field.disabled = pending;
+            ['concept', 'aliases', 'project', 'approve', 'clear'].forEach(function(name) {
+                var field = factReviewField(mode, name);
+                if (field) field.disabled = pending;
+            });
+        }
+        function restrictedFactBody(mode) {
+            var review = factReviewSnapshot(mode);
+            var body = {statement: review.statement};
+            if (mode === 'correct') {
+                if (!review.factId || !Number.isInteger(review.revision) || typeof review.prior !== 'string') {
+                    throw new Error('Retrieve or save a current fact before correcting it.');
+                }
+                body.expected_revision = review.revision;
+                body.expected_statement = review.prior;
+            }
+            var approved = window._restrictedFactApprovals[mode];
+            var check = factReviewField(mode, 'approve');
+            if (approved || (check && check.checked) || review.concept.trim() || review.aliases.trim() || review.project.trim()) {
+                if (!approved || !check || !check.checked || approved.review !== JSON.stringify(review)) {
+                    window.invalidateRestrictedFactApproval(mode);
+                    throw new Error('Association review changed; approve again or clear it.');
+                }
+                body.approved_semantic_links_v1 = approved.links;
+            }
+            return body;
+        }
+        function selectRestrictedFact(factId, revision, statement) {
+            if (window._restrictedFactId !== (factId || '') ||
+                window._restrictedFactRevision !== revision || window._restrictedFactStatement !== statement) {
                 var history = document.getElementById('restricted-fact-history');
                 if (history) history.textContent = '';
+                window.invalidateRestrictedFactApproval('correct');
             }
             window._restrictedFactId = factId || '';
+            window._restrictedFactRevision = revision;
+            window._restrictedFactStatement = statement;
             var idEl = document.getElementById('restricted-fact-id');
-            if (idEl) idEl.textContent = factId || 'none';
+            if (idEl) idEl.textContent = factId ? factId + ' · revision ' + revision : 'none';
+            var statementEl = document.getElementById('restricted-fact-selected-statement');
+            if (statementEl) statementEl.textContent = statement || '';
         }
 
         function renderRestrictedMatches(matches) {
@@ -3707,7 +3823,7 @@ CONTROL_PANEL_TEMPLATE = """
                 var button = document.createElement('button');
                 button.type = 'button';
                 button.textContent = (match.fact_id || '') + ' (score ' + match.score + '): ' + (match.statement || '');
-                button.onclick = function() { selectRestrictedFact(match.fact_id); };
+                button.onclick = function() { selectRestrictedFact(match.fact_id, match.revision, match.statement); };
                 row.appendChild(button);
                 box.appendChild(row);
             });
@@ -3766,7 +3882,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.saveRestrictedFact = function() {
-            if (window._restrictedSavePending) return;
+            if (window._restrictedSavePending || window._restrictedCorrectPending) return;
             if (!restrictedReady()) {
                 setRestrictedStatus('Restricted fact routes are mounted only when this panel is bound to loopback.', true);
                 return;
@@ -3777,13 +3893,17 @@ CONTROL_PANEL_TEMPLATE = """
                 setRestrictedStatus('statement must be at least 12 characters', true);
                 return;
             }
+            var body;
+            try { body = restrictedFactBody('save'); }
+            catch (err) { setRestrictedStatus(err.message, true); return; }
             window._restrictedSavePending = true;
+            setFactReviewPending('save', true);
             var saveButton = document.getElementById('save-restricted-fact');
             if (saveButton) saveButton.disabled = true;
-            fetch('/api/restricted/v1/facts', {
+            return fetch('/api/restricted/v1/facts', {
                 method: 'POST',
                 headers: restrictedHeaders(),
-                body: JSON.stringify({ statement: statement })
+                body: JSON.stringify(body)
             })
                 .then(parseRestricted)
                 .then(function(res) {
@@ -3791,15 +3911,17 @@ CONTROL_PANEL_TEMPLATE = """
                         setRestrictedStatus((res.data && (res.data.detail || res.data.error)) || ('HTTP ' + res.status), true);
                         return;
                     }
-                    selectRestrictedFact(res.data.fact.fact_id);
+                    selectRestrictedFact(res.data.fact.fact_id, res.data.fact.revision, res.data.fact.statement);
                     document.getElementById('restricted-fact-matches').textContent = '';
-                    if (input) input.value = '';
+                    if (input && input.value.trim() === body.statement) input.value = '';
+                    window.clearRestrictedFactApproval('save');
                     setRestrictedStatus('Saved ' + res.data.fact.fact_id + ' revision ' + res.data.fact.revision, false);
                     addLog('Restricted fact saved ' + res.data.fact.fact_id, 'info');
                 })
                 .catch(function(err) { setRestrictedStatus(String(err), true); })
                 .finally(function() {
                     window._restrictedSavePending = false;
+                    setFactReviewPending('save', false);
                     if (saveButton) saveButton.disabled = false;
                 });
         };
@@ -3825,7 +3947,7 @@ CONTROL_PANEL_TEMPLATE = """
                     var matches = res.data.matches || [];
                     renderRestrictedMatches(matches);
                     if (matches.length) {
-                        selectRestrictedFact(matches[0].fact_id);
+                        selectRestrictedFact(matches[0].fact_id, matches[0].revision, matches[0].statement);
                         setRestrictedStatus('Retrieved ' + matches.length + ' current fact(s). Selected ' + matches[0].fact_id, false);
                     } else {
                         selectRestrictedFact('');
@@ -3836,6 +3958,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.correctRestrictedFact = function() {
+            if (window._restrictedSavePending || window._restrictedCorrectPending) return;
             if (!restrictedReady()) {
                 setRestrictedStatus('Restricted fact routes are mounted only when this panel is bound to loopback.', true);
                 return;
@@ -3846,24 +3969,42 @@ CONTROL_PANEL_TEMPLATE = """
                 return;
             }
             var input = document.getElementById('restricted-fact-correction');
-            var statement = input ? input.value : '';
-            fetch('/api/restricted/v1/facts/' + encodeURIComponent(factId) + '/corrections', {
+            var body;
+            try { body = restrictedFactBody('correct'); }
+            catch (err) { setRestrictedStatus(err.message, true); return; }
+            window._restrictedCorrectPending = true;
+            setFactReviewPending('correct', true);
+            var button = document.getElementById('correct-restricted-fact');
+            if (button) button.disabled = true;
+            return fetch('/api/restricted/v1/facts/' + encodeURIComponent(factId) + '/corrections', {
                 method: 'POST',
                 headers: restrictedHeaders(),
-                body: JSON.stringify({ statement: statement })
+                body: JSON.stringify(body)
             })
                 .then(parseRestricted)
                 .then(function(res) {
                     if (!res.data || !res.data.ok) {
+                        if (res.status === 409 && window._restrictedFactId === factId) selectRestrictedFact('');
                         setRestrictedStatus((res.data && (res.data.detail || res.data.error)) || ('HTTP ' + res.status), true);
                         return;
                     }
                     setRestrictedStatus('Corrected ' + factId + ' to revision ' + res.data.fact.revision, false);
                     document.getElementById('restricted-fact-matches').textContent = '';
                     addLog('Restricted fact corrected ' + factId, 'info');
-                    window.showRestrictedFactHistory();
+                    if (window._restrictedFactId === factId &&
+                        window._restrictedFactRevision === body.expected_revision) {
+                        selectRestrictedFact(res.data.fact.fact_id, res.data.fact.revision, res.data.fact.statement);
+                        if (input && input.value.trim() === body.statement) input.value = '';
+                        window.clearRestrictedFactApproval('correct');
+                        window.showRestrictedFactHistory();
+                    }
                 })
-                .catch(function(err) { setRestrictedStatus(String(err), true); });
+                .catch(function(err) { setRestrictedStatus(String(err), true); })
+                .finally(function() {
+                    window._restrictedCorrectPending = false;
+                    setFactReviewPending('correct', false);
+                    if (button) button.disabled = false;
+                });
         };
 
         window.showRestrictedFactHistory = function() {

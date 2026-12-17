@@ -569,10 +569,24 @@ CONTROL_PANEL_TEMPLATE = """
                             <p id="conversation-continuity-status" style="font-size: 12px; color: var(--text-secondary); margin-top: 6px;">No conversation selected.</p>
                             <div id="task-state-panel" style="display: none; margin-top: 10px; padding: 10px; background: var(--bg-dark); border-radius: 8px;">
                                 <strong style="font-size: 13px;">Task State</strong>
-                                <p style="font-size: 12px; color: var(--text-secondary); margin: 4px 0 8px 0;">Operator edits of outstanding steps and next action become the authoritative continuity checkpoint. Objective and constraints stay read-only here.</p>
+                                <p style="font-size: 12px; color: var(--text-secondary); margin: 4px 0 8px 0;">Saved steps and next action guide future replies. The objective is read-only.</p>
                                 <div style="font-size: 12px; margin-bottom: 6px;"><span style="color: var(--text-secondary);">Title:</span> <span id="task-state-title">—</span></div>
                                 <div style="font-size: 12px; margin-bottom: 6px;"><span style="color: var(--text-secondary);">Objective:</span> <span id="task-state-objective">—</span></div>
                                 <div style="font-size: 12px; margin-bottom: 6px;"><span style="color: var(--text-secondary);">Checkpoint:</span> r<span id="task-state-revision">0</span> · <span id="task-state-saved-at">never</span></div>
+                                <details id="task-requirements" style="margin: 8px 0 12px; font-size: 13px;">
+                                    <summary style="cursor: pointer;">Constraints and completion criteria</summary>
+                                    <pre id="requirements-original" hidden style="white-space: pre-wrap; overflow-wrap: anywhere;"></pre>
+                                    <button type="button" id="requirements-replace" hidden onclick="editRequirementsReplacement()">Edit replacement</button>
+                                    <fieldset id="requirements-fields" style="border: 0; padding: 8px 0 0;">
+                                        <label for="task-constraints">Constraints (one per line, up to 20 lines of 400 characters)</label>
+                                        <textarea id="task-constraints" rows="3" style="width: 100%; margin: 4px 0 8px;"></textarea>
+                                        <label for="task-completion">Done when (up to 800 characters)</label>
+                                        <textarea id="task-completion" rows="2" style="width: 100%; margin: 4px 0 8px;"></textarea>
+                                        <button type="button" onclick="saveTaskRequirements()">Save requirements</button>
+                                        <button type="button" onclick="cancelTaskRequirements()">Cancel</button>
+                                    </fieldset>
+                                    <p id="requirements-status" role="status" style="white-space: pre-wrap; overflow-wrap: anywhere;"></p>
+                                </details>
                                 <label for="task-state-outstanding" style="font-size: 12px;">Outstanding steps (one per line)</label>
                                 <textarea id="task-state-outstanding" rows="3" style="width: 100%; margin: 4px 0 8px 0;"></textarea>
                                 <label for="task-state-next-action" style="font-size: 12px;">Next action</label>
@@ -2288,6 +2302,11 @@ CONTROL_PANEL_TEMPLATE = """
             window._chatPending = false;
             window._activeConversationId = id;
             window._taskStateSnapshot = null;
+            window._requirementsBase = null;
+            var editor = document.getElementById('task-requirements');
+            if (editor) editor.open = false;
+            var replace = document.getElementById('requirements-replace');
+            if (replace) replace.hidden = true;
             window.cancelLaborReview();
             window._planValidated = window._planReplan = window._planEvaluation = null;
             window._planOwner = window._replanOwner = null;
@@ -2298,12 +2317,12 @@ CONTROL_PANEL_TEMPLATE = """
                 if (box) box.checked = false;
             });
             ['documents-search-folder', 'plan-goal-input', 'task-state-outstanding',
-             'task-state-next-action', 'task-state-expected-revision'].forEach(function(key) {
+             'task-state-next-action', 'task-state-expected-revision', 'task-constraints', 'task-completion'].forEach(function(key) {
                 var input = document.getElementById(key);
                 if (input) input.value = '';
             });
             ['chat-history', 'api-chat-result', 'conversation-checkpoint-view', 'task-state-objective',
-             'task-steps-list', 'task-state-save-status', 'plan-validated-view', 'plan-eval-view',
+             'task-steps-list', 'task-state-save-status', 'requirements-status', 'requirements-original', 'plan-validated-view', 'plan-eval-view',
              'plan-replan-view', 'plan-ranking-view', 'plan-selected-step', 'plan-progress-status'].forEach(function(key) {
                 var view = document.getElementById(key);
                 if (view) view.textContent = '';
@@ -2414,6 +2433,131 @@ CONTROL_PANEL_TEMPLATE = """
             }
         };
 
+        // A draft keeps its original comparison values across task panel refreshes.
+        window._showRequirements = function(conv, reset) {
+            const lines = document.getElementById('task-constraints');
+            const done = document.getElementById('task-completion');
+            const status = document.getElementById('requirements-status');
+            const base = window._requirementsBase;
+            const {constraints = [], completion_condition = ''} = conv;
+            const saved = {constraints, completion_condition};
+            const revision = conv.checkpoint_revision;
+            if (base?.id === conv.conversation_id && base.latest?.checkpoint_revision > revision) return;
+            if (!reset && base && base.id === conv.conversation_id &&
+                (base.saving || base.replacing || base.conflict || lines.value !== base.lines || done.value !== base.done)) {
+                base.latest = {...saved, conversation_id: base.id, checkpoint_revision: revision};
+                if (base.saving) return;
+                if (JSON.stringify(base.saved) === JSON.stringify(saved)) base.revision = revision;
+                else status.textContent = 'Saved requirements changed. Your draft is intact. Cancel to see the saved version.';
+                return;
+            }
+            const validRevision = Number.isSafeInteger(revision) && revision >= 0;
+            const singleLines = Array.isArray(constraints) ? constraints.filter(
+                s => typeof s === 'string' && s.trim() && !/[\\r\\n]/.test(s)) : [];
+            const legacy = !Array.isArray(constraints) || singleLines.length !== constraints.length ||
+                typeof completion_condition !== 'string';
+            const original = document.getElementById('requirements-original');
+            original.hidden = !legacy;
+            original.textContent = legacy ? 'Original requirements\\n' + JSON.stringify(saved, null, 2) : '';
+            document.getElementById('requirements-replace').hidden = !legacy || !validRevision;
+            const fields = document.getElementById('requirements-fields');
+            fields.hidden = fields.disabled = legacy || !validRevision;
+            lines.value = singleLines.join('\\n');
+            done.value = typeof completion_condition === 'string' ? completion_condition : '';
+            status.textContent = !validRevision ? 'Reload this conversation before editing.' :
+                legacy ? 'Some saved entries cannot be edited one per line. You can replace them.' :
+                'Applies to this conversation only. Saving does not complete steps.';
+            window._requirementsBase = validRevision ? {id: conv.conversation_id, revision, saved, legacy,
+                lines: lines.value, done: done.value} : null;
+        };
+
+        window.editRequirementsReplacement = function() {
+            const base = window._requirementsBase;
+            if (!base?.legacy || base.replacing || base.id !== window._activeConversationId || !window._conversationReady()) return;
+            base.replacing = true;
+            document.getElementById('requirements-replace').hidden = true;
+            const fields = document.getElementById('requirements-fields');
+            fields.hidden = fields.disabled = false;
+            document.getElementById('requirements-status').textContent =
+                'Only compatible text was copied. Re-enter any missing rules you want to keep. Save replaces all original requirements.';
+        };
+
+        window.cancelTaskRequirements = function() {
+            const base = window._requirementsBase;
+            if (!base || base.saving || !window._conversationReady()) return;
+            window._showRequirements(base.latest || {...base.saved,
+                conversation_id: base.id, checkpoint_revision: base.revision}, true);
+        };
+
+        window.saveTaskRequirements = async function() {
+            const base = window._requirementsBase;
+            if (!base || base.saving || (base.legacy && !base.replacing) ||
+                base.id !== window._activeConversationId || !window._conversationReady()) return;
+            const constraints = document.getElementById('task-constraints').value.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);
+            const completion_condition = document.getElementById('task-completion').value.trim();
+            const status = document.getElementById('requirements-status');
+            if (constraints.length > 20 || constraints.some(s => Array.from(s).length > 400) ||
+                Array.from(completion_condition).length > 800) {
+                status.textContent = 'Use up to 20 constraints of 400 characters each and 800 characters for Done when.';
+                return;
+            }
+            const fields = document.getElementById('requirements-fields');
+            const url = '/api/conversations/' + encodeURIComponent(base.id);
+            // Activation replaces the snapshot even on a round trip back to the same ID.
+            const current = () => base === window._requirementsBase && base.id === window._activeConversationId;
+            base.saving = fields.disabled = true;
+            status.textContent = 'Saving requirements…';
+            try {
+                const response = await fetch(url, {method: 'PATCH', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({expected_revision: base.revision, expected_requirements: base.saved,
+                        constraints, completion_condition})});
+                const data = await response.json();
+                if (!current()) return;
+                if (!response.ok || data.success !== true) {
+                    status.textContent = data.error || 'Could not save requirements.';
+                    if (response.status === 409) {
+                        base.conflict = true;
+                        const refresh = await fetch(url);
+                        const fresh = await refresh.json();
+                        if (!current() || !refresh.ok || !fresh.success || fresh.conversation?.conversation_id !== base.id) return;
+                        base.saving = false;
+                        status.textContent += ' Your draft is intact. Review and save again.';
+                        window._showRequirements(base.latest?.checkpoint_revision > fresh.conversation.checkpoint_revision
+                            ? base.latest : fresh.conversation);
+                    }
+                    return;
+                }
+                const conv = data.conversation;
+                const rev = conv?.checkpoint_revision;
+                if (conv?.conversation_id !== base.id || !Number.isSafeInteger(rev) ||
+                    rev < base.revision || rev !== data.checkpoint?.revision) throw new Error();
+                if (base.latest && base.latest.checkpoint_revision > rev) {
+                    base.saving = false;
+                    status.textContent = 'Requirements saved. The conversation has since changed.';
+                    window._showRequirements(base.latest);
+                    return;
+                }
+                // A requirements save changes no step text. Keep unsaved step edits intact.
+                const snap = window._taskStateSnapshot;
+                if (snap && snap.revision === base.revision) {
+                    snap.revision = rev;
+                    document.getElementById('task-state-revision').textContent = String(rev);
+                    document.getElementById('task-state-expected-revision').value = String(rev);
+                    document.getElementById('task-state-saved-at').textContent = data.checkpoint.created_utc || conv.updated_utc || '';
+                    document.getElementById('conversation-checkpoint-view').textContent = JSON.stringify(data.checkpoint, null, 2);
+                    window._clearStepGrants();
+                }
+                window._showRequirements(conv, true);
+                if (window._requirementsBase) status.textContent = snap?.revision === rev
+                    ? 'Requirements saved for this conversation.'
+                    : 'Requirements saved. Other task fields changed. Resume before editing steps.';
+            } catch (err) {
+                if (current()) status.textContent = 'Could not confirm the save. Your draft is intact.';
+            } finally {
+                if (current()) base.saving = fields.disabled = false;
+            }
+        };
+
         window.loadTaskStatePanel = function(conversationId) {
             var panel = document.getElementById('task-state-panel');
             var saveStatus = document.getElementById('task-state-save-status');
@@ -2447,11 +2591,23 @@ CONTROL_PANEL_TEMPLATE = """
                     var conv = data.conversation;
                     var ckpt = data.checkpoint || {};
                     var rev = conv.checkpoint_revision || (ckpt.revision || 0) || 0;
+                    if (window._requirementsBase && window._requirementsBase.id === conversationId &&
+                        Math.max(window._requirementsBase.revision,
+                                 window._requirementsBase.latest?.checkpoint_revision || 0) > rev) {
+                        if (saveStatus) saveStatus.textContent = 'An older task update was ignored.';
+                        return;
+                    }
+                    window._showRequirements(conv);
                     if (window._laborReview && window._laborReview.revision !== rev) window.cancelLaborReview();
                     var steps = conv.outstanding_steps || [];
                     var nextAction = conv.next_safe_action || '';
                     var taskSteps = conv.task_steps || [];
+                    var previous = window._taskStateSnapshot;
+                    // A refresh can see the new requirements revision before the PATCH returns.
+                    var sameTaskText = previous && previous.id === conversationId && previous.next === nextAction &&
+                        JSON.stringify(previous.outstanding) === JSON.stringify(steps);
                     window._taskStateSnapshot = {
+                        id: conversationId,
                         outstanding: steps.slice(),
                         next: nextAction,
                         revision: rev
@@ -2470,8 +2626,8 @@ CONTROL_PANEL_TEMPLATE = """
                     if (objEl) objEl.textContent = conv.objective || '—';
                     if (revEl) revEl.textContent = String(rev);
                     if (savedEl) savedEl.textContent = (ckpt.created_utc || conv.updated_utc || 'never');
-                    if (outEl) outEl.value = (steps || []).join('\\n');
-                    if (nextEl) nextEl.value = nextAction || '';
+                    if (outEl && !sameTaskText) outEl.value = steps.join('\\n');
+                    if (nextEl && !sameTaskText) nextEl.value = nextAction;
                     if (expEl) expEl.value = String(rev);
                     if (reviewEl) {
                         reviewEl.textContent = taskSteps.some(function(s) { return s.rate_review_required; })
@@ -3204,6 +3360,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.proposeCapabilityPlan = function() {
+            if (!window._conversationReady()) return;
             var goalEl = document.getElementById('plan-goal-input');
             var objEl = document.getElementById('task-state-objective');
             var goal = ((goalEl && goalEl.value) || (objEl && objEl.textContent) || '').trim();
@@ -3221,7 +3378,8 @@ CONTROL_PANEL_TEMPLATE = """
             fetch('/api/composition/propose', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ goal: goal })
+                body: JSON.stringify({goal: goal, conversation_id: window._activeConversationId || null,
+                    expected_revision: Number((document.getElementById('task-state-expected-revision') || {}).value || 0)})
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
@@ -3443,6 +3601,7 @@ CONTROL_PANEL_TEMPLATE = """
         }
 
         window.proposeReplanForSelectedStep = function() {
+            if (!window._conversationReady()) return;
             var id = window._activeConversationId;
             var stepId = window._selectedPlanStepId;
             var view = document.getElementById('plan-replan-view');
@@ -3457,7 +3616,8 @@ CONTROL_PANEL_TEMPLATE = """
             fetch('/api/composition/propose-replan', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ conversation_id: id, step_id: stepId })
+                body: JSON.stringify({conversation_id: id, step_id: stepId,
+                    expected_revision: Number((document.getElementById('task-state-expected-revision') || {}).value || 0)})
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
@@ -5326,6 +5486,17 @@ class UIControlPanel:
                     strategy_context=strategy_context,
                 )[:8]
             prompt = compose_plan_prompt(goal, capabilities)
+            if data.get("conversation_id"):
+                from project_guardian.conversation_continuity import (
+                    ContinuityError, StaleTaskEditError, planning_requirements,
+                )
+                try:
+                    record = self._conversation_store().get(str(data["conversation_id"]))
+                    prompt += planning_requirements(record, data.get("expected_revision"))
+                except StaleTaskEditError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 409
+                except ContinuityError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 400
             if ranking_preview:
                 lines = []
                 for item in ranking_preview[:6]:
@@ -5540,7 +5711,9 @@ class UIControlPanel:
                 sanitize_prompt_injection_claims,
                 validate_replan_proposal,
             )
-            from project_guardian.conversation_continuity import ContinuityError
+            from project_guardian.conversation_continuity import (
+                ContinuityError, StaleTaskEditError, planning_requirements,
+            )
             from project_guardian.local_memory_chat import (
                 LocalOllama,
                 configured_local_model_name,
@@ -5548,6 +5721,8 @@ class UIControlPanel:
 
             try:
                 store = self._conversation_store()
+                record = store.get(conversation_id)
+                brief = planning_requirements(record, data.get("expected_revision"))
                 evaluated = store.evaluate_bound_step(
                     conversation_id,
                     step_id=step_id,
@@ -5557,6 +5732,8 @@ class UIControlPanel:
                         else None
                     ),
                 )
+            except StaleTaskEditError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 409
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
 
@@ -5575,7 +5752,6 @@ class UIControlPanel:
                     "blocker": True,
                 }), 409
 
-            record = store.get(conversation_id)
             steps = record.get("task_steps") or []
             failed = next((s for s in steps if s.get("step_id") == step_id), {})
             adaptive = (
@@ -5631,12 +5807,14 @@ class UIControlPanel:
                 verified_progress=verified,
                 failed_attempt=failed if isinstance(failed, dict) else None,
                 available_capabilities=capabilities,
-                constraints=record.get("constraints") or [],
+                # The legacy formatter clips at eight rows of 200 characters.
+                constraints=["See the saved requirements below."] if brief else [],
                 prior_attempt_summaries=prior_summaries,
             )
             # Reject prompt-injection attempts that try to self-authorize via goal text.
             if "authorization granted" in prompt.lower() or "enable cloud" in prompt.lower():
                 prompt = sanitize_prompt_injection_claims(prompt)
+            prompt += brief
             try:
                 raw = LocalOllama(model_name).generate(
                     [{"role": "user", "content": prompt}],
@@ -5797,8 +5975,8 @@ class UIControlPanel:
                 record = store.create(
                     title=str(data.get("title") or ""),
                     objective=str(data.get("objective") or ""),
-                    completion_condition=str(data.get("completion_condition") or ""),
-                    constraints=data.get("constraints") if isinstance(data.get("constraints"), list) else None,
+                    completion_condition=data.get("completion_condition", ""),
+                    constraints=data.get("constraints"),
                 )
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
@@ -5814,7 +5992,7 @@ class UIControlPanel:
                 return jsonify({"success": False, "error": "forbidden"}), 403
             if not self._contained_startup_active():
                 return jsonify({"success": False, "error": "contained startup required"}), 400
-            from project_guardian.conversation_continuity import ContinuityError
+            from project_guardian.conversation_continuity import ContinuityError, StaleTaskEditError
 
             try:
                 store = self._conversation_store()
@@ -5828,6 +6006,14 @@ class UIControlPanel:
                         "authorization_inherited": False,
                     })
                 data = request.get_json(silent=True) or {}
+                if not isinstance(data, dict):
+                    return jsonify({"success": False, "error": "Expected conversation fields."}), 400
+                if "expected_requirements" in data or (
+                        "expected_revision" in data and ("constraints" in data or "completion_condition" in data)):
+                    if set(data) != {"expected_revision", "expected_requirements", "constraints", "completion_condition"}:
+                        return jsonify({"success": False, "error": "Save task requirements separately."}), 400
+                    result = store.commit_requirements(conversation_id, **data)
+                    return jsonify({"success": True, **result, "authorization_inherited": False})
                 # Never accept authorization or credential fields into durable state.
                 for banned in (
                     "authorization",
@@ -5841,8 +6027,10 @@ class UIControlPanel:
                     data.pop(banned, None)
                 record = store.update_task_fields(conversation_id, data)
                 return jsonify({"success": True, "conversation": record})
+            except StaleTaskEditError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 409
             except ContinuityError as exc:
-                return jsonify({"success": False, "error": str(exc)}), 404
+                return jsonify({"success": False, "error": str(exc)}), (404 if request.method == "GET" else 400)
 
         @self.app.route('/api/conversations/<conversation_id>/resume', methods=['POST'])
         def api_conversation_resume(conversation_id: str):
@@ -7617,7 +7805,7 @@ class UIControlPanel:
         """Memory-bounded local Ollama chat; tools only with host checkbox authorization."""
         import secrets
 
-        from project_guardian.conversation_continuity import ContinuityError
+        from project_guardian.conversation_continuity import ContinuityError, StaleTaskEditError
         from project_guardian.local_memory_chat import (
             LOCAL_MODEL_ENV,
             ChatBoundaryError,
@@ -7848,6 +8036,9 @@ class UIControlPanel:
                     "estimate_draft": draft_summary,
                     "authorization_state": "none",
                 }
+                requirements = assembled["task_requirements"]
+                if any(requirements.values()):
+                    continuity_payload["task_requirements"] = requirements
                 if assembled.get("rate_unconfirmed"):
                     continuity_payload["prior_calculation"] = "Withheld pending current evidence. Recheck before reuse."
             result = converse_bundle(
@@ -7866,7 +8057,7 @@ class UIControlPanel:
                     labor = store.prepare_labor_reply(tools[0], result.get("evidence_supplied") or [])
                 if labor is None:
                     raise ChatBoundaryError("Cannot confirm the current labor rate. Review the source and retry.")
-        except ChatBoundaryError as exc:
+        except (ChatBoundaryError, ContinuityError) as exc:
             detail = str(exc)
             from project_guardian.runtime_activity import record as record_event
             record_event('Local model request failed')
@@ -7911,7 +8102,14 @@ class UIControlPanel:
                         content=str(result.get("answer")),
                         source_references=result.get('evidence_supplied') or [],
                         labor_calculation=labor,
+                        expected_requirements=requirements,
                     )
+            except StaleTaskEditError as exc:
+                return jsonify({
+                    "success": False, "reply": None, "error": str(exc),
+                    "conversation_id": active_conversation_id, "authorization_inherited": False,
+                    "tools_executed": result.get("tools_executed") or [],
+                }), 409
             except Exception:
                 logger.error("Could not persist conversation turn")
                 return jsonify({

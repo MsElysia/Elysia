@@ -26,7 +26,7 @@ function panel() {
     const w = {_activeConversationId: 'A', _escapeHtml: String};
     const fetch = (url, opts = {}) => new Promise(resolve => {
         calls.push({url, method: opts.method || 'GET', body: JSON.parse(opts.body || '{}'),
-            reply: data => resolve({ok: true, status: 200, json: async () => data})});
+            reply: (data, status = 200) => resolve({ok: status < 400, status, json: async () => data})});
     });
     script.runInNewContext({window: w, fetch, addLog() {}, CONTAINED_DASHBOARD: true,
         restrictedReady: () => true, restrictedHeaders: () => ({}),
@@ -43,13 +43,193 @@ function panel() {
         request.reply({success: true, conversation_id: id});
         await tick();
         const conversation = {conversation_id: id, objective: 'Review ' + id,
-            checkpoint_revision: 3, messages: [{role: 'user', content: 'Only ' + id}]};
+            checkpoint_revision: 3, constraints: [], completion_condition: '',
+            messages: [{role: 'user', content: 'Only ' + id}]};
         calls.filter(c => c.url === '/api/conversations/' + id && c.method === 'GET')
             .forEach(c => c.reply({success: true, conversation}));
         await tick();
     };
-    return {w, el, calls, resume, settle};
+    const load = async (values = {}) => {
+        const request = w.loadTaskStatePanel('A');
+        calls.at(-1).reply({success: true, conversation: {conversation_id: 'A', checkpoint_revision: 3,
+            constraints: ['Keep $2,000 limit'], completion_condition: 'Price confirmed', ...values}});
+        await request;
+    };
+    return {w, el, calls, resume, settle, load};
 }
+
+test('requirements save independently, with exact prior values and no step edits or grants', async () => {
+    const {w, el, calls, load} = panel();
+    for (const id of ['task-requirements', 'task-constraints', 'task-completion', 'requirements-fields', 'requirements-status'])
+        assert.ok(src.includes('id="' + id + '"'));
+    await load();
+    assert.equal(el('task-completion').value, 'Price confirmed');
+    el('task-constraints').value = '  Keep $1,800 limit \n\n Ask before ordering ';
+    el('task-completion').value = 'Owner approval';
+    el('task-state-outstanding').value = 'Unsent step';
+    el('task-state-next-action').value = 'Unsent action';
+    el('authorize-step-record').checked = true;
+    const saving = w.saveTaskRequirements();
+    w.saveTaskRequirements();
+    assert.equal(calls.length, 2);
+    const patch = calls.at(-1);
+    const requirements = {constraints: ['Keep $1,800 limit', 'Ask before ordering'], completion_condition: 'Owner approval'};
+    assert.equal(patch.method, 'PATCH');
+    assert.equal(patch.url, '/api/conversations/A');
+    assert.deepEqual(patch.body, {...requirements, expected_revision: 3,
+        expected_requirements: {constraints: ['Keep $2,000 limit'], completion_condition: 'Price confirmed'}});
+    await load({checkpoint_revision: 4, ...requirements});
+    assert.equal(el('task-state-outstanding').value, 'Unsent step');
+    assert.equal(el('task-state-next-action').value, 'Unsent action');
+    assert.equal(el('task-completion').value, 'Owner approval');
+    const stale = w.loadTaskStatePanel('A');
+    patch.reply({success: true, conversation: {conversation_id: 'A', checkpoint_revision: 4, ...requirements},
+        checkpoint: {revision: 4}});
+    await saving;
+    calls.at(-1).reply({success: true, conversation: {conversation_id: 'A', checkpoint_revision: 3,
+        constraints: ['Old'], completion_condition: 'Old'}});
+    await stale;
+    assert.equal(el('task-state-outstanding').value, 'Unsent step');
+    assert.equal(el('task-state-next-action').value, 'Unsent action');
+    assert.equal(el('task-state-expected-revision').value, '4');
+    assert.equal(el('authorize-step-record').checked, false);
+    assert.equal(el('task-constraints').value, requirements.constraints.join('\n'));
+    el('task-constraints').value = el('task-completion').value = '';
+    w.saveTaskRequirements();
+    assert.deepEqual(calls.at(-1).body, {expected_revision: 4, expected_requirements: requirements,
+        constraints: [], completion_condition: ''});
+});
+
+test('refresh and conflict preserve a requirements draft until explicit cancel', async () => {
+    const {w, el, calls, load} = panel();
+    await load();
+    el('task-completion').value = 'Draft';
+    await load({checkpoint_revision: 4});
+    assert.equal(el('task-completion').value, 'Draft');
+    const save = w.saveTaskRequirements();
+    assert.equal(calls.at(-1).body.expected_revision, 4);
+    calls.at(-1).reply({success: false, error: 'Conflict'}, 409);
+    await tick();
+    assert.equal(calls.at(-1).method, 'GET');
+    calls.at(-1).reply({success: true, conversation: {conversation_id: 'A', checkpoint_revision: 5,
+        constraints: ['New limit'], completion_condition: 'Other edit'}});
+    await save;
+    assert.equal(el('task-completion').value, 'Draft');
+    assert.match(el('requirements-status').textContent, /changed/);
+    await load({checkpoint_revision: 4, completion_condition: 'Delayed older update'});
+    w.cancelTaskRequirements();
+    assert.equal(el('task-completion').value, 'Other edit');
+    el('task-completion').value = 'Corrected';
+    const retry = w.saveTaskRequirements();
+    assert.equal(calls.at(-1).body.expected_revision, 5);
+    assert.deepEqual(calls.at(-1).body.expected_requirements.constraints, ['New limit']);
+    calls.at(-1).reply({success: false, error: 'Invalid condition'}, 400);
+    await retry;
+    assert.equal(el('task-completion').value, 'Corrected');
+    assert.equal(el('requirements-fields').disabled, false);
+    assert.match(el('requirements-status').textContent, /Invalid condition/);
+});
+
+test('late saves cannot restore drafts after switching away and back to the same ID', async () => {
+    const {w, el, calls, load, settle} = panel();
+    await load();
+    el('task-completion').value = 'First draft';
+    const pending = w.saveTaskRequirements();
+    const old = calls.at(-1);
+    await settle('B');
+    assert.equal(el('task-completion').value, '');
+    assert.equal(el('requirements-fields').disabled, false);
+    await settle('A');
+    el('task-completion').value = 'New draft';
+    old.reply({success: true, conversation: {conversation_id: 'A', checkpoint_revision: 4,
+        completion_condition: 'First draft', constraints: ['Old']}, checkpoint: {revision: 4}});
+    await pending;
+    assert.equal(el('task-completion').value, 'New draft');
+    assert.equal(el('task-state-expected-revision').value, '3');
+});
+
+test('mixed legacy requirements need explicit replacement and keep the original through conflict', async () => {
+    const {w, el, calls, load} = panel();
+    const original = {constraints: ['  Keep this  ', 'a\nb', {fact_id: '<em>old</em>', revision: 1}],
+        completion_condition: 'Get approval'};
+    await load(original);
+    const replace = el('requirements-replace');
+    const preview = el('requirements-original');
+    assert.equal(replace.hidden, false);
+    assert.equal(el('requirements-fields').disabled, true);
+    assert.ok(preview.textContent.includes(JSON.stringify(original, null, 2)));
+    assert.equal(preview.innerHTML, undefined);
+    w.saveTaskRequirements();
+    w.editRequirementsReplacement();
+    assert.equal(replace.hidden, true);
+    assert.equal(el('requirements-fields').disabled, false);
+    assert.equal(el('task-constraints').value, '  Keep this  ');
+    assert.equal(el('task-completion').value, 'Get approval');
+    el('task-constraints').value = 'First draft';
+    w.cancelTaskRequirements();
+    w.saveTaskRequirements();
+    assert.equal(replace.hidden, false);
+    assert.equal(calls.length, 1);
+    w.editRequirementsReplacement();
+    el('task-constraints').value = 'Reviewed';
+    const saving = w.saveTaskRequirements();
+    assert.deepEqual(calls.at(-1).body, {constraints: ['Reviewed'], completion_condition: 'Get approval',
+        expected_revision: 3, expected_requirements: original});
+    calls.at(-1).reply({success: false, error: 'Changed elsewhere'}, 409);
+    await tick();
+    calls.at(-1).reply({success: true, conversation: {conversation_id: 'A', checkpoint_revision: 4,
+        constraints: ['Somebody else'], completion_condition: 'Changed'}});
+    await saving;
+    assert.equal(el('task-constraints').value, 'Reviewed');
+    assert.ok(preview.textContent.includes(JSON.stringify(original, null, 2)));
+    const retry = w.saveTaskRequirements();
+    assert.equal(calls.at(-1).body.expected_revision, 3);
+    assert.deepEqual(calls.at(-1).body.expected_requirements, original);
+    calls.at(-1).reply({success: false, error: 'Rejected'}, 400);
+    await retry;
+    w.cancelTaskRequirements();
+    assert.equal(el('task-constraints').value, 'Somebody else');
+    assert.equal(preview.textContent, '');
+    assert.equal(replace.hidden, true);
+});
+
+test('replacement success removes the original and missing legacy keys default to empty values', async () => {
+    const {w, el, calls, load} = panel();
+    await load({constraints: ['first\nsecond'], completion_condition: undefined});
+    w.editRequirementsReplacement();
+    el('task-constraints').value = 'First\nSecond';
+    const save = w.saveTaskRequirements();
+    assert.deepEqual(calls.at(-1).body.expected_requirements, {constraints: ['first\nsecond'], completion_condition: ''});
+    calls.at(-1).reply({success: true, conversation: {conversation_id: 'A', checkpoint_revision: 4,
+        constraints: ['First', 'Second'], completion_condition: ''}, checkpoint: {revision: 4}});
+    await save;
+    assert.equal(el('requirements-original').textContent, '');
+    assert.equal(el('requirements-replace').hidden, true);
+    assert.equal(el('task-constraints').value, 'First\nSecond');
+    await load({constraints: undefined, completion_condition: undefined, checkpoint_revision: 5});
+    assert.equal(el('requirements-replace').hidden, true);
+    el('task-completion').value = 'Get approval';
+    w.saveTaskRequirements();
+    assert.deepEqual(calls.at(-1).body.expected_requirements, {constraints: [], completion_condition: ''});
+});
+
+test('invalid legacy constraints and oversized edits are never silently rewritten', async () => {
+    const {w, el, calls, load} = panel();
+    for (const constraints of [['first\nsecond'], [{fact_id: 'legacy'}]]) {
+        await load({constraints});
+        assert.equal(el('requirements-fields').disabled, true);
+        w.saveTaskRequirements();
+    }
+    await load();
+    for (const lines of [Array(21).fill('limit').join('\n'), 'x'.repeat(401)]) {
+        el('task-constraints').value = lines;
+        w.saveTaskRequirements();
+    }
+    el('task-constraints').value = '';
+    el('task-completion').value = 'x'.repeat(801);
+    w.saveTaskRequirements();
+    assert.ok(calls.every(c => c.method === 'GET'));
+});
 
 for (const action of ['resume', 'new']) {
     test(action + ' drops unused grants, folder, old task and selection before the next fetch returns', async () => {
@@ -126,6 +306,17 @@ test('a late answer, history or earlier resume cannot switch projects back', asy
     assert.equal(el('chat-history').textContent, 'You: Only B');
     assert.doesNotMatch(el('api-chat-result').textContent, /Atlas/);
     assert.equal(w._chatPending, false);
+});
+
+test('plan and replan bind to the saved task revision without submitting unsaved text', async () => {
+    const {w, calls, el, load} = panel();
+    await load();
+    el('task-completion').value = 'Unsaved draft';
+    w.proposeCapabilityPlan();
+    assert.deepEqual(calls.at(-1).body, {goal: 'Total Atlas invoices', conversation_id: 'A', expected_revision: 3});
+    w.selectPlanStep('one');
+    w.proposeReplanForSelectedStep();
+    assert.deepEqual(calls.at(-1).body, {conversation_id: 'A', step_id: 'one', expected_revision: 3});
 });
 
 test('same project still allows reviewed plan save and a single fresh chat grant', async () => {

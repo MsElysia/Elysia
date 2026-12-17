@@ -22,6 +22,7 @@ class LinkedLabor(unittest.TestCase):
     def setUpClass(cls):
         tree = ast.parse((ROOT / "project_guardian/ui_control_panel.py").read_text(encoding="utf-8"))
         names = {"_contained_local_model_chat", "_conversation_store", "api_conversation_detail",
+                 "api_composition_propose", "api_composition_propose_replan",
                  "api_bind_task_step", "api_execute_task_step", "api_reopen_task_step",
                  "_is_loopback_addr", "_normalize_loopback_addr"}
         methods = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in names]
@@ -127,6 +128,78 @@ class LinkedLabor(unittest.TestCase):
         msg = self.read()["messages"][-1]
         self.assertEqual(msg["kind"], "verified_labor")
         return msg["labor_calculation"]
+
+    def requirements_edit(self, current, constraints, done):
+        return dict(expected_revision=current["checkpoint_revision"], expected_requirements={
+            "constraints": current["constraints"], "completion_condition": current["completion_condition"],
+        }, constraints=constraints, completion_condition=done)
+
+    def edit(self, body, status=200):
+        self.request.method = "PATCH"
+        self.request.get_json = lambda silent: dict(body)
+        result = self.scope["api_conversation_detail"](self.cid)
+        data, code = result if isinstance(result, tuple) else (result, 200)
+        self.assertEqual(code, status)
+        self.assertEqual(data["success"], code == 200)
+        return data
+
+    def test_budget_and_approval_survive_rate_correction(self):
+        expected = {"constraints": ["Budget ceiling 1700"], "completion_condition": "Confirm before quoting"}
+        for cost in ("1680", "1920"):
+            if cost == "1920":
+                self.save("40", self.fact_id)
+            result = self.ask()
+            self.assertIn(cost, result["reply"])
+            self.assertEqual(self.prompt["continuity"].get("task_requirements"), expected)
+            self.assertEqual(self.prompt["continuity"]["authorization_state"], "none")
+            if cost == "1920":
+                self.assertNotIn("1680", json.dumps(self.prompt))
+
+    def test_revisioned_edit_replay_conflict_clear_and_preserve_work(self):
+        self.bind(0, FIXED)
+        self.run_cost(0)
+        before = self.read()
+        body = self.requirements_edit(before, ["Under 2000", "Internal only"], "Two people review")
+        result = self.edit(body)
+        self.assertFalse(result["idempotent"])
+        self.assertTrue(self.edit(body)["idempotent"])
+        self.edit({**body, "constraints": ["different"]}, 409)
+        self.edit({"constraints": []}, 409)
+        current = self.read()
+        self.assertEqual(current["checkpoint_revision"], before["checkpoint_revision"] + 1)
+        for key in ("task_steps", "operator_task_state", "next_safe_action", "outstanding_steps"):
+            self.assertEqual(current[key], before[key])
+        self.assertEqual(self.store().get_checkpoint(self.cid)["constraints"], body["constraints"])
+        self.ask(False, ordinary=True)
+        self.assertEqual(self.prompt["continuity"]["task_requirements"]["completion_condition"], "Two people review")
+        self.edit(self.requirements_edit(current, [], ""))
+        self.ask(False, ordinary=True)
+        self.assertNotIn("task_requirements", self.prompt["continuity"])
+
+    def test_edit_detects_uncheckpointed_change_and_malformed_inputs(self):
+        before = self.read()
+        body = self.requirements_edit(before, ["Keep all 15 entries " + str(i) for i in range(15)], "Review")
+        for invalid in (dict(expected_revision=True), dict(constraints=["x" * 401]),
+                        dict(constraints=["x"] * 21), dict(completion_condition=["no"]),
+                        dict(constraints=[{"fact_id": "abc"}]), dict(constraints=["x\ny"]),
+                        dict(outstanding_steps=[]), dict(completion_condition="x" * 801)):
+            self.edit({**body, **invalid}, 400)
+        self.assertEqual(before, self.read())
+        self.store().update_task_fields(self.cid, {"completion_condition": "New condition"})
+        self.edit(body, 409)
+        self.edit(self.requirements_edit(self.read(), body["constraints"], "Review"))
+        self.assertEqual(self.store().get_checkpoint(self.cid)["constraints"], body["constraints"])
+
+    def test_requirements_change_during_inference_discards_reply(self):
+        def change(*args, **kwargs):
+            self.edit(self.requirements_edit(self.read(), ["Changed during turn"], "Check"))
+            return json.dumps({"answer": "Obsolete advice"})
+        with patch.object(self.chat.LocalOllama, "generate", side_effect=change):
+            response, status = self.scope["_contained_local_model_chat"](
+                self.panel, "What remains?", allow_calculator=False, conversation_id=self.cid)
+        self.assertEqual(status, 409)
+        self.assertIsNone(response["reply"])
+        self.assertNotIn("Obsolete advice", json.dumps(self.read()))
 
     def test_reopen_only_dependent_work_after_restart(self):
         args = self.linked()

@@ -124,7 +124,7 @@ class ReviewQueue:
     def _load_latest_requests(self) -> Dict[str, ReviewRequest]:
         """Reconstruct safe latest state without modifying the append-only file."""
         latest: Dict[str, ReviewRequest] = {}
-        ambiguous_pending = set()
+        ambiguous_ids = set()
 
         if not self.queue_file.exists():
             return latest
@@ -139,29 +139,50 @@ class ReviewQueue:
                     data = json.loads(line)
                     request = ReviewRequest.from_dict(data)
                 except (json.JSONDecodeError, TypeError, ValueError):
-                    # If a typed-but-invalid row names a pending request, its
-                    # state is ambiguous. Hide that request rather than revive
-                    # an earlier pending record. Final decisions remain final.
                     request_id = data.get("request_id") if isinstance(data, dict) else None
                     if isinstance(request_id, str) and request_id.strip():
                         current = latest.get(request_id)
                         if current is None or current.status == "pending":
-                            ambiguous_pending.add(request_id)
+                            # Ambiguity before a final decision is sticky. A
+                            # later well-formed row cannot make the request
+                            # actionable again without a new request ID.
+                            ambiguous_ids.add(request_id)
+                            latest.pop(request_id, None)
+                    continue
+
+                if request.request_id in ambiguous_ids:
                     continue
 
                 current = latest.get(request.request_id)
-                if current is not None and current.status in ["approved", "denied"]:
+                if current is None:
+                    if request.status != "pending":
+                        # A final row without its original pending identity is
+                        # not a trustworthy decision.
+                        ambiguous_ids.add(request.request_id)
+                        continue
+                    latest[request.request_id] = request
+                    continue
+
+                if current.status in ["approved", "denied"]:
                     # The first final decision is authoritative. Later rows
                     # cannot reverse it, even if they are otherwise well typed.
                     continue
 
-                latest[request.request_id] = request
-                ambiguous_pending.discard(request.request_id)
+                same_identity = (
+                    request.component == current.component
+                    and request.action == current.action
+                    and request.context == current.context
+                    and request.created_at == current.created_at
+                )
+                if not same_identity:
+                    ambiguous_ids.add(request.request_id)
+                    latest.pop(request.request_id, None)
+                    continue
 
-        for request_id in ambiguous_pending:
-            current = latest.get(request_id)
-            if current is None or current.status == "pending":
-                latest.pop(request_id, None)
+                if request.status in ["approved", "denied"]:
+                    latest[request.request_id] = request
+                # An exact duplicate pending row is idempotent; retain the
+                # original identity record rather than replacing it.
 
         return latest
     
@@ -182,8 +203,8 @@ class ReviewQueue:
         """
         Get a specific review request by ID.
         
-        Returns the LATEST matching record (last occurrence in JSONL).
-        This ensures status updates (approved/denied) are reflected correctly.
+        Replays the append-only history and returns the safe current state.
+        Ambiguous identities and orphan final rows are not actionable.
         
         Args:
             request_id: Request ID to look up
@@ -199,14 +220,12 @@ class ReviewQueue:
         """
         Update request status (approved/denied).
         
-        Note: This is a simple implementation that appends a new line with updated status.
-        For production, you'd want to update in-place or use a proper database.
-        
         **Status Transition Policy:**
-        - Current implementation allows status reversals (approved → denied, denied → approved)
-        - get_request() returns the latest status (last occurrence in JSONL)
-        - For monotonic transitions (pending → approved/denied only, no reversals),
-          add a check here to reject transitions from approved/denied back to pending or to each other.
+        - Only a valid pending request may become approved or denied
+        - Final decisions cannot be reversed or replaced
+        - Ambiguous or malformed histories are rejected without appending
+
+        The read/check/append sequence is not a cross-process transaction.
         
         Args:
             request_id: Request ID to update

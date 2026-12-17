@@ -1737,17 +1737,32 @@ async def history_run_once_detail(request: Request, filename: str):
     })
 
 
+def _acceptance_history_file(filename: str) -> Path:
+    """Return an acceptance history file that stays inside REPORTS/acceptance_history.
+
+    Symlinks are followed. A target outside that directory is refused before
+    the file is opened.
+    """
+    if '..' in filename or not filename.endswith('.json') or Path(filename).is_absolute():
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    history_dir = (project_root / "REPORTS" / "acceptance_history").resolve()
+    candidate = history_dir / filename
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(history_dir)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid history filename")
+    return resolved
+
+
 @app.get("/history/acceptance/{filename}", response_class=HTMLResponse)
 async def history_acceptance_detail(request: Request, filename: str):
     """View acceptance history detail"""
     if not FASTAPI_AVAILABLE:
         return HTMLResponse("<h1>FastAPI not available</h1>")
-    
-    # Validate filename (no .., ends with .json)
-    if '..' in filename or not filename.endswith('.json'):
-        raise HTTPException(status_code=400, detail="Invalid filename")
-    
-    history_file = project_root / "REPORTS" / "acceptance_history" / filename
+
+    history_file = _acceptance_history_file(filename)
     if not history_file.exists():
         raise HTTPException(status_code=404, detail="History file not found")
     

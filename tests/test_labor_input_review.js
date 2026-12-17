@@ -149,3 +149,13 @@ test('stale labor permits rebind or reopen only, and labels survive a refresh', 
     const malformed = await render({arguments: {...linked, hourly_rate_usd: '<img>'}});
     assert.doesNotMatch(malformed, /<img>/);
 });
+
+test('review preserves the authenticated project with no inherited authority', async () => {
+    const {w, load, calls} = panel();
+    const scoped = {...linked, rate_source: {...linked.rate_source, project_id: 'north_lab'}};
+    await load({...conversation, messages: [{...assistant, labor_calculation: scoped}]});
+    w.saveLaborInputs(true);
+    assert.deepEqual(calls.at(-1).body, {
+        expected_revision: 9, capability: 'calculator.labor', arguments: scoped
+    });
+});

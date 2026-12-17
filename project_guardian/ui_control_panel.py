@@ -2178,6 +2178,8 @@ CONTROL_PANEL_TEMPLATE = """
                             speaker += ' [Historical reply — saved fact changed]';
                         if (m.role === 'assistant' && m.fact_history_status === 'unverified')
                             speaker += ' [Historical reply — saved fact unverified]';
+                        if (m.role === 'assistant' && m.rate_review_required)
+                            speaker += ' [Historical calculation — review rate]';
                         var text = speaker + ': ' + m.content;
                         var sources = Array.isArray(m.source_references) ? m.source_references : [];
                         sources.forEach(function(source) {
@@ -2881,6 +2883,7 @@ CONTROL_PANEL_TEMPLATE = """
                             rate_source: {message_id: ref.message_id, source_id: ref.source_id,
                                 revision: ref.revision, source_sha256: ref.source_sha256}
                         };
+                        if (ref.project_id) review.linked.rate_source.project_id = ref.project_id;
                     }
                     document.getElementById('labor-review-title').textContent = 'Review inputs for ' + step.description;
                     document.getElementById('labor-chat-preview').textContent = review.linked
@@ -8268,7 +8271,7 @@ class UIControlPanel:
                 model,
                 recent=recent,
                 continuity_context=continuity_payload,
-                current_facts=adapter.current_fact_snapshots,
+                current_facts=lambda: adapter.current_fact_snapshots(verify_primary=True),
                 document_folder=documents_folder if allow_documents_search else None,
             )
             labor = None
@@ -8329,7 +8332,8 @@ class UIControlPanel:
                 return jsonify({
                     "success": False, "reply": None, "error": str(exc),
                     "conversation_id": active_conversation_id, "authorization_inherited": False,
-                    "tools_executed": result.get("tools_executed") or [],
+                    "tools_executed": ([{"name": "calculator.labor", "status": "discarded"}]
+                                       if labor else result.get("tools_executed") or []),
                 }), 409
             except Exception:
                 logger.error("Could not persist conversation turn")

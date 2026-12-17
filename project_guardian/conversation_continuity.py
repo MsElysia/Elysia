@@ -128,7 +128,11 @@ def _normalize_labor_arguments(raw: Any) -> Dict[str, Any]:
     if "rate_source" in raw:
         ref = raw["rate_source"]
         if (not isinstance(ref, dict)
-                or set(ref) != {"message_id", "source_id", "revision", "source_sha256"}
+                or set(ref) - {"project_id"} != {"message_id", "source_id", "revision", "source_sha256"}
+                or ("project_id" in ref and (
+                    not isinstance(ref["project_id"], str) or not 2 <= len(ref["project_id"]) <= 48
+                    or ref["project_id"].startswith("fact_")
+                    or not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", ref["project_id"])))
                 or type(ref["revision"]) is not int or ref["revision"] < 1
                 or not all(isinstance(ref[k], str) and re.fullmatch(pattern, ref[k])
                            for k, pattern in (("message_id", r"msg_[a-f0-9]{12}"),
@@ -184,7 +188,8 @@ def _labor_message_inputs(message_id, tool, evidence):
         inputs = _normalize_labor_arguments({
             **args, "hourly_rate_usd": match.group(1),
             "rate_source": {"message_id": message_id, "source_id": hit["source_id"],
-                            "revision": hit["revision"], "source_sha256": hit["source_sha256"]},
+                            "revision": hit["revision"], "source_sha256": hit["source_sha256"],
+                            **({"project_id": tool["project_id"]} if "project_id" in tool else {})},
         })
     except ContinuityError:
         return None
@@ -192,8 +197,8 @@ def _labor_message_inputs(message_id, tool, evidence):
     return inputs if format(total.normalize(), "f") == tool.get("result") else None
 
 
-def _rate_matches(inputs, facts):
-    from project_guardian.local_memory_chat import _LABOR_RATE_RE
+def _rate_matches(inputs, facts, cache=None):
+    from project_guardian.local_memory_chat import _LABOR_RATE_RE, scoped_labor_rates
 
     try:
         args = _normalize_labor_arguments(inputs)
@@ -206,21 +211,33 @@ def _rate_matches(inputs, facts):
         return False
     text = fact["statement"]
     rate = _LABOR_RATE_RE.fullmatch(text.strip())
-    return bool(rate and rate.group(1) == args["hourly_rate_usd"]
-                and hashlib.sha256(text.encode()).hexdigest() == ref["source_sha256"])
+    if (not rate or rate.group(1) != args["hourly_rate_usd"]
+            or hashlib.sha256(text.encode()).hexdigest() != ref["source_sha256"]):
+        return False
+    # The old source can be intact while a different current fact conflicts.
+    # Cache only within this primary snapshot. Legacy links remain unscoped.
+    project = ref.get("project_id")
+    if cache is None:
+        cache = {}
+    if project not in cache:
+        rates = scoped_labor_rates(facts.values(), project)
+        cache[project] = set(rates) if len(set(rates.values())) == 1 else set()
+    return ref["source_id"] in cache[project]
 
 
-def _rate_review_ids(steps, facts):
+def _rate_review_ids(steps, facts, cache=None):
     """Follow only explicit links. Equal dollar amounts do not imply a shared source."""
     from project_guardian.capability_composition import _dependency_ids
 
+    if cache is None:
+        cache = {}
     affected = set()
     for step in steps:
         if step["capability"] != "calculator.labor":
             continue
         args = step.get("arguments") or {}
         ref = step.get("result_reference") or {}
-        if "rate_source" in args and not _rate_matches(args, facts):
+        if "rate_source" in args and not _rate_matches(args, facts, cache):
             affected.add(step["step_id"])
         if step["status"] != "completed":
             continue
@@ -244,7 +261,7 @@ def _rate_review_ids(steps, facts):
     return affected
 
 
-def _current_message_rate(msg, bundle):
+def _current_message_rate(msg, bundle, facts, cache):
     """Replay a past calculator reply only with matching current, in-scope evidence."""
     inputs = msg.get("labor_calculation")
     if not isinstance(inputs, dict) or not isinstance(bundle, Mapping) or bundle.get("project_ambiguity"):
@@ -252,6 +269,9 @@ def _current_message_rate(msg, bundle):
     try:
         ref = _normalize_labor_arguments(inputs)["rate_source"]
     except (ContinuityError, KeyError):
+        return False
+    if (bundle.get("labor_rate_conflict") or not _rate_matches(inputs, facts, cache)
+            or ("project_id" in ref and ref["project_id"] != bundle.get("labor_project_id"))):
         return False
     matches = [item for item in bundle.get("evidence") or []
                if isinstance(item, dict) and item.get("source_id") == ref["source_id"]]
@@ -1071,7 +1091,9 @@ class ConversationStore:
             facts = {}
             for fact in self.current_facts():
                 key = fact["fact_id"]
-                facts[key] = fact if key not in facts else None
+                if key in facts:
+                    return {}
+                facts[key] = fact
             return facts
         except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, OSError):
             # An unavailable primary cannot validate a price. Fixed inputs remain usable.
@@ -1116,10 +1138,11 @@ class ConversationStore:
         messages = record.get("messages") or []
         linked = [m for m in messages if isinstance(m, dict) and "labor_calculation" in m]
         facts = self._linked_facts(steps, include_chat=bool(linked))
+        cache = {}
         for msg in linked:
-            if not _rate_matches(msg["labor_calculation"], facts):
+            if not _rate_matches(msg["labor_calculation"], facts, cache):
                 msg["rate_review_required"] = True
-        affected = _rate_review_ids(steps, facts)
+        affected = _rate_review_ids(steps, facts, cache)
         if not affected:
             return record
         receipts = set()
@@ -2008,6 +2031,10 @@ class ConversationStore:
                 except (OSError, json.JSONDecodeError):
                     existing = None
 
+            steps = _normalize_task_steps(record.get("task_steps"))
+            if step_id in _rate_review_ids(steps, self._linked_facts(steps)):
+                raise ContinuityError("Linked rate requires review before completion")
+
             # Idempotent retry: same step already completed at expected_revision+1.
             if current_rev == expected_revision + 1 and isinstance(existing, dict):
                 if (
@@ -2034,9 +2061,6 @@ class ConversationStore:
                     f"stale task edit: expected revision {expected_revision}, current is {current_rev}"
                 )
 
-            steps = _normalize_task_steps(record.get("task_steps"))
-            if step_id in _rate_review_ids(steps, self._linked_facts(steps)):
-                raise ContinuityError("Linked rate requires review before completion")
             # Bootstrap structured steps from legacy outstanding_steps when needed.
             if not steps and record.get("outstanding_steps"):
                 legacy = [
@@ -2185,6 +2209,15 @@ class ConversationStore:
                     and ckpt["last_bound_step"].get("arguments") == cleaned_args
                 ),
             )
+            if capability == "calculator.labor" and "rate_source" in cleaned_args:
+                ref = cleaned_args["rate_source"]
+                matches = [m for m in record.get("messages", []) if isinstance(m, dict)
+                           and m.get("message_id") == ref["message_id"]]
+                if (len(matches) != 1 or matches[0].get("role") != "assistant"
+                        or matches[0].get("kind") != "verified_labor"
+                        or _canonical(matches[0].get("labor_calculation")) != _canonical(cleaned_args)
+                        or not _rate_matches(cleaned_args, self._linked_facts(include_chat=True))):
+                    raise ContinuityError("Review a current calculator result from this conversation before binding")
             if record.get("_idempotent_hit"):
                 return {
                     "conversation": {k: v for k, v in record.items() if k != "_idempotent_hit"},
@@ -2199,15 +2232,6 @@ class ConversationStore:
                 raise ContinuityError("step not found")
             if target.get("status") != "pending":
                 raise ContinuityError("only pending steps can be bound")
-            if capability == "calculator.labor" and "rate_source" in cleaned_args:
-                ref = cleaned_args["rate_source"]
-                matches = [m for m in record.get("messages", []) if isinstance(m, dict)
-                           and m.get("message_id") == ref["message_id"]]
-                if (len(matches) != 1 or matches[0].get("role") != "assistant"
-                        or matches[0].get("kind") != "verified_labor"
-                        or _canonical(matches[0].get("labor_calculation")) != _canonical(cleaned_args)
-                        or not _rate_matches(cleaned_args, self._linked_facts(include_chat=True))):
-                    raise ContinuityError("Review a current calculator result from this conversation before binding")
             if target.get("planned_capability", capability) != capability:
                 raise ContinuityError("bind the planned capability or apply a revised plan")
             target["capability"] = capability
@@ -2399,7 +2423,7 @@ class ConversationStore:
                     raise ContinuityError(str(exc)) from exc
 
                 expression = (
-                    f"{args['hourly_rate_usd']} * {args['painters']} * "
+                    f"{Decimal(args['hourly_rate_usd']):f} * {args['painters']} * "
                     f"{args['days']} * {args['hours_per_day']}"
                 )
                 try:
@@ -4195,6 +4219,8 @@ class ConversationStore:
                 ]
             if role == "assistant" and labor_calculation is not None:
                 inputs = _normalize_labor_arguments(labor_calculation)
+                if not _rate_matches(inputs, self._linked_facts(include_chat=True)):
+                    raise StaleTaskEditError("Saved rate changed before recording the reply. Review and retry.")
                 msg.update(kind="verified_labor", labor_calculation=inputs,
                            message_id=inputs["rate_source"]["message_id"])
             messages.append(msg)
@@ -4329,13 +4355,15 @@ class ConversationStore:
         # Later replies can quote an earlier calculation. Do not replay the
         # window if a linked result lacks current, in-scope evidence.
         recent_window = reviewed[-MAX_RECENT_RAW_MESSAGES:]
+        rate_facts = self._linked_facts(include_chat=any("labor_calculation" in m for m in recent_window))
+        rate_cache = {}
         rate_unconfirmed = any(
             m.get("role") == "assistant"
             and (m.get("kind") == "verified_labor" or "labor_calculation" in m
                  # Older calculator replies carry a rendered citation but no structured link.
                  or ("Labor expense: USD " in str(m.get("content"))
                      and "Memory source: " in str(m.get("content"))))
-            and not _current_message_rate(m, memory_bundle)
+            and not _current_message_rate(m, memory_bundle, rate_facts, rate_cache)
             for m in recent_window)
         for msg in reversed([] if rate_unconfirmed else recent_window):
             if msg.get("fact_history_status"):

@@ -154,3 +154,12 @@ for (const send of ['sendLocalModelChat', 'lookupSavedFacts', 'sendApiChat', 'ru
         }
     });
 }
+
+test('superseded rate remains visible only as historical work', async () => {
+    const {ui, history, take} = dashboard();
+    ui.loadChatHistory('a');
+    await take('/api/conversations/a')(detail([
+        {role: 'assistant', content: 'USD 1680', rate_review_required: true}
+    ]));
+    assert.match(history.textContent, /Historical calculation.*review rate.*USD 1680/);
+});

@@ -32,6 +32,10 @@ MAX_WORKER_OUTPUT_BYTES = 48 * 1024 * 1024
 CHUNK_STEP = 1000
 CHUNK_SIZE = 1200
 PREVIEW_MAX_CHARS = 4000
+# Preview is opt-in worker output and never consumes the legacy extraction JSON
+# budget. 64 KiB covers the worst-case ensure_ascii expansion of 4,000 Unicode
+# code points while remaining independently small and bounded.
+MAX_PREVIEW_OUTPUT_BYTES = 64 * 1024
 PREVIEW_PAGE_SEPARATOR = '\n\n'
 EXTRACT_TIMEOUT_CAP_SEC = 300
 VERSION = 'document-v1'
@@ -128,7 +132,7 @@ def _append_preview_unit(parts, size, text, separator_before=False):
     return size
 
 
-def extract_chunks(path, extension, source):
+def extract_chunks(path, extension, source, *, include_preview=False):
     """Extract and chunk incrementally. Returns page_count, char_count, rows.
 
     Holds at most one page/segment of decoded text at a time for PDF; text files
@@ -162,7 +166,8 @@ def extract_chunks(path, extension, source):
             )
         page_count = 1
         char_count = len(text)
-        preview_size = _append_preview_unit(preview_parts, preview_size, text)
+        if include_preview:
+            preview_size = _append_preview_unit(preview_parts, preview_size, text)
         chunk_n = _append_chunks(rows, text, source, 1, 0, 0)
         # Release large string before return (rows hold the windows).
         del text
@@ -184,9 +189,10 @@ def extract_chunks(path, extension, source):
             _reject_extracted_growth(char_count, len(text))
             char_count += len(text)
             page_count = page_index
-            preview_size = _append_preview_unit(
-                preview_parts, preview_size, text, separator_before=page_index > 1
-            )
+            if include_preview:
+                preview_size = _append_preview_unit(
+                    preview_parts, preview_size, text, separator_before=page_index > 1
+                )
             chunk_n = _append_chunks(rows, text, source, page_index, abs_offset, chunk_n)
             abs_offset += len(text) + 2
             del text
@@ -221,7 +227,8 @@ def extract_chunks(path, extension, source):
             )
         page_count = 1
         char_count = len(text)
-        preview_size = _append_preview_unit(preview_parts, preview_size, text)
+        if include_preview:
+            preview_size = _append_preview_unit(preview_parts, preview_size, text)
         chunk_n = _append_chunks(rows, text, source, 1, 0, 0)
         del text
 
@@ -230,12 +237,14 @@ def extract_chunks(path, extension, source):
             'No readable text extracted. Scanned documents require local OCR, '
             'which is unavailable in this importer'
         )
-    return {
+    result = {
         'page_count': page_count,
         'char_count': char_count,
         'chunks': rows,
-        'preview_text': ''.join(preview_parts),
     }
+    if include_preview:
+        result['preview_text'] = ''.join(preview_parts)
+    return result
 
 
 def extract(path, extension):
@@ -359,6 +368,27 @@ def is_context_document(row):
             and "page" in row)
 
 
+def _read_preview_output(path):
+    """Validate the independently bounded preview-only worker sidecar."""
+    path = Path(path)
+    try:
+        if not path.is_file():
+            raise ImportFailure('Extraction produced no bounded preview; retry is safe')
+        if path.stat().st_size > MAX_PREVIEW_OUTPUT_BYTES:
+            raise ImportFailure('Extraction produced an oversized bounded preview; retry is safe')
+        payload = json.loads(path.read_text(encoding='utf-8'))
+    except ImportFailure:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ImportFailure('Extraction produced a malformed bounded preview; retry is safe') from exc
+    if not isinstance(payload, dict) or set(payload) != {'preview_text'}:
+        raise ImportFailure('Extraction produced an invalid bounded preview; retry is safe')
+    preview = payload['preview_text']
+    if not isinstance(preview, str) or not preview or len(preview) > PREVIEW_MAX_CHARS:
+        raise ImportFailure('Extraction produced an invalid bounded preview; retry is safe')
+    return preview
+
+
 class DocumentLibrary:
     def __init__(self, memory):
         self.memory = memory
@@ -381,12 +411,17 @@ class DocumentLibrary:
         if not any(e.get('category') == category and e.get('metadata') == meta for e in self.memory.memory_log):
             raise ImportFailure('Memory write was suppressed; import is not complete')
 
-    def _run_extract_worker(self, original, extension, output, raw_len):
+    def _run_extract_worker(self, original, extension, output, raw_len, *, preview_output=None):
         timeout = extract_timeout_sec(raw_len)
+        command = [
+            sys.executable, '-B', str(Path(__file__).resolve()),
+            str(original), extension, str(output),
+        ]
+        if preview_output is not None:
+            command.extend(['--preview-output', str(preview_output)])
         try:
             subprocess.run(
-                [sys.executable, '-B', str(Path(__file__).resolve()),
-                 str(original), extension, str(output)],
+                command,
                 timeout=timeout, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired as exc:
@@ -407,6 +442,8 @@ class DocumentLibrary:
         payload = json.loads(output.read_text(encoding='utf-8'))
         if payload.get('error'):
             raise ImportFailure(payload['error'])
+        if preview_output is not None:
+            payload['preview_text'] = _read_preview_output(preview_output)
         return payload
 
     def preview_bytes(self, filename, raw):
@@ -436,7 +473,10 @@ class DocumentLibrary:
                 handle.flush()
                 os.fsync(handle.fileno())
             output = Path(directory) / 'output.json'
-            payload = self._run_extract_worker(staging, extension, output, len(raw))
+            preview_output = Path(directory) / 'preview.json'
+            payload = self._run_extract_worker(
+                staging, extension, output, len(raw), preview_output=preview_output
+            )
         rows = [(c['t'], c['m']) for c in payload['chunks']]
         preview = payload.get('preview_text')
         if (not isinstance(preview, str) or not preview
@@ -626,7 +666,12 @@ def shutil_disk_usage(path: Path):
 
 
 if __name__ == '__main__':
+    preview_output = None
     try:
+        if len(sys.argv) == 6 and sys.argv[4] == '--preview-output':
+            preview_output = Path(sys.argv[5])
+        elif len(sys.argv) != 4:
+            raise ImportFailure('Invalid extraction worker arguments')
         worker_memory_limit()
         src = Path(sys.argv[1])
         extension = sys.argv[2]
@@ -639,17 +684,29 @@ if __name__ == '__main__':
             hexpart = hexpart.split('.')[0]
             if len(hexpart) == 64 and all(c in '0123456789abcdef' for c in hexpart):
                 source = 'doc_' + hexpart
-        result = extract_chunks(src, extension, source)
+        result = extract_chunks(
+            src, extension, source, include_preview=preview_output is not None
+        )
         value = {
             'page_count': result['page_count'],
             'char_count': result['char_count'],
             'chunks': [{'t': text, 'm': meta} for text, meta in result['chunks']],
-            'preview_text': result['preview_text'],
         }
+        preview_value = (
+            {'preview_text': result['preview_text']}
+            if preview_output is not None else None
+        )
     except Exception as exc:
         value = {
             'error': str(exc)[:400] if isinstance(exc, (ImportFailure, UnicodeDecodeError)) else 'Malformed or unreadable document'
         }
+        preview_value = None
     # Parent sets deadline; never put source contents on stdout or activity logs.
     with Path(sys.argv[3]).open('x', encoding='utf-8') as output:
         output.write(json.dumps(value, ensure_ascii=True))
+    if preview_value is not None:
+        encoded_preview = json.dumps(preview_value, ensure_ascii=True)
+        if len(encoded_preview.encode('utf-8')) > MAX_PREVIEW_OUTPUT_BYTES:
+            raise ImportFailure('Bounded preview output exceeded its independent limit')
+        with preview_output.open('x', encoding='utf-8') as sidecar:
+            sidecar.write(encoded_preview)

@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,17 @@ class _Memory:
 
     def load_if_needed(self):
         return None
+
+
+class _PersistentMemory(_Memory):
+    def remember(self, thought, category, priority, metadata):
+        self.memory_log.append({
+            "thought": thought,
+            "category": category,
+            "priority": priority,
+            "metadata": metadata,
+        })
+        Path(self.filepath).write_text(json.dumps(self.memory_log), encoding="utf-8")
 
 
 class DocumentPreviewPrefixTests(unittest.TestCase):
@@ -44,6 +56,7 @@ class DocumentPreviewPrefixTests(unittest.TestCase):
         source_path = self.root / "source.txt"
         source_path.write_bytes(raw)
         extracted = ingestion.extract_chunks(source_path, ".txt", source)
+        self.assertNotIn("preview_text", extracted)
         starts = [metadata["start"] for _text, metadata in extracted["chunks"]]
         self.assertEqual(starts[:3], [0, 2000, 3000])
         for number, (text, metadata) in enumerate(extracted["chunks"]):
@@ -85,33 +98,99 @@ class DocumentPreviewPrefixTests(unittest.TestCase):
         self.assertEqual(self.memory.memory_log, [])
         self.assertEqual(list(self.library.root.iterdir()), [])
 
-    def test_missing_or_invalid_worker_preview_fails_closed(self):
-        valid_chunk = {
-            "t": "hello",
-            "m": {
-                "source_id": "synthetic",
-                "chunk_id": "synthetic:0",
-            },
-        }
-        payloads = [
-            {"page_count": 1, "char_count": 5, "chunks": [valid_chunk]},
-            {"page_count": 1, "char_count": 5, "chunks": [valid_chunk], "preview_text": 123},
-            {
-                "page_count": 1,
-                "char_count": 5,
-                "chunks": [valid_chunk],
-                "preview_text": "x" * (ingestion.PREVIEW_MAX_CHARS + 1),
-            },
+    def test_real_md_csv_and_docx_preview_import_compatibility(self):
+        from docx import Document
+
+        word = io.BytesIO()
+        document = Document()
+        document.add_paragraph("DOCX-α")
+        table = document.add_table(rows=1, cols=2)
+        table.cell(0, 0).text = "LEFT"
+        table.cell(0, 1).text = "RIGHT"
+        document.save(word)
+        cases = [
+            ("notes.md", "  MD-α\r\nnext  ".encode("utf-8"), "MD-α\nnext"),
+            ("rows.csv", b"name,value\r\nalpha,1\r\nbeta,2", "name,value\nalpha,1\nbeta,2"),
+            ("guide.docx", word.getvalue(), "DOCX-α\nLEFT | RIGHT"),
         ]
-        for payload in payloads:
-            with self.subTest(payload_type=type(payload.get("preview_text")).__name__):
-                original = self.library._run_extract_worker
-                self.library._run_extract_worker = lambda *_args, value=payload: value
-                try:
-                    with self.assertRaises(ingestion.ImportFailure):
-                        self.library.preview_bytes("invalid.txt", b"hello")
-                finally:
-                    self.library._run_extract_worker = original
+
+        for index, (filename, raw, expected) in enumerate(cases):
+            with self.subTest(filename=filename):
+                memory = _PersistentMemory(self.root / f"format-{index}")
+                library = ingestion.DocumentLibrary(memory)
+                preview = library.preview_bytes(filename, raw)
+                self.assertEqual(preview["preview_text"], expected)
+                self.assertEqual(memory.memory_log, [])
+
+                receipt = library.import_bytes(filename, raw)
+                self.assertEqual(receipt["status"], "completed")
+                self.assertEqual((library.root / receipt["managed_copy"]).read_bytes(), raw)
+                self.assertNotIn("preview_text", receipt)
+
+    def test_preview_sidecar_preserves_default_worker_envelope_at_exact_cap(self):
+        raw = b"A" * 12000
+        source = self.root / "boundary.txt"
+        source.write_bytes(raw)
+        default_output = self.root / "default.json"
+        preview_output = self.root / "preview-worker.json"
+        sidecar = self.root / "preview.json"
+
+        default_payload = self.library._run_extract_worker(
+            source, ".txt", default_output, len(raw)
+        )
+        self.assertNotIn("preview_text", default_payload)
+        preview_payload = self.library._run_extract_worker(
+            source, ".txt", preview_output, len(raw), preview_output=sidecar
+        )
+
+        self.assertEqual(default_output.read_bytes(), preview_output.read_bytes())
+        self.assertEqual(preview_payload["preview_text"], "A" * 4000)
+        self.assertLessEqual(sidecar.stat().st_size, ingestion.MAX_PREVIEW_OUTPUT_BYTES)
+
+        exact_legacy_cap = default_output.stat().st_size
+        original_cap = ingestion.MAX_WORKER_OUTPUT_BYTES
+        ingestion.MAX_WORKER_OUTPUT_BYTES = exact_legacy_cap
+        try:
+            preview = self.library.preview_bytes("boundary.txt", raw)
+            self.assertEqual(preview["preview_text"], "A" * 4000)
+
+            memory = _PersistentMemory(self.root / "import")
+            receipt = ingestion.DocumentLibrary(memory).import_bytes("boundary.txt", raw)
+            self.assertEqual(receipt["status"], "completed")
+            self.assertEqual(receipt["char_count"], len(raw))
+        finally:
+            ingestion.MAX_WORKER_OUTPUT_BYTES = original_cap
+
+    def test_missing_malformed_or_oversized_preview_sidecar_fails_closed(self):
+        sidecar = self.root / "preview.json"
+        source = self.root / "source.txt"
+        source.write_bytes(b"hello")
+        sidecar.write_text("{", encoding="utf-8")
+        with self.assertRaises(ingestion.ImportFailure):
+            self.library._run_extract_worker(
+                source,
+                ".txt",
+                self.root / "malformed-worker.json",
+                5,
+                preview_output=sidecar,
+            )
+        self.assertEqual(sidecar.read_text(encoding="utf-8"), "{")
+
+        cases = [
+            None,
+            "{",
+            json.dumps({"preview_text": 123}),
+            json.dumps({"preview_text": ""}),
+            json.dumps({"preview_text": "x" * (ingestion.PREVIEW_MAX_CHARS + 1)}),
+            "x" * (ingestion.MAX_PREVIEW_OUTPUT_BYTES + 1),
+        ]
+        for value in cases:
+            with self.subTest(value_type=type(value).__name__):
+                sidecar.unlink(missing_ok=True)
+                if value is not None:
+                    sidecar.write_text(value, encoding="utf-8")
+                with self.assertRaises(ingestion.ImportFailure):
+                    ingestion._read_preview_output(sidecar)
 
 
 if __name__ == "__main__":

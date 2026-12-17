@@ -2107,6 +2107,7 @@ CONTROL_PANEL_TEMPLATE = """
                         var text = (m.role === 'user' ? 'You' : 'Elysia') + ': ' + m.content;
                         (m.source_references || []).forEach(function(source) {
                             text += '\\nSource: ' + (source.filename || source.source_id) +
+                                (source.revision ? ' · revision ' + source.revision : '') +
                                 (source.page ? ' · page/location ' + source.page : '') + ' · ' + source.chunk_id;
                         });
                         return text;
@@ -3348,8 +3349,9 @@ CONTROL_PANEL_TEMPLATE = """
                     }
                     if (data.evidence_supplied && data.evidence_supplied.length) {
                         text += '\\n\\nevidence: ' + data.evidence_supplied.length + ' item(s); model=' + (data.model || '');
-                        data.evidence_supplied.forEach(function(source) {
+                        (data.answer_sources || []).forEach(function(source) {
                             text += '\\nSource: ' + (source.filename || source.source_id) +
+                                (source.revision ? ' · revision ' + source.revision : '') +
                                 (source.page ? ' · page/location ' + source.page : '') +
                                 ' · ' + source.chunk_id;
                         });
@@ -7557,6 +7559,7 @@ class UIControlPanel:
                 model,
                 recent=recent,
                 continuity_context=continuity_payload,
+                current_facts=adapter.current_fact_snapshots,
                 document_folder=documents_folder if allow_documents_search else None,
             )
         except ChatBoundaryError as exc:
@@ -7602,7 +7605,7 @@ class UIControlPanel:
                         active_conversation_id,
                         role="assistant",
                         content=str(result.get("answer")),
-                        source_references=result.get('evidence_supplied') or [],
+                        source_references=result.get("answer_sources") or [],
                     )
             except Exception:
                 logger.error("Could not persist conversation turn")
@@ -7623,6 +7626,7 @@ class UIControlPanel:
             "model": result.get("model"),
             "kind": result.get("kind"),
             "evidence_supplied": result.get("evidence_supplied") or [],
+            "answer_sources": result.get("answer_sources") or [],
             "bundle_sha256": result.get("bundle_sha256"),
             "tools_executed": result.get("tools_executed") or [],
             "memory_written": False,

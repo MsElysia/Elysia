@@ -581,6 +581,21 @@ CONTROL_PANEL_TEMPLATE = """
                                     <button type="button" onclick="saveTaskState()">Save task state</button>
                                     <button type="button" onclick="cancelTaskStateEdit()">Cancel</button>
                                 </div>
+                                <fieldset id="labor-review" hidden style="margin-top: 10px; padding: 10px; border: 1px solid var(--border); font-size: 13px;">
+                                    <legend id="labor-review-title">Review labor inputs</legend>
+                                    <p id="labor-chat-preview" style="margin: 4px 0 8px;"></p>
+                                    <button type="button" id="labor-link" disabled onclick="saveLaborInputs(true)">Link these chat inputs</button>
+                                    <p>Or enter a fixed rate that stays unchanged when memory changes.</p>
+                                    <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                                        <label>USD/hour <input id="labor-rate" type="text" inputmode="decimal" maxlength="7" size="8"></label>
+                                        <label>Painters <input id="labor-painters" type="number" min="1" max="100"></label>
+                                        <label>Days <input id="labor-days" type="number" min="1" max="366"></label>
+                                        <label>Hours/day <input id="labor-hours" type="number" min="1" max="24"></label>
+                                    </div>
+                                    <p id="labor-review-note" role="status">Saving inputs does not run the step.</p>
+                                    <button type="button" onclick="saveLaborInputs(false)">Save fixed inputs</button>
+                                    <button type="button" onclick="cancelLaborReview()">Cancel</button>
+                                </fieldset>
                                 <div id="task-steps-list" style="margin-top: 10px; font-size: 12px;"></div>
                                 <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);">
                                     <label style="display: flex; align-items: center; gap: 8px; font-size: 12px;">
@@ -2273,6 +2288,7 @@ CONTROL_PANEL_TEMPLATE = """
             window._chatPending = false;
             window._activeConversationId = id;
             window._taskStateSnapshot = null;
+            window.cancelLaborReview();
             window._planValidated = window._planReplan = window._planEvaluation = null;
             window._planOwner = window._replanOwner = null;
             window._selectedPlanStepId = '';
@@ -2431,6 +2447,7 @@ CONTROL_PANEL_TEMPLATE = """
                     var conv = data.conversation;
                     var ckpt = data.checkpoint || {};
                     var rev = conv.checkpoint_revision || (ckpt.revision || 0) || 0;
+                    if (window._laborReview && window._laborReview.revision !== rev) window.cancelLaborReview();
                     var steps = conv.outstanding_steps || [];
                     var nextAction = conv.next_safe_action || '';
                     var taskSteps = conv.task_steps || [];
@@ -2457,7 +2474,9 @@ CONTROL_PANEL_TEMPLATE = """
                     if (nextEl) nextEl.value = nextAction || '';
                     if (expEl) expEl.value = String(rev);
                     if (reviewEl) {
-                        reviewEl.textContent = conv.advancement_needs_review
+                        reviewEl.textContent = taskSteps.some(function(s) { return s.rate_review_required; })
+                            ? "A linked rate needs review. Recheck the affected steps before using this estimate."
+                            : conv.advancement_needs_review
                             ? 'Task progression needs operator review: next action was preserved and is not linked to the completed step.'
                             : '';
                     }
@@ -2491,18 +2510,24 @@ CONTROL_PANEL_TEMPLATE = """
                                     window._escapeHtml(step.description || '') +
                                     (done ? ' <span style="color: var(--text-secondary);">(completed)</span>' : '') +
                                     (capLabel ? ' <span style="color: var(--text-secondary);">' + capLabel + '</span>' : '') +
+                                    (boundLabor ? '<br>' + window._escapeHtml(window._laborDescription(step.arguments || {})) : '') +
+                                    (step.rate_review_required ? '<br><strong>Recheck the linked rate. Reopen completed labor and review its inputs.</strong>' : '') +
                                     '</span>';
                                 html += '<button type="button" onclick="selectPlanStep(\\'' +
                                     window._escapeHtml(step.step_id || '') +
                                     '\\')">Select</button>';
                                 if (!done) {
-                                    html += '<button type="button" onclick="completeTaskStep(\\'' +
-                                        window._escapeHtml(step.step_id || '') +
-                                        '\\')">Mark complete</button>';
-                                    if (!bound) {
+                                    if (!step.rate_review_required) {
+                                        html += '<button type="button" onclick="completeTaskStep(\\'' +
+                                            window._escapeHtml(step.step_id || '') +
+                                            '\\')">Mark complete</button>';
+                                    }
+                                    if (!bound || boundLabor) {
                                         html += '<button type="button" onclick="bindLaborStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
-                                            '\\')">Bind labor calculator</button>';
+                                            '\\')">' + (boundLabor ? 'Change labor inputs' : 'Bind labor calculator') + '</button>';
+                                    }
+                                    if (!bound) {
                                         html += '<button type="button" onclick="bindDocumentsStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind document search</button>';
@@ -2518,7 +2543,7 @@ CONTROL_PANEL_TEMPLATE = """
                                         html += '<button type="button" onclick="bindComposeSynthesizeStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind compose synthesize</button>';
-                                    } else {
+                                    } else if (!step.rate_review_required) {
                                         html += '<button type="button" onclick="executeBoundStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Execute verified</button>';
@@ -2567,36 +2592,119 @@ CONTROL_PANEL_TEMPLATE = """
             }
         };
 
+        window._laborDescription = function(args) {
+            var source = args.rate_source;
+            return (source ? 'Linked to ' + source.source_id + ' · revision ' + source.revision : 'Fixed rate') +
+                ' · $' + args.hourly_rate_usd + '/hour × ' + args.painters + ' painters × ' +
+                args.days + ' days × ' + args.hours_per_day + ' hours/day';
+        };
+
+        window.cancelLaborReview = function() {
+            window._laborReview = null;
+            document.getElementById('labor-review').hidden = true;
+            document.getElementById('labor-review-title').textContent = '';
+            document.getElementById('labor-chat-preview').textContent = '';
+            document.getElementById('labor-link').disabled = true;
+            ['labor-rate', 'labor-painters', 'labor-days', 'labor-hours'].forEach(function(id) {
+                document.getElementById(id).value = '';
+            });
+        };
+
         window.bindLaborStep = function(stepId) {
-            if (window._navigationPending) return;
-            var id = window._activeConversationId;
-            var saveStatus = document.getElementById('task-state-save-status');
-            var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
-            if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
-            if (saveStatus) saveStatus.textContent = 'Binding calculator.labor...';
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
+            if (!window._conversationReady() || !window._activeConversationId || !stepId) return;
+            window.cancelLaborReview();
+            window._clearStepGrants();
+            var status = document.getElementById('task-state-save-status');
+            var review = window._laborReview = {
+                id: window._activeConversationId, stepId: stepId,
+                revision: parseInt(document.getElementById('task-state-expected-revision').value, 10)
+            };
+            status.textContent = 'Loading labor inputs...';
+            // Read fresh history without overwriting unsaved edits in the task panel.
+            return fetch('/api/conversations/' + encodeURIComponent(review.id))
+                .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+                .then(function(data) {
+                    if (review !== window._laborReview || !window._conversationReady()) return;
+                    var conv = data.conversation || {};
+                    var step = (conv.task_steps || []).find(function(s) { return s.step_id === stepId; });
+                    if (data.success !== true || conv.conversation_id !== review.id ||
+                        conv.checkpoint_revision !== review.revision || !step || step.status !== 'pending' ||
+                        (step.capability && step.capability !== 'calculator.labor')) {
+                        throw new Error('Resume this conversation and review the current step.');
+                    }
+                    var msg = (conv.messages || []).slice().reverse().find(function(m) {
+                        return m.role === 'assistant' && m.labor_calculation;
+                    });
+                    var args = msg && msg.labor_calculation;
+                    var ref = args && args.rate_source;
+                    if (ref && !msg.rate_review_required && msg.message_id && ref.message_id === msg.message_id) {
+                        review.linked = {
+                            hourly_rate_usd: args.hourly_rate_usd, painters: args.painters,
+                            days: args.days, hours_per_day: args.hours_per_day,
+                            rate_source: {message_id: ref.message_id, source_id: ref.source_id,
+                                revision: ref.revision, source_sha256: ref.source_sha256}
+                        };
+                    }
+                    document.getElementById('labor-review-title').textContent = 'Review inputs for ' + step.description;
+                    document.getElementById('labor-chat-preview').textContent = review.linked
+                        ? window._laborDescription(review.linked)
+                        : 'To link a rate, run a new labor calculation in this chat.';
+                    document.getElementById('labor-link').disabled = !review.linked;
+                    document.getElementById('labor-review-note').textContent = 'Saving inputs does not run the step.';
+                    var panel = document.getElementById('labor-review');
+                    panel.hidden = false;
+                    if (panel.scrollIntoView) panel.scrollIntoView({block: 'nearest'});
+                    status.textContent = '';
+                })
+                .catch(function(err) {
+                    if (review !== window._laborReview) return;
+                    window.cancelLaborReview();
+                    status.textContent = 'Could not load inputs. ' + err;
+                });
+        };
+
+        window.saveLaborInputs = function(linked) {
+            var review = window._laborReview;
+            if (!review || !window._conversationReady() || review.id !== window._activeConversationId ||
+                review.revision !== Number(document.getElementById('task-state-expected-revision').value) ||
+                document.getElementById('labor-review').hidden) return;
+            var args = linked ? review.linked : {
+                hourly_rate_usd: document.getElementById('labor-rate').value.trim(),
+                painters: Number(document.getElementById('labor-painters').value),
+                days: Number(document.getElementById('labor-days').value),
+                hours_per_day: Number(document.getElementById('labor-hours').value)
+            };
+            if (!args) return;
+            function valid(n, max) { return Number.isInteger(n) && n > 0 && n <= max; }
+            if (!/^[0-9]{1,4}(?:[.][0-9]{1,2})?$/.test(args.hourly_rate_usd) ||
+                !valid(args.painters, 100) || !valid(args.days, 366) || !valid(args.hours_per_day, 24)) {
+                document.getElementById('labor-review-note').textContent =
+                    'Check the hourly rate, painter count (1–100), days (1–366) and hours (1–24).';
+                return;
+            }
+            var status = document.getElementById('task-state-save-status');
+            var epoch = window._conversationEpoch;
+            window.cancelLaborReview();
+            window._clearStepGrants();
+            status.textContent = 'Saving labor inputs...';
+            return fetch('/api/conversations/' + encodeURIComponent(review.id) + '/task-steps/' +
+                encodeURIComponent(review.stepId) + '/bind', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    expected_revision: expected,
-                    capability: 'calculator.labor',
-                    arguments: { hourly_rate_usd: '35', painters: 2, days: 3, hours_per_day: 8 }
-                })
+                body: JSON.stringify({expected_revision: review.revision, capability: 'calculator.labor', arguments: args})
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
-                    if (id !== window._currentTaskConversation()) return;
-                    var data = res.data || {};
-                    if (!data.success || res.status >= 400) {
-                        if (saveStatus) saveStatus.textContent = 'Bind rejected: ' + (data.error || res.status);
+                    if (epoch !== window._conversationEpoch || review.id !== window._currentTaskConversation()) return;
+                    if (!res.data.success || res.status >= 400) {
+                        status.textContent = 'Bind rejected. ' + (res.data.error || res.status);
                         return;
                     }
-                    if (saveStatus) saveStatus.textContent = 'Bound calculator.labor · r' + ((data.checkpoint || {}).revision || '?');
-                    window.loadTaskStatePanel(id);
+                    window.loadTaskStatePanel(review.id);
                 })
                 .catch(function(err) {
-                    if (id !== window._currentTaskConversation()) return;
-                    if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err;
+                    if (epoch !== window._conversationEpoch || review.id !== window._currentTaskConversation()) return;
+                    status.textContent = 'Bind failed. ' + err;
                 });
         };
 
@@ -5711,7 +5819,7 @@ class UIControlPanel:
             try:
                 store = self._conversation_store()
                 if request.method == "GET":
-                    record = store.get(conversation_id)
+                    record = store.review_record(conversation_id)
                     checkpoint = store.get_checkpoint(conversation_id)
                     return jsonify({
                         "success": True,
@@ -5746,7 +5854,7 @@ class UIControlPanel:
 
             try:
                 store = self._conversation_store()
-                record = store.get(conversation_id)
+                record = store.review_record(conversation_id)
                 checkpoint = store.get_checkpoint(conversation_id)
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 404
@@ -5812,7 +5920,7 @@ class UIControlPanel:
             try:
                 store = self._conversation_store()
                 if request.method == "GET":
-                    record = store.get(conversation_id)
+                    record = store.review_record(conversation_id)
                     checkpoint = store.get_checkpoint(conversation_id)
                     return jsonify({
                         "success": True,
@@ -7382,7 +7490,10 @@ class UIControlPanel:
         disposable = config.get("disposable_root")
         if not disposable:
             raise ContinuityError("disposable_root required for conversation continuity")
-        return ConversationStore(resolve_conversation_root(disposable))
+        return ConversationStore(
+            resolve_conversation_root(disposable),
+            current_facts=lambda: self._restricted_adapter().current_fact_snapshots(verify_primary=True),
+        )
 
     def _deny_privileged_control_if_blocked(self, *, kind: str):
         """
@@ -7656,6 +7767,8 @@ class UIControlPanel:
             model = LocalOllama(model_name)
             bundle = build_context_from_adapter(adapter, message, headers)
             if store is not None and active_conversation_id:
+                if not store.current_labor_evidence(bundle):
+                    raise ChatBoundaryError("Cannot confirm the current labor rate. Reload saved facts and retry.")
                 assembled = store.assemble_model_context(
                     active_conversation_id,
                     message,
@@ -7668,10 +7781,12 @@ class UIControlPanel:
                     authorize_documents_search=allow_documents_search,
                     documents_folder=documents_folder if allow_documents_search else None,
                 )
-                if conv_record.get("withhold_recent"):
+                rate_review = conv_record.get("rate_review_required")
+                if conv_record.get("withhold_recent") or rate_review:
                     # A historical reply can repeat the very total being withheld.
                     recent = ()
-                    action = "Recheck the source evidence before relying on the saved result."
+                    action = ("Review the linked rate and rebind the affected labor step before reuse."
+                              if rate_review else "Recheck the source evidence before relying on the saved result.")
                     assembled["next_safe_action"] = action
                     assembled["operator_task_state"] = {
                         **(assembled.get("operator_task_state") or {}),
@@ -7719,6 +7834,9 @@ class UIControlPanel:
                         "pending_steps": (slim_ops.get("pending_steps") or [])[:8],
                         "checkpoint_revision": slim_ops.get("checkpoint_revision"),
                     }
+                if isinstance(slim_ops, dict) and (rate_review or conv_record.get("withhold_recent")
+                                                   or assembled.get("operator_task_state", {}).get("advancement_needs_review")):
+                    slim_ops["advancement_needs_review"] = True
                 continuity_payload = {
                     "note": assembled.get("continuity_note"),
                     "objective": assembled.get("objective"),
@@ -7730,6 +7848,8 @@ class UIControlPanel:
                     "estimate_draft": draft_summary,
                     "authorization_state": "none",
                 }
+                if assembled.get("rate_unconfirmed"):
+                    continuity_payload["prior_calculation"] = "Withheld pending current evidence. Recheck before reuse."
             result = converse_bundle(
                 bundle,
                 message,
@@ -7739,6 +7859,13 @@ class UIControlPanel:
                 continuity_context=continuity_payload,
                 document_folder=documents_folder if allow_documents_search else None,
             )
+            labor = None
+            if result.get("calculation_verified") is True:
+                tools = result.get("tools_executed") or []
+                if len(tools) == 1 and not bundle.get("project_ambiguity"):
+                    labor = store.prepare_labor_reply(tools[0], result.get("evidence_supplied") or [])
+                if labor is None:
+                    raise ChatBoundaryError("Cannot confirm the current labor rate. Review the source and retry.")
         except ChatBoundaryError as exc:
             detail = str(exc)
             from project_guardian.runtime_activity import record as record_event
@@ -7783,6 +7910,7 @@ class UIControlPanel:
                         role="assistant",
                         content=str(result.get("answer")),
                         source_references=result.get('evidence_supplied') or [],
+                        labor_calculation=labor,
                     )
             except Exception:
                 logger.error("Could not persist conversation turn")

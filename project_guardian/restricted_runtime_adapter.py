@@ -338,10 +338,10 @@ class RestrictedRuntimeAdapter:
     def store_identity(self) -> Dict[str, str]:
         return memory_store_identity(self.memory)
 
-    def current_fact_snapshots(self) -> List[Dict[str, Any]]:
+    def current_fact_snapshots(self, *, verify_primary: bool = False) -> List[Dict[str, Any]]:
         """Read-only current fact rows for bounded local-model context (not a write path)."""
         with self._lock:
-            return [
+            rows = [
                 {
                     "fact_id": fact["fact_id"],
                     "revision": fact["revision"],
@@ -355,6 +355,16 @@ class RestrictedRuntimeAdapter:
                 }
                 for fact in self._current_facts()
             ]
+            if verify_primary:
+                # Never silently reload or replace a changed store. Take locks
+                # in the same order as the restricted fact write path.
+                mem = self.memory
+                with mem._save_file_lock:
+                    if (mem.persistence_blocked or mem._loaded_filepath != os.path.abspath(mem.filepath)
+                            or mem._primary_digest is None
+                            or mem._current_primary_digest() != mem._primary_digest):
+                        raise ValueError("current saved facts unavailable; reload and recheck")
+            return rows
 
     def handle(
         self,

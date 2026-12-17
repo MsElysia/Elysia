@@ -116,6 +116,48 @@ class AnswerBoundary(unittest.TestCase):
         answer = "Use doc_path for the file path and fact_table for the table."
         self.assertEqual(self.invoke(answer, question="Explain my Python variables")["answer"], answer)
 
+    def test_document_source_and_exact_chunk_numeric_scope(self):
+        source = "doc_" + "a" * 64
+        a, b = (f"{source}:document-v1:{i}" for i in (0, 1))
+        def doc(chunk, text):
+            return dict(item(text, revision=1), source_id=source, chunk_id=chunk,
+                        trust="untrusted_document")
+        rows = [doc(a, "Workshop rate is 120."), doc(b, "Workshop quantity is 42.")]
+        self.bundle["evidence"] = rows
+        result = self.invoke(f"120 and 42. Source {source} revision 1.")
+        self.assertEqual([r["chunk_id"] for r in result["answer_sources"]], [a, b])
+        result = self.invoke(f"120. Source {a} revision 1.")
+        self.assertEqual([r["chunk_id"] for r in result["answer_sources"]], [a])
+        result = self.invoke(f"120 and 42. {a} revision 1 and {b} revision 1.")
+        self.assertEqual([r["chunk_id"] for r in result["answer_sources"]], [a, b])
+        for invalid in [
+            f"42. {a} revision 1", f"9876. {source} revision 1",
+            f"120. {source}:document-v1:2 revision 1",
+            f"120. {a} revision 2", f"120. {source}:document-v1:01 revision 1",
+            f"120. {source} revision 1 and {source}:document-v1:2 revision 1",
+            f"120. {source} revision 1 and chunk_id=missing",
+            f"120. {source} revision 1 and doc_missing:document-v1:1 revision 1",
+        ]:
+            with self.subTest(invalid=invalid):
+                self.withheld(invalid)
+        for malformed in [rows + [rows[0]], [rows[0], dict(rows[1], trust="fact")],
+                          [rows[0], dict(rows[1], chunk_id="doc_" + "b"*64 + ":document-v1:1")]]:
+            self.bundle["evidence"] = malformed
+            self.withheld(f"120. {source} revision 1")
+
+    def test_code_annotation_does_not_exempt_memory_or_mixed_citations(self):
+        q = "Explain Python annotation source_id: int"
+        answer = "source_id: int declares an integer source identifier."
+        self.assertEqual(self.invoke(answer, question=q)["answer"], answer)
+        for invalid in [
+            "source_id: int revision 1", "source_id=missing",
+            f"source_id: int and {OTHER} revision 1",
+            f"source_id: int and {ID} revision 2",
+            "The saved price was 9876. source_id: int",
+        ]:
+            self.withheld(invalid, question=q)
+        self.withheld("source_id: int", question=LOOKUP)
+
     def test_folder_answer_cannot_import_a_fact_from_the_first_prompt(self):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "event.txt").write_text("Workshop starts at seven.", encoding="utf-8")

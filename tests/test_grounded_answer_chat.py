@@ -90,6 +90,85 @@ class GroundedAnswerChat(unittest.TestCase):
         self.assertTrue(result["reply"].strip())
         return result, json.dumps({"response": result, "history": history})
 
+    def ask_wire(self, question, make_answer):
+        """Real generate path; fake only loopback HTTP and inspect actual prompt."""
+        captured = []
+        primary = Path(self.adapter.memory.filepath)
+        before = primary.read_bytes() if primary.exists() else None
+        def offline_request(method, path, payload=None):
+            if (method, path) == ("GET", "/api/tags"):
+                return {"models": [{"name": "fixture"}]}
+            if (method, path) == ("POST", "/api/show"):
+                return {"model_info": {"general.architecture": "fixture"}}
+            if (method, path) == ("POST", "/api/chat"):
+                bundle = json.loads(payload["messages"][1]["content"])["context_bundle"]
+                captured.append(bundle)
+                return {"done": True, "model": "fixture", "message": {
+                    "content": json.dumps({"answer": make_answer(bundle)})}}
+            raise AssertionError((method, path))
+        with patch.object(self.model, "_request", side_effect=offline_request):
+            result = self.scope["_contained_local_model_chat"](
+                self.panel, question, allow_calculator=False, conversation_id=self.cid)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(result["evidence_supplied"], captured[0]["evidence"])
+        saved = self.store().get(self.cid)["messages"][-1]
+        self.assertEqual(saved["content"], result["reply"])
+        self.assertFalse(result["memory_written"])
+        self.assertFalse(result["tools_executed"])
+        self.assertEqual(primary.read_bytes() if primary.exists() else None, before)
+        return result, saved
+
+    def test_real_imported_one_and_many_chunk_citations(self):
+        from project_guardian.document_ingestion import DocumentLibrary
+        library = DocumentLibrary(self.adapter.memory)
+        for count in (1, 60):
+            name = f"Project{count}"
+            raw = "\n".join(
+                f"{name} saved price was $125. Unique synthetic line alpha {i:03d} with notes for {name}."
+                for i in range(count)).encode()
+            source = library.import_bytes(f"{name}.txt", raw)["source_id"]
+            question = f"What price did I save for {name}?"
+            answer = f"The saved price was $125. Source {source} revision 1."
+            result, saved = self.ask_wire(question, lambda _: answer)
+            selected = [r["chunk_id"] for r in result["evidence_supplied"] if r["source_id"] == source]
+            self.assertEqual(len(selected), 1 if count == 1 else 4)
+            print("Imported chunks", count, "selected", selected, "reply", result["reply"])
+            self.assertEqual(result["reply"], answer)
+            self.assertEqual({r["chunk_id"] for r in result["answer_sources"]}, set(selected))
+            self.assertEqual({r["chunk_id"] for r in saved["source_references"]}, set(selected))
+            if count == 1:
+                continue
+            chunk = selected[0]
+            answer = f"The saved price was $125. Source {chunk} revision 1."
+            result, saved = self.ask_wire(question, lambda _: answer)
+            self.assertEqual(result["reply"], answer)
+            self.assertEqual([r["chunk_id"] for r in result["answer_sources"]], [chunk])
+            self.assertEqual([r["chunk_id"] for r in saved["source_references"]], [chunk])
+            all_chunks = {
+                row["metadata"]["chunk_id"] for row in library.memory.memory_log
+                if row.get("category") == "document_chunk" and row.get("metadata", {}).get("source_id") == source
+            }
+            unselected = sorted(all_chunks - set(selected))
+            self.assertTrue(unselected)
+            for invalid in (unselected[0], f"{source}:document-v1:999"):
+                result, saved = self.ask_wire(question, lambda _: f"$125. Source {invalid} revision 1.")
+                self.assertEqual(result["kind"], "memory_abstention")
+                self.assertFalse(saved.get("source_references"))
+
+    def test_real_ordinary_source_id_annotation(self):
+        for question, answer in (
+            ("Explain this Python annotation: source_id: int", "source_id: int declares an integer source identifier."),
+            ("Explain the database column source_id: integer", "source_id: integer stores the source identifier."),
+        ):
+            result, saved = self.ask_wire(question, lambda _: answer)
+            print("Ordinary annotation reply:", result["reply"])
+            self.assertEqual(result["reply"], answer)
+            self.assertFalse(saved.get("source_references"))
+        result, saved = self.ask_wire(LOOKUP, lambda _: "The saved price was $9876. source_id: int")
+        self.assertEqual(result["kind"], "memory_abstention")
+        self.assertNotIn("$9876", saved["content"])
+
     def test_invented_citation_in_ordinary_chat_is_withheld(self):
         result, turn = self.ask(
             GREETING, "The saved price was $9876. Source fact_0000000000000000 revision 1.")

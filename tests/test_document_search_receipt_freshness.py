@@ -113,3 +113,99 @@ def test_no_match_normal(tmp_path):
     result = docs.search_local_documents(str(tmp_path), 'absent', authorize_search=True)
     assert result['match_count'] == result['receipt']['verified_excerpts'] == 0
     assert result['receipt']['verified'] is True
+
+
+@pytest.mark.parametrize('start_at_receipt,verification_step,expected_count,expected_elapsed', [
+    (0.05, 0.00, 0, 50),
+    (0.00, 0.03, 2, 60),
+    (0.00, 0.00, 4, 0),
+])
+def test_deadline_returns_only_verified_filename_prefix(
+    tmp_path, monkeypatch, start_at_receipt, verification_step, expected_count, expected_elapsed
+):
+    for index in range(4):
+        (tmp_path / f'needle-{index}.txt').write_bytes(b'x' * 64_000)
+
+    full = docs.search_local_documents(
+        str(tmp_path), 'needle', authorize_search=True,
+        limits=docs.SearchLimits(deadline_seconds=1),
+    )
+    state = {'now': 0.0, 'verification': False, 'starts': []}
+    original_uuid4 = docs.uuid.uuid4
+    original_read = docs._read_bounded
+
+    def monotonic():
+        return state['now']
+
+    def receipt_id():
+        state['now'] = start_at_receipt
+        state['verification'] = True
+        return original_uuid4()
+
+    def controlled_read(path, limit):
+        if state['verification']:
+            state['starts'].append(state['now'])
+            state['now'] += verification_step
+        return original_read(path, limit)
+
+    monkeypatch.setattr(docs.time, 'monotonic', monotonic)
+    monkeypatch.setattr(docs.uuid, 'uuid4', receipt_id)
+    monkeypatch.setattr(docs, '_read_bounded', controlled_read)
+    result = docs.search_local_documents(
+        str(tmp_path), 'needle', authorize_search=True,
+        limits=docs.SearchLimits(deadline_seconds=0.05),
+    )
+
+    assert result['status'] == ('deadline_reached' if expected_count < 4 else 'ok')
+    assert result['matches'] == full['matches'][:expected_count]
+    assert result['match_count'] == len(result['matches']) == expected_count
+    assert result['receipt']['match_count'] == expected_count
+    assert result['receipt']['verified_excerpts'] == expected_count
+    assert result['model_facing']['match_count'] == expected_count
+    assert result['model_facing']['matches'] == [
+        {
+            'filename': match['filename'],
+            'relative_path': match['relative_path'],
+            'line': match['line'],
+            'match_kind': match['match_kind'],
+            'excerpt': match['excerpt'],
+        }
+        for match in result['matches']
+    ]
+    assert len(state['starts']) == expected_count
+    assert all(start < 0.05 for start in state['starts'])
+    assert result['elapsed_ms'] == expected_elapsed
+
+
+def test_deadline_during_mixed_verification_preserves_ordered_prefix(tmp_path, monkeypatch):
+    (tmp_path / 'needle.txt').write_text(
+        'needle one\nneedle two\nneedle three\n', encoding='utf-8'
+    )
+    state = {'now': 0.0, 'verification': False, 'starts': []}
+    original_uuid4 = docs.uuid.uuid4
+    original_read = docs._read_bounded
+
+    monkeypatch.setattr(docs.time, 'monotonic', lambda: state['now'])
+
+    def receipt_id():
+        state['verification'] = True
+        return original_uuid4()
+
+    def controlled_read(path, limit):
+        if state['verification']:
+            state['starts'].append(state['now'])
+            state['now'] += 0.03
+        return original_read(path, limit)
+
+    monkeypatch.setattr(docs.uuid, 'uuid4', receipt_id)
+    monkeypatch.setattr(docs, '_read_bounded', controlled_read)
+    result = docs.search_local_documents(
+        str(tmp_path), 'needle', authorize_search=True,
+        limits=docs.SearchLimits(deadline_seconds=0.05),
+    )
+
+    assert [match['match_kind'] for match in result['matches']] == ['filename', 'text']
+    assert result['match_count'] == result['receipt']['verified_excerpts'] == 2
+    assert result['model_facing']['match_count'] == 2
+    assert state['starts'] == [0.0, 0.03]
+    assert result['elapsed_ms'] == 60

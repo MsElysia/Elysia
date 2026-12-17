@@ -381,11 +381,13 @@ def search_local_documents(
                         }
                     )
 
-    elapsed_ms = int((time.monotonic() - started) * 1000)
     receipt_id = "dsearch_" + uuid.uuid4().hex[:16]
     # Verify the captured source digest for every match, including filenames.
     verified_excerpts = 0
+    verified_matches: List[Dict[str, Any]] = []
     for m in matches:
+        if timed_out():
+            break
         src = root / Path(m["relative_path"])
         if not _is_within_root(root, src) or _is_reparse_point(src):
             raise DocumentSearchError("result path escaped authorized root")
@@ -399,17 +401,24 @@ def search_local_documents(
             raise DocumentSearchError("source changed between retrieval and verification; refusing stale result")
         if m["match_kind"] not in {"text", "token_and"}:
             verified_excerpts += 1
-            continue
-        body = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-        core = m["excerpt"].replace("…", "").replace("...", "").strip()
-        body_l = body.casefold()
-        if core and core.casefold() not in body_l:
-            line_ok = all(
-                ln.strip().casefold() in body_l for ln in core.splitlines() if ln.strip()
-            )
-            if not line_ok and query_l not in body_l:
-                raise DocumentSearchError("excerpt failed source verification")
-        verified_excerpts += 1
+        else:
+            body = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            core = m["excerpt"].replace("…", "").replace("...", "").strip()
+            body_l = body.casefold()
+            if core and core.casefold() not in body_l:
+                line_ok = all(
+                    ln.strip().casefold() in body_l for ln in core.splitlines() if ln.strip()
+                )
+                if not line_ok and query_l not in body_l:
+                    raise DocumentSearchError("excerpt failed source verification")
+            verified_excerpts += 1
+        verified_matches.append(m)
+        if timed_out():
+            break
+
+    # Never expose matches that did not complete current-source verification.
+    matches = verified_matches
+    elapsed_ms = int((time.monotonic() - started) * 1000)
 
     status = "ok"
     if timed_out():

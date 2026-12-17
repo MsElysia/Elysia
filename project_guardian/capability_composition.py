@@ -882,8 +882,9 @@ def validate_proposed_plan(
                 "notes": str(raw.get("notes") or "")[:200],
             }
         )
+    ready_steps = [step for step in validated if not step["depends_on"]]
     ranked = rank_replan_candidates(
-        validated,
+        ready_steps,
         available_capabilities=available_capabilities,
         outcome_store=outcome_store,
         task_class=task_class,
@@ -1343,8 +1344,9 @@ def validate_replan_proposal(
 
     ranked = list(validated.get("ranked_alternatives") or [])
     if not ranked:
+        ready_steps = [step for step in steps if not step.get("depends_on")]
         ranked = rank_replan_candidates(
-            steps,
+            ready_steps,
             available_capabilities=available_capabilities,
             outcome_store=outcome_store,
             task_class=task_class,

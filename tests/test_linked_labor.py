@@ -244,6 +244,34 @@ class LinkedLabor(unittest.TestCase):
         self.assertFalse(any(s.get("rate_review_required") for s in view["task_steps"]))
         self.assertEqual(self.store().chat_summaries(self.cid)["estimate_bundle"]["subtotal_usd"], "3600.00")
 
+    def test_plan_recommendations_exclude_blocked_steps_with_measured_history(self):
+        aggregate = "compose.aggregate_usd"
+        search = "local.documents.search"
+        context = dict(task_class="invoice_totals", required_output_type="usd_aggregate",
+                       input_structure="numeric", verification_mode="deterministic_recompute")
+        feedback = self.store().outcome_store
+        for n in range(12):
+            feedback.ingest_receipt(
+                dict(execution_id=f"exec_{n:016x}", capability=aggregate, verified=True),
+                conversation_id=f"conv_{n:016x}", strategy_context=context, evaluation={"met": True})
+        measured = feedback.rank_capabilities([aggregate], strategy_context=context)
+        self.assertEqual(measured[0]["recommendation_basis"], "measured_history")
+        plan = dict(objective="Total invoices", steps=[
+            dict(capability=search, expected_outcome="Find invoices"),
+            dict(capability=aggregate, expected_outcome="Calculate total", depends_on=[0])])
+        for strategy, expected in [(None, search), (context, None)]:
+            with self.subTest(strategy=strategy):
+                self.request.method = "POST"
+                self.request.get_json = lambda silent: dict(goal=plan["objective"], strategy_context=strategy)
+                with patch.object(self.chat.LocalOllama, "generate", return_value=json.dumps(plan)):
+                    result = self.scope["api_composition_propose"]()
+                self.assertEqual(result["recommended_capability"], expected)
+                self.assertEqual(result["capability_ranking"], result["validated"]["ranked_alternatives"])
+                self.assertEqual([item["capability"] for item in result["capability_ranking"]],
+                                 [search] if expected else [])
+                self.assertEqual(result["validated"]["steps"][1]["depends_on"], [0])
+                self.assertFalse(result["authorization_granted"])
+
     def test_rate_correction_blocks_declared_dependency_without_shared_arguments(self):
         steps = [{"capability": "calculator.labor", "expected_outcome": label, "depends_on": deps}
                  for label, deps in (("Variable", []), ("Fixed", [0]))]

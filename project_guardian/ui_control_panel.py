@@ -3508,6 +3508,7 @@ CONTROL_PANEL_TEMPLATE = """
             window._planValidated = null;
             window._planStatus('Proposing plan via local model (not an execution grant)...');
             if (view) view.textContent = 'Working...';
+            if (rankView) rankView.textContent = '';
             fetch('/api/composition/propose', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -3578,6 +3579,12 @@ CONTROL_PANEL_TEMPLATE = """
         window.rankCapabilitiesForGoal = function() {
             var scope = window._planScope(false);
             var rankView = document.getElementById('plan-ranking-view');
+            var owner = window._planOwner;
+            if (owner && (!window._planValidated || owner.scope !== scope)) {
+                if (rankView) rankView.textContent = '';
+                window._planStatus('Validate a plan for the current goal before refreshing.');
+                return;
+            }
             var validated = window._planValidated || {};
             var candidates = (validated.steps || []).filter(function(s) {
                 return !(s.depends_on || []).length;
@@ -3599,7 +3606,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
-                    if (scope !== window._planScope(false)) return;
+                    if (owner !== window._planOwner || scope !== window._planScope(false)) return;
                     var data = res.data || {};
                     if (res.status >= 400 || data.success === false) {
                         if (rankView) rankView.textContent = JSON.stringify(data, null, 2);
@@ -3625,7 +3632,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Ranking refreshed (still not an execution grant).');
                 })
                 .catch(function(err) {
-                    if (scope !== window._planScope(false)) return;
+                    if (owner !== window._planOwner || scope !== window._planScope(false)) return;
                     window._planStatus('Ranking failed: ' + err);
                 });
         };
@@ -5694,7 +5701,7 @@ class UIControlPanel:
                 "goal": goal,
                 "proposed": proposed,
                 "validated": validated,
-                "capability_ranking": ranking_preview,
+                "capability_ranking": validated["ranked_alternatives"],
                 "recommended_capability": validated.get("selected_next_capability"),
                 "selection_rationale": validated.get("selection_rationale"),
                 "recommendation_basis": validated.get("recommendation_basis"),

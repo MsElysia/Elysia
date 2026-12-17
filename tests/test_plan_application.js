@@ -92,4 +92,32 @@ if (process.argv.includes('--payload')) {
         assert.match(list, /executeBoundStep\('step_aaaaaaaaaaaa'\)/);
         assert.doesNotMatch(list, /(?:executeBoundStep|completeTaskStep)\('step_bbbbbbbbbbbb'\)/);
     });
+    test('old ranking refresh cannot replace a newer proposal for the same goal', async () => {
+        const {w, el, calls} = await panel();
+        w.rankCapabilitiesForGoal();
+        const oldRefresh = calls.at(-1);
+        w.proposeCapabilityPlan();
+        const root = {capability: 'calculator.labor', expected_outcome: 'Compute costs', depends_on: []};
+        calls.at(-1).reply({success: true, recommended_capability: root.capability, capability_ranking:[root],
+            validated: {steps: [root, {...planned[0], depends_on:[0]}]}});
+        await tick();
+        oldRefresh.reply({success:true, recommended_capability: planned[0].capability, alternatives: [planned[0]]});
+        await tick();
+        assert.match(el('plan-ranking-view').textContent, /calculator\.labor/);
+        assert.doesNotMatch(el('plan-ranking-view').textContent, /local\.documents\.search/);
+    });
+    test('refresh cannot reuse an obsolete plan after changing the goal or revision', async () => {
+        for (const key of ['plan-goal-input','task-state-expected-revision']) {
+            const {w, el, calls} = await panel();
+            el(key).value = '2';
+            w.rankCapabilitiesForGoal();
+            assert.equal(calls.length, 1);
+        }
+    });
+    test('refresh while re-proposing does not submit fallback candidates', async () => {
+        const {w, calls} = await panel();
+        w.proposeCapabilityPlan();
+        w.rankCapabilitiesForGoal();
+        assert.equal(calls.length, 2);
+    });
 }

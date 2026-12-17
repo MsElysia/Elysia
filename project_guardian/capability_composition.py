@@ -715,21 +715,36 @@ def validate_proposed_plan(
         outcome = raw.get("expected_outcome")
         if not isinstance(outcome, str) or not outcome.strip():
             raise CompositionError(f"plan step {idx} expected_outcome required")
+        depends_on = raw.get("depends_on", [])
+        if not isinstance(depends_on, list):
+            raise CompositionError(f"plan step {idx} depends_on must be a list")
+        if len(depends_on) > 8:
+            raise CompositionError(
+                f"plan step {idx} depends_on exceeds 8 dependency edges"
+            )
+        for dependency in depends_on:
+            if (
+                isinstance(dependency, bool)
+                or not isinstance(dependency, int)
+                or dependency < 0
+                or dependency >= idx
+            ):
+                raise CompositionError(
+                    f"plan step {idx} depends_on contains invalid edge: "
+                    f"{dependency!r}"
+                )
         validated.append(
             {
                 "order": idx,
                 "capability": cap,
                 "expected_outcome": outcome.strip()[:400],
-                "depends_on": [
-                    d
-                    for d in (raw.get("depends_on") or [])
-                    if isinstance(d, int) and 0 <= d < idx
-                ][:8],
+                "depends_on": list(depends_on),
                 "notes": str(raw.get("notes") or "")[:200],
             }
         )
+    ready_steps = [step for step in validated if not step["depends_on"]]
     ranked = rank_replan_candidates(
-        validated,
+        ready_steps,
         available_capabilities=available_capabilities,
         outcome_store=outcome_store,
         task_class=task_class,
@@ -1189,8 +1204,9 @@ def validate_replan_proposal(
 
     ranked = list(validated.get("ranked_alternatives") or [])
     if not ranked:
+        ready_steps = [step for step in steps if not step.get("depends_on")]
         ranked = rank_replan_candidates(
-            steps,
+            ready_steps,
             available_capabilities=available_capabilities,
             outcome_store=outcome_store,
             task_class=task_class,

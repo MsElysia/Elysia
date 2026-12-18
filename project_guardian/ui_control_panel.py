@@ -2265,7 +2265,7 @@ CONTROL_PANEL_TEMPLATE = """
         window.loadChatHistory = function(id) {
             var view = document.getElementById('chat-history');
             if (!id) { view.textContent = ''; return; }
-            fetch('/api/conversations/' + encodeURIComponent(id))
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id))
                 .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
                 .then(function(data) {
                     if (!data.success) throw new Error(data.error || 'History unavailable');
@@ -2286,10 +2286,11 @@ CONTROL_PANEL_TEMPLATE = """
             var sel = document.getElementById('conversation-select');
             var status = document.getElementById('conversation-continuity-status');
             if (!sel) return;
-            fetch('/api/conversations')
+            containedWorkflowFetch('/api/conversations')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
-                    var rows = (data && data.conversations) || [];
+                    if (!data || !data.success) throw new Error((data && data.error) || 'Conversations unavailable');
+                    var rows = data.conversations || [];
                     var current = window._activeConversationId || '';
                     sel.innerHTML = '<option value="">New conversation</option>';
                     rows.forEach(function(row) {
@@ -2310,7 +2311,7 @@ CONTROL_PANEL_TEMPLATE = """
         window.startNewConversation = function() {
             var status = document.getElementById('conversation-continuity-status');
             var view = document.getElementById('conversation-checkpoint-view');
-            fetch('/api/conversations', {
+            containedWorkflowFetch('/api/conversations', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ title: 'Dashboard conversation' })
@@ -2340,7 +2341,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (status) status.textContent = 'Select a saved conversation to resume.';
                 return;
             }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/resume', { method: 'POST' })
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/resume', { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (!data || !data.success) {
@@ -2372,7 +2373,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (status) status.textContent = 'No active conversation to checkpoint.';
                 return;
             }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/checkpoint', { method: 'POST' })
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/checkpoint', { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (!data || !data.success) {
@@ -2489,7 +2490,7 @@ CONTROL_PANEL_TEMPLATE = """
                     !window._estimateReopenPending.has(conversationId);
             };
             if (saveStatus) saveStatus.textContent = 'Refreshing task state...';
-            return fetch('/api/conversations/' + encodeURIComponent(conversationId))
+            return containedWorkflowFetch('/api/conversations/' + encodeURIComponent(conversationId))
                 .then(function(r) {
                     if (r.ok === false) throw new Error('Task state request failed');
                     return r.json();
@@ -2687,7 +2688,7 @@ CONTROL_PANEL_TEMPLATE = """
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
             if (saveStatus) saveStatus.textContent = 'Binding calculator.labor...';
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -2727,7 +2728,7 @@ CONTROL_PANEL_TEMPLATE = """
                 var label = parts[parts.length - 1] || parts[parts.length - 2] || '';
                 if (label) args.folder_label = label;
             }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -2754,7 +2755,7 @@ CONTROL_PANEL_TEMPLATE = """
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
                 .then(function(r) { return r.json(); })
                 .then(function(state) {
                     var steps = (state.task_steps || state.conversation && state.conversation.task_steps) || [];
@@ -2765,7 +2766,7 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     if (saveStatus) saveStatus.textContent = 'Binding estimate.assemble...';
-                    return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
+                    return containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -2796,7 +2797,7 @@ CONTROL_PANEL_TEMPLATE = """
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
                 .then(function(r) { return r.json(); })
                 .then(function(state) {
                     var steps = (state.task_steps || state.conversation && state.conversation.task_steps) || [];
@@ -2806,7 +2807,7 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     if (saveStatus) saveStatus.textContent = 'Binding estimate.draft...';
-                    return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
+                    return containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -2837,7 +2838,7 @@ CONTROL_PANEL_TEMPLATE = """
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
                 .then(function(r) { return r.json(); })
                 .then(function(state) {
                     var steps = (state.task_steps || state.conversation && state.conversation.task_steps) || [];
@@ -2849,7 +2850,7 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     if (saveStatus) saveStatus.textContent = 'Binding compose.aggregate_usd...';
-                    return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
+                    return containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -2880,7 +2881,7 @@ CONTROL_PANEL_TEMPLATE = """
             var saveStatus = document.getElementById('task-state-save-status');
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             if (!id || !stepId) { if (saveStatus) saveStatus.textContent = 'No conversation or step.'; return; }
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-state')
                 .then(function(r) { return r.json(); })
                 .then(function(state) {
                     var steps = (state.task_steps || state.conversation && state.conversation.task_steps) || [];
@@ -2912,7 +2913,7 @@ CONTROL_PANEL_TEMPLATE = """
                     }
                     if (agg) args.aggregate_step_id = agg.step_id;
                     if (saveStatus) saveStatus.textContent = 'Binding compose.synthesize...';
-                    return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
+                    return containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/bind', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -2961,7 +2962,7 @@ CONTROL_PANEL_TEMPLATE = """
             record.checked = false;
             viewGeneration = ++window._taskStateLoadGeneration;
             if (saveStatus) saveStatus.textContent = 'Recovering learning feedback only (no calculation replay)...';
-            return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
+            return containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -3016,7 +3017,7 @@ CONTROL_PANEL_TEMPLATE = """
                     requestGeneration === window._taskStateLoadGeneration;
             };
             if (saveStatus) saveStatus.textContent = 'Executing authorized bound step...';
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -3080,7 +3081,7 @@ CONTROL_PANEL_TEMPLATE = """
             ++window._taskStateLoadGeneration;
             window._clearEstimatePresentation();
             if (saveStatus) saveStatus.textContent = 'Reopening step...';
-            return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/reopen', {
+            return containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/reopen', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ expected_revision: expected })
@@ -3113,7 +3114,7 @@ CONTROL_PANEL_TEMPLATE = """
                 return;
             }
             if (saveStatus) saveStatus.textContent = 'Recording completion...';
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/complete', {
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/complete', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ expected_revision: expected })
@@ -3176,7 +3177,7 @@ CONTROL_PANEL_TEMPLATE = """
                 return;
             }
             if (saveStatus) saveStatus.textContent = 'Saving task state...';
-            fetch('/api/conversations/' + encodeURIComponent(id) + '/task-state', {
+            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-state', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -3252,7 +3253,7 @@ CONTROL_PANEL_TEMPLATE = """
             var previewConversation = window._currentTaskConversation();
             window._planStatus('Proposing plan via local model (not an execution grant)...');
             if (view) view.textContent = 'Working...';
-            fetch('/api/composition/propose', {
+            containedWorkflowFetch('/api/composition/propose', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ goal: goal })
@@ -3352,7 +3353,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (stepId) body.step_id = stepId;
             }
             window._planStatus('Refreshing host capability ranking...');
-            fetch('/api/composition/rank-capabilities', {
+            containedWorkflowFetch('/api/composition/rank-capabilities', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(body)
@@ -3424,7 +3425,7 @@ CONTROL_PANEL_TEMPLATE = """
                 createThen(id);
                 return;
             }
-            fetch('/api/conversations', {
+            containedWorkflowFetch('/api/conversations', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -3467,7 +3468,7 @@ CONTROL_PANEL_TEMPLATE = """
                 return;
             }
             window._planStatus('Evaluating selected step (host verification)...');
-            fetch('/api/composition/evaluate-step', {
+            containedWorkflowFetch('/api/composition/evaluate-step', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ conversation_id: id, step_id: stepId })
@@ -3513,7 +3514,7 @@ CONTROL_PANEL_TEMPLATE = """
                 return;
             }
             window._planStatus('Proposing host-validated replan (will not execute)...');
-            fetch('/api/composition/propose-replan', {
+            containedWorkflowFetch('/api/composition/propose-replan', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ conversation_id: id, step_id: stepId })
@@ -3559,7 +3560,7 @@ CONTROL_PANEL_TEMPLATE = """
                 return;
             }
             window._planStatus('Applying replan to task state (no execution)...');
-            fetch('/api/composition/apply-replan', {
+            containedWorkflowFetch('/api/composition/apply-replan', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -3835,6 +3836,15 @@ CONTROL_PANEL_TEMPLATE = """
 
         function restrictedReady() {
             return !!(RESTRICTED_IDENTITY && RESTRICTED_TOKEN);
+        }
+
+        function containedWorkflowFetch(url, options) {
+            if (!CONTAINED_DASHBOARD || !restrictedReady()) {
+                return Promise.reject(new Error('Workflow unavailable: operator authentication required.'));
+            }
+            const requestOptions = Object.assign({}, options || {});
+            requestOptions.headers = Object.assign({}, requestOptions.headers || {}, restrictedHeaders());
+            return fetch(url, requestOptions);
         }
 
         function setRestrictedStatus(text, isError) {
@@ -5486,10 +5496,9 @@ class UIControlPanel:
         @self.app.route('/api/composition/propose', methods=['POST'])
         def api_composition_propose():
             """Model proposes a capability plan; trusted runtime validates against registry."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             data = request.get_json(silent=True) or {}
             goal = str(data.get("goal") or "").strip()
             if not goal:
@@ -5611,10 +5620,9 @@ class UIControlPanel:
         @self.app.route('/api/composition/evaluate-step', methods=['POST'])
         def api_composition_evaluate_step():
             """Host evaluates whether a bound step satisfied its expected outcome."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             data = request.get_json(silent=True) or {}
             conversation_id = str(data.get("conversation_id") or "").strip()
             step_id = str(data.get("step_id") or "").strip()
@@ -5643,10 +5651,9 @@ class UIControlPanel:
         @self.app.route('/api/composition/outcome-feedback', methods=['GET', 'POST'])
         def api_composition_outcome_feedback():
             """Export host outcome feedback, or reject fabricated ingest attempts."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.composition_outcome_feedback import OutcomeFeedbackError
             from project_guardian.conversation_continuity import ContinuityError
 
@@ -5681,10 +5688,9 @@ class UIControlPanel:
         @self.app.route('/api/composition/rank-capabilities', methods=['POST'])
         def api_composition_rank_capabilities():
             """Host ranking preview for operator diagnostics (no execution grant)."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             data = request.get_json(silent=True) or {}
             if not isinstance(data, dict):
                 return jsonify({"success": False, "error": "invalid recommendation request"}), 400
@@ -5779,10 +5785,9 @@ class UIControlPanel:
         @self.app.route('/api/composition/propose-replan', methods=['POST'])
         def api_composition_propose_replan():
             """Model proposes a bounded replan; host validates. No execution grant."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             data = request.get_json(silent=True) or {}
             conversation_id = str(data.get("conversation_id") or "").strip()
             step_id = str(data.get("step_id") or "").strip()
@@ -5975,10 +5980,9 @@ class UIControlPanel:
         @self.app.route('/api/composition/apply-replan', methods=['POST'])
         def api_composition_apply_replan():
             """Persist a host-validated replan. Does not authorize tool execution."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             data = request.get_json(silent=True) or {}
             conversation_id = str(data.get("conversation_id") or "").strip()
             if not conversation_id:
@@ -6033,10 +6037,9 @@ class UIControlPanel:
         @self.app.route('/api/conversations', methods=['GET', 'POST'])
         def api_conversations():
             """List or create durable conversations (contained disposable store only)."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.conversation_continuity import ContinuityError
 
             try:
@@ -6070,10 +6073,9 @@ class UIControlPanel:
 
         @self.app.route('/api/conversations/<conversation_id>', methods=['GET', 'PATCH'])
         def api_conversation_detail(conversation_id: str):
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.conversation_continuity import ContinuityError
 
             try:
@@ -6107,10 +6109,9 @@ class UIControlPanel:
 
         @self.app.route('/api/conversations/<conversation_id>/resume', methods=['POST'])
         def api_conversation_resume(conversation_id: str):
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.conversation_continuity import ContinuityError
 
             try:
@@ -6145,10 +6146,9 @@ class UIControlPanel:
 
         @self.app.route('/api/conversations/<conversation_id>/checkpoint', methods=['GET', 'POST'])
         def api_conversation_checkpoint(conversation_id: str):
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.conversation_continuity import ContinuityError
 
             try:
@@ -6172,10 +6172,9 @@ class UIControlPanel:
         @self.app.route('/api/conversations/<conversation_id>/task-state', methods=['GET', 'POST'])
         def api_conversation_task_state(conversation_id: str):
             """Inspect or commit operator-authoritative outstanding steps / next action."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.conversation_continuity import ContinuityError, StaleTaskEditError
 
             try:
@@ -6262,14 +6261,9 @@ class UIControlPanel:
         )
         def api_complete_task_step(conversation_id: str, step_id: str):
             """Operator marks one structured step complete; advances next action when safe."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden", "saved": False}), 403
-            if not self._contained_startup_active():
-                return jsonify({
-                    "success": False,
-                    "error": "contained startup required",
-                    "saved": False,
-                }), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.conversation_continuity import ContinuityError, StaleTaskEditError
 
             data = request.get_json(silent=True) or {}
@@ -6330,14 +6324,9 @@ class UIControlPanel:
         )
         def api_bind_task_step(conversation_id: str, step_id: str):
             """Bind a pending step to calculator.labor with validated arguments."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden", "saved": False}), 403
-            if not self._contained_startup_active():
-                return jsonify({
-                    "success": False,
-                    "error": "contained startup required",
-                    "saved": False,
-                }), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.conversation_continuity import ContinuityError, StaleTaskEditError
 
             data = request.get_json(silent=True) or {}
@@ -6395,14 +6384,9 @@ class UIControlPanel:
         )
         def api_execute_task_step(conversation_id: str, step_id: str):
             """Authorize, execute, verify, and durably complete a bound calculator step."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden", "saved": False}), 403
-            if not self._contained_startup_active():
-                return jsonify({
-                    "success": False,
-                    "error": "contained startup required",
-                    "saved": False,
-                }), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.conversation_continuity import (
                 CalculatorFeedbackUnavailableError, ContinuityError, StaleTaskEditError,
             )
@@ -6553,14 +6537,9 @@ class UIControlPanel:
         )
         def api_reopen_task_step(conversation_id: str, step_id: str):
             """Operator reopens a completed step; preserves prior execution evidence."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden", "saved": False}), 403
-            if not self._contained_startup_active():
-                return jsonify({
-                    "success": False,
-                    "error": "contained startup required",
-                    "saved": False,
-                }), 400
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
             from project_guardian.conversation_continuity import ContinuityError, StaleTaskEditError
 
             data = request.get_json(silent=True) or {}
@@ -7784,7 +7763,7 @@ class UIControlPanel:
             }), 401
         return None
 
-    def _contained_data_admission_failure(self):
+    def _contained_data_admission_failure(self, *, require_contained: bool = False):
         """Require the existing local dashboard principal before contained data access."""
         if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
             return jsonify({
@@ -7794,7 +7773,17 @@ class UIControlPanel:
                 "reply": None,
                 "provider": "none",
             }), 403
+        if require_contained and not self._contained_startup_active():
+            return jsonify({"success": False, "error": "contained startup required"}), 400
         return self._dashboard_operator_auth_failure()
+
+    def _contained_workflow_admission_failure(self):
+        """Preserve workflow refusal semantics using the shared operator admission gate."""
+        denial = self._contained_data_admission_failure(require_contained=True)
+        if denial is None:
+            return None
+        response, status = denial
+        return jsonify({**response.get_json(), "saved": False, "executed": False}), status
 
     def _contained_startup_active(self) -> bool:
         config = getattr(self.orchestrator, "config", None)

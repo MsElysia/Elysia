@@ -32,12 +32,15 @@ global.window={
     },
     refreshConversations:()=>{conversationRefreshes++;}
 };
+const CONTAINED_DASHBOARD=true, RESTRICTED_IDENTITY='dashboard-operator', RESTRICTED_TOKEN='synthetic-credential';
 global.fetch=(url,opts)=>{
+    assert.equal(opts.headers['X-Elysia-Identity'], RESTRICTED_IDENTITY);
+    assert.equal(opts.headers['X-Elysia-Token'], RESTRICTED_TOKEN);
     const pending=deferred();
     requests.push({...pending,url,opts});
     return pending.promise;
 };
-eval(source.slice(start,end));
+eval(source.slice(source.indexOf('        function restrictedHeaders()'),source.indexOf('        function setRestrictedStatus(')) + source.slice(start,end));
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const pendingBody={success:true,verified:true,receipt:{result:'1680'},
     checkpoint:{revision:3},outcome_feedback_status:'pending'};

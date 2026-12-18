@@ -10,7 +10,8 @@ function embedded(source) {
     };
     // The Python template is a regular triple-quoted string; doubled backslashes
     // are rendered as single backslashes in the actual browser script.
-    return (between('        window._taskStateSnapshot = null;', '        window.bindLaborStep = function(') +
+    return (between('        function restrictedHeaders()', '        function setRestrictedStatus(') +
+        between('        window._taskStateSnapshot = null;', '        window.bindLaborStep = function(') +
         between('        window.reopenTaskStep = function(', '        window.completeTaskStep = function('))
         .replace(/\\\\/g, '\\');
 }
@@ -23,7 +24,11 @@ async function exercise(source, evaluate) {
     }};
     const window = {_activeConversationId: 'a', _escapeHtml: text => String(text)};
     const navigator = {clipboard: {writeText(text) { clipboard.push(text); return Promise.resolve(); }}};
-    const fetch = (url, options) => new Promise((resolve, reject) => requests.push({url, options, resolve, reject}));
+    const fetch = (url, options) => new Promise((resolve, reject) => {
+        if (options.headers['X-Elysia-Identity'] !== 'dashboard-operator' ||
+            options.headers['X-Elysia-Token'] !== 'synthetic-credential') throw new Error('missing operator credentials');
+        requests.push({url, options, resolve, reject});
+    });
     evaluate(embedded(source), window, document, navigator, fetch);
     const check = (condition, message) => {if (!condition) throw new Error(message);};
     const el = id => document.getElementById(id);
@@ -126,4 +131,4 @@ async function exercise(source, evaluate) {
 }
 
 const source = fs.readFileSync(process.argv[2] || path.join(__dirname, '..', 'project_guardian', 'ui_control_panel.py'), 'utf8');
-exercise(source, (script, window, document, navigator, fetch) => vm.runInNewContext(script, {window, document, navigator, fetch})).then(console.log).catch(error => { console.error(error); process.exitCode = 1; });
+exercise(source, (script, window, document, navigator, fetch) => vm.runInNewContext(script, {window, document, navigator, fetch, CONTAINED_DASHBOARD: true, RESTRICTED_IDENTITY: 'dashboard-operator', RESTRICTED_TOKEN: 'synthetic-credential'})).then(console.log).catch(error => { console.error(error); process.exitCode = 1; });

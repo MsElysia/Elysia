@@ -237,7 +237,7 @@ def test_first_homepage_send_persists_without_start_new(tmp_path, monkeypatch):
     cid = result['conversation_id']
     assert cid
     restored = _panel(_memory(memory_path), config=config)
-    saved = restored.app.test_client().get('/api/conversations/' + cid)
+    saved = restored.app.test_client().get('/api/conversations/' + cid, headers=_auth(restored))
     assert saved.status_code == 200, saved.get_json()
     history = saved.get_json()['conversation']['messages']
     assert [m['role'] for m in history] == ['user', 'assistant']

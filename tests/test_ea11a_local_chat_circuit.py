@@ -123,7 +123,7 @@ def _answer_sources(rows):
 
 
 def _history(panel, cid):
-    response = panel.app.test_client().get("/api/conversations/" + cid)
+    response = panel.app.test_client().get("/api/conversations/" + cid, headers=_auth(panel))
     assert response.status_code == 200, response.get_json()
     return response.get_json()["conversation"]["messages"]
 

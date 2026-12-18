@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -18,6 +19,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PORT = 5081
 MODEL = os.environ.get("ELYSIA_LOCAL_MODEL", "llama3.2:3b")
+# Scoped to this disposable acceptance run and its restarts.
+TOKEN = secrets.token_urlsafe(32)
 
 
 def _port_free(port: int) -> bool:
@@ -34,6 +37,9 @@ def _http(method: str, path: str, body: dict | None = None, timeout: float = 300
         method=method,
         headers={"Content-Type": "application/json"} if body is not None else {},
     )
+    if path == "/api/conversations" or path.startswith(("/api/conversations/", "/api/composition/")):
+        req.add_header("X-Elysia-Identity", "dashboard-operator")
+        req.add_header("X-Elysia-Token", TOKEN)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
@@ -113,6 +119,7 @@ def main() -> int:
     fixtures = _fixtures(disposable)
     env = os.environ.copy()
     env["ELYSIA_LOCAL_MODEL"] = MODEL
+    env["ELYSIA_DASHBOARD_OPERATOR_TOKEN"] = TOKEN
     env["ELYSIA_CONTEXT_BUDGET_TOKENS"] = "3600"
     env["ELYSIA_DISPOSABLE_ROOT"] = str(disposable)
     env.setdefault("ELYSIA_PILOT_MARKER", f"replan-{os.getpid()}")

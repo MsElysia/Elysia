@@ -20,7 +20,13 @@ const fixture={success:true,conversation:{conversation_id:cid,checkpoint_revisio
 const detail=bridge?JSON.parse(fs.readFileSync(0,'utf8')):fixture;
 const id=detail.conversation.conversation_id;
 const window={_activeConversationId:id,_escapeHtml:s=>String(s),refreshConversations:()=>{}};
-const fetch=(url,opts)=>new Promise((resolve,reject)=>requests.push({url,opts,resolve,reject}));
+const CONTAINED_DASHBOARD=true, RESTRICTED_IDENTITY='dashboard-operator', RESTRICTED_TOKEN='synthetic-credential';
+const fetch=(url,opts)=>new Promise((resolve,reject)=>{
+    assert.equal(opts.headers['X-Elysia-Identity'], RESTRICTED_IDENTITY);
+    assert.equal(opts.headers['X-Elysia-Token'], RESTRICTED_TOKEN);
+    requests.push({url,opts,resolve,reject});
+});
+eval(embedded('        function restrictedHeaders()', '        function setRestrictedStatus('));
 eval(embedded('        window._taskStateSnapshot = null;','        window.bindLaborStep = function('));
 if(source.includes('        window.recoverCalculatorFeedback ='))
     eval(embedded('        window.recoverCalculatorFeedback =','        window.executeBoundStep ='));
@@ -82,7 +88,7 @@ function grants(){
     assert.equal(requests.length,0,'button from previous render dispatched');
     action()();const current=requests.shift();assert(current);
     reply(current,{success:true,verified:true,executed:false,outcome_feedback_status:'recorded'});await tick();
-    const get=requests.shift();assert(get && !get.opts);
+    const get=requests.shift();assert(get && !get.opts.method);
     const recorded={...detail,calculator_learning_feedback:{[step]:{status:'recorded'}}};
     reply(get,recorded);await tick();
     assert.match(el('task-steps-list').innerHTML,/Learning feedback recorded/);

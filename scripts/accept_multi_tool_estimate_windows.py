@@ -38,7 +38,7 @@ def _http(method: str, path: str, body: dict | None = None, timeout: float = 240
         method=method,
         headers={"Content-Type": "application/json"} if body is not None else {},
     )
-    if path == "/api/chat":
+    if path == "/api/chat" or path == "/api/conversations" or path.startswith(("/api/conversations/", "/api/composition/")):
         req.add_header("X-Elysia-Identity", "dashboard-operator")
         req.add_header("X-Elysia-Token", TOKEN)
     try:

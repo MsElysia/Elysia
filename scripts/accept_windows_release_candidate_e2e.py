@@ -43,6 +43,8 @@ def http(method: str, path: str, body: dict | None = None, headers: dict | None 
         hdrs["Content-Type"] = "application/json"
     if headers:
         hdrs.update(headers)
+    elif path == "/api/conversations" or path.startswith(("/api/conversations/", "/api/composition/")):
+        hdrs.update(restricted())
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
         f"http://{HOST}:{PORT}{path}", data=data, method=method, headers=hdrs

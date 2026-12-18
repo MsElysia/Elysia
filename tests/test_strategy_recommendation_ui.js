@@ -20,7 +20,13 @@ const bridge=process.argv.includes('--bridge');
 const payload=bridge?JSON.parse(fs.readFileSync(0,'utf8')):{detail:fixture,step};
 const detail=payload.detail, id=detail.conversation.conversation_id;
 const window={_activeConversationId:id,_escapeHtml:s=>String(s),refreshConversations:()=>{}};
-const fetch=(url,opts)=>new Promise((resolve,reject)=>requests.push({url,opts,resolve,reject}));
+const CONTAINED_DASHBOARD=true, RESTRICTED_IDENTITY='dashboard-operator', RESTRICTED_TOKEN='synthetic-credential';
+const fetch=(url,opts)=>new Promise((resolve,reject)=>{
+    assert.equal(opts.headers['X-Elysia-Identity'], RESTRICTED_IDENTITY);
+    assert.equal(opts.headers['X-Elysia-Token'], RESTRICTED_TOKEN);
+    requests.push({url,opts,resolve,reject});
+});
+eval(embedded('        function restrictedHeaders()', '        function setRestrictedStatus('));
 eval(embedded('        window._taskStateSnapshot = null;','        window.bindLaborStep = function('));
 eval(embedded('        window._planValidated = null;','        window.applyValidatedPlanToTaskState ='));
 const reply=(req,data,status=200)=>req.resolve({ok:status<400,status,json:async()=>data});

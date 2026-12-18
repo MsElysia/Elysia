@@ -191,6 +191,26 @@ pip install openai
 
 ---
 
+### 8. Watchdog (Proposal Filesystem Watching)
+
+**Package:** `watchdog` (included in `requirements-optional.txt`).
+
+**Impact:** Enables the existing Project Guardian ProposalWatcher and integrated
+ProposalSystem filesystem observer. It is not required to import or use
+ProposalValidator or ProposalLifecycleManager.
+
+**Installation:** When explicitly permitted, install the optional profile or
+just `watchdog` in the intended runtime environment.
+
+**Unavailable behavior:** If the observer or event handler cannot be imported,
+watcher and integrated ProposalSystem construction raise ImportError before
+creating a proposal root or starting an observer. ArchitectCore reports the
+proposal system as `not_available`; no no-op observer or readiness claim is
+provided. A compatible installed dependency is not itself proof of a working
+watcher; run the genuine watcher startup/event/shutdown checks before release.
+
+---
+
 ## Python Version Recommendations
 
 **Recommended:** Python 3.11 or 3.12
@@ -226,7 +246,7 @@ pip install sentence-transformers faiss-cpu psutil
 For maximum functionality:
 
 ```bash
-pip install sentence-transformers faiss-cpu httpx playwright psutil anthropic openai
+pip install sentence-transformers faiss-cpu httpx playwright psutil anthropic openai watchdog
 playwright install
 ```
 
@@ -235,7 +255,7 @@ playwright install
 If you have CUDA and want GPU acceleration:
 
 ```bash
-pip install sentence-transformers faiss-gpu httpx playwright psutil anthropic openai
+pip install sentence-transformers faiss-gpu httpx playwright psutil anthropic openai watchdog
 playwright install
 ```
 

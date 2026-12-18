@@ -12,3 +12,6 @@ faiss-cpu>=1.7.4
 
 # System monitoring (resource limits, auto-cleanup)
 psutil>=5.9.0
+
+# Proposal filesystem watcher (pure validation/lifecycle does not require it)
+watchdog

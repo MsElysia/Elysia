@@ -13,8 +13,17 @@ from datetime import datetime
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, asdict
 import time
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler
+# The validator and lifecycle manager do not require a filesystem observer.
+# Keep the genuine watcher classes when available, but fail closed at watcher
+# construction if the optional dependency cannot be imported.
+_WATCHDOG_IMPORT_ERROR = None
+try:
+    from watchdog.observers import Observer
+    from watchdog.events import FileSystemEventHandler
+except ImportError as exc:
+    Observer = None
+    FileSystemEventHandler = None
+    _WATCHDOG_IMPORT_ERROR = exc
 
 try:
     from .proposal_domains import ProposalDomain, get_domain_config, validate_domain
@@ -22,6 +31,14 @@ except ImportError:
     from proposal_domains import ProposalDomain, get_domain_config, validate_domain
 
 logger = logging.getLogger(__name__)
+
+
+def _require_watchdog() -> None:
+    """The integrated proposal system requires a real observer, not a no-op."""
+    if Observer is None or FileSystemEventHandler is None:
+        raise ImportError(
+            "Proposal watcher unavailable: a compatible optional watchdog package is required"
+        ) from _WATCHDOG_IMPORT_ERROR
 
 
 class ProposalValidator:
@@ -372,10 +389,12 @@ class ProposalLifecycleManager:
         return {"status": "success", "proposal_id": proposal_id, "rejection_reason": reason}
 
 
-class ProposalWatcher(FileSystemEventHandler):
+class ProposalWatcher(FileSystemEventHandler if FileSystemEventHandler is not None else object):
     """Watches proposals folder for new/updated proposals"""
     
     def __init__(self, lifecycle_manager: ProposalLifecycleManager):
+        _require_watchdog()
+        super().__init__()
         self.lifecycle_manager = lifecycle_manager
         self.validator = ProposalValidator()
     
@@ -425,6 +444,9 @@ class ProposalSystem:
     """Main proposal system integrating all components"""
     
     def __init__(self, proposals_root: Optional[Path] = None):
+        # Check before creating a root or reporting an initialized system.
+        # ArchitectCore already handles ImportError as not_available.
+        _require_watchdog()
         self.proposals_root = proposals_root or Path("proposals")
         self.proposals_root.mkdir(exist_ok=True)
         

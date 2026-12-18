@@ -70,6 +70,87 @@ class DestinationContract(unittest.TestCase):
         projected[0]["content"]="modified by fake adapter"
         self.assertEqual(chat.canonical(messages),before)
 
+    def test_adapter_attempt_switch_failure_and_retry(self):
+        rows=synthetic_messages()
+        original=chat.canonical(rows)
+        models=("fixture-local-one","fixture-local-two")
+        local=[chat.LocalOllama(name) for name in models]
+        calls=[];projections=[];fail=[True]
+
+        class FakeOpenAI:
+            def generate(self,*args,**kwargs):
+                raise AssertionError("denied OpenAI adapter invoked")
+        class FakeOpenRouter:
+            def generate(self,*args,**kwargs):
+                raise AssertionError("denied OpenRouter adapter invoked")
+
+        def wire_for(name):
+            def offline(method,path,payload=None):
+                if path=="/api/tags":return {"models":[{"name":name}]}
+                if path=="/api/show":return {"model_info":{"general.architecture":"fixture"}}
+                if path=="/api/chat":
+                    calls.append((name,chat.canonical(payload["messages"]),payload["format"]))
+                    self.assertEqual(payload["model"],name)
+                    if fail[0]:
+                        fail[0]=False
+                        raise chat.ChatBoundaryError("synthetic local inference failure")
+                    # Mutate received envelope to prove subsequent projections are detached.
+                    payload["messages"][0]["content"]="adapter mutated its copy"
+                    return {"done":True,"model":name,"message":{"content":'{"answer":"fixture"}'}}
+                raise AssertionError(path)
+            return offline
+
+        project=chat.project_context_for_destination
+        def observe(destination,policy,messages):
+            projections.append(destination)
+            return project(destination,policy,messages)
+        with patch.object(chat,"project_context_for_destination",side_effect=observe),patch.object(
+                local[0],"_request",side_effect=wire_for(models[0])),patch.object(
+                local[1],"_request",side_effect=wire_for(models[1])):
+            with self.assertRaisesRegex(chat.ChatBoundaryError,"synthetic local inference failure"):
+                chat.invoke_context_adapter("local-ollama",grant(),rows,local[0])
+            for dest,adapter in (("openai",FakeOpenAI()),("openrouter",FakeOpenRouter()),
+                                 ("openai",FakeOpenAI())):
+                with self.assertRaisesRegex(chat.ChatBoundaryError,"remote context disclosure denied") as error:
+                    chat.invoke_context_adapter(dest,grant("cloud.chat"),rows,adapter)
+                self.assertFalse(any(marker in str(error.exception) for marker in PRIVATE))
+            for model in (local[0],local[1]):
+                self.assertEqual(chat.invoke_context_adapter("local-ollama",grant(),rows,model),
+                                 '{"answer":"fixture"}')
+        self.assertEqual(projections,["local-ollama","openai","openrouter","openai","local-ollama","local-ollama"])
+        self.assertEqual(calls,[(models[0],original,"json"),(models[0],original,"json"),(models[1],original,"json")])
+        self.assertEqual(chat.canonical(rows),original)
+
+    def test_adapter_invalid_identity_never_reads_or_invokes(self):
+        class Untouchable:
+            def __getattribute__(self,name):
+                raise AssertionError("adapter attributes accessed")
+        class Unreadable:
+            def __iter__(self):
+                raise AssertionError("denied payload inspected")
+            def __repr__(self):
+                raise AssertionError("denied payload logged")
+        adapter=Untouchable()
+        for dest in ("openai","openrouter","",None,{}, "ollama", PRIVATE[0]):
+            with self.subTest(dest=dest):
+                with self.assertRaises(chat.ChatBoundaryError) as error:
+                    chat.invoke_context_adapter(dest,grant(),Unreadable(),adapter)
+                self.assertNotIn(PRIVATE[0],str(error.exception))
+        # An arbitrary or subclassed adapter cannot claim the allowed identity.
+        for impostor in (adapter,type("Subclass",(chat.LocalOllama,),{})("fixture")):
+            with self.assertRaisesRegex(chat.ChatBoundaryError,"strict local model required"):
+                chat.invoke_context_adapter("local-ollama",grant(),Unreadable(),impostor)
+        model=chat.LocalOllama("fixture")
+        with patch.object(model,"_request",side_effect=AssertionError("transport invoked")) as wire:
+            for policy,rows in ((None,synthetic_messages()),
+                                (grant(),[{"role":"user","content":"x"*chat.PROMPT_BYTE_CAP}])):
+                with self.assertRaises(chat.ChatBoundaryError):
+                    chat.invoke_context_adapter("local-ollama",policy,rows,model)
+            # A real local adapter labeled remote must still be refused.
+            with self.assertRaisesRegex(chat.ChatBoundaryError,"remote context disclosure denied"):
+                chat.invoke_context_adapter("openai",grant(),Unreadable(),model)
+            wire.assert_not_called()
+
     def test_malformed_destination_and_policy_fail_closed(self):
         for dest in ("", "LOCAL-OLLAMA", "ollama", "https://127.0.0.1", None, {}, PRIVATE[0]):
             with self.subTest(dest=dest):
@@ -165,8 +246,12 @@ class ActualContainedContract(unittest.TestCase):
                            {"answer":"Atlas synthetic workshop price was 125 (atlas.txt)."}]
                 return {"done":True,"model":"fixture","message":{"content":json.dumps(proposals[len(wire)-1])}}
             raise AssertionError(path)
-        with patch.object(chat,"project_context_for_destination",side_effect=observe),patch.object(self.model,"_request",side_effect=offline):
+        with patch.object(chat,"project_context_for_destination",side_effect=observe),patch.object(
+                chat,"invoke_context_adapter",wraps=chat.invoke_context_adapter) as attempts,patch.object(self.model,"_request",side_effect=offline):
             result=chat.converse_bundle(bundle,"Search the Atlas file",grant("documents.search"),model,document_folder=str(folder))
+        self.assertEqual(len(attempts.call_args_list),3)
+        self.assertTrue(all(call.args[0]=="local-ollama" and call.args[3] is model
+                            for call in attempts.call_args_list))
         self.assertEqual(len(projected),3)
         self.assertEqual(projected,wire)
         self.assertTrue(result["document_search_verified"])

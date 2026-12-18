@@ -18,7 +18,7 @@ import re
 import socket
 import threading
 import unicodedata
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Mapping, Optional, Protocol, Sequence
 from urllib.parse import urlsplit
 
 REQUEST_DEADLINE_SECONDS = 35
@@ -1049,6 +1049,39 @@ class LocalOllama:
         return text.strip()
 
 
+class ContextAdapter(Protocol):
+    """Structural model-facing interface only; not registration or a grant."""
+
+    def generate(self, messages: Sequence[Mapping[str, str]], *, json_mode: bool = False) -> str:
+        ...
+
+
+def invoke_context_adapter(
+    destination: str,
+    authorization: ManualAuthorization,
+    messages: Sequence[Mapping[str, str]],
+    adapter: ContextAdapter,
+) -> str:
+    """Perform one host-selected attempt with a fresh destination projection.
+
+    The destination is chosen by the trusted host, not message content or
+    adapter self-description. This boundary is not a router: it selects no
+    fallback, holds no cached projection, grants no tools, and returns only
+    the adapter response for the existing host-side answer checks.
+
+    Existing contained policy grants no remote disclosure. Even if that
+    policy later changes, this slice does not bind a remote transport.
+    A caller cannot label an arbitrary adapter as local to bypass it.
+    """
+    if (type(destination) is str and destination == "local-ollama"
+            and type(adapter) is not LocalOllama):
+        raise ChatBoundaryError("strict local model required")
+    projected = project_context_for_destination(destination, authorization, messages)
+    if type(destination) is not str or destination != "local-ollama" or type(adapter) is not LocalOllama:
+        raise ChatBoundaryError("context adapter destination unavailable")
+    return adapter.generate(projected, json_mode=True)
+
+
 def capability_catalog(authorization: ManualAuthorization) -> list:
     projection = ReadOnlyToolRegistry()
     from project_guardian.local_documents_search import (
@@ -1527,10 +1560,7 @@ def converse_bundle(
         # Re-project the complete envelope on every attempt (including retry
         # and tool results). The actual destination is fixed by the exact
         # LocalOllama gate above, not by model/user content.
-        return model.generate(
-            project_context_for_destination("local-ollama", authorization, attempt_messages),
-            json_mode=True,
-        )
+        return invoke_context_adapter("local-ollama", authorization, attempt_messages, model)
 
     def _parse_proposal(raw: str) -> Dict[str, Any]:
         cleaned_local = raw.strip()

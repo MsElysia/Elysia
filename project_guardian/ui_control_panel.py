@@ -2931,6 +2931,13 @@ CONTROL_PANEL_TEMPLATE = """
                 if (saveStatus) saveStatus.textContent = 'Document search requires an absolute folder path for this request.';
                 return;
             }
+            // Supersede previous task-view callbacks, including another execute
+            // in the same conversation. Never publish a response into a newer view.
+            var requestGeneration = ++window._taskStateLoadGeneration;
+            var currentExecution = function() {
+                return id === window._currentTaskConversation() &&
+                    requestGeneration === window._taskStateLoadGeneration;
+            };
             if (saveStatus) saveStatus.textContent = 'Executing authorized bound step...';
             fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
                 method: 'POST',
@@ -2951,6 +2958,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (!currentExecution()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) saveStatus.textContent = 'Execute rejected: ' + (data.error || res.status);
@@ -2960,12 +2968,27 @@ CONTROL_PANEL_TEMPLATE = """
                     if (saveStatus) {
                         saveStatus.textContent = 'Verified ' + (receipt.result || receipt.match_count || '?') +
                             ' · checkpoint r' + ((data.checkpoint || {}).revision || '?') +
-                            (data.advanced ? (' · next: ' + ((data.conversation || {}).next_safe_action || '')) : '');
+                            (data.advanced ? (' · next: ' + ((data.conversation || {}).next_safe_action || '')) : '') +
+                            (data.outcome_feedback_status === 'pending' ? ' · learning feedback pending' : '');
                     }
-                    window.loadTaskStatePanel(id);
+                    var refresh = window.loadTaskStatePanel(id);
+                    var generation = window._taskStateLoadGeneration;
+                    if (data.outcome_feedback_status === 'pending' && refresh) {
+                        refresh.then(function() {
+                            if (id === window._currentTaskConversation() &&
+                                generation === window._taskStateLoadGeneration &&
+                                window._taskStateSnapshot &&
+                                window._taskStateSnapshot.revision === (data.checkpoint || {}).revision &&
+                                saveStatus && !saveStatus.textContent) {
+                                saveStatus.textContent = 'Calculation verified · learning feedback pending.';
+                            }
+                        });
+                    }
                     window.refreshConversations();
                 })
-                .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Execute failed: ' + err; });
+                .catch(function(err) {
+                    if (currentExecution() && saveStatus) saveStatus.textContent = 'Execute failed: ' + err;
+                });
         };
 
         window.reopenTaskStep = function(stepId) {
@@ -6262,6 +6285,8 @@ class UIControlPanel:
                     "advanced": bool(result.get("advanced")),
                     "advancement_needs_review": bool(result.get("advancement_needs_review")),
                     "receipt": result.get("receipt"),
+                    **({"outcome_feedback_status": result["outcome_feedback_status"]}
+                       if "outcome_feedback_status" in result else {}),
                     "completed_step": result.get("completed_step"),
                     "conversation": result.get("conversation"),
                     "checkpoint": result.get("checkpoint"),

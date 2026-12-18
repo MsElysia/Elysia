@@ -30,8 +30,13 @@ def _read_decider_model() -> Optional[str]:
     try:
         with open(_MISTRAL_DECIDER_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-        m = (cfg.get("mistral_decider_model") or cfg.get("ollama_model") or "").strip()
-        return m or None
+        for key in ("mistral_decider_model", "ollama_model"):
+            value = cfg.get(key)
+            if isinstance(value, str):
+                value = value.strip()
+                if value:
+                    return value
+        return None
     except Exception as e:
         logger.debug("ollama_model_config: mistral_decider read: %s", e)
         return None

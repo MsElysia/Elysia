@@ -822,7 +822,7 @@ CONTROL_PANEL_TEMPLATE = """
                     <div class="input-group" style="align-items: center;">
                         <label style="margin-right: 8px;">Use headless browser for web URLs:</label>
                         <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
-                            <input type="checkbox" id="learning-headless" onchange="saveLearningHeadless(this.checked)">
+                            <input type="checkbox" id="learning-headless" onchange="saveLearningHeadless(this.checked)"{% if contained_dashboard or not restricted_token %} disabled{% endif %}>
                             <span>Yes (Playwright – for JS-heavy or bot-blocking sites)</span>
                         </label>
                     </div>
@@ -840,8 +840,8 @@ CONTROL_PANEL_TEMPLATE = """
                         <span id="link-fb-status" style="font-size: 13px; color: var(--text-secondary);">Checking...</span>
                     </div>
                     <div class="input-group" style="margin-bottom: 8px;">
-                        <input type="password" id="link-fb-token" placeholder="Paste your Facebook access token" style="flex: 1; min-width: 200px;" autocomplete="off">
-                        <button onclick="saveLinkFacebook()">Save / Link</button>
+                        <input type="password" id="link-fb-token" placeholder="Paste your Facebook access token" style="flex: 1; min-width: 200px;" autocomplete="off"{% if contained_dashboard or not restricted_token %} disabled{% endif %}>
+                        <button onclick="saveLinkFacebook()"{% if contained_dashboard or not restricted_token %} disabled{% endif %}>Save / Link</button>
                     </div>
                     <p style="font-size: 11px; color: var(--text-secondary); margin-top: 4px;">Get a token: <a href="https://developers.facebook.com/tools/explorer/" target="_blank" rel="noopener">Graph API Explorer</a> or Facebook for Developers → Tools → Access Token Tool.</p>
                     <hr style="margin: 16px 0; border-color: var(--border);">
@@ -850,8 +850,8 @@ CONTROL_PANEL_TEMPLATE = """
                         <span id="link-twitter-status" style="font-size: 13px; color: var(--text-secondary);">Checking...</span>
                     </div>
                     <div class="input-group" style="margin-bottom: 8px;">
-                        <input type="password" id="link-twitter-token" placeholder="Paste your X Bearer Token" style="flex: 1; min-width: 200px;" autocomplete="off">
-                        <button onclick="saveLinkTwitter()">Save / Link</button>
+                        <input type="password" id="link-twitter-token" placeholder="Paste your X Bearer Token" style="flex: 1; min-width: 200px;" autocomplete="off"{% if contained_dashboard or not restricted_token %} disabled{% endif %}>
+                        <button onclick="saveLinkTwitter()"{% if contained_dashboard or not restricted_token %} disabled{% endif %}>Save / Link</button>
                     </div>
                     <p style="font-size: 11px; color: var(--text-secondary); margin-top: 4px;">Get a token: <a href="https://developer.x.com/en/portal/dashboard" target="_blank" rel="noopener">X Developer Portal</a> → your App → Keys and tokens → Bearer Token. Used for recent search (public tweets).</p>
                 </div>
@@ -4500,9 +4500,13 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.saveLearningHeadless = function(checked) {
+            if (CONTAINED_DASHBOARD || !restrictedReady()) {
+                addLog('Learning configuration is unavailable in this session', 'error');
+                return;
+            }
             fetch('/api/learning/settings', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: restrictedHeaders(),
                 body: JSON.stringify({ use_headless_browser: !!checked })
             })
                 .then(function(r) { return r.json(); })
@@ -4528,12 +4532,16 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.saveLinkFacebook = function() {
+            if (CONTAINED_DASHBOARD || !restrictedReady()) {
+                addLog('Learning configuration is unavailable in this session', 'error');
+                return;
+            }
             var input = document.getElementById('link-fb-token');
             var token = input ? input.value : '';
             var statusEl = document.getElementById('link-fb-status');
             fetch('/api/learning/link-facebook', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: restrictedHeaders(),
                 body: JSON.stringify({ token: token })
             })
                 .then(function(r) { return r.json(); })
@@ -4552,11 +4560,15 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.saveLinkTwitter = function() {
+            if (CONTAINED_DASHBOARD || !restrictedReady()) {
+                addLog('Learning configuration is unavailable in this session', 'error');
+                return;
+            }
             var input = document.getElementById('link-twitter-token');
             var token = input ? input.value : '';
             fetch('/api/learning/link-twitter', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: restrictedHeaders(),
                 body: JSON.stringify({ token: token })
             })
                 .then(function(r) { return r.json(); })
@@ -7403,6 +7415,9 @@ class UIControlPanel:
         def set_learning_settings():
             """Update learning options (e.g. use_headless_browser)."""
             try:
+                denied = self._deny_privileged_control_if_blocked(kind="learning_configure")
+                if denied is not None:
+                    return denied
                 data = request.get_json() or {}
                 use_headless = bool(data.get("use_headless_browser", False))
                 from pathlib import Path
@@ -7437,6 +7452,9 @@ class UIControlPanel:
         def link_facebook_account():
             """Save the user's Facebook access token to config so Elysia can use their account for learning."""
             try:
+                denied = self._deny_privileged_control_if_blocked(kind="learning_configure")
+                if denied is not None:
+                    return denied
                 data = request.get_json() or {}
                 token = (data.get("token") or "").strip()
                 from pathlib import Path
@@ -7459,6 +7477,9 @@ class UIControlPanel:
         def link_twitter_account():
             """Save the user's X (Twitter) Bearer Token to config so Elysia can learn from Twitter search."""
             try:
+                denied = self._deny_privileged_control_if_blocked(kind="learning_configure")
+                if denied is not None:
+                    return denied
                 data = request.get_json() or {}
                 token = (data.get("token") or "").strip()
                 from pathlib import Path
@@ -7742,9 +7763,20 @@ class UIControlPanel:
 
         kind:
           - configure: auth + contained immutability (does not require autonomy enabled)
+          - learning_configure: same configure policy, plus loopback bind and peer
           - execute / dream / learning: enabled-state then auth (auth never overrides disable)
         """
-        if kind == "configure":
+        if kind == "learning_configure" and (
+            not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr)
+        ):
+            return jsonify({
+                "success": False,
+                "error": "forbidden",
+                "detail": "learning configuration requires a loopback dashboard and peer",
+                "executed": False,
+            }), 403
+
+        if kind in ("configure", "learning_configure"):
             auth_failure = self._dashboard_operator_auth_failure()
             if auth_failure is not None:
                 return auth_failure
@@ -7752,7 +7784,11 @@ class UIControlPanel:
                 return jsonify({
                     "success": False,
                     "error": "contained_immutable",
-                    "detail": "contained-mode autonomy disables cannot be changed via dashboard",
+                    "detail": (
+                        "contained-mode learning configuration cannot be changed via dashboard"
+                        if kind == "learning_configure" else
+                        "contained-mode autonomy disables cannot be changed via dashboard"
+                    ),
                     "executed": False,
                 }), 403
             return None

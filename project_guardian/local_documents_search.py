@@ -149,6 +149,12 @@ class SearchLimits:
     deadline_seconds: float = DEFAULT_DEADLINE_SECONDS
 
 
+def _read_bounded(path: Path, limit: int) -> bytes:
+    """Read at most limit plus one overflow-detection byte."""
+    with path.open("rb") as stream:
+        return stream.read(limit + 1)
+
+
 def search_local_documents(
     folder: str,
     query: str,
@@ -229,16 +235,23 @@ def search_local_documents(
             if size > lim.max_file_bytes:
                 skipped.append({"path": _safe_relative(root, entry_path), "reason": "oversized"})
                 continue
-            if bytes_read + size > lim.max_total_bytes:
+            remaining = lim.max_total_bytes - bytes_read
+            if size > remaining:
                 skipped.append({"path": _safe_relative(root, entry_path), "reason": "total_byte_cap"})
                 continue
             files_examined += 1
+            read_limit = min(lim.max_file_bytes, remaining)
             try:
-                # Binary-safe decode; reject NULs as non-text.
-                data = entry_path.read_bytes()[: lim.max_file_bytes]
+                # Stat is preliminary only; enforce limits on the actual read.
+                data = _read_bounded(entry_path, read_limit)
             except OSError:
                 skipped.append({"path": _safe_relative(root, entry_path), "reason": "read_failed"})
                 continue
+            if len(data) > read_limit:
+                reason = "oversized" if read_limit == lim.max_file_bytes else "total_byte_cap"
+                skipped.append({"path": _safe_relative(root, entry_path), "reason": reason})
+                continue
+            # Count admitted complete captures, not rejected overflow probes.
             bytes_read += len(data)
             if b"\x00" in data:
                 skipped.append({"path": _safe_relative(root, entry_path), "reason": "binary"})
@@ -516,9 +529,11 @@ def verify_document_matches(
         if src.suffix.casefold() not in SUPPORTED_EXTENSIONS:
             raise DocumentSearchError("unsupported source type during verification")
         try:
-            data = src.read_bytes()[: DEFAULT_MAX_FILE_BYTES]
+            data = _read_bounded(src, DEFAULT_MAX_FILE_BYTES)
         except OSError as exc:
             raise DocumentSearchError("could not re-read source for verification") from exc
+        if len(data) > DEFAULT_MAX_FILE_BYTES:
+            raise DocumentSearchError("source exceeds file limit during verification")
         digest = hashlib.sha256(data).hexdigest()
         if expected != digest:
             raise DocumentSearchError(

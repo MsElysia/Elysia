@@ -19,9 +19,53 @@ if "project_guardian" not in sys.modules:
     sys.modules["project_guardian"] = package
 
 from project_guardian.local_documents_search import (
+    DEFAULT_MAX_FILE_BYTES,
     DocumentSearchError,
+    SearchLimits,
     search_local_documents,
+    verify_document_matches,
 )
+
+
+class _ReadSpy:
+    def __init__(self, stream, requested_sizes):
+        self._stream = stream
+        self._requested_sizes = requested_sizes
+
+    def __enter__(self):
+        self._stream.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._stream.__exit__(*args)
+
+    def read(self, size=-1):
+        self._requested_sizes.append(size)
+        return self._stream.read(size)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def _grow_when_opened_for_read(monkeypatch, path: Path, growth: bytes):
+    """Grow one source after its stat but before the first actual read."""
+    original_open = Path.open
+    requested_sizes = []
+    grew = False
+
+    def instrumented_open(self, *args, **kwargs):
+        nonlocal grew
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if self == path and "r" in mode and "b" in mode:
+            if not grew:
+                grew = True
+                with original_open(self, "ab") as stream:
+                    stream.write(growth)
+            return _ReadSpy(original_open(self, *args, **kwargs), requested_sizes)
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", instrumented_open)
+    return requested_sizes
 
 
 @pytest.fixture()
@@ -172,6 +216,67 @@ def test_oversized_and_unsupported_skipped(docs_dir: Path):
     reasons = {s.get("path"): s.get("reason") for s in result.get("skipped") or []}
     assert reasons.get("huge.md") == "oversized"
     assert reasons.get("binary.bin") in {"unsupported_type", "binary"}
+
+
+def test_growth_after_stat_is_rejected_at_file_cap(tmp_path: Path, monkeypatch):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    source = folder / "growth.md"
+    source.write_bytes(b"needle" + b"x" * 10)
+    requested_sizes = _grow_when_opened_for_read(monkeypatch, source, b"!")
+
+    result = search_local_documents(
+        str(folder),
+        "needle",
+        authorize_search=True,
+        limits=SearchLimits(max_file_bytes=16, max_total_bytes=64),
+    )
+
+    assert result["match_count"] == 0
+    assert result["receipt"]["bytes_read"] == 0
+    assert {item["path"]: item["reason"] for item in result["skipped"]}["growth.md"] == "oversized"
+    assert requested_sizes == [17]
+
+
+def test_growth_after_stat_is_rejected_at_remaining_total_cap(tmp_path: Path, monkeypatch):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    source = folder / "growth.md"
+    source.write_bytes(b"needle!!")
+    requested_sizes = _grow_when_opened_for_read(monkeypatch, source, b"!")
+
+    result = search_local_documents(
+        str(folder),
+        "needle",
+        authorize_search=True,
+        limits=SearchLimits(max_file_bytes=64, max_total_bytes=8),
+    )
+
+    assert result["match_count"] == 0
+    assert result["receipt"]["bytes_read"] == 0
+    assert {item["path"]: item["reason"] for item in result["skipped"]}["growth.md"] == "total_byte_cap"
+    assert requested_sizes == [9]
+
+
+def test_exact_file_cap_verifies_but_appended_source_is_refused(tmp_path: Path):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    source = folder / "exact.md"
+    prefix = b"needle\n"
+    source.write_bytes(prefix + b"x" * (DEFAULT_MAX_FILE_BYTES - len(prefix)))
+
+    result = search_local_documents(str(folder), "needle", authorize_search=True)
+
+    assert result["match_count"] == 1
+    assert result["receipt"]["bytes_read"] == DEFAULT_MAX_FILE_BYTES
+    assert verify_document_matches(
+        str(folder), result["matches"], authorize_search=True
+    )["verified_count"] == 1
+
+    with source.open("ab") as stream:
+        stream.write(b"appended")
+    with pytest.raises(DocumentSearchError, match="exceeds file limit"):
+        verify_document_matches(str(folder), result["matches"], authorize_search=True)
 
 
 def test_token_and_fallback_finds_split_phrase(docs_dir: Path):

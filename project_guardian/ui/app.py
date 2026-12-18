@@ -1382,23 +1382,39 @@ async def api_insights_overview_fastapi():
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
+def _acceptance_last_log() -> Path:
+    """Return REPORTS/acceptance_last.log when that file stays inside REPORTS.
+
+    Symlinks are followed. A target outside that directory, or a path that is
+    not a regular file, is refused before the file is opened.
+    """
+    reports_dir = (project_root / "REPORTS").resolve()
+    candidate = reports_dir / "acceptance_last.log"
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(reports_dir)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid acceptance log")
+    if resolved == reports_dir or (resolved.exists() and not resolved.is_file()):
+        raise HTTPException(status_code=400, detail="Invalid acceptance log")
+    return resolved
+
+
 @app.get("/api/acceptance-log")
 async def api_acceptance_log():
     """API endpoint to view last acceptance log"""
-    log_file = project_root / "REPORTS" / "acceptance_last.log"
-    
-    if not log_file.exists():
+    log_file = _acceptance_last_log()
+
+    if not log_file.is_file():
         raise HTTPException(status_code=404, detail="Acceptance log not found")
-    
+
     try:
-        with open(log_file, 'r', encoding='utf-8') as f:
-            log_content = f.read()
-        
+        log_content = log_file.read_text(encoding="utf-8")
         return JSONResponse({
             "log": log_content,
             "timestamp": datetime.fromtimestamp(log_file.stat().st_mtime).isoformat()
         })
-    except IOError as e:
+    except OSError as e:
         raise HTTPException(status_code=500, detail=f"Error reading log: {str(e)}")
 
 
@@ -1407,25 +1423,23 @@ async def view_acceptance_log(request: Request):
     """View last acceptance log in browser"""
     if not FASTAPI_AVAILABLE:
         return HTMLResponse("<h1>FastAPI not available</h1>")
-    
-    log_file = project_root / "REPORTS" / "acceptance_last.log"
-    
-    if not log_file.exists():
+
+    log_file = _acceptance_last_log()
+
+    if not log_file.is_file():
         return templates.TemplateResponse("error.html", {
             "request": request,
             "message": "Acceptance log not found"
         })
-    
+
     try:
-        with open(log_file, 'r', encoding='utf-8') as f:
-            log_content = f.read()
-        
+        log_content = log_file.read_text(encoding="utf-8")
         return templates.TemplateResponse("log_viewer.html", {
             "request": request,
             "log_content": log_content,
             "title": "Last Acceptance Run Log"
         })
-    except IOError as e:
+    except OSError as e:
         return templates.TemplateResponse("error.html", {
             "request": request,
             "message": f"Error reading log: {str(e)}"

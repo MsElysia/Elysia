@@ -497,3 +497,8 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-12-18 acceptance log file scope
+
+- `GET /api/acceptance-log` and `GET /acceptance-log` return HTTP 400 `Invalid acceptance log` when `REPORTS/acceptance_last.log` resolves outside `REPORTS/`, including a symlink, a directory symlink, a dangling symlink, a symlink chain, or a symlink loop. The check runs before that file is opened.
+- A missing log stays HTTP 404 on the API. A regular file inside `REPORTS/`, and a symlink to another regular file inside `REPORTS/`, is still returned by the API.

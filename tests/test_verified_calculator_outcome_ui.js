@@ -45,7 +45,11 @@ function reply(request,body=pendingBody,http=200){
     request.resolve({status:http,json:async()=>body});
 }
 function execute(){
+    // Each intentional dispatch needs fresh one-time grants.
+    elements['authorize-step-calculator'].checked=true;
+    elements['authorize-step-record'].checked=true;
     window.executeBoundStep('step_fixture');
+    assert(!elements['authorize-step-calculator'].checked && !elements['authorize-step-record'].checked);
     return requests.at(-1);
 }
 function switchTo(id,message){

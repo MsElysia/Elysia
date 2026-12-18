@@ -61,6 +61,8 @@ class TestLauncherStatusContract(unittest.TestCase):
             return_value={"delivery_commit": "a" * 40, "delivery_status": "clean",
                           "exact_verified_delivery": True}))
         self.stack.enter_context(patch.object(self.launch, "expected_entry_path", return_value=self.entry))
+        self.real_acquire_claim = self.excl.try_acquire_launch_claim
+        self.real_claim_is_held = self.excl.launch_claim_is_held
         self.claim, self.hold = Mock(), Mock()
         self.stack.enter_context(patch.object(self.excl, "try_acquire_launch_claim",
                                               return_value=(self.claim, "acquired")))
@@ -240,10 +242,11 @@ class TestLauncherStatusContract(unittest.TestCase):
                   "ui_port": 5065, "process_create_filetime": "12345",
                   "launch_status": "waiting_for_dashboard"}
         self.runtime.write_text(json.dumps(record))
-        with patch.object(self.excl, "launch_claim_is_held", return_value=True), patch.object(
+        with patch.object(self.excl, "try_acquire_launch_claim", return_value=(None, "busy")), patch.object(
             self.launch, "_dashboard_attempt", return_value=None
-        ):
-            self.assertEqual(self.launch.main(), 1)
+        ) as probe:
+            self.assertEqual(self.launch.main(), 3)
+            probe.assert_not_called()
         self.assertEqual(json.loads(self.runtime.read_text()), record)
         self.popen.assert_not_called()
 
@@ -264,6 +267,7 @@ class TestLauncherStatusContract(unittest.TestCase):
                 with contextlib.ExitStack() as stack:
                     for name, value in {
                         "PID_FILE": self.pid, "RUNTIME_JSON": self.runtime,
+                        "PILOT_DATA_ROOT": self.tmp,
                         "verify_live_ownership": Mock(owned=True, bound=self.bound),
                         "send_ctrl_c": Mock(return_value=(True, "synthetic")),
                         "write_shutdown_request": Mock(), "clear_shutdown_request": Mock(),
@@ -279,6 +283,201 @@ class TestLauncherStatusContract(unittest.TestCase):
                 self.assertEqual(record["launch_status"],
                                  "process_exited_port_busy" if port_busy else "stopped")
 
+
+    def _seed_owned_ready(self):
+        self.runtime.parent.mkdir(exist_ok=True)
+        self.pid.write_text("424242")
+        record = {"ok": True, "dashboard_ready": True, "pid": 424242,
+                  "ui_host": "127.0.0.1", "ui_port": 5065,
+                  "process_create_filetime": "12345", "shutdown_token": "synthetic-only"}
+        self.runtime.write_text(json.dumps(record))
+        return record
+
+    @contextlib.contextmanager
+    def _stop_controls(self, *, absent=False):
+        import stop_verified_pilot as stop
+        self.bound.exit_state.return_value = ("running", None)
+        self.bound.wait.return_value = "exited"
+        with contextlib.ExitStack() as stack:
+            for name, value in {
+                "PID_FILE": self.pid, "RUNTIME_JSON": self.runtime,
+                "verify_live_ownership": Mock(return_value=Mock(owned=True, bound=self.bound)),
+                "send_ctrl_c": Mock(return_value=(True, "synthetic")),
+                "write_shutdown_request": Mock(), "clear_shutdown_request": Mock(),
+                "_port_in_use": Mock(return_value=False),
+            }.items():
+                stack.enter_context(patch.object(stop, name, value))
+            if hasattr(stop, "PILOT_DATA_ROOT"):
+                stack.enter_context(patch.object(stop, "PILOT_DATA_ROOT", self.tmp))
+            if absent:
+                stack.enter_context(patch.object(stop.BoundProcess, "open", return_value=(None, "not_found")))
+            yield stop
+
+    def test_definite_absence_invalidates_ready_before_pid_removal(self):
+        self._seed_owned_ready()
+        with self._stop_controls(absent=True) as stop:
+            def check_port(*args):
+                rec = json.loads(self.runtime.read_text())
+                self.assertFalse(rec["ok"] or rec["dashboard_ready"])
+                self.assertTrue(self.pid.exists())
+                return False
+            stop._port_in_use.side_effect = check_port
+            self.assertEqual(stop.main(), 0)
+        record = json.loads(self.runtime.read_text())
+        self.assertFalse(record["ok"] or record["dashboard_ready"])
+        self.assertFalse(self.pid.exists())
+
+    def test_existing_owner_and_stop_share_exclusive_claim(self):
+        self._seed_owned_ready()
+        # Simulate a single non-reentrant cross-process claim. A nested STOP
+        # attempts to run precisely between readiness proof and publication.
+        held = False
+        claim = Mock()
+        def release():
+            nonlocal held
+            held = False
+        claim.release.side_effect = release
+        def acquire(**kwargs):
+            nonlocal held
+            if held:
+                return None, "busy"
+            held = True
+            return claim, "acquired"
+        stop_codes = []
+        with self._stop_controls() as stop, patch.object(
+                self.excl, "try_acquire_launch_claim", side_effect=acquire):
+            def probe(runtime):
+                stop_codes.append(stop.main())
+                return True
+            with patch.object(self.launch, "_matching_dashboard_ready", side_effect=probe):
+                self.assertEqual(self.launch.main(), 0)
+            self.assertEqual(stop_codes, [3])
+            self.assertTrue(self.pid.exists())
+            self.assertEqual(stop.main(), 0)
+        self.assertFalse(json.loads(self.runtime.read_text())["dashboard_ready"])
+        self.assertFalse(self.pid.exists())
+
+    def test_stop_claim_blocks_existing_owner_launch_before_probe(self):
+        self._seed_owned_ready()
+        held = False
+        claim = Mock()
+        def release():
+            nonlocal held
+            held = False
+        claim.release.side_effect = release
+        def acquire(**kwargs):
+            nonlocal held
+            if held:
+                return None, "busy"
+            held = True
+            return claim, "acquired"
+        with self._stop_controls() as stop, patch.object(
+                self.excl, "try_acquire_launch_claim", side_effect=acquire), patch.object(
+                self.launch, "_matching_dashboard_ready") as probe:
+            def during_shutdown(token):
+                self.assertEqual(self.launch.main(), 3)
+            stop.write_shutdown_request.side_effect = during_shutdown
+            self.assertEqual(stop.main(), 0)
+        probe.assert_not_called()
+        self.popen.assert_not_called()
+        self.assertFalse(json.loads(self.runtime.read_text())["dashboard_ready"])
+
+    def test_absent_persistence_failure_retains_pid_for_retry(self):
+        original = self._seed_owned_ready()
+        with self._stop_controls(absent=True) as stop, patch.object(
+                stop, "write_runtime_record", side_effect=OSError("synthetic write failure")):
+            self.assertEqual(stop.main(), 1)
+        self.assertTrue(self.pid.exists())
+        self.assertEqual(json.loads(self.runtime.read_text()), original)
+
+    def test_final_stop_persistence_failure_leaves_prior_ready_invalidated(self):
+        self._seed_owned_ready()
+        with self._stop_controls() as stop:
+            actual = stop.write_runtime_record
+            def write(path, rec):
+                if rec.get("stop_ok"):
+                    raise OSError("synthetic final failure")
+                actual(path, rec)
+            with patch.object(stop, "write_runtime_record", side_effect=write):
+                self.assertEqual(stop.main(), 1)
+        self.assertTrue(self.pid.exists())
+        self.assertFalse(json.loads(self.runtime.read_text())["dashboard_ready"])
+        self.assertEqual(json.loads(self.runtime.read_text())["launch_status"], "stopping")
+
+    def test_pre_stop_persistence_failure_does_not_send_shutdown(self):
+        self._seed_owned_ready()
+        with self._stop_controls() as stop, patch.object(
+                stop, "write_runtime_record", side_effect=OSError("synthetic")):
+            self.assertEqual(stop.main(), 1)
+            stop.write_shutdown_request.assert_not_called()
+            stop.send_ctrl_c.assert_not_called()
+        self.assertTrue(self.pid.exists())
+
+    def test_absent_process_port_busy_remains_unsuccessful_on_retry(self):
+        self._seed_owned_ready()
+        with self._stop_controls(absent=True) as stop:
+            stop._port_in_use.return_value = True
+            self.assertEqual(stop.main(), 1)
+            self.assertTrue(self.pid.exists())
+            record = json.loads(self.runtime.read_text())
+            self.assertFalse(record["ok"] or record["dashboard_ready"] or record["stop_ok"])
+            stop._port_in_use.return_value = False
+            self.assertEqual(stop.main(), 0)
+        self.assertFalse(self.pid.exists())
+
+    def test_absent_mismatched_runtime_does_not_overwrite_record(self):
+        record = self._seed_owned_ready()
+        record["pid"] = 999999
+        self.runtime.write_text(json.dumps(record))
+        with self._stop_controls(absent=True) as stop:
+            self.assertEqual(stop.main(), 3)
+        self.assertEqual(json.loads(self.runtime.read_text()), record)
+        self.assertTrue(self.pid.exists())
+
+    def test_existing_owner_cannot_revive_unresolved_stop_record(self):
+        record = self._seed_owned_ready()
+        record.update(ok=False, dashboard_ready=False, stop_ok=False, launch_status="stopping")
+        self.runtime.write_text(json.dumps(record))
+        with patch.object(self.launch, "_matching_dashboard_ready", return_value=True) as probe:
+            self.assertEqual(self.launch.main(), 1)
+        probe.assert_not_called()
+        self.assertEqual(json.loads(self.runtime.read_text()), record)
+        self.claim.release.assert_called_once()
+        self.popen.assert_not_called()
+
+    def test_existing_owner_write_failure_does_not_return_success_and_releases_claim(self):
+        self._seed_owned_ready()
+        with patch.object(self.launch, "_matching_dashboard_ready", return_value=True), patch.object(
+                self.launch, "write_runtime_record", side_effect=OSError("synthetic write failure")):
+            with self.assertRaises(OSError):
+                self.launch.main()
+        self.claim.release.assert_called_once()
+        self.popen.assert_not_called()
+
+    def test_no_pid_with_ready_record_refuses_success(self):
+        self._seed_owned_ready()
+        self.pid.unlink()
+        with self._stop_controls() as stop:
+            self.assertEqual(stop.main(), 3)
+            stop.send_ctrl_c.assert_not_called()
+
+    def test_claim_preserves_lifetime_marker_and_lock_path(self):
+        # Synthetic byte-lock implementation, no native or other process action.
+        import types
+        self.runtime.parent.mkdir(exist_ok=True)
+        marker = self.excl.lifetime_ready_path(self.tmp)
+        marker.write_text("ready:424242")
+        fake_msvcrt = types.SimpleNamespace(LK_LOCK=1, LK_NBLCK=2, LK_UNLCK=3,
+                                          locking=Mock())
+        with patch.dict(sys.modules, {"msvcrt": fake_msvcrt}):
+            claim, _ = self.real_acquire_claim(
+                data_root=self.tmp, clear_lifetime_ready=False)
+            self.assertIsNotNone(claim)
+            self.assertTrue(marker.exists())
+            claim.release()
+            self.assertTrue(self.excl.launch_claim_path(self.tmp).exists())
+            self.assertFalse(self.real_claim_is_held(self.tmp))
+        self.assertTrue(marker.exists())
 
     def test_cli_identity_uses_current_observation_or_unknown(self):
         from scripts import start_contained_browser_memory as cli

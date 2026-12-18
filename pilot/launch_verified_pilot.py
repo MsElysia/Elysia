@@ -19,7 +19,6 @@ import socket
 import subprocess
 import sys
 import time
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,6 +32,7 @@ from pilot_identity import (
     query_process_snapshot,
     read_delivery_identity,
     verify_live_ownership,
+    write_runtime_record,
 )
 from pilot_paths import (
     APPLICATION_BASE_SHA,
@@ -140,17 +140,7 @@ def _matching_dashboard_ready(runtime: dict) -> bool:
 
 
 def _write_runtime(runtime: dict) -> None:
-    """Replace one complete status record; avoid exposing partial JSON to readers."""
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                         dir=RUNTIME_JSON.parent, delete=False) as stream:
-            tmp = Path(stream.name)
-            json.dump(runtime, stream, indent=2)
-        os.replace(tmp, RUNTIME_JSON)
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+    write_runtime_record(RUNTIME_JSON, runtime)
 
 
 def _set_launch_status(runtime: dict, status: str, *, ready: bool = False) -> None:
@@ -220,50 +210,46 @@ def main() -> int:
         print(f"ERROR: contained entry missing: {entry}", file=sys.stderr)
         return 2
 
-    # Live-instance / exclusion check MUST precede any memory writes (inbox scan).
-    if _already_running():
-        runtime = {}
-        try:
-            runtime = json.loads(RUNTIME_JSON.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            runtime = {}
-        if not isinstance(runtime, dict):
-            return 1
-        ready = _matching_dashboard_ready(runtime)
-        # A launcher still holding its claim owns the in-progress status record.
-        # Revalidation may report a result, but must not overwrite that record.
-        from pilot_exclusion import launch_claim_is_held
-        if not launch_claim_is_held(data_root=PILOT_DATA_ROOT):
-            runtime["process_started"] = True
-            _set_launch_status(runtime, "ready" if ready else "owned_process_not_ready", ready=ready)
-        if not ready:
-            print("Pilot process exists, but matching dashboard readiness is not verified. "
-                  "Use STOP script before retrying.", file=sys.stderr, flush=True)
-            return 1
-        print(f"Pilot already running with verified matching dashboard at {runtime.get('url')}.",
-              flush=True)
-        return 0
-
     from pilot_exclusion import try_acquire_launch_claim
 
-    # Launch claim spans spawn through final readiness status so a second
-    # launcher cannot open the same store or overwrite an in-progress record.
-    claim, claim_reason = try_acquire_launch_claim(data_root=PILOT_DATA_ROOT, blocking=False)
+    # Serialize both existing-instance revalidation and new spawn against STOP.
+    # Do not clear a live child's marker until a new spawn is authorized.
+    claim, claim_reason = try_acquire_launch_claim(
+        data_root=PILOT_DATA_ROOT, blocking=False, clear_lifetime_ready=False,
+    )
     if claim is None:
-        print(
-            f"REFUSING launch: cannot acquire launch claim ({claim_reason}).",
-            file=sys.stderr,
-        )
+        print(f"REFUSING launch: cannot acquire lifecycle claim ({claim_reason}).",
+              file=sys.stderr)
         return 3
-
     try:
+        if _already_running():
+            try:
+                runtime = json.loads(RUNTIME_JSON.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return 1
+            if not isinstance(runtime, dict):
+                return 1
+            if runtime.get("launch_status") == "stopping":
+                print("Pilot shutdown status is unresolved. Retry STOP before launch.",
+                      file=sys.stderr)
+                return 1
+            ready = _matching_dashboard_ready(runtime)
+            runtime["process_started"] = True
+            _set_launch_status(runtime, "ready" if ready else "owned_process_not_ready", ready=ready)
+            if not ready:
+                print("Pilot process exists, but matching dashboard readiness is not verified. "
+                      "Use STOP script before retrying.", file=sys.stderr, flush=True)
+                return 1
+            print(f"Pilot already running with verified matching dashboard at {runtime.get('url')}.",
+                  flush=True)
+            return 0
         return _launch_under_claim(entry, delivery, claim)
     finally:
         claim.release()
 
 
 def _launch_under_claim(entry: Path, delivery: dict, claim) -> int:
-    from pilot_exclusion import wait_for_lifetime_ready, writer_exclusion_status
+    from pilot_exclusion import lifetime_ready_path, wait_for_lifetime_ready, writer_exclusion_status
 
     # Own claim must be passed through: launch_claim_is_held cannot see self-held locks.
     # Pass this module's PID/runtime paths so disposable/configured roots are not
@@ -320,6 +306,8 @@ def _launch_under_claim(entry: Path, delivery: dict, claim) -> int:
             )
             PID_FILE.unlink(missing_ok=True)
 
+        # Only the exclusive new launch may clear the previous lifetime marker.
+        lifetime_ready_path(PILOT_DATA_ROOT).unlink(missing_ok=True)
         host = PREFERRED_UI_HOST
         # Invalidate a stale success only after exclusive writer ownership.
         pending = {"process_started": False, "marker": PILOT_MARKER}

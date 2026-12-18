@@ -9,7 +9,6 @@ numeric-PID taskkill after a reuse window. Uncertain absence/ownership fails clo
 """
 from __future__ import annotations
 
-import json
 import sys
 import time
 from pathlib import Path
@@ -24,9 +23,11 @@ from pilot_identity import (
     send_ctrl_c,
     verify_live_ownership,
     write_shutdown_request,
+    write_runtime_record,
 )
 from pilot_paths import (
     PID_FILE,
+    PILOT_DATA_ROOT,
     PREFERRED_UI_HOST,
     RUNTIME_JSON,
 )
@@ -41,15 +42,97 @@ def _port_in_use(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+def _publish_status(runtime: dict, status: str, *, stop_ok: bool) -> bool:
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    runtime.update(ok=False, dashboard_ready=False, stop_ok=stop_ok,
+                   launch_status=status, readiness_checked_utc=stamp)
+    if stop_ok:
+        runtime["stopped_utc"] = stamp
+    else:
+        runtime.pop("stopped_utc", None)
+    try:
+        write_runtime_record(RUNTIME_JSON, runtime)
+    except OSError:
+        print("ERROR: could not persist pilot status; retaining PID for retry.",
+              file=sys.stderr)
+        return False
+    return True
+
+
+def _finish_stop(runtime: dict, *, status: str = "stopped", stop_ok: bool = True) -> int:
+    # Publish the result BEFORE removing the PID. Failed persistence must never
+    # produce exit 0 or lose the recovery handle represented by the PID record.
+    if not _publish_status(runtime, status, stop_ok=stop_ok):
+        clear_shutdown_request()
+        return 1
+    if stop_ok:
+        PID_FILE.unlink(missing_ok=True)
+    clear_shutdown_request()
+    return 0 if stop_ok else 1
+
+
+def _finish_confirmed_exit(runtime: dict, *, status: str = "stopped") -> int:
+    port = runtime.get("ui_port") or 0
+    host = runtime.get("ui_host") or PREFERRED_UI_HOST
+    if type(port) is not int or not 0 <= port <= 65535 or host != PREFERRED_UI_HOST:
+        return _finish_stop(runtime, status="process_exited_port_uncertain", stop_ok=False)
+    port_released = True
+    if port:
+        port_released = False
+        for _ in range(40):
+            if not _port_in_use(host, port):
+                port_released = True
+                break
+            time.sleep(0.25)
+        print(f"Port {host}:{port} released={port_released}", flush=True)
+        if not port_released:
+            print(
+                f"ERROR: process exited but port {host}:{port} still listening. "
+                "Not claiming successful stop.",
+                file=sys.stderr,
+            )
+            return _finish_stop(runtime, status="process_exited_port_busy", stop_ok=False)
+
+    result = _finish_stop(runtime, status=status)
+    if result == 0:
+        print("Pilot stopped.")
+    return result
+
+
 def main() -> int:
+    from pilot_exclusion import try_acquire_launch_claim
+    claim, reason = try_acquire_launch_claim(
+        data_root=PILOT_DATA_ROOT, blocking=False, clear_lifetime_ready=False,
+    )
+    if claim is None:
+        print(f"REFUSING stop: lifecycle claim unavailable ({reason}). Retry shortly.",
+              file=sys.stderr)
+        return 3
+    try:
+        return _stop_under_claim()
+    finally:
+        claim.release()
+
+
+def _stop_under_claim() -> int:
     if not PID_FILE.exists():
+        runtime, err = load_runtime_record(RUNTIME_JSON)
+        if (runtime is not None and (runtime.get("ok") or runtime.get("dashboard_ready")
+                                    or runtime.get("launch_status") == "stopping"
+                                    or (runtime.get("process_started") and not runtime.get("stop_ok")))):
+            print("REFUSING stop: runtime still claims a live or stopping pilot but PID file is missing.",
+                  file=sys.stderr)
+            return 3
+        if err and RUNTIME_JSON.exists():
+            print("REFUSING stop: runtime record unusable and PID file missing.", file=sys.stderr)
+            return 3
         print(f"No pilot PID file at {PID_FILE}. Nothing to stop.")
         clear_shutdown_request()
         return 0
 
     try:
         pid = int(PID_FILE.read_text(encoding="utf-8").strip())
-    except ValueError:
+    except (OSError, ValueError):
         print(f"ERROR: invalid PID file {PID_FILE}", file=sys.stderr)
         return 2
 
@@ -57,13 +140,13 @@ def main() -> int:
     if runtime_err:
         bound, berr = BoundProcess.open(pid)
         if berr == "not_found":
-            print(
-                f"Pilot PID {pid} is not running; runtime unusable ({runtime_err}). "
-                "Cleaning PID file only."
-            )
-            PID_FILE.unlink(missing_ok=True)
-            clear_shutdown_request()
-            return 0
+            if RUNTIME_JSON.exists():
+                # An unreadable/invalid record may contain evidence. Preserve it
+                # and refuse a successful stop until it can be reconciled.
+                print("REFUSING success: process absent but runtime record unusable; retaining PID.",
+                      file=sys.stderr)
+                return 3
+            return _finish_stop({"pid": pid}, status="process_absent")
         if bound is not None:
             bound.close()
         print(
@@ -80,9 +163,14 @@ def main() -> int:
     bound, berr = BoundProcess.open(pid)
     if berr == "not_found":
         print(f"Pilot PID {pid} is not running (OpenProcess not_found). Cleaning runtime files.")
-        PID_FILE.unlink(missing_ok=True)
-        clear_shutdown_request()
-        return 0
+        if type(runtime.get("pid")) is not int or runtime.get("pid") != pid:
+            print("REFUSING success: absent PID does not match runtime record.", file=sys.stderr)
+            return 3
+        # Definite absence invalidates readiness immediately, even while we
+        # check whether an unrelated listener still occupies the former port.
+        if not _publish_status(runtime, "process_absent_checking_port", stop_ok=False):
+            return 1
+        return _finish_confirmed_exit(runtime, status="process_absent")
     if bound is None:
         print(
             f"REFUSING to stop PID {pid}: cannot establish process handle ({berr}). "
@@ -121,6 +209,10 @@ def main() -> int:
             "Requesting cooperative shutdown...",
             flush=True,
         )
+        # Fence the prior ready observation before issuing shutdown, so a
+        # failed final write cannot leave a stale successful readiness claim.
+        if not _publish_status(runtime, "stopping", stop_ok=False):
+            return 1
         write_shutdown_request(token)
         # Console Ctrl+C only while the bound instance is still running.
         pre_state, _ = action_bound.exit_state()
@@ -189,49 +281,7 @@ def main() -> int:
             clear_shutdown_request()
             return 3
 
-        port = int(runtime.get("ui_port") or 0)
-        host = str(runtime.get("ui_host") or PREFERRED_UI_HOST)
-        port_released = True
-        if port:
-            port_released = False
-            for _ in range(40):
-                if not _port_in_use(host, port):
-                    port_released = True
-                    break
-                time.sleep(0.25)
-            print(f"Port {host}:{port} released={port_released}", flush=True)
-            if not port_released:
-                print(
-                    f"ERROR: process exited but port {host}:{port} still listening. "
-                    "Not claiming successful stop.",
-                    file=sys.stderr,
-                )
-                # Process exit is verified even though a listener remains.
-                # Preserve stop failure without retaining a stale ready claim.
-                runtime.update(ok=False, dashboard_ready=False, stop_ok=False,
-                               launch_status="process_exited_port_busy",
-                               readiness_checked_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-                try:
-                    RUNTIME_JSON.write_text(json.dumps(runtime, indent=2), encoding="utf-8")
-                except OSError:
-                    pass
-                clear_shutdown_request()
-                return 1
-
-        PID_FILE.unlink(missing_ok=True)
-        clear_shutdown_request()
-        runtime["stopped_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        runtime["stop_ok"] = True
-        runtime["ok"] = False
-        runtime["dashboard_ready"] = False
-        runtime["launch_status"] = "stopped"
-        runtime["readiness_checked_utc"] = runtime["stopped_utc"]
-        try:
-            RUNTIME_JSON.write_text(json.dumps(runtime, indent=2), encoding="utf-8")
-        except OSError:
-            pass
-        print("Pilot stopped.")
-        return 0
+        return _finish_confirmed_exit(runtime)
     finally:
         if bound is not None:
             bound.close()

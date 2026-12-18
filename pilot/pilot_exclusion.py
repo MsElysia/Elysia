@@ -79,7 +79,7 @@ def launch_claim_path(data_root: Path = PILOT_DATA_ROOT) -> Path:
 
 @dataclass
 class LaunchClaim:
-    """Exclusive launch reservation spanning spawn until child lifetime mutex is ready."""
+    """Exclusive lifecycle status reservation; retain its lock file across releases."""
 
     path: Path
     _fh: Any = None
@@ -98,10 +98,8 @@ class LaunchClaim:
             except Exception:
                 pass
             self._fh = None
-        try:
-            self.path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        # Never unlink the lock path on release: a successor may already own
+        # that same file. The byte lock, not file existence, denotes ownership.
 
 
 def launch_claim_is_held(data_root: Path = PILOT_DATA_ROOT) -> bool:
@@ -125,17 +123,18 @@ def try_acquire_launch_claim(
     *,
     data_root: Path = PILOT_DATA_ROOT,
     blocking: bool = False,
+    clear_lifetime_ready: bool = True,
 ) -> Tuple[Optional[LaunchClaim], str]:
     """
-    Cross-process launch reservation. Held by the launcher from pre-spawn through
-    child lifetime.ready — closes the mutex release-before-spawn gap.
+    Cross-process lifecycle reservation. Launch and stop hold it through final
+    status publication. Observers and stop must not erase a live child's marker.
     """
     import msvcrt
 
     path = launch_claim_path(data_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
     claim = LaunchClaim(path=path)
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         claim._fh = open(path, "a+b")
         claim._fh.seek(0)
         if claim._fh.tell() == 0 and claim._fh.read(1) == b"":
@@ -145,7 +144,8 @@ def try_acquire_launch_claim(
         flags = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
         msvcrt.locking(claim._fh.fileno(), flags, 1)
         # Clear stale ready marker from a previous instance
-        lifetime_ready_path(data_root).unlink(missing_ok=True)
+        if clear_lifetime_ready:
+            lifetime_ready_path(data_root).unlink(missing_ok=True)
         return claim, "acquired"
     except OSError as exc:
         if claim._fh is not None:

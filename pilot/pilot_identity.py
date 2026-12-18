@@ -9,6 +9,8 @@ never sufficient. Git identity failures fail closed.
 from __future__ import annotations
 
 import json
+import tempfile
+import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -242,6 +244,20 @@ $obj | ConvertTo-Json -Compress
         command_line=str(data.get("CommandLine") or ""),
         create_filetime=str(data.get("CreateFiletime") or ""),
     )
+
+
+def write_runtime_record(path: Path, runtime: dict) -> None:
+    """Replace one complete status record; avoid exposing partial JSON to readers."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=path.parent, delete=False) as stream:
+            tmp = Path(stream.name)
+            json.dump(runtime, stream, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def load_runtime_record(path: Path) -> Tuple[Optional[Dict[str, Any]], str]:

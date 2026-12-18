@@ -158,6 +158,19 @@ class TestVerifyLiveOwnership(unittest.TestCase):
 class TestStopMainMocked(unittest.TestCase):
     def setUp(self):
         self.mod = _load_stop_module()
+        import pilot_exclusion
+        claim_patch = patch.object(pilot_exclusion, "try_acquire_launch_claim",
+                                   return_value=(MagicMock(), "synthetic"))
+        claim_patch.start()
+        self.addCleanup(claim_patch.stop)
+        # These legacy cases use path mocks; real atomic writes are exercised
+        # with disposable paths in test_launcher_status_contract.
+        write_patch = patch.object(self.mod, "write_runtime_record")
+        write_patch.start()
+        self.addCleanup(write_patch.stop)
+        port_patch = patch.object(self.mod, "_port_in_use", return_value=False)
+        port_patch.start()
+        self.addCleanup(port_patch.stop)
 
     def _patch_files(self, pid_text, runtime_obj):
         fake_pid = MagicMock()

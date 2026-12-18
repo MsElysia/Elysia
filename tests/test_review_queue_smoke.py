@@ -347,3 +347,193 @@ class TestConcurrentAppendSafety:
                 req = queue.get_request(req_id)
                 assert req is not None, f"Request {req_id} should be retrievable"
                 assert req.request_id == req_id, f"Request ID should match"
+
+
+@pytest.mark.parametrize("status", ["approved", "denied"])
+def test_decision_provenance_and_latest_state_survive_restart(tmp_path, status):
+    path = tmp_path / "queue.jsonl"
+    queue = ReviewQueue(path)
+    context = {"target": "example.com", "method": "GET", "nested": {"a": None}}
+    request_id = queue.enqueue("WebReader", NETWORK_ACCESS, context)
+    pending_bytes = path.read_bytes()
+    pending = queue.get_request(request_id)
+    assert pending.to_dict() == json.loads(pending_bytes)
+    assert queue.update_status(request_id, status, approver="reviewer", notes="reviewed")
+    final_bytes = path.read_bytes()
+    assert final_bytes.startswith(pending_bytes)
+    reopened = ReviewQueue(path)
+    final = reopened.get_request(request_id)
+    assert final.status == status
+    assert final.request_id == request_id
+    assert final.component == pending.component and final.action == pending.action
+    assert final.context == context and final.created_at == pending.created_at
+    assert final.approver == "reviewer" and final.notes == "reviewed"
+    assert final.updated_at
+    assert final.to_dict() == json.loads(final_bytes.splitlines()[-1])
+    assert reopened.list_pending() == []
+    for next_status in ("pending", "approved", "denied"):
+        assert reopened.update_status(request_id, next_status) is False
+    assert path.read_bytes() == final_bytes
+
+
+@pytest.mark.parametrize("change", ["status", "context", "identity", "missing_provenance",
+                                    "extra_field", "terminal_without_origin", "reversal"])
+def test_invalid_events_do_not_resurrect_or_infer_decisions(tmp_path, change):
+    path = tmp_path / "queue.jsonl"
+    queue = ReviewQueue(path)
+    request_id = queue.enqueue("WebReader", NETWORK_ACCESS, {"target": "example.com"})
+    other = queue.enqueue("WebReader", NETWORK_ACCESS, {"target": "other.example.com"})
+    if change == "reversal":
+        assert queue.update_status(request_id, "denied", approver="reviewer")
+    event = queue.get_request(request_id).to_dict()
+    event.update(status="approved", approver="reviewer", notes="", updated_at="2026-01-01T00:00:00")
+    if change == "status":
+        event["status"] = "unknown"
+    elif change == "context":
+        event["context"] = {"target": "other.example.com"}
+    elif change == "identity":
+        event["component"] = "DifferentComponent"
+    elif change == "missing_provenance":
+        del event["approver"]
+    elif change == "extra_field":
+        event["unexpected"] = True
+    elif change == "terminal_without_origin":
+        request_id = event["request_id"] = "orphan-decision"
+    with path.open("ab") as f:
+        f.write((json.dumps(event) + "\n").encode())
+    before = path.read_bytes()
+    reopened = ReviewQueue(path)
+    assert reopened.get_request(request_id) is None
+    assert request_id not in {r.request_id for r in reopened.list_pending()}
+    assert reopened.get_request(other).status == "pending"
+    assert reopened.update_status(request_id, "approved") is False
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("status,approver,notes", [
+    ("pending", "reviewer", ""), ("unknown", "reviewer", ""),
+    ("approved", "", ""), ("denied", None, ""), ("approved", "reviewer", None),
+])
+def test_bad_update_is_rejected_before_write(tmp_path, status, approver, notes):
+    path = tmp_path / "queue.jsonl"
+    queue = ReviewQueue(path)
+    request_id = queue.enqueue("WebReader", NETWORK_ACCESS, {"target": "example.com"})
+    before = path.read_bytes()
+    assert queue.update_status(request_id, status, approver, notes) is False
+    assert path.read_bytes() == before
+    assert queue.get_request(request_id).status == "pending"
+
+
+def test_failed_append_before_write_leaves_retryable_pending_request(tmp_path):
+    path = tmp_path / "queue.jsonl"
+    queue = ReviewQueue(path)
+    request_id = queue.enqueue("WebReader", NETWORK_ACCESS, {"target": "example.com"})
+    before = path.read_bytes()
+    real_open = open
+
+    def fail_append(filename, mode, *args, **kwargs):
+        if mode == "a+b":
+            raise OSError("write failed")
+        return real_open(filename, mode, *args, **kwargs)
+
+    with patch("project_guardian.review_queue.open", side_effect=fail_append, create=True):
+        with pytest.raises(OSError, match="write failed"):
+            queue.update_status(request_id, "approved", approver="reviewer")
+    assert path.read_bytes() == before
+    reopened = ReviewQueue(path)
+    assert reopened.get_request(request_id).status == "pending"
+    assert reopened.update_status(request_id, "denied", approver="reviewer")
+    assert reopened.get_request(request_id).status == "denied"
+
+
+@pytest.mark.parametrize("tail", [b'{"request_id":', b'{"status":"approved"}'])
+def test_interrupted_tail_fences_reads_and_appends_without_rewriting(tmp_path, tail):
+    path = tmp_path / "queue.jsonl"
+    queue = ReviewQueue(path)
+    request_id = queue.enqueue("WebReader", NETWORK_ACCESS, {"target": "example.com"})
+    with path.open("ab") as f:
+        f.write(tail)
+    before = path.read_bytes()
+    reopened = ReviewQueue(path)
+    assert reopened.get_request(request_id) is None
+    assert reopened.list_pending() == []
+    assert reopened.update_status(request_id, "approved") is False
+    with pytest.raises(OSError, match="incomplete final record"):
+        reopened.enqueue("WebReader", NETWORK_ACCESS, {})
+    assert path.read_bytes() == before
+
+
+def test_queue_status_alone_does_not_authorize_webreader_replay(tmp_path):
+    from unittest.mock import Mock
+    from project_guardian.external import WebReader, TrustDeniedError, TrustReviewRequiredError
+    from project_guardian.approval_store import ApprovalStore
+    from project_guardian.trust import TrustDecision
+
+    path = tmp_path / "queue.jsonl"
+    approval_path = tmp_path / "approval.json"
+    queue = ReviewQueue(path)
+    store = ApprovalStore(approval_path)
+    trust = Mock()
+    trust.validate_trust_for_action.return_value = TrustDecision(
+        allowed=False, decision="review", reason_code="REVIEW", message="review", risk_score=0.5)
+    reader = WebReader(Mock(), trust, queue, store)
+    with patch.object(reader.session, "get") as transport:
+        with pytest.raises(TrustReviewRequiredError) as review:
+            reader.fetch("https://example.com", caller_identity="test", task_id="task")
+        transport.assert_not_called()
+    request_id = review.value.request_id
+    assert queue.update_status(request_id, "approved", approver="reviewer", notes="reviewed")
+    reopened = ReviewQueue(path)
+    final = reopened.get_request(request_id)
+    assert final.status == "approved" and final.approver == "reviewer"
+    reader = WebReader(Mock(), trust, reopened, ApprovalStore(approval_path))
+    trust.validate_trust_for_action.reset_mock()
+    with patch.object(reader.session, "get") as transport:
+        with pytest.raises(TrustDeniedError):
+            reader.fetch("https://example.com", caller_identity="test", task_id="task", request_id=request_id)
+        transport.assert_not_called()
+        trust.validate_trust_for_action.assert_not_called()
+        assert reader.approval_store.approve(request_id, context=final.context, approver="reviewer")
+        transport.return_value = Mock(status_code=200, text="<p>synthetic review response</p>")
+        assert reader.fetch("https://example.com", caller_identity="test", task_id="task",
+                            request_id=request_id) == "synthetic review response"
+        transport.assert_called_once_with("https://example.com", timeout=10)
+
+
+def test_partial_write_preserves_prefix_and_never_reports_approval(tmp_path):
+    path = tmp_path / "queue.jsonl"
+    queue = ReviewQueue(path)
+    request_id = queue.enqueue("WebReader", NETWORK_ACCESS, {"target": "example.com"})
+    original = path.read_bytes()
+    real_open = open
+
+    class PartialAppend:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def write(self, payload):
+            return self.stream.write(payload[:len(payload) // 2])
+
+    def short_write(filename, mode, *args, **kwargs):
+        stream = real_open(filename, mode, *args, **kwargs)
+        return PartialAppend(stream) if mode == "a+b" else stream
+
+    with patch("project_guardian.review_queue.open", side_effect=short_write, create=True):
+        with pytest.raises(OSError, match="Incomplete review queue append"):
+            queue.update_status(request_id, "approved", approver="reviewer")
+    torn = path.read_bytes()
+    assert torn.startswith(original) and len(torn) > len(original)
+    reopened = ReviewQueue(path)
+    assert reopened.get_request(request_id) is None
+    assert reopened.list_pending() == []
+    assert reopened.update_status(request_id, "denied") is False
+    assert path.read_bytes() == torn

@@ -8,7 +8,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 
 if TYPE_CHECKING:
     from .memory import MemoryCore
@@ -26,19 +26,43 @@ class ReviewRequest:
     created_at: str
     status: str  # "pending", "approved", "denied"
     
+    # Finalized records already written by update_status include these fields.
+    # Defaults keep the original six-field pending JSONL format readable.
+    approver: Optional[str] = None
+    notes: Optional[str] = None
+    updated_at: Optional[str] = None
+
     def __post_init__(self):
-        """Validate request"""
-        if self.status not in ["pending", "approved", "denied"]:
+        """Validate the persisted record without inferring a decision."""
+        for value in (self.request_id, self.component, self.action, self.created_at):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("Invalid request identity")
+        if not isinstance(self.context, dict):
+            raise ValueError("Invalid request context")
+        json.dumps(self.context, sort_keys=True, allow_nan=False)
+        if self.status not in ("pending", "approved", "denied"):
             raise ValueError(f"Invalid status: {self.status}")
-    
+        if self.status == "pending":
+            if any(value is not None for value in (self.approver, self.notes, self.updated_at)):
+                raise ValueError("Pending request has decision metadata")
+        elif (not isinstance(self.approver, str) or not self.approver.strip()
+              or not isinstance(self.notes, str)
+              or not isinstance(self.updated_at, str) or not self.updated_at.strip()):
+            raise ValueError("Finalized request is missing decision provenance")
+
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary for JSON serialization"""
-        return asdict(self)
-    
+        """Serialize pending rows in the original format and retain decision audit fields."""
+        return {key: value for key, value in asdict(self).items() if value is not None}
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'ReviewRequest':
-        """Create from dictionary"""
-        return cls(**data)
+        """Create from a complete, valid persisted record."""
+        if not isinstance(data, dict):
+            raise ValueError("Invalid review record")
+        try:
+            return cls(**data)
+        except TypeError as exc:
+            raise ValueError("Invalid review record fields") from exc
 
 
 class ReviewQueue:
@@ -90,95 +114,88 @@ class ReviewQueue:
             status="pending"
         )
         
-        # Append to JSONL file (append-only)
-        with open(self.queue_file, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(request.to_dict()) + '\n')
-        
+        self._append(request)
         return request_id
-    
+
+    def _append(self, request: ReviewRequest) -> None:
+        """Append a complete newline-delimited event and flush it to storage.
+
+        Single-writer contract. Never concatenate onto a torn tail or rewrite
+        previous audit rows; such a tail requires explicit reconciliation.
+        """
+        payload = (json.dumps(request.to_dict(), allow_nan=False) + "\n").encode("utf-8")
+        with open(self.queue_file, "a+b") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    raise OSError("Review queue has an incomplete final record")
+            if f.write(payload) != len(payload):
+                raise OSError("Incomplete review queue append")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _latest_requests(self) -> Dict[str, ReviewRequest]:
+        """Fold complete events, with identity-bound monotonic transitions.
+
+        Invalid standalone lines are ignored as before. A recognizable but
+        invalid request event quarantines that ID rather than reviving an
+        earlier pending state. An uncommitted final line fences the queue.
+        """
+        if not self.queue_file.exists():
+            return {}
+        latest: Dict[str, ReviewRequest] = {}
+        invalid = set()
+        with open(self.queue_file, "rb") as f:
+            for raw in f:
+                if not raw.endswith(b"\n"):
+                    return {}
+                if not raw.strip():
+                    continue
+                try:
+                    data = json.loads(raw)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                request_id = data.get("request_id") if isinstance(data, dict) else None
+                if not isinstance(request_id, str) or not request_id.strip():
+                    continue
+                if request_id in invalid:
+                    continue
+                try:
+                    request = ReviewRequest.from_dict(data)
+                    previous = latest.get(request_id)
+                    if previous is None:
+                        if request.status != "pending":
+                            raise ValueError("Decision without pending request")
+                    elif (previous.status != "pending" or request.status == "pending"
+                          or previous.component != request.component
+                          or previous.action != request.action
+                          or previous.created_at != request.created_at
+                          or json.dumps(previous.context, sort_keys=True, allow_nan=False)
+                          != json.dumps(request.context, sort_keys=True, allow_nan=False)):
+                        raise ValueError("Invalid review status transition or context")
+                    latest[request_id] = request
+                except (TypeError, ValueError):
+                    latest.pop(request_id, None)
+                    invalid.add(request_id)
+        return latest
+
     def list_pending(self) -> List[ReviewRequest]:
-        """
-        List all pending review requests.
-        
-        Returns:
-            List of ReviewRequest objects with status="pending"
-        """
-        if not self.queue_file.exists():
-            return []
-        
-        pending = []
-        
-        with open(self.queue_file, 'r', encoding='utf-8') as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    data = json.loads(line)
-                    request = ReviewRequest.from_dict(data)
-                    if request.status == "pending":
-                        pending.append(request)
-                except (json.JSONDecodeError, ValueError):
-                    # Skip malformed lines
-                    continue
-        
-        return pending
-    
+        """Return only the latest valid pending requests, never historical rows."""
+        return [request for request in self._latest_requests().values()
+                if request.status == "pending"]
+
     def get_request(self, request_id: str) -> Optional[ReviewRequest]:
-        """
-        Get a specific review request by ID.
-        
-        Returns the LATEST matching record (last occurrence in JSONL).
-        This ensures status updates (approved/denied) are reflected correctly.
-        
-        Args:
-            request_id: Request ID to look up
-            
-        Returns:
-            ReviewRequest or None if not found
-        """
-        if not self.queue_file.exists():
+        """Return the latest valid request, or None if absent or quarantined."""
+        if not isinstance(request_id, str):
             return None
-        
-        latest_request = None
-        
-        # Read entire file and find latest matching request_id
-        # (JSONL append-only design means latest is last occurrence)
-        with open(self.queue_file, 'r', encoding='utf-8') as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    data = json.loads(line)
-                    request = ReviewRequest.from_dict(data)
-                    if request.request_id == request_id:
-                        latest_request = request  # Keep overwriting to get latest
-                except (json.JSONDecodeError, ValueError):
-                    continue
-        
-        return latest_request
-    
+        return self._latest_requests().get(request_id)
+
     def update_status(self, request_id: str, status: str, approver: str = "system", notes: str = "") -> bool:
-        """
-        Update request status (approved/denied).
-        
-        Note: This is a simple implementation that appends a new line with updated status.
-        For production, you'd want to update in-place or use a proper database.
-        
-        **Status Transition Policy:**
-        - Current implementation allows status reversals (approved → denied, denied → approved)
-        - get_request() returns the latest status (last occurrence in JSONL)
-        - For monotonic transitions (pending → approved/denied only, no reversals),
-          add a check here to reject transitions from approved/denied back to pending or to each other.
-        
-        Args:
-            request_id: Request ID to update
-            status: New status ("approved" or "denied")
-            approver: Who approved/denied
-            notes: Optional notes
-            
-        Returns:
-            True if updated, False if request not found
-        """
+        """Append a pending-to-final decision; reject invalid/repeated transitions."""
+        if (status not in ("approved", "denied") or not isinstance(approver, str)
+                or not approver.strip() or not isinstance(notes, str)):
+            return False
         request = self.get_request(request_id)
         if not request:
             return False
@@ -197,17 +214,7 @@ class ReviewQueue:
                 )
             return False
         
-        # Update status (only if currently pending)
-        request.status = status
-        
-        # Append updated request (append-only design)
-        # get_request() returns latest occurrence, so this works correctly
-        # Note: JSONL append is atomic at OS level (single write operation)
-        with open(self.queue_file, 'a', encoding='utf-8') as f:
-            updated_data = request.to_dict()
-            updated_data['approver'] = approver
-            updated_data['notes'] = notes
-            updated_data['updated_at'] = datetime.utcnow().isoformat()
-            f.write(json.dumps(updated_data) + '\n')
-        
+        updated = replace(request, status=status, approver=approver, notes=notes,
+                          updated_at=datetime.utcnow().isoformat())
+        self._append(updated)
         return True

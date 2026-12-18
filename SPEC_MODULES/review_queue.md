@@ -7,8 +7,8 @@ ReviewQueue is a file-backed, append-only JSONL queue for storing review request
 ## Design Principles
 
 1. **Append-only**: Never modify existing lines in JSONL file
-2. **Latest-state semantics**: `get_request()` returns the latest occurrence (last line with matching request_id)
-3. **Corruption tolerance**: Invalid JSON lines are skipped, not fatal
+2. **Latest-state semantics**: read complete records and fold valid, identity-bound status transitions
+3. **Corruption tolerance**: Invalid standalone lines are skipped; identifiable invalid events quarantine the request, and an incomplete final line fences the queue
 4. **Restart-safe**: Re-instantiation preserves all state
 
 ## Data Structure
@@ -24,6 +24,9 @@ class ReviewRequest:
     context: Dict[str, Any]  # Context dict (target, method, caller, task_id, etc.)
     created_at: str        # ISO timestamp
     status: str           # "pending" | "approved" | "denied"
+    approver: Optional[str] = None
+    notes: Optional[str] = None
+    updated_at: Optional[str] = None
 ```
 
 ## File Format
@@ -38,15 +41,11 @@ Example:
 
 ## Status Transition Policy
 
-**Current Implementation:** Allows status reversals (approved → denied, denied → approved). Last update wins.
-
-**Recommended Policy:** Monotonic transitions (pending → approved/denied only, no reversals).
-
-**Enforcement:** Currently not enforced. To enforce monotonic transitions, add check in `update_status()`:
-```python
-if request.status in ["approved", "denied"]:
-    return False  # Already finalized
-```
+Pending requests use the original six-field format. A finalized record must carry
+the existing approver, notes, and updated-at fields. The only valid transition is
+pending → approved or denied with immutable request identity and context.
+Finalized requests cannot be reversed; create a new request for reconsideration.
+Queue status alone does not grant authority; the gateway still checks ApprovalStore.
 
 ## Methods
 
@@ -54,7 +53,7 @@ if request.status in ["approved", "denied"]:
 
 Appends a new review request to JSONL file.
 
-- **Atomicity**: Single `f.write()` call is atomic at OS level
+- **Durability**: Append, flush, and fsync one newline-delimited event; no cross-file atomicity or multi-writer guarantee
 - **Returns**: UUID string (request_id)
 - **Side effect**: Creates file if it doesn't exist
 
@@ -62,33 +61,35 @@ Appends a new review request to JSONL file.
 
 Returns all requests with `status="pending"`.
 
-- **Behavior**: Reads entire file, filters by status
-- **Corruption handling**: Skips invalid JSON lines (logs warning, continues)
+- **Behavior**: Folds valid events and filters the latest status
+- **Corruption handling**: Skips unidentifiable invalid lines, quarantines identifiable invalid events, and fences incomplete tails
 - **Performance**: O(n) where n = number of lines (acceptable for small queues)
 
 ### `get_request(request_id) -> Optional[ReviewRequest]`
 
 Returns the **latest** matching request (last occurrence in JSONL).
 
-- **Semantics**: Last line with matching request_id wins (handles status updates)
-- **Corruption handling**: Skips invalid JSON lines
+- **Semantics**: Latest valid monotonic event for the unchanged request identity; quarantined or missing IDs return None
+- **Corruption handling**: Same shared read rules as list_pending
 - **Performance**: O(n) scan (acceptable for small queues)
 
 ### `update_status(request_id, status, approver, notes) -> bool`
 
 Appends a new line with updated status (append-only design).
 
-- **Atomicity**: Single `f.write()` call is atomic at OS level
-- **Status transitions**: Currently allows reversals (see policy above)
-- **Returns**: True if updated, False if request not found
+- **Durability**: Append, flush, and fsync one newline-delimited event; no cross-file atomicity or multi-writer guarantee
+- **Status transitions**: Pending → approved or denied only
+- **Returns**: True if updated, False if absent, quarantined, already finalized, or invalid decision
 
 ## Corruption Handling
 
-**Policy:** Skip invalid lines, don't crash.
+**Policy:** Ignore unidentifiable standalone invalid lines; do not revive pending requests after a recognizable invalid event.
 
 - Invalid JSON: Skipped silently (logged to stderr if logging enabled)
 - Empty lines: Skipped
-- Missing fields: Raises `ValueError` (caught by caller)
+- Missing/invalid fields on a recognizable request: quarantine the ID; neither reads nor updates can grant a decision.
+- Unterminated final line: return no requests and refuse further appends until explicit reconciliation. Existing history is never truncated or rewritten.
+- Persistence errors propagate; an I/O failure after writing a complete record may have an uncertain outcome. Re-read before retrying.
 
 **Gap:** No explicit warning/logging for corruption. Consider adding logging in production.
 
@@ -97,8 +98,8 @@ Appends a new line with updated status (append-only design).
 **Guarantee:** Re-instantiation preserves all state.
 
 - File is append-only, so all history is preserved
-- `get_request()` reads entire file, so latest state is always correct
-- `list_pending()` filters by status, so pending set is correct
+- `get_request()` folds complete, valid events and returns the latest state or fails closed
+- `list_pending()` filters latest status, not historical pending lines
 
 **Test:** Instantiate → enqueue → re-instantiate → verify state preserved.
 

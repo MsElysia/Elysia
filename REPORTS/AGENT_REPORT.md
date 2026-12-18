@@ -3577,3 +3577,38 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## 2026-12-18 acceptance log file scope
+
+**Status:** COMPLETE on this branch. Not on `main`. No PR.
+
+**Implementation commit:** `4faba87a5afe300ecc20de794de6398cb66c169f`
+
+**Base:** `722d8e4fe85d7e42ac34066c2d651849d15e734c` (`origin/main`). Not based on the 2026-12-17 acceptance history branch.
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_acceptance_log_scope.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `GET /api/acceptance-log` and `GET /acceptance-log` return HTTP 400 `Invalid acceptance log` when `REPORTS/acceptance_last.log` resolves outside `REPORTS/`, including a symlink to a file, an unreadable file, a directory, a dangling symlink, a chain of symlinks, or a symlink loop. A resolved path that exists and is not a regular file is refused the same way. The check runs before that file is opened. The response detail does not include the path or the file text. A missing log stays HTTP 404 `Acceptance log not found` on the API. A symlink to a missing file inside `REPORTS/` stays HTTP 404. A regular file inside `REPORTS/`, and a symlink to another regular file inside `REPORTS/`, is still returned by the API.
+
+**Before:** At `/tmp/elysia-before-acceptlog-o2ma0qiu`, TestClient `GET /api/acceptance-log` returned HTTP 200 `{"log":"FICTIONAL_OUTSIDE_SECRET_do_not_show\n"}` when `REPORTS/acceptance_last.log` was a symlink to a readable file outside `REPORTS/`. The same route returned HTTP 500 `Permission denied` for an unreadable outside file and HTTP 500 `Is a directory` for a directory symlink. A dangling symlink and a symlink loop returned HTTP 404. `GET /acceptance-log` opened the readable symlink and then returned HTTP 500 `Internal Server Error`.
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_acceptance_log_scope.py -v --tb=short` — 2 passed. TestClient and live uvicorn on loopback. After probe at `/tmp/elysia-after-acceptlog-probe` on port 34727 returned HTTP 400 `{"detail":"Invalid acceptance log"}` for both routes when the log was a symlink to the outside file. The secret text was absent. A regular in-directory log returned HTTP 200 `{"log":"fictional-inside-acceptance-log\n"}` from `GET /api/acceptance-log`. `GET /acceptance-log` for that file still returned HTTP 500 `Internal Server Error` from Starlette `TypeError: unhashable type: 'dict'` at `view_acceptance_log`. A missing log returned HTTP 404. Fictional names only. No external service.
+
+**Limitations:**
+- A valid in-directory log still does not render in the browser on Starlette 1.7.0. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- `GET /acceptance-log?history=older.log` still returns `acceptance_last.log`. The `history` query is ignored.
+- `POST /control/run-acceptance` still reads `REPORTS/acceptance_last.log` with `exists()` and `read_text` and can copy an outside symlink into `REPORTS/acceptance_history/`. This change does not alter that route.
+- `GET /history/acceptance/{filename}` on this branch still follows a symlink outside `REPORTS/acceptance_history/`. That fix stays on `origin/cursor/product-workflow-integration-queue-ae18` (`326a134`, handoff `773946d`). Do not copy it.
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 (`fix/task039-ea02-canonical-reconcile`) still owns `project_guardian/ui_control_panel.py` and `tests/test_document_ingestion_workflow.py`. Open draft PR #253 (`fix/ea06b-r2-caller-boundary`) is the caller-boundary regression and was not edited.
+- `project_guardian/__init__.py` still imports missing `project_guardian.module_activity`. Do not add that module here. `python -m uvicorn project_guardian.ui.app:app` still exits 1. The tests load `project_guardian.ui.app` without that package init.
+- Functional runtime safety today is `bc-a23ff206` on `origin/cursor/runtime-safety-and-recovery-f427` (`d208d2b`): `elysia/cli.py`, `elysia/core/proposal_system.py`, `elysia/runtime.py`, and the three runtime tests only. It was idle and was not edited. No memory-workflow lane was running.
+
+**Queue:** `CURRENT_TASK: NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb` on `origin/codex/limited-live-activation-wrapper`. Do not implement live memory or vector writes.
+
+**Next action:** When `POST /control/run-acceptance` copies `REPORTS/acceptance_last.log`, skip that copy if the log resolves outside `REPORTS/`, before the file is read. Do not turn a completed acceptance script into an error solely because the log was skipped. Do not copy the Starlette page-render fix or this acceptance-log check. Re-check PR #235 and PR #253 before editing `project_guardian/ui_control_panel.py`. A branch commit is not integrated product readiness.

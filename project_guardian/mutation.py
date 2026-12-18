@@ -6,7 +6,6 @@ import re
 import json
 import datetime
 import logging
-import openai
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
@@ -140,11 +139,10 @@ class MutationEngine:
         else:
             self.repo_root = Path(repo_root).resolve()
         
-        # Initialize OpenAI if API key provided (deprecated - review_with_gpt is disabled)
-        if api_key:
-            openai.api_key = api_key
-        elif os.getenv("OPENAI_API_KEY"):
-            openai.api_key = os.getenv("OPENAI_API_KEY")
+        # Keep the deprecated api_key constructor argument for compatibility.
+        # review_with_gpt is disabled; explicit cloud generation uses its own
+        # environment key. Construction must neither import an optional provider
+        # nor mutate global SDK credentials.
     
     def _validate_and_resolve_path(self, rel_path: str) -> tuple[Path, str]:
         """
@@ -468,12 +466,25 @@ class MutationEngine:
     ) -> Optional[str]:
         """
         Ask OpenAI for full replacement file contents. Used when Mistral routes to consider_mutation.
-        Requires OPENAI_API_KEY. Respects protected paths and path validation.
+        Requires OPENAI_API_KEY and the optional OpenAI SDK. Respects protected
+        paths and path validation. An absent SDK yields no proposed mutation.
         """
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
             logger.info("[Mutation OpenAI] OPENAI_API_KEY not set; skip generation")
             return None
+
+        # Resolve the optional dependency only on the existing explicit cloud
+        # generation path, before reading a target or preparing its prompt.
+        try:
+            import openai
+        except ModuleNotFoundError as exc:
+            if exc.name != "openai":
+                # A broken installed dependency is not an absent optional SDK.
+                raise
+            logger.warning("[Mutation OpenAI] OpenAI SDK unavailable; skip generation")
+            return None
+
         try:
             resolved_path, normalized_rel_path = self._validate_and_resolve_path(rel_path)
         except MutationDeniedError as e:

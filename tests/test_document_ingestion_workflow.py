@@ -187,19 +187,65 @@ def test_model_status_does_not_confuse_configuration_with_connectivity(tmp_path,
 def test_first_homepage_send_persists_without_start_new(tmp_path, monkeypatch):
     from project_guardian import local_memory_chat as chat
     monkeypatch.setenv('ELYSIA_LOCAL_MODEL', 'test-local:1')
-    monkeypatch.setattr(chat.LocalOllama, 'generate', lambda self, messages, **kw: '{"answer":"Hello from the test model."}')
+    captured = []
+
+    def ordinary_greeting(model, messages, *, json_mode=False):
+        assert model.model == 'test-local:1' and json_mode is True
+        captured.append(json.loads(messages[-1]['content']))
+        # Ordinary chat does not cite supplied memory evidence.
+        return '{"answer":"Hello from the test model."}'
+
+    monkeypatch.setattr(chat.LocalOllama, 'generate', ordinary_greeting)
     config = {'contained_startup': True, 'disposable_root': str(tmp_path)}
-    panel = _panel(_memory(tmp_path / 'memory.json'), config=config)
-    DocumentLibrary(panel._runtime_memory_core()).import_bytes('hello.txt', b'Hello Elysia. This is synthetic evidence for the greeting test.')
-    result = panel.app.test_client().post('/api/chat', json={'message': 'Hello Elysia', 'use_local_model': True})
-    assert result.status_code == 200, result.get_json()
-    cid = result.get_json()['conversation_id']
-    restored = _panel(_memory(tmp_path / 'memory.json'), config=config)
-    history = restored.app.test_client().get('/api/conversations/' + cid).get_json()['conversation']['messages']
+    memory_path = tmp_path / 'memory.json'
+    panel = _panel(_memory(memory_path), config=config)
+    raw = b'Hello Elysia. This is synthetic evidence for the greeting test.'
+    receipt = DocumentLibrary(panel._runtime_memory_core()).import_bytes('hello.txt', raw)
+    assert receipt['status'] == 'completed'
+    assert receipt['sha256'] == hashlib.sha256(raw).hexdigest()
+    before = memory_path.read_bytes()
+    response = panel.app.test_client().post('/api/chat', json={
+        'message': 'Hello Elysia', 'use_local_model': True,
+    })
+    assert response.status_code == 200, response.get_json()
+    result = response.get_json()
+    assert result['success'] is True and result['provider'] == 'local-ollama'
+    assert result['kind'] == 'generated_local_model'
+    assert result['reply'] == 'Hello from the test model.'
+    assert result['tools_executed'] == []
+    assert result['memory_written'] is False
+    assert result['authorization_inherited'] is False
+    assert result['calculator_authorized_this_request'] is False
+    assert len(captured) == 1
+    payload = captured[0]
+    assert payload['question'] == 'Hello Elysia'
+    assert payload['recent_conversation'] == []
+    assert payload['continuity']['authorization_state'] == 'none'
+    capabilities = {row['name']: row for row in payload['capabilities']}
+    assert capabilities['calculator.labor']['authorized'] is False
+    assert capabilities['local.documents.search']['authorized'] is False
+    # Prove the matching document really reached the model. Supplied context
+    # is not a citation: an ordinary greeting must not invent answer refs.
+    rows = payload['context_bundle']['evidence']
+    assert len(rows) == 1
+    assert rows[0]['source_id'] == receipt['source_id']
+    assert rows[0]['filename'] == 'hello.txt'
+    assert rows[0]['source_sha256'] == receipt['sha256']
+    assert rows[0]['highlights'][0]['text'] == raw.decode('utf-8')
+    assert result['evidence_supplied'] == rows
+    assert result['answer_sources'] == []
+    cid = result['conversation_id']
+    assert cid
+    restored = _panel(_memory(memory_path), config=config)
+    saved = restored.app.test_client().get('/api/conversations/' + cid)
+    assert saved.status_code == 200, saved.get_json()
+    history = saved.get_json()['conversation']['messages']
     assert [m['role'] for m in history] == ['user', 'assistant']
     assert history[0]['content'] == 'Hello Elysia'
     assert history[1]['content'] == 'Hello from the test model.'
-    assert history[1]['source_references'][0]['filename'] == 'hello.txt'
+    assert history[1].get('source_references', []) == []
+    assert memory_path.read_bytes() == before
+    assert (tmp_path / 'documents' / receipt['managed_copy']).read_bytes() == raw
 
 
 def test_failed_history_write_cannot_report_success(tmp_path, monkeypatch):

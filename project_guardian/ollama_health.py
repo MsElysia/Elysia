@@ -54,7 +54,12 @@ def list_ollama_installed_model_names(
     names: List[str] = []
     for m in models:
         if isinstance(m, dict):
-            n = (m.get("name") or "").strip()
+            raw_name = m.get("name")
+            if raw_name is None:
+                continue
+            if not isinstance(raw_name, str):
+                return [], "tags_invalid_model_name_type"
+            n = raw_name.strip()
             if n:
                 names.append(n)
     return names, None

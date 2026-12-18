@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
+import shutil
 import types
 import unittest
 from unittest.mock import patch
@@ -19,7 +21,7 @@ class CalculatorRecovery(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         path = ROOT / "project_guardian/ui_control_panel.py"
-        names = {"api_execute_task_step", "api_composition_outcome_feedback"}
+        names = {"api_execute_task_step", "api_composition_outcome_feedback", "api_conversation_detail"}
         methods = [n for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
                    if isinstance(n, ast.FunctionDef) and n.name in names]
         for node in methods:
@@ -51,10 +53,11 @@ class CalculatorRecovery(unittest.TestCase):
             capability="calculator.labor",arguments={"hourly_rate_usd":"35","painters":2,"days":3,"hours_per_day":8})
         return cid,step,bound["checkpoint"]["revision"]
 
-    def execute(self,task,eid=EID,calc=True,record=True):
+    def execute(self,task,eid=EID,calc=True,record=True,recovery=False):
         cid,step,rev=task
         self.body={"execution_id":eid,"expected_revision":rev,
                    "authorize_calculator":calc,"authorize_record_completion":record}
+        if recovery: self.body["recover_calculator_feedback_only"]=True
         result=self.scope["api_execute_task_step"](cid,step)
         return result if isinstance(result,tuple) else (result,200)
 
@@ -195,3 +198,111 @@ class CalculatorRecovery(unittest.TestCase):
         self.assertEqual(status,400)
         self.assertEqual(self.entries(),entries)
         self.assertEqual(self.store.get(cid)["task_steps"][0]["status"],"pending")
+
+    def detail(self,cid):
+        self.request.method="GET"
+        try:
+            return self.scope["api_conversation_detail"](cid)
+        finally:
+            self.request.method="POST"
+
+    def test_dashboard_recovery_projection_and_explicit_retry(self):
+        task=self.seed()
+        cid,step,rev=task
+        with self.fail_outcome_replace():
+            initial,status=self.execute(task,eid=None)
+        self.assertEqual(status,200)
+        eid=initial["receipt"]["execution_id"]
+        self.reopen()
+        before=(self.store._conv_path(cid).read_bytes(),
+                self.store._checkpoint_path(cid).read_bytes(),
+                self.store.outcome_store.path.read_bytes())
+        detail=self.detail(cid)
+        self.assertEqual(detail["calculator_learning_feedback"], {
+            step:{"status":"pending","execution_id":eid,"expected_revision":rev}})
+        self.assertEqual(before,(self.store._conv_path(cid).read_bytes(),
+            self.store._checkpoint_path(cid).read_bytes(),self.store.outcome_store.path.read_bytes()))
+        with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+            for calc,record in ((False,True),(True,False)):
+                denied,status=self.execute(task,eid,calc,record,recovery=True)
+                self.assertEqual(status,403)
+            recovered,status=self.execute(task,eid,recovery=True)
+            self.assertEqual(status,200)
+            self.assertFalse(recovered["executed"])
+            self.assertTrue(recovered["verified"])
+            self.assertEqual(recovered["outcome_feedback_status"],"recorded")
+            self.assertEqual(self.detail(cid)["calculator_learning_feedback"],{step:{"status":"recorded"}})
+            self.reopen()
+            repeated,status=self.execute(task,eid,recovery=True)
+            self.assertEqual(status,200)
+            self.assertEqual(len(self.entries()),1)
+        self.assertEqual(before[:2],(self.store._conv_path(cid).read_bytes(),self.store._checkpoint_path(cid).read_bytes()))
+        reopened=self.store.reopen_operator_step(cid,step_id=step,expected_revision=rev+1)
+        current=(cid,step,reopened["checkpoint"]["revision"])
+        with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+            for bad_id in (eid,None,"exec_cccccccccccccccc"):
+                rejected,status=self.execute(current,bad_id,recovery=True)
+                self.assertGreaterEqual(status,400)
+        self.assertEqual(len(self.entries()),1)
+
+    def test_dashboard_missing_conflicting_and_corrupt_evidence_is_unavailable(self):
+        task=self.seed()
+        cid,step,rev=task
+        with self.fail_outcome_replace():
+            self.execute(task)
+        path=self.store.outcome_store.path
+        original=path.read_bytes()
+        path.write_text("broken evidence")
+        self.assertEqual(self.detail(cid)["calculator_learning_feedback"],{step:{"status":"unavailable"}})
+        self.assertEqual(path.read_text(),"broken evidence")
+        denied,status=self.execute(task,recovery=True)
+        self.assertGreaterEqual(status,400)
+        self.assertEqual(path.read_text(),"broken evidence")
+        path.write_bytes(original)
+        checkpoint=self.store._checkpoint_path(cid)
+        saved=checkpoint.read_bytes()
+        altered=json.loads(saved)
+        altered.pop("last_execution_receipt")
+        checkpoint.write_text(json.dumps(altered))
+        self.assertEqual(self.detail(cid)["calculator_learning_feedback"],{step:{"status":"unavailable"}})
+        altered=json.loads(saved)
+        altered["revision"]="invalid"
+        checkpoint.write_text(json.dumps(altered))
+        denied,status=self.execute(task,recovery=True)
+        self.assertGreaterEqual(status,400)
+        checkpoint.write_bytes(saved)
+        for bad_revision in (True, float(rev), str(rev)):
+            denied,status=self.execute((cid,step,bad_revision),recovery=True)
+            self.assertGreaterEqual(status,400)
+        other=self.seed()
+        self.execute(other)
+        self.assertEqual(self.detail(cid)["calculator_learning_feedback"],{step:{"status":"unavailable"}})
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for embedded dashboard round trip")
+    def test_actual_dashboard_request_round_trip_after_interruption(self):
+        task=self.seed()
+        cid,step,rev=task
+        with self.fail_outcome_replace():
+            initial,status=self.execute(task,eid=None)
+        self.assertEqual(status,200)
+        self.reopen()
+        def render():
+            response=subprocess.run(
+                ["node","tests/test_calculator_learning_recovery_ui.js","--bridge"],
+                cwd=ROOT,input=json.dumps(self.detail(cid)),text=True,capture_output=True,check=True)
+            return json.loads(response.stdout)
+        request=render()
+        self.assertEqual(request["url"],f"/api/conversations/{cid}/task-steps/{step}/execute")
+        self.body=request["body"]
+        self.assertEqual(self.body["execution_id"],initial["receipt"]["execution_id"])
+        self.assertEqual(self.body["expected_revision"],rev)
+        before=self.store._checkpoint_path(cid).read_bytes()
+        with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+            recovered=self.scope["api_execute_task_step"](cid,step)
+        self.assertTrue(recovered["success"])
+        self.assertFalse(recovered["executed"])
+        self.assertEqual(recovered["outcome_feedback_status"],"recorded")
+        self.reopen()
+        self.assertEqual(render(),{"recorded":True})
+        self.assertEqual(len(self.entries()),1)
+        self.assertEqual(before,self.store._checkpoint_path(cid).read_bytes())

@@ -1669,6 +1669,7 @@ class ConversationStore:
         execution_id: Optional[str] = None,
         documents_folder: Optional[str] = None,
         draft_model: Any = None,
+        recover_calculator_feedback_only: bool = False,
     ) -> Dict[str, Any]:
         """Execute a bound step (calculator/docs/compose/estimate), verify, and complete."""
         from project_guardian.local_memory_chat import calculate_local
@@ -1717,6 +1718,11 @@ class ConversationStore:
             raise ContinuityError("invalid step_id")
         if not isinstance(expected_revision, int) or expected_revision < 0:
             raise ContinuityError("expected_revision must be a non-negative integer")
+        if recover_calculator_feedback_only:
+            if not authorize_calculator:
+                raise ContinuityError("calculator execution not authorized for this request")
+            if execution_id is None:
+                raise ContinuityError("retained execution_id is required for feedback recovery")
         if execution_id is None:
             execution_id = "exec_" + uuid.uuid4().hex[:16]
         elif not isinstance(execution_id, str) or not re.fullmatch(
@@ -1725,15 +1731,20 @@ class ConversationStore:
             raise ContinuityError("invalid execution_id")
 
         with self._lock:
-            record, existing, current_rev = self._revision_gate_unlocked(
-                conversation_id,
-                expected_revision=expected_revision,
-                idempotent_reason="operator_verified_execution",
-                idempotent_match=lambda ckpt: (
-                    isinstance(ckpt.get("last_execution_receipt"), dict)
-                    and ckpt["last_execution_receipt"].get("execution_id") == execution_id
-                ),
-            )
+            try:
+                record, existing, current_rev = self._revision_gate_unlocked(
+                    conversation_id,
+                    expected_revision=expected_revision,
+                    idempotent_reason="operator_verified_execution",
+                    idempotent_match=lambda ckpt: (
+                        isinstance(ckpt.get("last_execution_receipt"), dict)
+                        and ckpt["last_execution_receipt"].get("execution_id") == execution_id
+                    ),
+                )
+            except (TypeError, ValueError, OverflowError) as exc:
+                if not recover_calculator_feedback_only:
+                    raise
+                raise ContinuityError("invalid retained calculator revision") from exc
             if record.get("_idempotent_hit"):
                 clean = {k: v for k, v in record.items() if k != "_idempotent_hit"}
                 receipt = existing.get("last_execution_receipt") if existing else None
@@ -1747,18 +1758,21 @@ class ConversationStore:
                     for s in _normalize_task_steps(clean.get("task_steps"))
                 )
                 feedback = {}
+                if recover_calculator_feedback_only and not calculator_retry:
+                    raise ContinuityError("retained calculator receipt required for feedback recovery")
                 if calculator_retry:
                     if authorize_calculator is not True or authorize_record_completion is not True:
                         raise ContinuityError("calculator execution not authorized for this request")
                     feedback["outcome_feedback_status"] = self._reconcile_calculator_feedback_unlocked(
                         conversation_id, clean, existing, step_id, execution_id, expected_revision + 1,
+                        recovery_only=recover_calculator_feedback_only,
                     )
                 return {
                     "conversation": clean,
                     "checkpoint": existing,
                     "idempotent": True,
                     "saved": True,
-                    "executed": True,
+                    "executed": not recover_calculator_feedback_only,
                     "verified": True,
                     "receipt": receipt,
                     "advanced": bool((existing or {}).get("advanced_next_action")),
@@ -1768,6 +1782,8 @@ class ConversationStore:
                     **feedback,
                 }
 
+            if recover_calculator_feedback_only:
+                raise ContinuityError("retained calculator receipt no longer current")
             steps = _normalize_task_steps(record.get("task_steps"))
             target = next((s for s in steps if s["step_id"] == step_id), None)
             if target is None:
@@ -3413,20 +3429,16 @@ class ConversationStore:
             )
         return record, existing, current_rev
 
-    def _reconcile_calculator_feedback_unlocked(
+    def _validated_calculator_receipt(
         self, conversation_id: str, record: Mapping[str, Any],
         checkpoint: Mapping[str, Any], step_id: str, execution_id: str, revision: int,
-    ) -> str:
-        """Credit only a matching durable calculator receipt; never execute it.
-
-        Called under the ConversationStore lock after successful persistence or
-        an authorized same-ID retry. The checkpoint and conversation remain
-        untouched. The existing outcome store provides bounded idempotency,
-        not a cross-store or multi-process transaction.
-        """
+    ) -> tuple[Dict[str, Any], Dict[str, Any]]:
+        """Validate the same durable provenance for projection and reconciliation."""
         invalid = "invalid durable calculator receipt"
         receipt = checkpoint.get("last_execution_receipt")
-        if (checkpoint.get("schema") != SCHEMA_CHECKPOINT
+        if (not isinstance(execution_id, str)
+                or not re.fullmatch(r"exec_[a-f0-9]{16}", execution_id)
+                or checkpoint.get("schema") != SCHEMA_CHECKPOINT
                 or checkpoint.get("conversation_id") != conversation_id
                 or record.get("conversation_id") != conversation_id
                 or type(checkpoint.get("revision")) is not int
@@ -3507,32 +3519,70 @@ class ConversationStore:
                 or outcome.get("failure_category") is not None)):
             raise ContinuityError(invalid)
 
-        # Check by execution ID rather than a potentially changed comparison
-        # key; preserve an already committed entry and refuse conflicts.
-        store = self.outcome_store
-        if store is None:
-            return "pending"
+        return receipt, step
 
-        def prior_credit():
-            entries = [e for e in store.export_store()["entries"]
-                       if isinstance(e, dict) and e.get("receipt_id") == execution_id]
-            if not entries:
-                return None
-            if len(entries) == 1:
-                entry = entries[0]
-                if (entry.get("capability") == "calculator.labor"
-                        and entry.get("task_instance_id") == conversation_id
-                        and entry.get("provenance") == "host_verified_receipt"
-                        and entry.get("host_execution_path") is True
-                        and entry.get("success") is True
-                        and entry.get("verification_status") == "verified"):
-                    return "recorded"
-            return "pending"
-
+    def _calculator_credit_status(self, conversation_id: str, execution_id: str) -> str:
+        """Distinguish missing, matching and unavailable/conflicting credit, read-only."""
+        if self.outcome_store is None:
+            return "unavailable"
         try:
-            prior = prior_credit()
-            if prior is not None:
-                return prior
+            entries = self.outcome_store.read_receipt_entries(execution_id)
+        except Exception:
+            return "unavailable"
+        if not entries:
+            return "pending"
+        if len(entries) == 1:
+            entry = entries[0]
+            if (entry.get("capability") == "calculator.labor"
+                    and entry.get("task_instance_id") == conversation_id
+                    and entry.get("provenance") == "host_verified_receipt"
+                    and entry.get("host_execution_path") is True
+                    and entry.get("success") is True
+                    and entry.get("verification_status") == "verified"):
+                return "recorded"
+        return "unavailable"
+
+    def calculator_learning_feedback(self, conversation_id: str, record: Mapping[str, Any],
+                                     checkpoint: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+        """Project only recoverable current completed receipts; never write on GET."""
+        result = {}
+        for step in _normalize_task_steps(record.get("task_steps")):
+            if step.get("capability") != "calculator.labor" or step.get("status") != "completed":
+                continue
+            step_id = step["step_id"]
+            result[step_id] = {"status": "unavailable"}
+            try:
+                revision = record.get("checkpoint_revision")
+                if type(revision) is not int or revision < 1 or not isinstance(checkpoint, Mapping):
+                    continue
+                execution_id = step.get("execution_receipt_id")
+                self._validated_calculator_receipt(
+                    conversation_id, record, checkpoint, step_id, execution_id, revision)
+                status = self._calculator_credit_status(conversation_id, execution_id)
+                result[step_id] = {"status": status}
+                if status == "pending":
+                    result[step_id].update(execution_id=execution_id, expected_revision=revision - 1)
+            except Exception:
+                # Unverified or malformed evidence must never advertise a retry.
+                continue
+        return result
+
+    def _reconcile_calculator_feedback_unlocked(
+        self, conversation_id: str, record: Mapping[str, Any],
+        checkpoint: Mapping[str, Any], step_id: str, execution_id: str, revision: int,
+        *, recovery_only: bool = False,
+    ) -> str:
+        """Credit a matching durable receipt, never replay execution or mutate its checkpoint."""
+        receipt, step = self._validated_calculator_receipt(
+            conversation_id, record, checkpoint, step_id, execution_id, revision)
+        prior = self._calculator_credit_status(conversation_id, execution_id)
+        if prior == "recorded":
+            return prior
+        if prior == "unavailable":
+            if recovery_only:
+                raise ContinuityError("calculator learning feedback unavailable")
+            return "pending"
+        try:
             # Reuse the host outcome helper and original checkpoint context.
             # Legacy calculator receipts have no outcome metadata on disk;
             # verification above supplies the same host-success meaning.
@@ -3542,7 +3592,7 @@ class ConversationStore:
                 evaluation={"met": True, "category": "verified_success",
                             "reason": "host-verified execution with durable receipt"},
             )
-            return prior_credit() or "pending"
+            return "recorded" if self._calculator_credit_status(conversation_id, execution_id) == "recorded" else "pending"
         except Exception:
             return "pending"
 

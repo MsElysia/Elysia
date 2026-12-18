@@ -586,7 +586,7 @@ CONTROL_PANEL_TEMPLATE = """
                                 <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);">
                                     <label style="display: flex; align-items: center; gap: 8px; font-size: 12px;">
                                         <input type="checkbox" id="authorize-step-calculator">
-                                        Authorize calculator.labor for the selected bound step (this request only)
+                                        Authorize calculator.labor or its feedback-only retry (this request only)
                                     </label>
                                     <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; margin-top: 4px;">
                                         <input type="checkbox" id="authorize-step-documents">
@@ -618,7 +618,7 @@ CONTROL_PANEL_TEMPLATE = """
                                     </label>
                                     <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; margin-top: 4px;">
                                         <input type="checkbox" id="authorize-step-record">
-                                        Authorize recording the verified result as step completion (this request only)
+                                        Authorize recording verified completion or retained learning feedback (this request only)
                                     </label>
                                 </div>
                                 <div id="plan-progress-panel" style="margin-top: 12px; padding: 10px; background: var(--bg-dark); border-radius: 8px; border: 1px solid var(--border);">
@@ -2505,6 +2505,9 @@ CONTROL_PANEL_TEMPLATE = """
                     var nextAction = conv.next_safe_action || '';
                     var taskSteps = conv.task_steps || [];
                     window._taskStateSnapshot = {
+                        conversationId: conversationId,
+                        generation: generation,
+                        calculatorFeedback: data.calculator_learning_feedback || {},
                         outstanding: steps.slice(),
                         next: nextAction,
                         revision: rev
@@ -2594,6 +2597,18 @@ CONTROL_PANEL_TEMPLATE = """
                                             '\\')">Execute verified</button>';
                                     }
                                 } else {
+                                    if (boundLabor) {
+                                        var feedback = (data.calculator_learning_feedback || {})[step.step_id] || {};
+                                        var label = feedback.status === 'recorded' ? 'Learning feedback recorded' :
+                                            feedback.status === 'pending' ? 'Learning feedback pending' : 'Learning feedback unavailable';
+                                        html += '<span>' + label + '</span>';
+                                        if (feedback.status === 'pending' && /^exec_[a-f0-9]{16}$/.test(feedback.execution_id || '') &&
+                                            /^step_[a-f0-9]{12}$/.test(step.step_id || '') &&
+                                            Number.isInteger(feedback.expected_revision) && feedback.expected_revision === rev - 1) {
+                                            html += '<button type="button" onclick="recoverCalculatorFeedback(\\'' +
+                                                step.step_id + '\\',' + generation + ')">Retry learning feedback only</button>';
+                                        }
+                                    }
                                     html += '<button type="button" onclick="reopenTaskStep(\\'' +
                                         window._escapeHtml(step.step_id || '') +
                                         '\\')">Reopen step</button>';
@@ -2908,6 +2923,56 @@ CONTROL_PANEL_TEMPLATE = """
                 .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Bind failed: ' + err; });
         };
 
+        window.recoverCalculatorFeedback = function(stepId, viewGeneration) {
+            var id = window._currentTaskConversation();
+            var snapshot = window._taskStateSnapshot;
+            var saveStatus = document.getElementById('task-state-save-status');
+            var current = function() {
+                return id === window._currentTaskConversation() && viewGeneration === window._taskStateLoadGeneration;
+            };
+            if (!current() || !snapshot || snapshot.conversationId !== id ||
+                snapshot.generation !== viewGeneration || window._estimateReopenPending.has(id)) return;
+            var feedback = (snapshot.calculatorFeedback || {})[stepId];
+            if (!feedback || feedback.status !== 'pending' || !/^step_[a-f0-9]{12}$/.test(stepId) ||
+                !/^exec_[a-f0-9]{16}$/.test(feedback.execution_id || '') ||
+                !Number.isInteger(feedback.expected_revision) || feedback.expected_revision !== snapshot.revision - 1) {
+                if (saveStatus) saveStatus.textContent = 'No current recoverable calculator feedback.';
+                return;
+            }
+            var calc = document.getElementById('authorize-step-calculator');
+            var record = document.getElementById('authorize-step-record');
+            if (!calc || !calc.checked || !record || !record.checked) {
+                if (saveStatus) saveStatus.textContent = 'Retry requires fresh calculator and completion authorizations.';
+                return;
+            }
+            calc.checked = false;
+            record.checked = false;
+            viewGeneration = ++window._taskStateLoadGeneration;
+            if (saveStatus) saveStatus.textContent = 'Recovering learning feedback only (no calculation replay)...';
+            return fetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    execution_id: feedback.execution_id,
+                    expected_revision: feedback.expected_revision,
+                    authorize_calculator: true,
+                    authorize_record_completion: true,
+                    recover_calculator_feedback_only: true
+                })
+            }).then(function(r) { return r.json().then(function(data) { return {status:r.status, data:data}; }); })
+                .then(function(res) {
+                    if (!current()) return;
+                    var data = res.data || {};
+                    if (res.status >= 400 || !data.success || data.executed !== false || !data.verified) {
+                        if (saveStatus) saveStatus.textContent = 'Learning recovery rejected: ' + (data.error || res.status) + '. Refresh task state before retrying.';
+                        return;
+                    }
+                    return window.loadTaskStatePanel(id);
+                }).catch(function(err) {
+                    if (current() && saveStatus) saveStatus.textContent = 'Learning recovery failed. Refresh task state before retrying: ' + err;
+                });
+        };
+
         window.executeBoundStep = function(stepId) {
             var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
             var saveStatus = document.getElementById('task-state-save-status');
@@ -2979,6 +3044,8 @@ CONTROL_PANEL_TEMPLATE = """
                                 generation === window._taskStateLoadGeneration &&
                                 window._taskStateSnapshot &&
                                 window._taskStateSnapshot.revision === (data.checkpoint || {}).revision &&
+                                (!window._taskStateSnapshot.calculatorFeedback ||
+                                    (window._taskStateSnapshot.calculatorFeedback[stepId] || {}).status === 'pending') &&
                                 saveStatus && !saveStatus.textContent) {
                                 saveStatus.textContent = 'Calculation verified · learning feedback pending.';
                             }
@@ -5877,6 +5944,7 @@ class UIControlPanel:
                         "success": True,
                         "conversation": record,
                         "checkpoint": checkpoint,
+                        "calculator_learning_feedback": store.calculator_learning_feedback(conversation_id, record, checkpoint),
                         "authorization_inherited": False,
                     })
                 data = request.get_json(silent=True) or {}
@@ -6234,6 +6302,13 @@ class UIControlPanel:
                     "executed": False,
                     "error": "invalid execution_id",
                 }), 400
+            recovery_only = data.get("recover_calculator_feedback_only", False)
+            if type(recovery_only) is not bool or (recovery_only and (
+                type(data.get("expected_revision")) is not int or authorize_documents or authorize_assemble or authorize_draft or authorize_compose_aggregate
+                or authorize_compose_synthesize or authorize_compose_extract or authorize_compose_extract_records
+            )):
+                return jsonify({"success": False, "saved": False, "executed": False,
+                                "error": "invalid calculator feedback recovery request"}), 400
             draft_model = None
             if (
                 authorize_draft
@@ -6275,6 +6350,7 @@ class UIControlPanel:
                     execution_id=execution_id,
                     documents_folder=documents_folder if authorize_documents else None,
                     draft_model=draft_model,
+                    recover_calculator_feedback_only=recovery_only,
                 )
                 return jsonify({
                     "success": True,

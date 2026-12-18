@@ -367,6 +367,16 @@ class OutcomeFeedbackStore:
         payload["updated_utc"] = _utc_now()
         _atomic_write_json(self.path, payload)
 
+    def read_receipt_entries(self, execution_id: str) -> list[Dict[str, Any]]:
+        """Read matching credit without invoking the mutating corruption recovery."""
+        with self._lock:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if (not isinstance(raw, dict) or raw.get("schema") != SCHEMA
+                    or not isinstance(raw.get("entries"), list)
+                    or any(not isinstance(entry, dict) for entry in raw["entries"])):
+                raise OutcomeFeedbackError("unavailable outcome evidence")
+            return [entry for entry in raw["entries"] if entry.get("receipt_id") == execution_id]
+
     def export_store(self) -> Dict[str, Any]:
         with self._lock:
             store = self._load()

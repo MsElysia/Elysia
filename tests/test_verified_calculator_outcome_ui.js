@@ -113,6 +113,16 @@ function refreshCount(){return [refreshes.length,conversationRefreshes];}
     refreshes.at(-1).resolve();await tick();
     assert.match(status.textContent,/verified.*feedback pending/);
 
+    // Persisted projection overrides the older execute response (conflict or later credit).
+    for (const projected of ['unavailable','recorded']) {
+        request=execute();reply(request);await tick();
+        window._taskStateSnapshot.calculatorFeedback={step_fixture:{status:projected}};
+        status.textContent='';
+        refreshes.at(-1).resolve();await tick();
+        assert.equal(status.textContent,'','old pending response contradicted persisted projection');
+    }
+    delete window._taskStateSnapshot.calculatorFeedback;
+
     // Existing post-refresh guard still prevents switching after execute resolves.
     request=execute();reply(request);await tick();
     switchTo('conv_other','Conversation B ready');

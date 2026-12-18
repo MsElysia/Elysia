@@ -223,6 +223,85 @@ class TestDocumentAdmissionContract(unittest.TestCase):
             self.assertEqual(code, 403)
             self.assertEqual((folder / "compass.txt").read_bytes(), fact)
 
+    def test_windows_acceptance_http_helpers_keep_separate_folder_grant(self):
+        # Exercise both real _http helpers through an inert HTTP adapter that
+        # executes the actual server route AST. Neither starts a native runtime.
+        import importlib.util
+        import json
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        package = types.ModuleType("project_guardian")
+        package.__path__ = [str(SOURCE.parent)]
+        capability = types.ModuleType("project_guardian.capability_awareness")
+        events = []
+        capability.record_capability_success = lambda *a, **k: events.append("success")
+        capability.record_capability_failure = lambda *a, **k: events.append("failure")
+
+        class Response(io.BytesIO):
+            status = 200
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(sys.modules, {
+                "project_guardian": package,
+                "project_guardian.capability_awareness": capability,
+        }):
+            folder = Path(temp) / "selected"
+            folder.mkdir()
+            fixture = folder / "needle.txt"
+            fixture.write_text("Synthetic needle in a compass.", encoding="utf-8")
+            payload = {"folder": str(folder), "query": "needle", "answer_with_local_model": False}
+            for script in ("accept_local_documents_search_windows", "accept_document_task_execution_windows"):
+                with self.subTest(script=script):
+                    path = SOURCE.parents[1] / "scripts" / (script + ".py")
+                    spec = importlib.util.spec_from_file_location(script, path)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    module.TOKEN = self.headers["X-Elysia-Token"]
+                    calls = []
+
+                    def urlopen(req, *, timeout):
+                        parts = urllib.parse.urlsplit(req.full_url)
+                        self.assertEqual(parts.hostname, "127.0.0.1")
+                        self.assertEqual(parts.port, module.PORT)
+                        normalized = {k.lower(): v for k, v in req.header_items()}
+                        headers = {k: normalized[k.lower()] for k in self.headers if k.lower() in normalized}
+                        data = json.loads(req.data) if req.data is not None else None
+                        calls.append((parts.path, headers, data))
+                        if parts.path != "/api/local-documents/search":
+                            return Response(b'{}')
+                        result = self._request("api_local_documents_search", req.method,
+                            "127.0.0.1", "127.0.0.1", True, headers,
+                            payload=data, admitted=True)
+                        body, status = result if isinstance(result, tuple) else (result, 200)
+                        raw = json.dumps(body).encode("utf-8")
+                        if status >= 400:
+                            raise urllib.error.HTTPError(req.full_url, status, "synthetic", {}, io.BytesIO(raw))
+                        return Response(raw)
+
+                    with patch.object(urllib.request, "urlopen", side_effect=urlopen):
+                        for grant in (False, 1, "true"):
+                            code, denied = module._http("POST", "/api/local-documents/search",
+                                                       {**payload, "authorize_search": grant})
+                            self.assertEqual(code, 403)
+                            self.assertFalse(denied["executed"])
+                            self.assertFalse(denied["authorization_inherited"])
+                        code, accepted = module._http("POST", "/api/local-documents/search",
+                                                     {**payload, "authorize_search": True})
+                        self.assertEqual(code, 200)
+                        self.assertTrue(accepted["executed"])
+                        self.assertGreater(accepted["match_count"], 0)
+                        self.assertTrue(accepted["receipt"]["verified"])
+                        code, denied = module._http("POST", "/api/local-documents/search", payload)
+                        self.assertEqual(code, 403)
+                        self.assertFalse(denied["authorization_inherited"])
+                        module._http("GET", "/api/ping")
+                        module._http("POST", "/api/local-documents/search-extra", payload)
+                    self.assertEqual([headers for _, headers, _ in calls[:5]], [self.headers] * 5)
+                    self.assertEqual([entry[1] for entry in calls[5:]], [{}, {}])
+                    self.assertEqual(calls[4][2], payload)
+            self.assertEqual(events, ["success", "success"])
+            self.assertEqual(fixture.read_text(encoding="utf-8"), "Synthetic needle in a compass.")
+
     @unittest.skipUnless(shutil.which("node"), "Node unavailable")
     def test_browser_local_search_headers_and_one_shot_grant(self):
         source = SOURCE.read_text(encoding="utf-8")

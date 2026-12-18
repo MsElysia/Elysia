@@ -38,7 +38,11 @@ def _http(method: str, path: str, body: dict | None = None, timeout: float = 180
         method=method,
         headers={"Content-Type": "application/json"} if body is not None else {},
     )
-    if path == "/api/chat" or path == "/api/conversations" or path.startswith(("/api/conversations/", "/api/composition/")):
+    # The fixture principal authenticates admission; authorize_search remains
+    # an independent, explicit field in each folder-search request body.
+    if path in ("/api/chat", "/api/conversations", "/api/local-documents/search") or path.startswith(
+        ("/api/conversations/", "/api/composition/")
+    ):
         req.add_header("X-Elysia-Identity", "dashboard-operator")
         req.add_header("X-Elysia-Token", TOKEN)
     try:

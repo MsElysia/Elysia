@@ -5,105 +5,69 @@
 import logging
 import asyncio
 import inspect
+from importlib import import_module
 import json
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Callable
 from datetime import datetime
 from threading import Lock
 
-try:
-    from .module_registry import ModuleRegistry
-    from .runtime_loop_core import RuntimeLoop
-    from .elysia_loop_core import ElysiaLoopCore
-    from .timeline_memory import TimelineMemory
-    from .global_task_queue import GlobalTaskQueue
-    from .conversation_context_manager import ConversationContextManager
-    from .memory import MemoryCore
-    from .persona_forge import PersonaForge
-    from .ask_ai import AskAI
-    from .voice_thread import VoiceThread
-    from .heartbeat import Heartbeat
-    from .runtime_bootstrap import RuntimeBootstrap
-    from .global_priority_registry import GlobalPriorityRegistry
-    from .task_assignment_engine import configure_task_assignment_engine
-    from .implementer.implementer_core import ImplementerCore
-    from .income_executor import IncomeExecutor
-    from .intelligent_task_distribution import IntelligentTaskDistribution
-    from .proposal_api import ProposalAPI
-    from .slave_deployment import SlaveDeployment
-    from .chatgpt_export_import import import_chatgpt_export
-    from .credit_spend_log import CreditSpendLog
-    from .error_handler import ErrorHandler
-    from .feedback_loop_core import FeedbackLoopCore
-    from .file_writer import FileWriter
-    from .mutation_autonomy_sandbox import SANDBOX_VERSION as MUTATION_SANDBOX_VERSION
-    from .ai_mutation_validator import AIMutationValidator, configure_ai_validator_integration
-    from .digital_safehouse import DigitalSafehouse
-    from .dream_engine import DreamEngine
-    from .mutation_sandbox import MutationSandbox
-    from .mutation_publisher import configure_mutation_publisher
-    from .mutation_review_manager import configure_mutation_review_manager
-    from .mutation_router import configure_mutation_router
-    from .eai_safety import configure_eai_safety_framework, load_eai_safety_config
-    from .review_queue import ReviewQueue
-    from .approval_store import ApprovalStore
-    from . import tool_executor as tool_executor_module
-    from .auto_module_creator import AutoModuleCreator
-    try:
-        from .ui_control_panel import UIControlPanel
-        UI_AVAILABLE = True
-    except ImportError:
-        UI_AVAILABLE = False
-        UIControlPanel = None
-except ImportError:
-    from module_registry import ModuleRegistry
-    from runtime_loop_core import RuntimeLoop
-    from elysia_loop_core import ElysiaLoopCore
-    from timeline_memory import TimelineMemory
-    from global_task_queue import GlobalTaskQueue
-    from conversation_context_manager import ConversationContextManager
-    from memory import MemoryCore
-    from persona_forge import PersonaForge
-    from ask_ai import AskAI
-    from voice_thread import VoiceThread
-    from heartbeat import Heartbeat
-    from runtime_bootstrap import RuntimeBootstrap
-    from global_priority_registry import GlobalPriorityRegistry
-    from task_assignment_engine import configure_task_assignment_engine
-    from implementer.implementer_core import ImplementerCore
-    from income_executor import IncomeExecutor
-    from intelligent_task_distribution import IntelligentTaskDistribution
-    from proposal_api import ProposalAPI
-    from slave_deployment import SlaveDeployment
-    from chatgpt_export_import import import_chatgpt_export
-    from credit_spend_log import CreditSpendLog
-    from error_handler import ErrorHandler
-    from feedback_loop_core import FeedbackLoopCore
-    from file_writer import FileWriter
-    from mutation_autonomy_sandbox import SANDBOX_VERSION as MUTATION_SANDBOX_VERSION
-    from ai_mutation_validator import AIMutationValidator, configure_ai_validator_integration
-    from digital_safehouse import DigitalSafehouse
-    from dream_engine import DreamEngine
-    from mutation_sandbox import MutationSandbox
-    from mutation_publisher import configure_mutation_publisher
-    from mutation_review_manager import configure_mutation_review_manager
-    from mutation_router import configure_mutation_router
-    from eai_safety import configure_eai_safety_framework, load_eai_safety_config
-    from review_queue import ReviewQueue
-    from approval_store import ApprovalStore
-    import tool_executor as tool_executor_module
-    try:
-        from auto_module_creator import AutoModuleCreator
-    except ImportError:
-        AutoModuleCreator = None
-    try:
-        from ui_control_panel import UIControlPanel
-        UI_AVAILABLE = True
-    except ImportError:
-        UI_AVAILABLE = False
-        UIControlPanel = None
+from .module_registry import ModuleRegistry
+from .runtime_loop_core import RuntimeLoop
+from .elysia_loop_core import ElysiaLoopCore
+from .timeline_memory import TimelineMemory
+from .global_task_queue import GlobalTaskQueue
+from .conversation_context_manager import ConversationContextManager
+from .memory import MemoryCore
+from .persona_forge import PersonaForge
+from .ask_ai import AskAI
+from .voice_thread import VoiceThread
+from .heartbeat import Heartbeat
+from .runtime_bootstrap import RuntimeBootstrap
+from .global_priority_registry import GlobalPriorityRegistry
+from .task_assignment_engine import configure_task_assignment_engine
+from .implementer.implementer_core import ImplementerCore
+from .income_executor import IncomeExecutor
+from .intelligent_task_distribution import IntelligentTaskDistribution
+from .proposal_api import ProposalAPI
+from .slave_deployment import SlaveDeployment
+from .credit_spend_log import CreditSpendLog
+from .error_handler import ErrorHandler
+from .feedback_loop_core import FeedbackLoopCore
+from .file_writer import FileWriter
+from .mutation_autonomy_sandbox import SANDBOX_VERSION as MUTATION_SANDBOX_VERSION
+from .ai_mutation_validator import AIMutationValidator
+from .digital_safehouse import DigitalSafehouse
+from .dream_engine import DreamEngine
+from .mutation_sandbox import MutationSandbox
+from .eai_safety import configure_eai_safety_framework, load_eai_safety_config
+from .review_queue import ReviewQueue
+from .approval_store import ApprovalStore
+from . import tool_executor as tool_executor_module
+from .auto_module_creator import AutoModuleCreator
 
 logger = logging.getLogger(__name__)
+
+# Dashboard dependencies are optional; preserve the real import failure.
+try:
+    from .ui_control_panel import UIControlPanel
+    UI_AVAILABLE = True
+except ImportError as exc:
+    UI_AVAILABLE = False
+    UIControlPanel = None
+    logger.debug("UIControlPanel unavailable: %s", exc)
+
+
+def _require_optional_import(module: str, symbol: str):
+    """Resolve the requested contract, never substitute a weaker capability."""
+    try:
+        imported = import_module(f".{module}", __package__)
+        return getattr(imported, symbol)
+    except (ImportError, AttributeError) as exc:
+        raise ImportError(
+            f"Optional capability unavailable: {module}.{symbol}: {exc}"
+        ) from exc
+
 
 
 class ToolExecutorSurface:
@@ -279,6 +243,7 @@ class ChatGptExportImportSurface:
     """Controlled surface for ChatGPT export ingestion utilities."""
 
     def __init__(self, default_output_dir: Path):
+        self._import_export = _require_optional_import("chatgpt_export_import", "import_chatgpt_export")
         self.default_output_dir = Path(default_output_dir)
         self.default_output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -300,7 +265,7 @@ class ChatGptExportImportSurface:
     ) -> Dict[str, Any]:
         output_dir = Path(out_dir) if out_dir else self.default_output_dir
         output_dir.mkdir(parents=True, exist_ok=True)
-        stats = import_chatgpt_export(
+        stats = self._import_export(
             Path(src_path),
             output_dir,
             limit=limit,
@@ -490,6 +455,8 @@ class SystemOrchestrator:
             logger.info("Initializing Elysia System")
             logger.info("=" * 60)
             
+            self._validate_optional_imports()
+
             # Initialize core infrastructure
             await self._initialize_core_components()
             
@@ -774,28 +741,42 @@ class SystemOrchestrator:
         self.eai_safety = self.eai_safety_framework
         logger.info("[OK] EAI safety framework initialized")
 
+    def _validate_optional_imports(self) -> None:
+        """Fail before initialization when a requested optional contract is absent."""
+        if not self.config.get("initialize_api_compat_components", True):
+            return
+        workflow = self.config.get("enable_mutation_workflow_components", False)
+        for feature, module, symbol in (
+            ("enable_chatgpt_export_import", "chatgpt_export_import", "import_chatgpt_export"),
+            ("enable_mutation_review_manager", "mutation_review_manager", "configure_mutation_review_manager"),
+            ("enable_mutation_router", "mutation_router", "configure_mutation_router"),
+            ("enable_mutation_publisher", "mutation_publisher", "configure_mutation_publisher"),
+        ):
+            default = workflow if feature.startswith("enable_mutation_") else False
+            if self.config.get(feature, default):
+                _require_optional_import(module, symbol)
+        if self.config.get("enable_ai_mutation_validator", False) and (
+            self.config.get("enable_mutation_review_manager", workflow)
+            or self.mutation_review_manager is not None
+        ):
+            _require_optional_import("ai_mutation_validator", "configure_ai_validator_integration")
+
     def _initialize_api_compatibility_components(self) -> None:
         """Initialize the API-facing legacy components expected by APIServer."""
         if not self.config.get("initialize_api_compat_components", True):
             logger.info("[SKIP] API compatibility components disabled by config")
             return
 
+        self._validate_optional_imports()
         logger.info("Initializing API compatibility components...")
         storage_root = self._compat_storage_root()
         self._initialize_review_approval_stores(storage_root)
 
-        try:
-            from .trust_registry import TrustRegistry
-            from .master_slave_controller import MasterSlaveController
-            from .revenue_sharing import RevenueSharing
-            from .franchise_manager import FranchiseManager
-            from .mutation_engine import MutationEngine
-        except ImportError:
-            from trust_registry import TrustRegistry
-            from master_slave_controller import MasterSlaveController
-            from revenue_sharing import RevenueSharing
-            from franchise_manager import FranchiseManager
-            from mutation_engine import MutationEngine
+        from .trust_registry import TrustRegistry
+        from .master_slave_controller import MasterSlaveController
+        from .revenue_sharing import RevenueSharing
+        from .franchise_manager import FranchiseManager
+        from .mutation_engine import MutationEngine
 
         self._initialize_eai_safety_framework(storage_root)
 
@@ -891,7 +872,7 @@ class SystemOrchestrator:
         )
 
         if enable_review_manager and self.mutation_review_manager is None:
-            self.mutation_review_manager = configure_mutation_review_manager(
+            self.mutation_review_manager = _require_optional_import("mutation_review_manager", "configure_mutation_review_manager")(
                 trust_registry=self.trust_registry,
                 mutation_engine=self.mutation_engine,
                 eai_safety=self.eai_safety_framework,
@@ -909,7 +890,7 @@ class SystemOrchestrator:
                     "[SKIP] MutationRouter requested but MutationReviewManager is disabled/unavailable"
                 )
             else:
-                self.mutation_router = configure_mutation_router(
+                self.mutation_router = _require_optional_import("mutation_router", "configure_mutation_router")(
                     review_manager=self.mutation_review_manager,
                     mutation_engine=self.mutation_engine,
                     guardian=self.guardian_core,
@@ -917,7 +898,7 @@ class SystemOrchestrator:
                 logger.info("[OK] MutationRouter compatibility surface initialized")
 
         if enable_publisher and self.mutation_publisher is None:
-            self.mutation_publisher = configure_mutation_publisher(
+            self.mutation_publisher = _require_optional_import("mutation_publisher", "configure_mutation_publisher")(
                 mutation_engine=self.mutation_engine,
                 guardian=self.guardian_core,
                 codebase_path=str(
@@ -1016,7 +997,7 @@ class SystemOrchestrator:
             logger.info("[OK] AIMutationValidator compatibility surface initialized")
             if self.mutation_review_manager is not None:
                 try:
-                    configure_ai_validator_integration(
+                    _require_optional_import("ai_mutation_validator", "configure_ai_validator_integration")(
                         review_manager=self.mutation_review_manager,
                         mutation_engine=self.mutation_engine,
                         guardian=self.guardian_core,
@@ -1196,10 +1177,7 @@ class SystemOrchestrator:
             return
 
         logger.info("  -> Creating AutoModuleCreator...")
-        try:
-            from .trust_eval_action import TrustEvalAction
-        except ImportError:
-            from trust_eval_action import TrustEvalAction
+        from .trust_eval_action import TrustEvalAction
 
         trust_eval = TrustEvalAction() if hasattr(self, 'trust_eval') else None
         self.auto_module_creator = AutoModuleCreator(

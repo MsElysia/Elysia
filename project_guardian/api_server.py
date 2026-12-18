@@ -16,8 +16,9 @@ try:
 except ImportError:
     CORS = None
 
+from .system_orchestrator import SystemOrchestrator
+
 try:
-    from .system_orchestrator import SystemOrchestrator
     from .mutation_engine import MutationEngine
     from .trust_registry import TrustRegistry
     from .franchise_manager import FranchiseManager
@@ -29,7 +30,6 @@ try:
     except Exception:
         ui_app_module = None
 except ImportError:
-    from system_orchestrator import SystemOrchestrator
     from mutation_engine import MutationEngine
     from trust_registry import TrustRegistry
     from franchise_manager import FranchiseManager

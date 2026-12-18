@@ -8,10 +8,7 @@ import sys
 import json
 from pathlib import Path
 
-try:
-    from .system_orchestrator import SystemOrchestrator
-except ImportError:
-    from system_orchestrator import SystemOrchestrator
+from .system_orchestrator import SystemOrchestrator
 
 # Configure logging
 try:

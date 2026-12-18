@@ -204,7 +204,7 @@ def test_first_homepage_send_persists_without_start_new(tmp_path, monkeypatch):
     assert receipt['status'] == 'completed'
     assert receipt['sha256'] == hashlib.sha256(raw).hexdigest()
     before = memory_path.read_bytes()
-    response = panel.app.test_client().post('/api/chat', json={
+    response = panel.app.test_client().post('/api/chat', headers=_auth(panel), json={
         'message': 'Hello Elysia', 'use_local_model': True,
     })
     assert response.status_code == 200, response.get_json()
@@ -257,7 +257,7 @@ def test_failed_history_write_cannot_report_success(tmp_path, monkeypatch):
         raise OSError('synthetic full disk')
     monkeypatch.setattr(ConversationStore, 'append_message', fail)
     panel = _panel(_memory(tmp_path / 'memory.json'), config={'contained_startup': True, 'disposable_root': str(tmp_path)})
-    response = panel.app.test_client().post('/api/chat', json={'message': 'Hello Elysia', 'use_local_model': True})
+    response = panel.app.test_client().post('/api/chat', headers=_auth(panel), json={'message': 'Hello Elysia', 'use_local_model': True})
     assert response.status_code == 503
     assert response.get_json()['success'] is False
     assert response.get_json()['conversation_saved'] is False

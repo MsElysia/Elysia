@@ -60,7 +60,7 @@ class FactAssociationCircuit(unittest.TestCase):
                 return {"done":True,"model":model,"message":{"content":json.dumps(answer)}}
             raise AssertionError((method,path))
         with patch.dict(os.environ,ELYSIA_LOCAL_MODEL=model),patch.object(self.model,"_request",side_effect=wire):
-            result=self.scope["_contained_local_model_chat"](self.panel,question,allow_calculator=False,conversation_id=self.cid)
+            result=self.scope["_contained_local_model_chat"](self.panel,question,operator_headers={"X-Elysia-Identity":"dashboard-operator", "X-Elysia-Token":self.panel._dashboard_operator_token()},allow_calculator=False,conversation_id=self.cid)
         self.assertTrue(result["success"],result)
         self.assertEqual(len(captured),1)
         self.assertEqual(result["evidence_supplied"],captured[0]["evidence"])

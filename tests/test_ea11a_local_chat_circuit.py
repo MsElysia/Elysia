@@ -199,7 +199,7 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
         start = perf_counter()
         omit_citations[0] = withhold_citations
         try:
-            response = host.app.test_client().post("/api/chat", json=body)
+            response = host.app.test_client().post("/api/chat", headers=_auth(host), json=body)
         finally:
             omit_citations[0] = False
         elapsed_ms = (perf_counter() - start) * 1000
@@ -348,7 +348,7 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
     unavailable[0] = True
     count = len(captured)
     response = restored.app.test_client().post(
-        "/api/chat", json={"message": DOC_QUERY, "use_local_model": True},
+        "/api/chat", headers=_auth(restored), json={"message": DOC_QUERY, "use_local_model": True},
     )
     assert response.status_code == 503, response.get_json()
     failed = response.get_json()

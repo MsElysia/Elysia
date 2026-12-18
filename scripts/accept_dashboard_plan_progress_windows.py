@@ -47,6 +47,9 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 300.
         if body is not None
         else {"Accept": "application/json"},
     )
+    if path == "/api/chat":
+        req.add_header("X-Elysia-Identity", "dashboard-operator")
+        req.add_header("X-Elysia-Token", TOKEN)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")

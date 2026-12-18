@@ -252,7 +252,7 @@ class DocumentSearchBudgetTests(unittest.TestCase):
                 os.environ, {'ELYSIA_LOCAL_MODEL': 'fixture'}), patch.object(
                 LocalOllama, 'generate', side_effect=AssertionError('model must not run')) as gen:
             response, status = scope['_contained_local_model_chat'](
-                panel, 'Meridian cobalt', allow_calculator=False)
+                panel, 'Meridian cobalt', operator_headers={'X-Elysia-Identity': 'dashboard-operator', 'X-Elysia-Token': 'offline'}, allow_calculator=False)
         self.assertEqual(status, 503)
         self.assertFalse(response['success'])
         self.assertIn('incomplete', response['error'])

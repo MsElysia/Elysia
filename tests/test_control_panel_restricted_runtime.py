@@ -109,7 +109,7 @@ const requests = [];
 let failNext = false;
 function fetch(url, options) {
     if (options && options.method === 'POST') {
-        requests.push({url, body: JSON.parse(options.body)});
+        requests.push({url, headers: options.headers, body: JSON.parse(options.body)});
         if (failNext) {
             failNext = false;
             return Promise.reject(new Error('synthetic connection failure'));
@@ -145,6 +145,8 @@ async function check() {
     failNext = true;
     assert.equal(pressEnter(), true);
     assert.equal(requests[0].url, '/api/chat');
+    assert.equal(requests[0].headers['X-Elysia-Identity'], 'dashboard-operator');
+    assert.ok(requests[0].headers['X-Elysia-Token']);
     assert.equal(requests[0].body.allow_calculator, true);
     assert.equal(requests[0].body.allow_documents_search, true);
     assert.equal(calculator.checked || documents.checked, false);
@@ -389,7 +391,7 @@ def test_saved_fact_lookup_rendered_handler(tmp_path):
     other = _panel(_memory(tmp_path / "other.json"))
     assert 'id="saved-facts-lookup"' not in other.app.test_client().get("/").get_data(as_text=True)
     wide = _panel(_memory(tmp_path / "wide.json"), host="0.0.0.0", config={"contained_startup": True})
-    assert 'id="saved-facts-lookup"' not in wide.app.test_client().get("/").get_data(as_text=True)
+    assert wide.app.test_client().get("/").status_code == 403
     script = re.search(r"<script>(.*?)</script>", html, flags=re.S).group(1)
     handlers = []
     for name in ("lookupSavedFacts", "sendLocalModelChat", "sendHomeChat"):
@@ -472,6 +474,8 @@ async function check() {
     assert.match(result.textContent, /unexpected response/);
     assert.equal(window._chatPending, false);
     window.sendHomeChat();
+    assert.equal(requests.at(-1).headers["X-Elysia-Identity"], "dashboard-operator");
+    assert.equal(requests.at(-1).headers["X-Elysia-Token"], "synthetic-token-only");
     assert.equal(requests.at(-1).body.use_local_model, true);
     assert.equal(requests.at(-1).body.allow_calculator, false);
     assert.equal(requests.at(-1).body.allow_documents_search, false);
@@ -512,7 +516,7 @@ def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
                             headers=_auth(panel), json={"statement": CORRECTED})
     assert corrected.status_code == 200
     before = path.read_bytes()
-    model = client.post("/api/chat", json={"message": OTHER_WORDING, "use_local_model": True})
+    model = client.post("/api/chat", headers=_auth(panel), json={"message": OTHER_WORDING, "use_local_model": True})
     assert model.status_code == 503
     lookup = {"message": OTHER_WORDING, "use_local_model": False, "saved_facts_only": True}
     headers = _auth(panel)

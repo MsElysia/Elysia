@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ PY = Path(r"C:\Users\Owner\Project guardian\.venv\Scripts\python.exe")
 HOST = "127.0.0.1"
 PORT = 5068
 MODEL = os.environ.get("ELYSIA_LOCAL_MODEL", "llama3.2:3b")
+TOKEN = secrets.token_urlsafe(32)
 EVIDENCE = ROOT / "docs" / "evidence" / "native-windows-capability-awareness.json"
 
 
@@ -28,6 +30,9 @@ def http_json(method: str, path: str, body: dict | None = None, timeout: float =
         method=method,
         headers={"Content-Type": "application/json", "Accept": "application/json"},
     )
+    if path == "/api/chat":
+        req.add_header("X-Elysia-Identity", "dashboard-operator")
+        req.add_header("X-Elysia-Token", TOKEN)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
@@ -71,7 +76,7 @@ def main() -> int:
     env["TEMP"] = str(store / "temp")
     env["TMP"] = str(store / "temp")
     env["ELYSIA_LOCAL_MODEL"] = MODEL
-    env["ELYSIA_DASHBOARD_OPERATOR_TOKEN"] = "accept-capability-awareness-20261029"
+    env["ELYSIA_DASHBOARD_OPERATOR_TOKEN"] = TOKEN
     (store / "temp").mkdir(parents=True, exist_ok=True)
     (store / "memory").mkdir(parents=True, exist_ok=True)
 

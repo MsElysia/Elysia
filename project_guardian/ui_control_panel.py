@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -1842,8 +1843,9 @@ CONTROL_PANEL_TEMPLATE = """
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a message first.'; return; }
+            if (CONTAINED_DASHBOARD && !restrictedReady()) { if (el) el.textContent = 'Chat unavailable: operator authentication required.'; return; }
             if (el) el.textContent = 'Sending...';
-            fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: msg }) })
+            fetch('/api/chat', { method: 'POST', headers: CONTAINED_DASHBOARD ? restrictedHeaders() : { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: msg }) })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (el) el.textContent = data.reply || data.error || JSON.stringify(data);
@@ -3628,6 +3630,7 @@ CONTROL_PANEL_TEMPLATE = """
             const documentsGrant = document.getElementById('allow-documents-search');
             const docsFolder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
             const sel = document.getElementById('conversation-select');
+            if (!restrictedReady()) { if (el) el.textContent = 'Chat unavailable: operator authentication required.'; return; }
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a message first.'; return; }
             window._chatPending = true;
             if (el) el.textContent = 'Asking local model...';
@@ -3644,7 +3647,7 @@ CONTROL_PANEL_TEMPLATE = """
             if (documentsGrant) documentsGrant.checked = false;
             fetch('/api/chat', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: restrictedHeaders(),
                 body: JSON.stringify(body)
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
@@ -3801,7 +3804,8 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.searchMemories = function() {
             const query = document.getElementById('memory-search').value;
-            fetch('/api/memory/search?q=' + encodeURIComponent(query))
+            if (CONTAINED_DASHBOARD && !restrictedReady()) { addLog('Memory search unavailable: operator authentication required.', 'error'); return; }
+            fetch('/api/memory/search?q=' + encodeURIComponent(query), {headers: CONTAINED_DASHBOARD ? restrictedHeaders() : {}})
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     const results = document.getElementById('memory-results');
@@ -4708,15 +4712,24 @@ class UIControlPanel:
         def index():
             identity = ""
             token = ""
-            if self._restricted_routes_enabled():
+            local_bind = self._restricted_routes_enabled()
+            if local_bind or self._contained_startup_active():
+                # Never provision the process credential to a nonlocal peer
+                # or a request addressed to a nonloopback host.
+                try:
+                    local_host = _is_loopback_addr(urlsplit("//" + request.host).hostname)
+                except ValueError:
+                    local_host = False
+                if not local_bind or not _is_loopback_addr(request.remote_addr) or not local_host:
+                    return jsonify({"success": False, "error": "forbidden"}), 403
                 identity = _DASHBOARD_OPERATOR_IDENTITY
                 token = self._dashboard_operator_token()
             return render_template_string(
                 CONTROL_PANEL_TEMPLATE,
                 restricted_identity=identity,
                 restricted_token=token,
-                contained_dashboard=bool((getattr(self.orchestrator, 'config', None) or {}).get('contained_startup')),
-            )
+                contained_dashboard=self._contained_startup_active(),
+            ), 200, {"Cache-Control": "no-store"}
         
         @self.app.route('/favicon.ico')
         def favicon():
@@ -6647,6 +6660,11 @@ class UIControlPanel:
         @self.app.route('/api/chat', methods=['POST'])
         def api_chat():
             """Chat. Contained sessions read durable restricted facts; optional local Ollama path."""
+            contained = self._contained_startup_active()
+            if contained:
+                denial = self._contained_data_admission_failure()
+                if denial is not None:
+                    return denial
             try:
                 data = request.get_json() or {}
                 message = (data.get('message') or '').strip()
@@ -6655,13 +6673,8 @@ class UIControlPanel:
                 use_local_model = data.get("use_local_model") is True
                 saved_facts_only = data.get("saved_facts_only") is True
                 if saved_facts_only:
-                    if use_local_model or not self._contained_startup_active():
+                    if use_local_model or not contained:
                         return jsonify({"success": False, "error": "saved-fact lookup requires contained startup without a model", "reply": None, "provider": "none"}), 400
-                    if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
-                        return jsonify({"success": False, "error": "saved-fact lookup requires loopback bind and peer", "reply": None, "provider": "none"}), 403
-                    auth_failure = self._dashboard_operator_auth_failure()
-                    if auth_failure is not None:
-                        return auth_failure
                 allow_calculator = data.get("allow_calculator") is True
                 allow_documents_search = data.get("allow_documents_search") is True
                 documents_folder = data.get("documents_folder")
@@ -6673,10 +6686,15 @@ class UIControlPanel:
                 task_update = data.get("task_update")
                 if task_update is not None and not isinstance(task_update, dict):
                     return jsonify({"success": False, "error": "invalid task_update"}), 400
-                if self._contained_startup_active():
+                if contained:
+                    operator_headers = {
+                        "X-Elysia-Identity": request.headers.get("X-Elysia-Identity", ""),
+                        "X-Elysia-Token": request.headers.get("X-Elysia-Token", ""),
+                    }
                     if use_local_model:
                         return self._contained_local_model_chat(
                             message,
+                            operator_headers=operator_headers,
                             allow_calculator=allow_calculator,
                             allow_documents_search=allow_documents_search,
                             documents_folder=documents_folder,
@@ -6696,13 +6714,7 @@ class UIControlPanel:
                     result = adapter.handle(
                         "POST",
                         "/api/restricted/v1/facts/retrieve",
-                        headers={
-                            "X-Elysia-Identity": request.headers.get("X-Elysia-Identity", ""),
-                            "X-Elysia-Token": request.headers.get("X-Elysia-Token", ""),
-                        } if saved_facts_only else {
-                            "X-Elysia-Identity": _DASHBOARD_OPERATOR_IDENTITY,
-                            "X-Elysia-Token": self._dashboard_operator_token(),
-                        },
+                        headers=operator_headers,
                         body={"query": message},
                     )
                     body = result.body if isinstance(result.body, dict) else {}
@@ -6958,6 +6970,10 @@ class UIControlPanel:
         @self.app.route('/api/memory/search')
         def search_memory():
             """Search memories. Forces load (memory-detail route). Bounded by limit param (default 10)."""
+            if self._contained_startup_active():
+                denial = self._contained_data_admission_failure()
+                if denial is not None:
+                    return denial
             try:
                 query = request.args.get('q', '')
                 try:
@@ -7768,6 +7784,18 @@ class UIControlPanel:
             }), 401
         return None
 
+    def _contained_data_admission_failure(self):
+        """Require the existing local dashboard principal before contained data access."""
+        if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
+            return jsonify({
+                "success": False,
+                "error": "forbidden",
+                "detail": "contained data requires a loopback dashboard and peer",
+                "reply": None,
+                "provider": "none",
+            }), 403
+        return self._dashboard_operator_auth_failure()
+
     def _contained_startup_active(self) -> bool:
         config = getattr(self.orchestrator, "config", None)
         return isinstance(config, dict) and bool(config.get("contained_startup"))
@@ -7914,6 +7942,7 @@ class UIControlPanel:
         self,
         message: str,
         *,
+        operator_headers: Dict[str, str],
         allow_calculator: bool,
         allow_documents_search: bool = False,
         documents_folder: Optional[str] = None,
@@ -8002,10 +8031,8 @@ class UIControlPanel:
                 "provider": "none",
             }), 503
 
-        headers = {
-            "X-Elysia-Identity": _DASHBOARD_OPERATOR_IDENTITY,
-            "X-Elysia-Token": self._dashboard_operator_token(),
-        }
+        # The route authenticated these caller-supplied headers before dispatch.
+        headers = operator_headers
         # Authorization is request-scoped only — never loaded from conversation state.
         scopes = {"local.chat", "memory.read"}
         if allow_calculator:

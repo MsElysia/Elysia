@@ -241,6 +241,7 @@ def main() -> int:
                 "use_local_model": True,
                 "allow_calculator": False,
             },
+            headers=restricted(),
             timeout=120.0,
         )
         reply = (chat.get("reply") or "").strip()
@@ -268,6 +269,7 @@ def main() -> int:
                 "use_local_model": True,
                 "allow_calculator": False,
             },
+            headers=restricted(),
             timeout=120.0,
         )
         teach_ok = st == 201 and bool(fact_id) and "zyphora" in (body_b.get("reply") or "").casefold()
@@ -625,6 +627,7 @@ def main() -> int:
                 "use_local_model": True,
                 "allow_calculator": False,
             },
+            headers=restricted(),
             timeout=120.0,
         )
         reply_m = (body_m.get("reply") or "").casefold()
@@ -640,6 +643,7 @@ def main() -> int:
                 "use_local_model": True,
                 "allow_calculator": False,
             },
+            headers=restricted(),
             timeout=120.0,
         )
         no_inherit = not (denied_after.get("tools_executed") or [])

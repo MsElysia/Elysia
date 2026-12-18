@@ -88,7 +88,8 @@ class StructuredMemoryAnswerChat(unittest.TestCase):
         prior_messages = self.store().get(self.cid)["messages"]
         with patch.object(self.model, "_request", side_effect=offline_request):
             result = self.scope["_contained_local_model_chat"](
-                self.panel, question, allow_calculator=False, conversation_id=self.cid)
+                self.panel, question, operator_headers={"X-Elysia-Identity": "dashboard-operator", "X-Elysia-Token": "offline"},
+                allow_calculator=False, conversation_id=self.cid)
         self.assertEqual(len(captured), 1)
         if expect_error:
             self.assertIsInstance(result, tuple, result)
@@ -250,7 +251,8 @@ class StructuredMemoryAnswerChat(unittest.TestCase):
         self.withheld(LOOKUP, {"answer":"The saved price was $9876.", "citations":[self.citation(source)]})
         with patch.object(self.model, "generate", return_value='{"answer":"Draft."}') as gen:
             response = self.scope["_contained_local_model_chat"](
-                self.panel, "Draft a summary for Atlas.", allow_calculator=False, conversation_id=self.cid)
+                self.panel, "Draft a summary for Atlas.", operator_headers={"X-Elysia-Identity": "dashboard-operator", "X-Elysia-Token": "offline"},
+                allow_calculator=False, conversation_id=self.cid)
         self.assertTrue(response["success"])
         self.assertNotIn("$9876", str(gen.call_args))
 

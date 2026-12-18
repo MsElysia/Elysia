@@ -220,7 +220,7 @@ def main() -> int:
 
         # I — retrieval still works after restart
         status_r, body_r = http_json(
-            "POST", "/api/chat", {"message": "crystal bridges Zyphora fictional river"}
+            "POST", "/api/chat", {"message": "crystal bridges Zyphora fictional river"}, headers=rh
         )
         i_pass = status_r == 200 and body_r.get("provider") == "restricted-memory"
         results["acceptance"]["I"] = {

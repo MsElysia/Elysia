@@ -1,0 +1,209 @@
+"""Contained local-context destination boundary, entirely synthetic/offline."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from project_guardian import local_memory_chat as chat
+import test_structured_memory_answer as fixtures
+
+PRIVATE = (
+    "synthetic-credential-4417", "synthetic-private-address-4417",
+    "synthetic-medical-record-4417", "synthetic-project-code-4417",
+    "synthetic-history-4417", "synthetic-task-4417", "synthetic-tool-4417",
+    "synthetic-store-path-4417", "synthetic-source-hash-4417",
+)
+HEADERS = {"X-Elysia-Identity": "dashboard-operator", "X-Elysia-Token": "offline"}
+
+def grant(*extra):
+    return chat.ManualAuthorization("offline-request", True, True,
+        frozenset(("local.chat", "memory.read", *extra)))
+
+def synthetic_messages():
+    return [
+        {"role":"system","content":"Host instructions"},
+        {"role":"user","content":chat.canonical({
+            "question": PRIVATE[0],
+            "context_bundle": {"schema":"elysia.local-context.v1",
+                "evidence":[{"text":PRIVATE[1], "metadata":PRIVATE[2],
+                             "project":PRIVATE[3], "source_sha256":PRIVATE[8]}],
+                "memory_store":{"filepath":PRIVATE[7]}},
+            "recent_conversation":[{"role":"user","content":PRIVATE[4]}],
+            "continuity":{"task":PRIVATE[5]}, "capabilities":[{"name":PRIVATE[6]}],
+        })},
+        {"role":"assistant","content":PRIVATE[2]},
+        {"role":"user","content":PRIVATE[6]},
+    ]
+
+class DestinationContract(unittest.TestCase):
+    def setUp(self):
+        for target in ("socket.create_connection","socket.socket.connect",
+                       "http.client.HTTPConnection.connect"):
+            blocked=self.enterContext(patch(target,side_effect=AssertionError("offline only")))
+            self.addCleanup(blocked.assert_not_called)
+
+    def test_destination_switch_and_retry_default_deny(self):
+        messages=synthetic_messages()
+        calls={"local-ollama":[], "openai":[], "openrouter":[]}
+        def attempt(destination, policy, rows):
+            # Deliberately fake adapters. No provider imports or transports.
+            projected=chat.project_context_for_destination(destination, policy, rows)
+            calls[destination].append(chat.canonical(projected))
+            if destination == "local-ollama":
+                raise RuntimeError("synthetic primary adapter unavailable")
+        with self.assertRaisesRegex(RuntimeError,"synthetic primary adapter unavailable"):
+            attempt("local-ollama",grant(),messages)
+        before=calls["local-ollama"][0]
+        self.assertEqual(before,chat.canonical(messages))
+        for destination in ("openai","openrouter","openai","openrouter"):
+            for rows in (messages, messages+[{"role":"assistant","content":PRIVATE[0]}]):
+                # Neither a local grant nor invented remote scopes can authorize export.
+                with self.assertRaisesRegex(chat.ChatBoundaryError,"remote context disclosure denied") as denied:
+                    attempt(destination,grant("cloud.chat","openai.context","openrouter.context"),rows)
+                self.assertFalse(any(value in str(denied.exception) for value in PRIVATE))
+        self.assertEqual(calls["openai"],[])
+        self.assertEqual(calls["openrouter"],[])
+        self.assertEqual(chat.canonical(messages),before)
+        projected=chat.project_context_for_destination("local-ollama",grant(),messages)
+        projected[0]["content"]="modified by fake adapter"
+        self.assertEqual(chat.canonical(messages),before)
+
+    def test_malformed_destination_and_policy_fail_closed(self):
+        for dest in ("", "LOCAL-OLLAMA", "ollama", "https://127.0.0.1", None, {}, PRIVATE[0]):
+            with self.subTest(dest=dest):
+                with self.assertRaisesRegex(chat.ChatBoundaryError,"unknown context destination") as denied:
+                    chat.project_context_for_destination(dest,grant(),synthetic_messages())
+                self.assertNotIn(PRIVATE[0],str(denied.exception))
+        for malformed in (None, {}, object(),
+                chat.ManualAuthorization("",True,True,frozenset(("local.chat","memory.read"))),
+                chat.ManualAuthorization("offline",True,True,"local.chat memory.read"),
+                chat.ManualAuthorization("offline",1,True,frozenset(("local.chat","memory.read"))),
+                chat.ManualAuthorization("offline",True,False,frozenset(("local.chat","memory.read"))),
+                chat.ManualAuthorization("offline",True,True,frozenset(("local.chat",)))):
+            with self.subTest(policy=type(malformed)):
+                with self.assertRaises(chat.ChatBoundaryError):
+                    chat.project_context_for_destination("local-ollama",malformed,synthetic_messages())
+                with self.assertRaises(chat.ChatBoundaryError):
+                    chat.project_context_for_destination("openai",malformed,synthetic_messages())
+
+    def test_denial_does_not_inspect_or_serialize_payload_and_local_budget(self):
+        class NeverInspect:
+            def __iter__(self):
+                raise AssertionError("denied payload inspected")
+            def __repr__(self):
+                raise AssertionError("denied payload logged")
+        for dest in ("openai","openrouter","unknown"):
+            with self.assertRaises(chat.ChatBoundaryError):
+                chat.project_context_for_destination(dest,grant(),NeverInspect())
+        for rows in ([], [{"role":"user","content":None}],
+                     [{"role":"user","content":"hello","metadata":PRIVATE[0]}],
+                     [{"role":"user","content":"x"*chat.PROMPT_BYTE_CAP}]):
+            with self.assertRaises(chat.ChatBoundaryError):
+                chat.project_context_for_destination("local-ollama",grant(),rows)
+
+class ActualContainedContract(unittest.TestCase):
+    setUpClass=classmethod(fixtures.StructuredMemoryAnswerChat.setUpClass.__func__)
+    setUp=fixtures.StructuredMemoryAnswerChat.setUp
+    store=fixtures.StructuredMemoryAnswerChat.store
+    save=fixtures.StructuredMemoryAnswerChat.save
+    ask_wire=fixtures.StructuredMemoryAnswerChat.ask_wire
+
+    def test_actual_local_context_projection_and_stale_evidence(self):
+        source=self.save(125)
+        question=fixtures.LOOKUP
+        original=chat.project_context_for_destination
+        seen=[]
+        def observe(destination,policy,messages):
+            result=original(destination,policy,messages)
+            self.assertEqual(destination,"local-ollama")
+            self.assertEqual(chat.canonical(result),chat.canonical(messages))
+            seen.append(result)
+            return result
+        with patch.object(chat,"project_context_for_destination",side_effect=observe):
+            result,_=self.ask_wire(question,lambda bundle:{
+                "answer":"The saved price was $125.",
+                "citations":[{"source_id":source,"revision":1}]})
+        self.assertEqual(len(seen),1)
+        payload=json.loads(seen[0][1]["content"])
+        self.assertEqual(payload["context_bundle"]["evidence"],result["evidence_supplied"])
+        self.assertEqual(payload["context_bundle"]["schema"],"elysia.local-context.v1")
+        self.assertLessEqual(len(chat.canonical(seen[0]).encode()),chat.PROMPT_BYTE_CAP)
+        self.assertLessEqual(len(chat.canonical(result["evidence_supplied"]).encode()),chat.EVIDENCE_BYTE_CAP)
+        self.assertFalse(result["tools_executed"])
+        self.save(275,source)
+        # A previously projected local payload is not a permit to export stale evidence.
+        for dest in ("openai","openrouter"):
+            with self.assertRaises(chat.ChatBoundaryError):
+                original(dest,grant(),seen[0])
+        self.cid=self.store().create()["conversation_id"]
+        result,_=self.ask_wire(question,lambda bundle:{
+            "answer":"The saved price was $275.",
+            "citations":[{"source_id":source,"revision":2}]})
+        self.assertEqual(result["answer_sources"][0]["revision"],2)
+
+    def test_actual_retry_and_tool_result_each_projected(self):
+        root=Path(self.adapter.memory.filepath).parent
+        folder=root/"docs";folder.mkdir()
+        (folder/"atlas.txt").write_text("Atlas synthetic workshop price was 125.",encoding="utf-8")
+        bundle=chat.build_context_from_adapter(self.adapter,"Search the Atlas file",HEADERS)
+        model=self.model("fixture")
+        original=chat.project_context_for_destination
+        projected=[];wire=[]
+        def observe(destination,policy,messages):
+            result=original(destination,policy,messages)
+            projected.append(chat.canonical(result))
+            return result
+        def offline(method,path,payload=None):
+            if path=="/api/tags":return {"models":[{"name":"fixture"}]}
+            if path=="/api/show":return {"model_info":{"general.architecture":"fixture"}}
+            if path=="/api/chat":
+                wire.append(chat.canonical(payload["messages"]))
+                proposals=[{"answer":"Skipped the search."},
+                           {"tool":"local.documents.search","arguments":{"query":"Atlas"}},
+                           {"answer":"Atlas synthetic workshop price was 125 (atlas.txt)."}]
+                return {"done":True,"model":"fixture","message":{"content":json.dumps(proposals[len(wire)-1])}}
+            raise AssertionError(path)
+        with patch.object(chat,"project_context_for_destination",side_effect=observe),patch.object(self.model,"_request",side_effect=offline):
+            result=chat.converse_bundle(bundle,"Search the Atlas file",grant("documents.search"),model,document_folder=str(folder))
+        self.assertEqual(len(projected),3)
+        self.assertEqual(projected,wire)
+        self.assertTrue(result["document_search_verified"])
+        for rows in wire:
+            self.assertLessEqual(len(rows.encode()),chat.PROMPT_BYTE_CAP)
+            for dest in ("openai","openrouter"):
+                with self.assertRaises(chat.ChatBoundaryError):
+                    original(dest,grant(),json.loads(rows))
+
+    def test_actual_local_failure_does_not_reach_fallback_or_persist_answer(self):
+        self.save(125)
+        before=Path(self.adapter.memory.filepath).read_bytes()
+        prior=self.store().get(self.cid)["messages"]
+        original=chat.project_context_for_destination
+        with patch.object(chat,"project_context_for_destination",wraps=original) as gate,patch.object(
+                self.model,"_request",side_effect=chat.ChatBoundaryError("local model unavailable")) as wire:
+            response=self.scope["_contained_local_model_chat"](
+                self.panel,fixtures.LOOKUP,allow_calculator=False,conversation_id=self.cid)
+        self.assertEqual(response[1],503)
+        self.assertFalse(response[0]["success"])
+        self.assertEqual([call.args[0] for call in gate.call_args_list],["local-ollama"])
+        wire.assert_called_once_with("GET","/api/tags")
+        history=self.store().get(self.cid)["messages"]
+        self.assertEqual(history[:len(prior)],prior)
+        self.assertEqual([(m["role"],m["content"]) for m in history[len(prior):]],
+                         [("user",fixtures.LOOKUP)])
+        self.assertEqual(Path(self.adapter.memory.filepath).read_bytes(),before)
+
+    def test_production_gate_stays_exact_and_tools_are_not_granted(self):
+        class FakeRemote:
+            def generate(self,*args,**kwargs):
+                raise AssertionError("remote adapter must not be called")
+        bundle=chat.build_context_from_adapter(self.adapter,"Search the Atlas file",HEADERS)
+        for model in (FakeRemote(),type("Subclass",(self.model,),{})("fixture")):
+            with self.assertRaisesRegex(chat.ChatBoundaryError,"strict local model required"):
+                chat.converse_bundle(bundle,"Search the Atlas file",grant(),model)
+        result,_=self.ask_wire("Search the Atlas file",lambda _: {
+            "tool":"local.documents.search","arguments":{"query":"Atlas"}})
+        self.assertFalse(result["tools_executed"])
+        self.assertIn("did not authorize",result["reply"])

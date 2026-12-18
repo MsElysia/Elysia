@@ -99,6 +99,63 @@ class ManualAuthorization:
             raise ChatBoundaryError("manual authorization required: " + scope)
 
 
+def _require_local_context_authorization(authorization: ManualAuthorization) -> None:
+    """Only the existing, typed, host-issued per-request scope decision applies."""
+    if (type(authorization) is not ManualAuthorization
+            or type(authorization.request_id) is not str
+            or not authorization.request_id.strip()
+            or type(authorization.scopes) is not frozenset
+            or any(type(scope) is not str for scope in authorization.scopes)):
+        raise ChatBoundaryError("malformed manual authorization")
+    authorization.require("local.chat")
+    authorization.require("memory.read")
+
+
+def project_context_for_destination(
+    destination: str,
+    authorization: ManualAuthorization,
+    messages: Sequence[Mapping[str, str]],
+) -> list[dict[str, str]]:
+    """Project the existing contained prompt for exactly one destination attempt.
+
+    Input is the complete model-facing envelope, including the existing
+    elysia.local-context.v1 bundle, raw turn, history, continuity, metadata,
+    and any retry or tool-result messages. All are disclosed locally only
+    under the existing local.chat/memory.read grant. No current contained
+    authority expresses per-provider data classification/disclosure consent:
+    remote destinations get no payload at all, even when input is empty.
+    Unknown destinations also fail closed. No content or caller-supplied
+    destination is included in denial diagnostics.
+
+    A projection is not transport authorization or reusable across providers.
+    Every fresh attempt must call this function with its actual destination;
+    this slice does not enable a remote adapter or change the local gate.
+    """
+    if type(destination) is not str:
+        raise ChatBoundaryError("unknown context destination")
+    if destination in ("openai", "openrouter"):
+        raise ChatBoundaryError("remote context disclosure denied: no contained per-provider authority")
+    if destination != "local-ollama":
+        raise ChatBoundaryError("unknown context destination")
+    _require_local_context_authorization(authorization)
+
+    # Local view preserves the existing exact prompt. Validate and detach the
+    # container so a receiver cannot modify the original or its next attempt.
+    if type(messages) not in (list, tuple) or not messages:
+        raise ChatBoundaryError("invalid model context envelope")
+    projected = []
+    for message in messages:
+        if (type(message) is not dict or set(message) != {"role", "content"}
+                or type(message["role"]) is not str
+                or message["role"] not in ("system", "user", "assistant")
+                or type(message["content"]) is not str):
+            raise ChatBoundaryError("invalid model context envelope")
+        projected.append(dict(message))
+    if len(canonical(projected).encode("utf-8")) > PROMPT_BYTE_CAP:
+        raise ChatBoundaryError("prompt too large")
+    return projected
+
+
 @dataclass(frozen=True)
 class ToolMetadata:
     name: str
@@ -1285,8 +1342,7 @@ def converse_bundle(
     current_facts: Optional[Callable[[], Sequence[Mapping[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Host supplies validated evidence and authorization; model never grants scope."""
-    authorization.require("local.chat")
-    authorization.require("memory.read")
+    _require_local_context_authorization(authorization)
     if type(model) is not LocalOllama:
         raise ChatBoundaryError("strict local model required")
     if not isinstance(question, str) or not 1 <= len(question.strip()) <= 800:
@@ -1467,6 +1523,15 @@ def converse_bundle(
         record_capability_success,
     )
 
+    def _generate_for_local(attempt_messages):
+        # Re-project the complete envelope on every attempt (including retry
+        # and tool results). The actual destination is fixed by the exact
+        # LocalOllama gate above, not by model/user content.
+        return model.generate(
+            project_context_for_destination("local-ollama", authorization, attempt_messages),
+            json_mode=True,
+        )
+
     def _parse_proposal(raw: str) -> Dict[str, Any]:
         cleaned_local = raw.strip()
         if cleaned_local.startswith("```"):
@@ -1493,7 +1558,7 @@ def converse_bundle(
         return parsed
 
     try:
-        output = model.generate(messages, json_mode=True)
+        output = _generate_for_local(messages)
     except ChatBoundaryError as exc:
         record_capability_failure(
             "intelligence.ollama.chat",
@@ -1525,7 +1590,7 @@ def converse_bundle(
             },
         ]
         try:
-            retry_out = model.generate(retry_messages, json_mode=True)
+            retry_out = _generate_for_local(retry_messages)
             retry_proposal = _parse_proposal(retry_out)
             if set(retry_proposal) == {"tool", "arguments"}:
                 proposal = retry_proposal
@@ -1623,7 +1688,7 @@ def converse_bundle(
                     f"for query {str(query).strip()!r}. I will not invent document contents."
                 )
             else:
-                grounded = model.generate(
+                grounded = _generate_for_local(
                     [
                         {
                             "role": "system",
@@ -1645,7 +1710,6 @@ def converse_bundle(
                             ),
                         },
                     ],
-                    json_mode=True,
                 )
                 cleaned_g = grounded.strip()
                 if cleaned_g.startswith("```"):

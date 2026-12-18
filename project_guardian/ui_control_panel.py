@@ -68,8 +68,10 @@ CONTROL_PANEL_TEMPLATE = """
     <title>Elysia Control Panel</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    {% if not contained_dashboard %}
     <script src="https://cdn.socket.io/4.5.4/socket.io.min.js" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" crossorigin="anonymous"></script>
+    {% endif %}
     <style>
         :root {
             --primary: #6366f1;
@@ -699,7 +701,7 @@ CONTROL_PANEL_TEMPLATE = """
                             <input type="checkbox" id="autonomy-enabled" onchange="toggleAutonomy(this.checked)"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>
                             <span>Enabled</span>
                         </label>
-                        <span id="autonomy-status" style="font-size: 12px; color: var(--text-secondary);">-</span>
+                        <span id="autonomy-status" style="font-size: 12px; color: var(--text-secondary);">{% if contained_dashboard %}Unavailable in contained mode{% else %}-{% endif %}</span>
                     </div>
                     <div id="autonomy-last" style="font-size: 11px; color: var(--text-secondary);">Last: -</div>
                 </div>
@@ -710,7 +712,7 @@ CONTROL_PANEL_TEMPLATE = """
                     <div id="next-action-display" style="padding: 12px; background: var(--bg-dark); border-radius: 8px; min-height: 80px; font-size: 13px;">
                         <em>Click "Suggest Next Action" to load...</em>
                     </div>
-                    <button onclick="suggestNextAction()" style="margin-top: 8px;">Suggest Next Action</button>
+                    <button onclick="suggestNextAction()" style="margin-top: 8px;"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Suggest Next Action</button>
                     <button onclick="executeNextAction()" id="execute-next-btn" style="margin-top: 8px; display: none;" class="danger">Execute</button>
                 </div>
 
@@ -1100,7 +1102,7 @@ CONTROL_PANEL_TEMPLATE = """
                 <h3 style="margin-top: 24px;">APIs &amp; Tools</h3>
                 <p style="color: var(--text-secondary); font-size: 12px; margin-bottom: 12px;">Trigger income, research, harvest, and AI chat from the dashboard.</p>
                 <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;">
-                    <button onclick="refreshIncomeStatus()">Income / API Status</button>
+                    <button onclick="refreshIncomeStatus()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Income / API Status</button>
                     <button onclick="runHarvestReport()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Harvest Report</button>
                     <label for="research-topic">Research topic:</label>
                     <input id="research-topic" type="text" value="AI safety" maxlength="500">
@@ -1114,7 +1116,7 @@ CONTROL_PANEL_TEMPLATE = """
                 <div class="input-group" style="margin-bottom: 8px; flex-wrap: wrap;">
                     <input type="text" id="wallet-new-name" placeholder="Display name (e.g. Tax reserve)" style="min-width: 160px; flex: 1;">
                     <input type="text" id="wallet-new-id" placeholder="Optional id (slug)" style="width: 140px;">
-                    <button onclick="refreshWalletAccounts()">List accounts</button>
+                    <button onclick="refreshWalletAccounts()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>List accounts</button>
                     <button onclick="addWalletAccount()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Add account</button>
                 </div>
                 <div id="api-tools-result" style="padding: 10px; background: var(--bg-dark); border-radius: 8px; font-size: 12px; min-height: 40px; white-space: pre-wrap;"></div>
@@ -1209,7 +1211,7 @@ CONTROL_PANEL_TEMPLATE = """
                 window.refreshCapabilities();
         };
         
-        const socket = (typeof io !== 'undefined') ? io() : null;
+        const socket = (!CONTAINED_DASHBOARD && typeof io !== 'undefined') ? io() : null;
         let updateInterval;
         let initialized = false;
 
@@ -1283,7 +1285,7 @@ CONTROL_PANEL_TEMPLATE = """
                 const indicator = document.getElementById('status-indicator');
                 if (indicator) indicator.className = 'status-indicator status-connected';
                 if (!socket) {
-                    addLog('Socket.IO CDN not loaded - using HTTP polling only', 'warning');
+                    addLog(CONTAINED_DASHBOARD ? 'Contained dashboard: HTTP polling only' : 'Socket.IO CDN not loaded - using HTTP polling only', CONTAINED_DASHBOARD ? 'info' : 'warning');
                 }
                 setTimeout(function() {
                     try { startUpdates(); } catch (e) {
@@ -1389,7 +1391,7 @@ CONTROL_PANEL_TEMPLATE = """
             const controller = new AbortController();
             const timeoutId2 = setTimeout(function() { controller.abort(); }, 5000); // 5 second fetch timeout
             
-            fetch('/api/status', { 
+            dashboardTelemetryFetch('/api/status', {
                 method: 'GET',
                 headers: {'Accept': 'application/json'},
                 signal: controller.signal
@@ -1427,7 +1429,7 @@ CONTROL_PANEL_TEMPLATE = """
                 const controller = new AbortController();
                 const timeoutId = setTimeout(function() { controller.abort(); }, 5000); // 5 second timeout
                 
-                fetch('/api/status', {
+                dashboardTelemetryFetch('/api/status', {
                     method: 'GET',
                     headers: {'Accept': 'application/json'},
                     signal: controller.signal
@@ -1612,12 +1614,23 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.refreshAutonomyStatus = function() {
-            fetch('/api/autonomy')
+            if (CONTAINED_DASHBOARD) {
+                var initial = document.getElementById('autonomy-status');
+                if (initial) initial.textContent = 'Unavailable in contained mode';
+            }
+            dashboardTelemetryFetch('/api/autonomy')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     const cb = document.getElementById('autonomy-enabled');
                     const statusEl = document.getElementById('autonomy-status');
                     const lastEl = document.getElementById('autonomy-last');
+                    if (CONTAINED_DASHBOARD) {
+                        if (cb) { cb.checked = false; cb.disabled = true; }
+                        if (statusEl) statusEl.textContent = 'Unavailable in contained mode' +
+                            (data.configured_enabled === true ? ' (configured enabled, blocked)' : '');
+                        if (lastEl) lastEl.textContent = 'Execution unavailable';
+                        return;
+                    }
                     if (cb) cb.checked = data.enabled;
                     if (statusEl) statusEl.textContent = data.enabled ? 'Active' : 'Disabled';
                     if (lastEl) {
@@ -1655,6 +1668,13 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.suggestNextAction = function() {
+            if (CONTAINED_DASHBOARD) {
+                const div = document.getElementById('next-action-display');
+                if (div) div.textContent = 'Legacy next action unavailable. Use the conversation task workflow.';
+                const button = document.getElementById('execute-next-btn');
+                if (button) button.style.display = 'none';
+                return;
+            }
             fetch('/api/next-action')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
@@ -1811,7 +1831,7 @@ CONTROL_PANEL_TEMPLATE = """
             const el = document.getElementById('task-list');
             if (!el) return;
             el.innerHTML = '<em style="color: var(--text-secondary);">Loading…</em>';
-            fetch('/api/tasks/list')
+            dashboardTelemetryFetch('/api/tasks/list')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (!data.success) {
@@ -3735,6 +3755,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.refreshWalletAccounts = function() {
+            if (containedLegacyUnavailable()) return;
             const el = document.getElementById('api-tools-result');
             if (el) el.textContent = 'Loading wallet...';
             fetch('/api/wallet/accounts')
@@ -3769,6 +3790,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.refreshIncomeStatus = function() {
+            if (containedLegacyUnavailable()) return;
             const el = document.getElementById('api-tools-result');
             if (el) el.textContent = 'Loading...';
             fetch('/api/income-status')
@@ -3854,6 +3876,14 @@ CONTROL_PANEL_TEMPLATE = """
 
         function restrictedReady() {
             return !!(RESTRICTED_IDENTITY && RESTRICTED_TOKEN);
+        }
+
+        function dashboardTelemetryFetch(url, options) {
+            if (!CONTAINED_DASHBOARD) return fetch(url, options);
+            if (!restrictedReady()) return Promise.reject(new Error('Operator authentication required for telemetry'));
+            const requestOptions = Object.assign({}, options || {});
+            requestOptions.headers = Object.assign({}, requestOptions.headers || {}, restrictedHeaders());
+            return fetch(url, requestOptions);
         }
 
         function containedWorkflowFetch(url, options) {
@@ -4259,7 +4289,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.refreshIntrospectionDebug = function() {
-            fetch('/api/introspection/debug')
+            dashboardTelemetryFetch('/api/introspection/debug')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     const div = document.getElementById('introspection-debug');
@@ -4287,7 +4317,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.getComprehensiveReport = function() {
-            fetch('/api/introspection/comprehensive')
+            dashboardTelemetryFetch('/api/introspection/comprehensive')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (data.success && data.report) {
@@ -4345,7 +4375,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.checkMemoryHealth = function() {
-            fetch('/api/introspection/health')
+            dashboardTelemetryFetch('/api/introspection/health')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (data.success) {
@@ -4379,7 +4409,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.analyzeFocus = function() {
-            fetch('/api/introspection/focus?hours=24')
+            dashboardTelemetryFetch('/api/introspection/focus?hours=24')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (data.success) {
@@ -4424,7 +4454,7 @@ CONTROL_PANEL_TEMPLATE = """
             }
             
             addLog('Finding correlations for: ' + keyword, 'info');
-            fetch('/api/introspection/correlations?keyword=' + encodeURIComponent(keyword) + '&threshold=0.3')
+            dashboardTelemetryFetch('/api/introspection/correlations?keyword=' + encodeURIComponent(keyword) + '&threshold=0.3')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (data.success) {
@@ -4500,6 +4530,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.getLearningSummary = function() {
+            if (containedLegacyUnavailable()) return;
             addLog('Fetching learning summary...', 'info');
             fetch('/api/learning/summary')
                 .then(function(r) { return r.json(); })
@@ -4525,6 +4556,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.refreshLearningSettings = function() {
+            if (containedLegacyUnavailable()) return;
             var cb = document.getElementById('learning-headless');
             if (!cb) return;
             fetch('/api/learning/settings')
@@ -4553,6 +4585,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.refreshLinkedAccounts = function() {
+            if (containedLegacyUnavailable()) return;
             fetch('/api/learning/linked-accounts')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
@@ -4711,7 +4744,7 @@ class UIControlPanel:
         self.host = host
         self.port = port
         self.app = Flask(__name__)
-        self.socketio = SocketIO(self.app, cors_allowed_origins="*")
+        self.socketio = SocketIO(self.app, cors_allowed_origins=None if self._contained_startup_active() else "*")
         self._restricted_lock = threading.Lock()
         self._restricted_runtime_adapter = None
         self._restricted_memory = None
@@ -4771,10 +4804,25 @@ class UIControlPanel:
         @self.app.route('/api/autonomy', methods=['GET'])
         def get_autonomy_status():
             """Get autonomy config and last execution status."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 cfg = {"enabled": False, "allowed_actions": [], "max_actions_per_hour": 6}
                 if hasattr(self.orchestrator, "_load_autonomy_config"):
                     cfg = self.orchestrator._load_autonomy_config()
+                if self._contained_startup_active():
+                    configured = cfg.get("enabled") if isinstance(cfg, dict) else None
+                    return jsonify({
+                        "success": True,
+                        "enabled": False,
+                        "configured_enabled": configured if isinstance(configured, bool) else None,
+                        "available": False,
+                        "reason": "contained_mode",
+                        "allowed_actions": [],
+                        "max_actions_per_hour": 0,
+                        "last": None,
+                    })
                 last = getattr(self.orchestrator, "_last_autonomy_result", None)
                 return jsonify({
                     "success": True,
@@ -4814,6 +4862,9 @@ class UIControlPanel:
         @self.app.route('/api/next-action')
         def get_next_action():
             """Get unified next action from tasks, missions, introspection, etc."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 if hasattr(self.orchestrator, "get_next_action"):
                     result = self.orchestrator.get_next_action()
@@ -4872,6 +4923,9 @@ class UIControlPanel:
         @self.app.route('/api/debug')
         def debug_info():
             """Diagnostic endpoint for control panel troubleshooting."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 info = {
                     "flask_available": FLASK_AVAILABLE,
@@ -4890,6 +4944,23 @@ class UIControlPanel:
         @self.app.route('/api/status')
         def get_status():
             """Get comprehensive system status - optimized for fast response."""
+            if self._contained_startup_active():
+                # Preserve the local readiness probe without disclosing detailed
+                # operational state (paths, errors, memory and task statistics).
+                if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
+                    return jsonify({"success": False, "error": "forbidden"}), 403
+                if "X-Elysia-Identity" not in request.headers and "X-Elysia-Token" not in request.headers:
+                    return jsonify({
+                        "ok": True,
+                        "detail_level": "minimal",
+                        "system": {
+                            "initialized": getattr(self.orchestrator, "_initialized", False) is True,
+                            "running": getattr(self.orchestrator, "_running", False) is True,
+                        },
+                    })
+                denied = self._contained_private_telemetry_failure()
+                if denied is not None:
+                    return denied
             try:
                 # Quick check - return fast if orchestrator is None
                 if not hasattr(self, 'orchestrator') or self.orchestrator is None:
@@ -5014,7 +5085,7 @@ class UIControlPanel:
                         loop_status = {"running": False, "paused": False, "queue_size": 0}
                 else:
                     # If no elysia_loop, check if system is at least initialized
-                    loop_status = {"running": system_status.get("initialized", False), "paused": False, "queue_size": 0}
+                    loop_status = {"running": False if self._contained_startup_active() else system_status.get("initialized", False), "paused": False, "queue_size": 0}
                 
                 # Get RuntimeLoop status (quick check only)
                 runtime_status = {}
@@ -5195,6 +5266,9 @@ class UIControlPanel:
         @self.app.route('/api/memory/stats', methods=['GET'])
         def get_memory_stats():
             """Get memory usage statistics."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 if not hasattr(self.orchestrator, 'memory') or not self.orchestrator.memory:
                     return jsonify({"error": "Memory system not available"}), 400
@@ -5241,6 +5315,9 @@ class UIControlPanel:
         @self.app.route('/api/prompts/stats', methods=['GET'])
         def get_prompt_evolution_stats():
             """Get prompt evolution statistics."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 if not hasattr(self.orchestrator, 'prompt_evolver') or not self.orchestrator.prompt_evolver:
                     return jsonify({"error": "Prompt evolution not available"}), 400
@@ -6794,6 +6871,9 @@ class UIControlPanel:
         @self.app.route('/api/income-status', methods=['GET'])
         def api_income_status():
             """Income/API module status (income_generator, harvest_engine, etc.) from unified system."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 us = _get_unified_system()
                 if us and hasattr(us, 'get_status'):
@@ -6808,6 +6888,9 @@ class UIControlPanel:
         @self.app.route('/api/wallet/accounts', methods=['GET'])
         def api_wallet_accounts_get():
             """List wallet sub-accounts and totals (unified Elysia wallet module)."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 us = _get_unified_system()
                 if not us or not hasattr(us, "modules"):
@@ -7073,6 +7156,9 @@ class UIControlPanel:
         @self.app.route('/api/modules/list')
         def list_modules():
             """List all registered modules."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 if self.orchestrator.module_registry:
                     try:
@@ -7095,6 +7181,9 @@ class UIControlPanel:
         @self.app.route('/api/gaps/list')
         def list_gaps():
             """List capability gaps."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 if self.orchestrator.auto_module_creator:
                     unresolved = self.orchestrator.auto_module_creator.list_unresolved_gaps()
@@ -7141,6 +7230,9 @@ class UIControlPanel:
         @self.app.route('/api/tasks/list')
         def list_tasks():
             """Active TaskEngine tasks, GlobalTaskQueue jobs, and TASKS/*.md drop files."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 orch = self.orchestrator
                 if orch is None:
@@ -7213,6 +7305,9 @@ class UIControlPanel:
         @self.app.route('/api/introspection/comprehensive')
         def get_comprehensive_report():
             """Get comprehensive introspection report."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 # Build a text report for frontend parsing; fallback to reflector if available
                 report_text = "[Guardian Identity]\nSystem: Elysia / Project Guardian\nStatus: Operational\n\n"
@@ -7240,6 +7335,9 @@ class UIControlPanel:
         @self.app.route('/api/introspection/debug')
         def get_introspection_debug():
             """Get last introspection decision (for debug view)."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 result = getattr(self.orchestrator, "_last_introspection_result", None)
                 if result is None:
@@ -7251,6 +7349,9 @@ class UIControlPanel:
         @self.app.route('/api/introspection/identity')
         def get_identity_summary():
             """Get identity summary from reflector or IdentityCore."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 identity = {
                     "name": "Elysia",
@@ -7278,6 +7379,9 @@ class UIControlPanel:
         @self.app.route('/api/introspection/behavior')
         def get_behavior_report():
             """Get behavior report."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 return jsonify({
                     "success": True,
@@ -7289,6 +7393,9 @@ class UIControlPanel:
         @self.app.route('/api/introspection/health')
         def get_memory_health():
             """Get memory health analysis. Non-forcing (uses loaded-aware state)."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 health = {"status": "unknown", "health_score": 0, "total_memories": 0, "warnings": []}
                 if hasattr(self.orchestrator, 'memory') and self.orchestrator.memory:
@@ -7323,6 +7430,9 @@ class UIControlPanel:
         @self.app.route('/api/introspection/focus')
         def get_focus_analysis():
             """Get focus analysis. Forces load (memory-detail route)."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 try:
                     hours = int(request.args.get("hours", 24))
@@ -7362,6 +7472,9 @@ class UIControlPanel:
         @self.app.route('/api/introspection/correlations')
         def get_memory_correlations():
             """Get memory correlations."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 keyword = (request.args.get("keyword") or "").strip()
                 if not keyword:
@@ -7389,6 +7502,9 @@ class UIControlPanel:
         @self.app.route('/api/introspection/patterns')
         def get_memory_patterns():
             """Get memory patterns."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             try:
                 return jsonify({
                     "success": True,
@@ -7450,6 +7566,9 @@ class UIControlPanel:
         @self.app.route('/api/learning/summary')
         def get_learning_summary():
             """Get learning summary from learned JSONL files on thumb drive."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 from project_guardian.auto_learning import get_learned_storage_path
                 storage = get_learned_storage_path()
@@ -7482,6 +7601,9 @@ class UIControlPanel:
         @self.app.route('/api/learning/settings', methods=['GET'])
         def get_learning_settings():
             """Return learning options (e.g. use_headless_browser)."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 from project_guardian.auto_learning import load_learning_config
                 cfg = load_learning_config()
@@ -7516,6 +7638,9 @@ class UIControlPanel:
         @self.app.route('/api/learning/linked-accounts', methods=['GET'])
         def get_linked_accounts():
             """Return which accounts are linked (no secrets)."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 from project_guardian.auto_learning import load_learning_config
                 import os
@@ -7839,6 +7964,12 @@ class UIControlPanel:
             return None
         response, status = denial
         return jsonify({**response.get_json(), "saved": False, "executed": False}), status
+
+    def _contained_private_telemetry_failure(self):
+        """Use existing operator admission for detailed contained telemetry."""
+        if not self._contained_startup_active():
+            return None
+        return self._contained_data_admission_failure(require_contained=True)
 
     def _deny_unavailable_contained_control(self):
         """Legacy mutations are not capabilities of the contained runtime.
@@ -8385,7 +8516,10 @@ class UIControlPanel:
         """Setup SocketIO event handlers."""
         
         @self.socketio.on('connect')
-        def handle_connect():
+        def handle_connect(auth=None):
+            # Contained telemetry uses authenticated HTTP polling only.
+            if self._contained_startup_active():
+                return False
             logger.info("Client connected to control panel")
             emit('status_update', {"message": "Connected"})
     

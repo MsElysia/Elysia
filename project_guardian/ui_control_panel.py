@@ -2960,9 +2960,22 @@ CONTROL_PANEL_TEMPLATE = """
                     if (saveStatus) {
                         saveStatus.textContent = 'Verified ' + (receipt.result || receipt.match_count || '?') +
                             ' · checkpoint r' + ((data.checkpoint || {}).revision || '?') +
-                            (data.advanced ? (' · next: ' + ((data.conversation || {}).next_safe_action || '')) : '');
+                            (data.advanced ? (' · next: ' + ((data.conversation || {}).next_safe_action || '')) : '') +
+                            (data.outcome_feedback_status === 'pending' ? ' · learning feedback pending' : '');
                     }
-                    window.loadTaskStatePanel(id);
+                    var refresh = window.loadTaskStatePanel(id);
+                    var generation = window._taskStateLoadGeneration;
+                    if (data.outcome_feedback_status === 'pending' && refresh) {
+                        refresh.then(function() {
+                            if (id === window._currentTaskConversation() &&
+                                generation === window._taskStateLoadGeneration &&
+                                window._taskStateSnapshot &&
+                                window._taskStateSnapshot.revision === (data.checkpoint || {}).revision &&
+                                saveStatus && !saveStatus.textContent) {
+                                saveStatus.textContent = 'Calculation verified · learning feedback pending.';
+                            }
+                        });
+                    }
                     window.refreshConversations();
                 })
                 .catch(function(err) { if (saveStatus) saveStatus.textContent = 'Execute failed: ' + err; });
@@ -6262,6 +6275,8 @@ class UIControlPanel:
                     "advanced": bool(result.get("advanced")),
                     "advancement_needs_review": bool(result.get("advancement_needs_review")),
                     "receipt": result.get("receipt"),
+                    **({"outcome_feedback_status": result["outcome_feedback_status"]}
+                       if "outcome_feedback_status" in result else {}),
                     "completed_step": result.get("completed_step"),
                     "conversation": result.get("conversation"),
                     "checkpoint": result.get("checkpoint"),

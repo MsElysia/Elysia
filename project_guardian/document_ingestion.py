@@ -391,8 +391,8 @@ class DocumentLibrary:
             raise ImportFailure(
                 'Completed import original path or identity is invalid; recovery needed'
             )
-        original = physical(self.root / managed_copy)
         try:
+            original = physical(self.root / managed_copy)
             if not original.is_file() or original.stat().st_size != len(raw):
                 raise ImportFailure(
                     'Completed import original is missing or changed; recovery needed'

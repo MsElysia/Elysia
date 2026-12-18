@@ -145,6 +145,75 @@ def test_completed_duplicate_rejects_symlinked_original_without_touching_target(
     _assert_unchanged(library, before)
 
 
+@pytest.mark.parametrize("inspection", ["stat", "lstat"])
+def test_completed_duplicate_normalizes_physical_inspection_errors_without_writes(
+    tmp_path, monkeypatch, inspection
+):
+    library = _library(tmp_path)
+    receipt = library.import_bytes("beacon.txt", RAW)
+    original = library.root / receipt["managed_copy"]
+    before = _snapshot(library)
+    real_inspection = getattr(Path, inspection)
+
+    def deny(path, *args, **kwargs):
+        if path == original:
+            raise PermissionError(f"synthetic {inspection} failure")
+        return real_inspection(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, inspection, deny)
+
+    with pytest.raises(ImportFailure, match="unavailable|recovery"):
+        library.import_bytes("renamed.md", RAW)
+
+    _assert_unchanged(library, before)
+
+
+def test_completed_duplicate_rejects_growth_after_inspection_with_bounded_read(
+    tmp_path, monkeypatch
+):
+    library = _library(tmp_path)
+    receipt = library.import_bytes("beacon.txt", RAW)
+    original = library.root / receipt["managed_copy"]
+    before = _snapshot(library)
+    reads = []
+    real_open = Path.open
+
+    class ReadSpy:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            self.handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.handle.__exit__(*args)
+
+        def read(self, size=-1):
+            reads.append(size)
+            return self.handle.read(size)
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+    def grow_before_read(path, *args, **kwargs):
+        handle = real_open(path, *args, **kwargs)
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if path == original and mode == "rb":
+            with real_open(path, "ab") as writer:
+                writer.write(b"!")
+            return ReadSpy(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", grow_before_read)
+
+    with pytest.raises(ImportFailure, match="missing|changed|recovery"):
+        library.import_bytes("renamed.md", RAW)
+
+    assert reads == [len(RAW) + 1]
+    _assert_unchanged(library, before)
+
+
 def test_interrupted_import_retry_behavior_is_unchanged(tmp_path, monkeypatch):
     library = _library(tmp_path)
     original_save = library._save

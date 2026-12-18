@@ -5,6 +5,7 @@ blocked. No replacement watchdog package, handler, observer, or threads.
 """
 import builtins
 import importlib.util
+import runpy
 import sys
 import threading
 from pathlib import Path
@@ -70,3 +71,45 @@ def test_existing_architect_reports_unavailable(proposal_without_watcher, tmp_pa
     assert architect.webscout is None
     assert not (tmp_path / "proposals").exists()
     assert "Proposal system not available" in caplog.text
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_cli_list_reports_unavailable_without_writes(
+        proposal_without_watcher, tmp_path, monkeypatch, capsys, existing):
+    script = Path(__file__).resolve().parents[1] / "elysia_proposals_cli.py"
+    root = tmp_path / "proposals"
+    if existing:
+        root.mkdir()
+        (root / "sentinel.txt").write_bytes(b"unchanged")
+    before = {p.relative_to(tmp_path): p.read_bytes() if p.is_file() else None
+              for p in tmp_path.rglob("*")}
+    threads_before = set(threading.enumerate())
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(script), "list"])
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    # Execute the exact CLI entry point. No command should run when the
+    # integrated system is unavailable.
+    with pytest.raises(SystemExit) as failure:
+        runpy.run_path(str(script), run_name="__main__")
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert "Proposal watcher unavailable" in captured.err
+    assert "watchdog" in captured.err
+    assert "Traceback" not in captured.err
+    assert not captured.out
+    after = {p.relative_to(tmp_path): p.read_bytes() if p.is_file() else None
+             for p in tmp_path.rglob("*")}
+    assert after == before
+    assert set(threading.enumerate()) == threads_before
+
+
+def test_configured_cli_root_not_created_on_unavailable(
+        proposal_without_watcher, tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[1] / "elysia_proposals_cli.py"
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    cli = runpy.run_path(str(script))["ProposalCLI"]
+    root = tmp_path / "configured"
+    threads_before = set(threading.enumerate())
+    with pytest.raises(ImportError, match="Proposal watcher unavailable.*watchdog"):
+        cli(proposals_root=root)
+    assert not root.exists()
+    assert set(threading.enumerate()) == threads_before

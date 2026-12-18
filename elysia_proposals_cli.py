@@ -36,9 +36,10 @@ class ProposalCLI:
     """Command-line interface for proposal management"""
     
     def __init__(self, proposals_root: Optional[Path] = None):
-        self.proposals_root = proposals_root or Path("proposals")
-        self.proposals_root.mkdir(exist_ok=True)
-        self.proposal_system = ProposalSystem(proposals_root=self.proposals_root)
+        # Let ProposalSystem validate watcher availability before creating
+        # the root; the CLI must not materialize it on unavailable startup.
+        self.proposal_system = ProposalSystem(proposals_root=proposals_root)
+        self.proposals_root = self.proposal_system.proposals_root
         self.lifecycle_manager = self.proposal_system.lifecycle_manager
     
     def setup_parser(self):
@@ -557,7 +558,11 @@ Examples:
 
 def main():
     """Main entry point"""
-    cli = ProposalCLI()
+    try:
+        cli = ProposalCLI()
+    except ImportError as exc:
+        print(f"Proposal system unavailable: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
     cli.run()
 
 

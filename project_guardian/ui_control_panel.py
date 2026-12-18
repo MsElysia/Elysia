@@ -633,7 +633,7 @@ CONTROL_PANEL_TEMPLATE = """
                                         Chat, step execution, and completion authorizations stay separate checkboxes above.
                                     </p>
                                     <label for="plan-goal-input" style="font-size: 12px;">Unfamiliar goal / objective</label>
-                                    <textarea id="plan-goal-input" rows="2" style="width: 100%; margin: 4px 0 8px 0;" placeholder="Describe the general task goal…"></textarea>
+                                    <textarea id="plan-goal-input" rows="2" oninput="window._planGoalChanged()" style="width: 100%; margin: 4px 0 8px 0;" placeholder="Describe the general task goal…"></textarea>
                                     <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;">
                                         <button type="button" onclick="proposeCapabilityPlan()">Propose plan</button>
                                         <button type="button" onclick="rankCapabilitiesForGoal()">Show recommendations</button>
@@ -641,6 +641,14 @@ CONTROL_PANEL_TEMPLATE = """
                                     </div>
                                     <div id="plan-ranking-view" style="font-size: 12px; margin-bottom: 8px; white-space: pre-wrap;"></div>
                                     <div id="plan-validated-view" style="font-size: 12px; margin-bottom: 8px; max-height: 220px; overflow: auto; white-space: pre-wrap; background: #0f172a; padding: 8px; border-radius: 6px;"></div>
+                                    <details id="plan-review-preview" hidden style="margin-bottom: 10px;">
+                                        <summary style="cursor: pointer;">Preview two AI review prompts</summary>
+                                        <p>Local drafts only. Neither prompt has been sent. Your goal and source text stay out of these drafts. Even the pattern of steps can reveal sensitive details.</p>
+                                        <label for="plan-order-prompt">Planner · operations and dependencies</label>
+                                        <textarea id="plan-order-prompt" readonly rows="7" style="width: 100%;"></textarea>
+                                        <label for="plan-check-prompt">Independent checker · operation types only</label>
+                                        <textarea id="plan-check-prompt" readonly rows="7" style="width: 100%;"></textarea>
+                                    </details>
                                     <p style="font-size: 12px; margin: 6px 0;">Selected step for evaluate/replan: <code id="plan-selected-step">none</code></p>
                                     <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;">
                                         <button type="button" onclick="evaluateSelectedPlanStep()">Evaluate selected step</button>
@@ -2039,7 +2047,10 @@ CONTROL_PANEL_TEMPLATE = """
             });
         };
         window.setDocumentReviewConversation = function(id) {
-            if (window._activeConversationId !== id) window.invalidateDocumentAssociationReviews();
+            if (window._activeConversationId !== id) {
+                window.invalidateDocumentAssociationReviews();
+                if (window._planGoalChanged) window._planGoalChanged();
+            }
             window._activeConversationId = id;
         };
         var documentConversationSelect = document.getElementById('conversation-select');
@@ -3253,13 +3264,40 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window._planValidated = null;
+        window._planOwner = null;
         window._planReplan = null;
         window._planEvaluation = null;
         window._selectedPlanStepId = '';
         window._selectedPlanStepConversationId = '';
         window._recommendationGeneration = 0;
+        window._showPlanReview = function(preview) {
+            var panel = document.getElementById('plan-review-preview');
+            var order = document.getElementById('plan-order-prompt');
+            var check = document.getElementById('plan-check-prompt');
+            if (!panel || !order || !check) return;
+            var a = preview && preview.sequencing && preview.sequencing.text;
+            var b = preview && preview.verification && preview.verification.text;
+            panel.open = false;
+            panel.hidden = !(typeof a === 'string' && a && typeof b === 'string' && b);
+            order.value = panel.hidden ? '' : a;
+            check.value = panel.hidden ? '' : b;
+        };
+        window._planGoalChanged = function() {
+            window._planValidated = null;
+            window._planOwner = null;
+            window._invalidateRecommendation();
+            var result = document.getElementById('plan-validated-view');
+            if (result) result.textContent = '';
+        };
         window._invalidateRecommendation = function() {
             ++window._recommendationGeneration;
+            window._showPlanReview(null);
+            if (window._planOwner && window._planOwner.id !== window._currentTaskConversation()) {
+                window._planValidated = null;
+                window._planOwner = null;
+                var plan = document.getElementById('plan-validated-view');
+                if (plan) plan.textContent = '';
+            }
             var view = document.getElementById('plan-ranking-view');
             if (view) view.textContent = '';
         };
@@ -3292,15 +3330,23 @@ CONTROL_PANEL_TEMPLATE = """
             var previewGeneration = window._recommendationGeneration;
             var previewTaskGeneration = window._taskStateLoadGeneration;
             var previewConversation = window._currentTaskConversation();
+            var currentPlan = function() {
+                return previewGeneration === window._recommendationGeneration &&
+                    previewTaskGeneration === window._taskStateLoadGeneration &&
+                    previewConversation === window._currentTaskConversation() &&
+                    goal === ((goalEl && goalEl.value) || (objEl && objEl.textContent) || '').trim();
+            };
+            window._planValidated = null;
             window._planStatus('Proposing plan via local model (not an execution grant)...');
             if (view) view.textContent = 'Working...';
             containedWorkflowFetch('/api/composition/propose', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ goal: goal })
+                body: JSON.stringify({ goal: goal, preview_review_prompts: true })
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (!currentPlan()) return;
                     var data = res.data || {};
                     if (!data.success) {
                         window._planValidated = null;
@@ -3309,6 +3355,8 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     window._planValidated = data.validated || null;
+                    window._planOwner = {id: previewConversation, goal: goal};
+                    window._showPlanReview(data.review_previews);
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
                     lines.push('Executable: ' + String((data.validated || {}).executable === true));
@@ -3347,7 +3395,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Plan validated. Apply to task state, then authorize each step separately.');
                 })
                 .catch(function(err) {
-                    window._planStatus('Propose failed: ' + err);
+                    if (currentPlan()) window._planStatus('Propose failed: ' + err);
                 });
         };
 
@@ -3437,16 +3485,23 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.applyValidatedPlanToTaskState = function() {
             var validated = window._planValidated;
+            var owner = window._planOwner;
             var saveStatus = document.getElementById('task-state-save-status');
             var outEl = document.getElementById('task-state-outstanding');
             var nextEl = document.getElementById('task-state-next-action');
             var goalEl = document.getElementById('plan-goal-input');
-            if (!validated || !(validated.steps || []).length) {
+            var current = function() {
+                var objective = document.getElementById('task-state-objective');
+                return owner && window._planOwner === owner && window._planValidated === validated &&
+                    owner.id === window._currentTaskConversation() &&
+                    owner.goal === ((goalEl && goalEl.value) || (objective && objective.textContent) || '').trim();
+            };
+            if (!current() || !validated || !(validated.steps || []).length) {
                 window._planStatus('Propose and validate a plan first.');
                 return;
             }
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
-            var goal = ((goalEl && goalEl.value) || '').trim();
+            var id = owner.id;
+            var goal = owner.goal;
             var createThen = function(conversationId) {
                 var steps = (validated.steps || []).map(function(s) {
                     return (s.capability || 'step') + ': ' + (s.expected_outcome || s.purpose || 'complete');
@@ -3477,6 +3532,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (!current()) return;
                     var data = res.data || {};
                     var cid = data.conversation_id;
                     if (!cid) {
@@ -3496,7 +3552,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (typeof window.refreshConversations === 'function') window.refreshConversations();
                 })
                 .catch(function(err) {
-                    window._planStatus('Conversation create failed: ' + err);
+                    if (current()) window._planStatus('Conversation create failed: ' + err);
                 });
         };
 
@@ -5773,8 +5829,15 @@ class UIControlPanel:
                     "proposed": proposed,
                     "note": "Model proposals are not trusted until validated.",
                 }), 422
+            # Build on this host only. No adapter, transport, tool or second
+            # model call. Older clients keep the same response shape.
+            preview = {}
+            if data.get("preview_review_prompts") is True:
+                from project_guardian.prompts.plan_review import plan_review_previews
+                preview["review_previews"] = plan_review_previews(proposed, validated)
             return jsonify({
                 "success": True,
+                **preview,
                 "goal": goal,
                 "proposed": proposed,
                 "validated": validated,

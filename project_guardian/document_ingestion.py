@@ -374,6 +374,42 @@ class DocumentLibrary:
             raise ImportFailure(payload['error'])
         return payload
 
+    def _verify_duplicate_original(self, receipt, raw, source):
+        """Fail closed unless a completed receipt still owns these exact bytes."""
+        file_type = receipt.get('file_type')
+        managed_copy = receipt.get('managed_copy')
+        expected_name = source + file_type if isinstance(file_type, str) else None
+        if (
+            receipt.get('source_id') != source
+            or receipt.get('sha256') != digest(raw)
+            or not isinstance(file_type, str)
+            or file_type not in SUPPORTED
+            or not isinstance(managed_copy, str)
+            or managed_copy != expected_name
+            or Path(managed_copy).name != managed_copy
+        ):
+            raise ImportFailure(
+                'Completed import original path or identity is invalid; recovery needed'
+            )
+        original = physical(self.root / managed_copy)
+        try:
+            if not original.is_file() or original.stat().st_size != len(raw):
+                raise ImportFailure(
+                    'Completed import original is missing or changed; recovery needed'
+                )
+            with original.open('rb') as handle:
+                preserved = handle.read(len(raw) + 1)
+        except ImportFailure:
+            raise
+        except OSError as exc:
+            raise ImportFailure(
+                'Completed import original is unavailable; recovery needed'
+            ) from exc
+        if preserved != raw or digest(preserved) != receipt['sha256']:
+            raise ImportFailure(
+                'Completed import original is missing or changed; recovery needed'
+            )
+
     def preview_bytes(self, filename, raw):
         with _LOCK:
             return self._preview_bytes(filename, raw)
@@ -454,6 +490,7 @@ class DocumentLibrary:
         with _LOCK:
             previous = next((r for r in self.receipts() if r['source_id'] == source), None)
             if previous and previous['status'] == 'completed':
+                self._verify_duplicate_original(previous, raw, source)
                 return dict(previous, duplicate=True)
             if previous and previous.get('attempt', 0) >= 3:
                 raise ImportFailure('Import retry limit reached (3 attempts)')
@@ -623,3 +660,4 @@ if __name__ == '__main__':
     # Parent sets deadline; never put source contents on stdout or activity logs.
     with Path(sys.argv[3]).open('x', encoding='utf-8') as output:
         output.write(json.dumps(value, ensure_ascii=True))
+

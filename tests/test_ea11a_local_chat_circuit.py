@@ -40,7 +40,11 @@ CANDIDATE = "Provisional choice remains indigo."
 IRRELEVANT = "Fictional astronomer logged Saturn."
 NO_EVIDENCE_QUERY = "Where is the ultraviolet mandolin?"
 MODEL_ONLY = "Synthetic model-only ultraviolet mandolin."
-NO_SUPPORT = "Synthetic model: no memory evidence."
+UNSUPPORTED_MODEL_CLAIM = "I remember that the ultraviolet mandolin is in the fictional workshop."
+NO_SUPPORT = (
+    "I couldn't verify that answer against the current memory evidence. "
+    "Please specify the project or the saved fact to check."
+)
 
 
 def _sha(text):
@@ -91,15 +95,31 @@ def _import(panel, filename, text, links=None):
     return receipt
 
 
-def _expected_reply(rows):
+def _model_answer(rows):
     if not rows:
-        return NO_SUPPORT
-    # Never a hardcoded success tied to a fixture ID. The returned answer
-    # depends on the exact source/revision/text actually delivered by the host.
-    return MODEL_ONLY + " " + " | ".join(
-        f'{row["source_id"]} revision {row["revision"]}: '
-        + row["highlights"][0]["text"] for row in rows
-    )
+        # Deliberately propose an unsupported memory claim. The real host,
+        # not the fixture model, must suppress it and abstain.
+        return UNSUPPORTED_MODEL_CLAIM
+    # Depend on the exact evidence actually delivered by the host.
+    # Source identity and revision belong in structured citations, not prose.
+    return MODEL_ONLY + " " + " | ".join(row["highlights"][0]["text"] for row in rows)
+
+
+def _citations(rows):
+    return [
+        {"source_id": row["source_id"], "revision": row["revision"],
+         "chunk_id": row["chunk_id"]}
+        for row in rows
+    ]
+
+
+def _answer_sources(rows):
+    return [
+        {key: row[key] for key in
+         ("source_id", "revision", "chunk_id", "filename", "page", "source_sha256")
+         if key in row}
+        for row in rows
+    ]
 
 
 def _history(panel, cid):
@@ -110,10 +130,10 @@ def _history(panel, cid):
 
 def _references(rows):
     # ConversationStore's persisted reference projection deliberately excludes
-    # raw excerpts and authorization. Revision/reasons are checked at payload.
+    # raw excerpts and authorization, but retains the cited revision.
     return [
         {key: str(row[key])[:240] for key in
-         ("source_id", "chunk_id", "filename", "page", "source_sha256")
+         ("source_id", "revision", "chunk_id", "filename", "page", "source_sha256")
          if key in row}
         for row in rows
     ]
@@ -138,6 +158,7 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
     monkeypatch.setenv("ELYSIA_LOCAL_MODEL", "fixture-local:1")
     captured = []
     unavailable = [False]
+    omit_citations = [False]
 
     def fake_generate(model, messages, *, json_mode=False):
         assert json_mode is True and model.model == "fixture-local:1"
@@ -145,7 +166,11 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
         captured.append(payload)
         if unavailable[0]:
             raise ChatBoundaryError("synthetic local model unavailable")
-        return json.dumps({"answer": _expected_reply(payload["context_bundle"]["evidence"])})
+        rows = payload["context_bundle"]["evidence"]
+        return json.dumps({
+            "answer": _model_answer(rows),
+            "citations": [] if omit_citations[0] else _citations(rows),
+        })
 
     monkeypatch.setattr(LocalOllama, "generate", fake_generate)
     panel = _panel(_memory(path), config=config)
@@ -163,7 +188,8 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
 
     cids = set()
 
-    def send(host, question, *, allow_calculator=False, cid=None, expected_ids=()):
+    def send(host, question, *, allow_calculator=False, cid=None, expected_ids=(),
+             withhold_citations=False):
         before = path.read_bytes()
         count = len(captured)
         body = {"message": question, "use_local_model": True,
@@ -171,12 +197,17 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
         if cid is not None:
             body["conversation_id"] = cid
         start = perf_counter()
-        response = host.app.test_client().post("/api/chat", json=body)
+        omit_citations[0] = withhold_citations
+        try:
+            response = host.app.test_client().post("/api/chat", json=body)
+        finally:
+            omit_citations[0] = False
         elapsed_ms = (perf_counter() - start) * 1000
         assert response.status_code == 200, response.get_json()
         result = response.get_json()
         assert result["success"] is True and result["provider"] == "local-ollama"
-        assert result["kind"] == "generated_local_model"
+        expect_abstention = not expected_ids or withhold_citations
+        assert result["kind"] == ("memory_abstention" if expect_abstention else "generated_local_model")
         assert result["memory_written"] is False and result["tools_executed"] == []
         assert result["authorization_inherited"] is False
         assert result["calculator_authorized_this_request"] is allow_calculator
@@ -200,7 +231,12 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
         assert bundle["bundle_sha256"] == _sha(canonical(unsigned))
         assert result["bundle_sha256"] == bundle["bundle_sha256"]
         assert result["evidence_supplied"] == rows
-        assert result["reply"] == _expected_reply(rows)
+        assert result["reply"] == (NO_SUPPORT if expect_abstention else _model_answer(rows))
+        cited_rows = [] if expect_abstention else rows
+        assert result["answer_sources"] == _answer_sources(cited_rows)
+        if expect_abstention:
+            assert UNSUPPORTED_MODEL_CLAIM not in result["reply"]
+            assert MODEL_ONLY not in result["reply"]
         new_cid = result["conversation_id"]
         assert new_cid
         if cid is None:
@@ -213,7 +249,7 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
         assert [message["role"] for message in history[-2:]] == ["user", "assistant"]
         assert history[-2]["content"] == question
         assert history[-1]["content"] == result["reply"]
-        assert history[-1].get("source_references", []) == _references(rows)
+        assert history[-1].get("source_references", []) == _references(cited_rows)
         assert path.read_bytes() == before
         print(json.dumps({"question": question, "evidence_items": len(rows),
                           "evidence_bytes": nbytes, "model_calls": 1,
@@ -275,11 +311,20 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
     assert OLD not in canonical(captured[-1]["context_bundle"])
     assert _history(restored, old_cid)[-1]["content"].endswith(OLD)
     assert _history(restored, new_cid)[-1]["content"].endswith(NEW)
+    # The revised fact must not rewrite historical provenance.
+    for cid, revision, text in ((old_cid, "1", OLD), (new_cid, "2", NEW)):
+        assert _history(restored, cid)[-1]["source_references"] == [{
+            "source_id": fact, "revision": revision, "chunk_id": fact,
+            "source_sha256": _sha(text),
+        }]
     assert _history(restored, doc_cid)[-1]["source_references"] == [{
-        "source_id": doc["source_id"], "chunk_id": association["chunk_id"],
+        "source_id": doc["source_id"], "revision": "1", "chunk_id": association["chunk_id"],
         "filename": "approved.txt", "page": "1", "source_sha256": _sha(DOC_TEXT),
     }]
     send(restored, DOC_QUERY, expected_ids=[doc["source_id"]])
+    # Evidence supplied is not evidence cited: a bare/empty-citation lookup
+    # must abstain even though a real matching document reached the model.
+    send(restored, DOC_QUERY, expected_ids=[doc["source_id"]], withhold_citations=True)
     # Model-only words from earlier answers cannot become durable fact evidence.
     send(restored, NO_EVIDENCE_QUERY)
 
@@ -294,6 +339,7 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
     assert [row["current"] for row in revisions] == [False, True]
     assert path.read_bytes() == before
     assert MODEL_ONLY.encode() not in before
+    assert UNSUPPORTED_MODEL_CLAIM.encode() not in before
     assert doc_path.read_bytes() == DOC_TEXT.encode()
     assert untagged_path.read_bytes() == UNTAGGED.encode()
 
@@ -318,4 +364,4 @@ def test_normal_contained_chat_memory_circuit(tmp_path, monkeypatch):
     assert [message["role"] for message in failed_history] == ["user"]
     assert failed_history[0]["content"] == DOC_QUERY
     assert path.read_bytes() == before
-    assert len(captured) == 8
+    assert len(captured) == 9

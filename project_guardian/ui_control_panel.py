@@ -3742,7 +3742,7 @@ CONTROL_PANEL_TEMPLATE = """
             documentsGrant.checked = false;
             fetch('/api/local-documents/search', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: restrictedHeaders(),
                 body: JSON.stringify({
                     folder: docsFolder,
                     query: msg,
@@ -5421,11 +5421,7 @@ class UIControlPanel:
             })
 
         def document_request_gate():
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({'success': False, 'error': 'forbidden'}), 403
-            if not self._contained_startup_active():
-                return jsonify({'success': False, 'error': 'Unavailable in this contained session: contained startup required'}), 400
-            return self._dashboard_operator_auth_failure()
+            return self._contained_data_admission_failure(require_contained=True)
 
         @self.app.route('/api/documents', methods=['GET', 'POST'])
         def api_documents():
@@ -5547,12 +5543,20 @@ class UIControlPanel:
         @self.app.route('/api/local-documents/search', methods=['POST'])
         def api_local_documents_search():
             """Request-scoped read-only search inside one operator-selected folder."""
-            if not _is_loopback_addr(request.remote_addr):
-                return jsonify({"success": False, "error": "forbidden"}), 403
-            if not self._contained_startup_active():
-                return jsonify({"success": False, "error": "contained startup required"}), 400
-            data = request.get_json(silent=True) or {}
-            authorize = data.get("authorize_search") is True
+            denied = document_request_gate()
+            if denied is not None:
+                return denied
+            data = request.get_json(silent=True)
+            # Operator authentication does not authorize folder access. Require
+            # a fresh, literal request grant before invoking tools or telemetry.
+            authorize = isinstance(data, dict) and data.get("authorize_search") is True
+            if not authorize:
+                return jsonify({
+                    "success": False,
+                    "error": "document search not authorized for this request",
+                    "executed": False,
+                    "authorization_inherited": False,
+                }), 403
             folder = data.get("folder")
             query = data.get("query")
             answer_with_model = data.get("answer_with_local_model") is True

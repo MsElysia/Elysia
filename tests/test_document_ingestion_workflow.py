@@ -119,6 +119,72 @@ def test_upload_api_requires_operator_and_preserves_sources(tmp_path):
 
 
 
+def test_shared_document_admission_and_independent_folder_grant(tmp_path, monkeypatch):
+    memory_path = tmp_path / 'memory.json'
+    config = {'contained_startup': True, 'memory_filepath': str(memory_path)}
+    panel = _panel(_memory(memory_path), config=config)
+    client = panel.app.test_client()
+    auth = _auth(panel)
+    folder = tmp_path / 'selected'
+    folder.mkdir()
+    (folder / 'compass.txt').write_text(FACT, encoding='utf-8')
+    local_payload = {'folder': str(folder), 'query': 'Veridia compass',
+                     'authorize_search': True, 'answer_with_local_model': False}
+    imported = client.post('/api/documents', headers=auth,
+                           data={'file': (io.BytesIO(FACT.encode()), 'guide.txt')})
+    assert imported.status_code == 200
+    source = imported.get_json()['document']['source_id']
+    accepted = client.post('/api/local-documents/search', headers=auth, json=local_payload)
+    assert accepted.status_code == 200
+    assert accepted.get_json()['match_count'] > 0
+    assert accepted.get_json()['authorization_inherited'] is False
+    before = memory_path.read_bytes()
+    endpoints = [
+        ('GET', '/api/documents'), ('POST', '/api/documents'),
+        ('POST', '/api/documents/preview'), ('POST', '/api/documents/search'),
+        ('POST', '/api/local-documents/search'),
+    ]
+    def forbidden(*args, **kwargs):
+        pytest.fail('denied document request accessed protected state')
+    from project_guardian import local_documents_search
+    with monkeypatch.context() as denied:
+        denied.setattr(panel, '_runtime_memory_core', forbidden)
+        denied.setattr(local_documents_search, 'search_local_documents', forbidden)
+        for method, endpoint in endpoints:
+            for headers, peer, expected in [
+                ({}, '127.0.0.1', 401),
+                ({**auth, 'X-Elysia-Token': 'wrong'}, '127.0.0.1', 401),
+                (auth, '192.0.2.7', 403),
+            ]:
+                result = client.open(endpoint, method=method, data='not-json',
+                                     content_type='application/json', headers=headers,
+                                     environ_overrides={'REMOTE_ADDR': peer})
+                assert result.status_code == expected
+                assert result.get_json()['success'] is False
+        for grant in (None, False, 1, 'true'):
+            result = client.post('/api/local-documents/search', headers=auth,
+                                 json={**local_payload, 'authorize_search': grant})
+            assert result.status_code == 403
+            assert result.get_json()['executed'] is False
+            assert result.get_json()['authorization_inherited'] is False
+
+    exposed = _panel(_memory(memory_path), host='0.0.0.0', config=config)
+    for method, endpoint in endpoints:
+        result = exposed.app.test_client().open(endpoint, method=method, headers=_auth(exposed),
+                                               data='not-json', content_type='application/json')
+        assert result.status_code == 403
+    assert memory_path.read_bytes() == before
+    reopened = _panel(_memory(memory_path), config=config)
+    client = reopened.app.test_client()
+    result = client.post('/api/documents/search', headers=_auth(reopened),
+                         json={'query': 'Veridia compass'})
+    assert result.get_json()['matches'][0]['source_id'] == source
+    assert client.post('/api/local-documents/search', headers=_auth(reopened),
+                       json={**local_payload, 'authorize_search': False}).status_code == 403
+    assert memory_path.read_bytes() == before
+    assert (folder / 'compass.txt').read_text(encoding='utf-8') == FACT
+
+
 def _seed_hard_link(sentinel, planted):
     """Place a same-volume hard link, not a symlink, in the managed area."""
     sentinel.write_bytes(b'outside-library-sentinel-must-survive')

@@ -161,6 +161,8 @@ async function check() {
     failNext = true;
     window.runLocalDocumentsSearch();
     assert.equal(requests[2].url, '/api/local-documents/search');
+    assert.equal(requests[2].headers['X-Elysia-Identity'], 'dashboard-operator');
+    assert.ok(requests[2].headers['X-Elysia-Token']);
     assert.equal(requests[2].body.authorize_search, true);
     assert.equal(documents.checked, false);
     assert.equal(calculator.checked, true);

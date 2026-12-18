@@ -24,14 +24,14 @@ class TestWebReaderTargetValidation:
     """Test WebReader SSRF safety floor"""
     
     @pytest.fixture
-    def memory(self):
+    def memory(self, tmp_path):
         """Create MemoryCore instance"""
-        return MemoryCore()
+        return MemoryCore(filepath=str(tmp_path / "memory.json"))
     
     @pytest.fixture
-    def trust_matrix(self):
+    def trust_matrix(self, memory):
         """Create TrustMatrix that allows all actions"""
-        trust = TrustMatrix()
+        trust = TrustMatrix(memory)
         trust.validate_trust_for_action = Mock(return_value=TrustDecision(
             allowed=True,
             decision="allow",
@@ -42,14 +42,14 @@ class TestWebReaderTargetValidation:
         return trust
     
     @pytest.fixture
-    def review_queue(self):
+    def review_queue(self, tmp_path):
         """Create ReviewQueue"""
-        return ReviewQueue()
+        return ReviewQueue(queue_file=tmp_path / "review.jsonl")
     
     @pytest.fixture
-    def approval_store(self):
+    def approval_store(self, tmp_path):
         """Create ApprovalStore"""
-        return ApprovalStore()
+        return ApprovalStore(store_file=tmp_path / "approval.json")
     
     @pytest.fixture
     def web_reader(self, memory, trust_matrix, review_queue, approval_store):
@@ -76,7 +76,7 @@ class TestWebReaderTargetValidation:
         # Mock network call
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.text = "OK"
+        mock_response.text = "<p>synthetic response content</p>"
         
         with patch.object(web_reader.session, 'get', return_value=mock_response):
             result = web_reader.fetch("http://example.com/")
@@ -87,7 +87,7 @@ class TestWebReaderTargetValidation:
         # Mock network call
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.text = "OK"
+        mock_response.text = "<p>synthetic response content</p>"
         
         with patch.object(web_reader.session, 'get', return_value=mock_response):
             result = web_reader.fetch("https://example.com/")
@@ -148,7 +148,7 @@ class TestWebReaderTargetValidation:
         # Mock network call
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.text = "OK"
+        mock_response.text = "<p>synthetic response content</p>"
         
         with patch.object(web_reader.session, 'get', return_value=mock_response):
             result = web_reader.fetch("https://example.com/")
@@ -212,7 +212,7 @@ class TestWebReaderTargetValidation:
         # Mock network call
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.text = "OK"
+        mock_response.text = "<p>synthetic response content</p>"
         
         with patch.object(web_reader.session, 'get', return_value=mock_response):
             result = web_reader.fetch("http://127.0.0.1/", allow_internal=True)
@@ -257,6 +257,7 @@ class TestWebReaderTargetValidation:
         """Verify request_json allow_internal with allow proceeds"""
         # Mock urllib
         mock_response = MagicMock()
+        mock_response.__enter__.return_value = mock_response
         mock_response.getcode.return_value = 200
         mock_response.headers = {"Content-Type": "application/json"}
         mock_response.read.return_value = b'{"success": true}'
@@ -285,7 +286,7 @@ class TestWebReaderTargetValidation:
         # Mock network call
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.text = "OK"
+        mock_response.text = "<p>synthetic response content</p>"
         
         with patch.object(web_reader.session, 'get', return_value=mock_response):
             web_reader.fetch("https://example.com/", allow_internal=False)
@@ -309,7 +310,7 @@ class TestWebReaderTargetValidation:
         # Mock network call
         mock_response = MagicMock()
         mock_response.status_code = 200
-        mock_response.text = "OK"
+        mock_response.text = "<p>synthetic response content</p>"
         
         with patch.object(web_reader.session, 'get', return_value=mock_response):
             web_reader.fetch("http://127.0.0.1/", allow_internal=True)
@@ -317,3 +318,85 @@ class TestWebReaderTargetValidation:
         # Verify context includes blocked_reason
         assert captured_context["blocked_reason"] == "TARGET_BLOCKED_INTERNAL"
         assert captured_context["allow_internal"] == True
+
+
+    @pytest.mark.parametrize("change", ["none", "host", "scheme", "caller", "task",
+                                         "internal", "missing", "denied", "bad_id",
+                                         "no_store", "bad_record", "wrong_record_id",
+                                         "legacy_context", "unavailable", "authority_rejected",
+                                         "blocked_scheme", "blocked_internal"])
+    def test_fetch_replay_requires_exact_valid_approval(self, web_reader, review_queue,
+                                                        approval_store, change):
+        """Review creates the exact context; only valid replay reaches synthetic transport."""
+        import json
+        args = {"caller_identity": "test-caller", "task_id": "test-task"}
+        url = "https://example.com"
+        gate = web_reader.trust_matrix.validate_trust_for_action
+        gate.return_value = TrustDecision(allowed=False, decision="review",
+                                          reason_code="REVIEW", message="Review", risk_score=0.5)
+        with patch.object(web_reader.session, "get") as transport:
+            with pytest.raises(TrustReviewRequiredError) as reviewed:
+                web_reader.fetch(url, **args)
+            transport.assert_not_called()
+            request_id = reviewed.value.request_id
+            queued = review_queue.get_request(request_id)
+            assert queued.context == {
+                "component": "WebReader", "action": NETWORK_ACCESS,
+                "target": "example.com", "scheme": "https", "method": "GET",
+                "allow_internal": False, "caller_identity": "test-caller", "task_id": "test-task",
+            }
+            context = queued.context
+            if change == "legacy_context":
+                context = {"target": "example.com", "method": "GET"}
+            if change == "denied":
+                assert approval_store.deny(request_id)
+            elif change != "missing":
+                assert approval_store.approve(request_id, context=context)
+            if change in ("bad_record", "wrong_record_id"):
+                data = json.loads(approval_store.store_file.read_text())
+                field = "approved" if change == "bad_record" else "request_id"
+                data[request_id][field] = "invalid"
+                approval_store.store_file.write_text(json.dumps(data))
+            if change == "host":
+                url = "https://other.example.com"
+            if change == "scheme":
+                url = "http://example.com"
+            if change == "caller":
+                args["caller_identity"] = "other-caller"
+            if change == "task":
+                args["task_id"] = "other-task"
+            if change == "internal":
+                args["allow_internal"] = True
+            if change == "bad_id":
+                request_id = ""
+            if change == "no_store":
+                web_reader.approval_store = None
+            if change == "unavailable":
+                web_reader.approval_store = Mock()
+                web_reader.approval_store.is_approved.side_effect = OSError("Unavailable")
+            if change == "authority_rejected":
+                # Any rejection by the approval authority (including expiry if
+                # the authority supports it) is a denial, never a fallback.
+                web_reader.approval_store = Mock()
+                web_reader.approval_store.is_approved.return_value = False
+            if change == "blocked_scheme":
+                url = "file:///unused-fixture"
+            if change == "blocked_internal":
+                url = "http://127.0.0.1/"
+            # Even a normal gate that would allow must never be used as fallback.
+            gate.reset_mock()
+            gate.return_value = TrustDecision(allowed=True, decision="allow",
+                                              reason_code="ALLOW", message="Allow", risk_score=0.1)
+            transport.return_value = Mock(status_code=200, text="<p>fixture content</p>")
+            if change == "none":
+                assert web_reader.fetch(url, request_id=request_id, **args) == "fixture content"
+                transport.assert_called_once_with(url, timeout=10)
+            else:
+                with pytest.raises(TrustDeniedError) as denied:
+                    web_reader.fetch(url, request_id=request_id, **args)
+                expected = {"blocked_scheme": "UNSUPPORTED_URL_SCHEME",
+                            "blocked_internal": "TARGET_BLOCKED_INTERNAL"}.get(
+                                change, "APPROVAL_NOT_FOUND_OR_CONTEXT_MISMATCH")
+                assert denied.value.reason == expected
+                transport.assert_not_called()
+            gate.assert_not_called()

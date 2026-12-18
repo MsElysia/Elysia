@@ -270,7 +270,9 @@ class TestInvariant2_TrustEngine:
                 reader = WebReader(memory, trust_matrix=trust, review_queue=review_queue, approval_store=approval_store)
                 
                 # Create and approve a request
-                context = {"target": "example.com", "method": "GET", "caller": "test"}
+                context = {"component": "WebReader", "action": "network_access",
+                           "target": "example.com", "scheme": "https", "method": "GET",
+                           "allow_internal": False, "caller_identity": "test", "task_id": "test"}
                 from project_guardian.trust import NETWORK_ACCESS
                 request_id = review_queue.enqueue("WebReader", NETWORK_ACCESS, context)
                 approval_store.approve(request_id, context=context)
@@ -278,12 +280,14 @@ class TestInvariant2_TrustEngine:
                 # Mock network call to succeed (we're testing approval, not network)
                 import requests
                 original_get = requests.Session.get
-                requests.Session.get = Mock(return_value=Mock(status_code=200, text="<html>test</html>"))
+                requests.Session.get = Mock(return_value=Mock(status_code=200, text="<p>synthetic approved response</p>"))
                 
                 try:
                     # Should succeed with approved request_id
-                    result = reader.fetch("https://example.com", request_id=request_id)
+                    result = reader.fetch("https://example.com", caller_identity="test",
+                                          task_id="test", request_id=request_id)
                     assert result is not None
+                    requests.Session.get.assert_called_once_with("https://example.com", timeout=10)
                 finally:
                     requests.Session.get = original_get
                 
@@ -356,17 +360,22 @@ class TestInvariant2_TrustEngine:
                 reader = WebReader(memory, trust_matrix=trust, review_queue=review_queue, approval_store=approval_store)
                 
                 # Approve request for example.com
-                original_context = {"target": "example.com", "method": "GET"}
+                original_context = {"component": "WebReader", "action": "network_access",
+                                    "target": "example.com", "scheme": "https", "method": "GET",
+                                    "allow_internal": False, "caller_identity": "test", "task_id": "test"}
                 from project_guardian.trust import NETWORK_ACCESS
                 request_id = review_queue.enqueue("WebReader", NETWORK_ACCESS, original_context)
                 approval_store.approve(request_id, context=original_context)
                 
                 # Try to use approval for different target (should fail)
-                with pytest.raises(TrustDeniedError) as exc_info:
-                    # Use approved request_id but with different URL (different context)
-                    reader.fetch("https://malicious.com", request_id=request_id)
-                
+                assert approval_store.is_approved(request_id, context=original_context)
+                with patch.object(reader.session, "get") as transport:
+                    with pytest.raises(TrustDeniedError) as exc_info:
+                        reader.fetch("https://other.example.com", caller_identity="test",
+                                     task_id="test", request_id=request_id)
+                    transport.assert_not_called()
                 assert "APPROVAL_NOT_FOUND_OR_CONTEXT_MISMATCH" in str(exc_info.value.reason)
+                assert exc_info.value.target == "other.example.com"
                 
         except ImportError as e:
             pytest.skip(f"Required modules not available: {e}")

@@ -121,7 +121,9 @@ class TestWebReaderApprovalReplay:
                 "component": "WebReader",
                 "action": NETWORK_ACCESS,
                 "target": "example.com",
+                "scheme": "https",
                 "method": "GET",
+                "allow_internal": False,
                 "caller_identity": "test",
                 "task_id": "test"
             }
@@ -131,8 +133,8 @@ class TestWebReaderApprovalReplay:
             # Mock network call (do not hit real internet)
             mock_response = Mock()
             mock_response.status_code = 200
-            mock_response.text = "<html>test content</html>"
-            mock_response.content = b"<html>test content</html>"
+            mock_response.text = "<p>test content</p>"
+            mock_response.content = b"<p>test content</p>"
             
             with patch.object(reader.session, 'get', return_value=mock_response):
                 # Call fetch with approved request_id

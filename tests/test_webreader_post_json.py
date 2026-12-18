@@ -25,14 +25,14 @@ class TestWebReaderRequestJson:
     """Test WebReader.request_json() method"""
     
     @pytest.fixture
-    def memory(self):
+    def memory(self, tmp_path):
         """Create MemoryCore instance"""
-        return MemoryCore()
+        return MemoryCore(filepath=str(tmp_path / "memory.json"))
     
     @pytest.fixture
-    def trust_matrix(self):
+    def trust_matrix(self, memory):
         """Create TrustMatrix that allows all actions"""
-        trust = TrustMatrix()
+        trust = TrustMatrix(memory)
         # Mock to allow all actions by default
         trust.validate_trust_for_action = Mock(return_value=TrustDecision(
             allowed=True,
@@ -44,14 +44,14 @@ class TestWebReaderRequestJson:
         return trust
     
     @pytest.fixture
-    def review_queue(self):
+    def review_queue(self, tmp_path):
         """Create ReviewQueue"""
-        return ReviewQueue()
+        return ReviewQueue(queue_file=tmp_path / "review.jsonl")
     
     @pytest.fixture
-    def approval_store(self):
+    def approval_store(self, tmp_path):
         """Create ApprovalStore"""
-        return ApprovalStore()
+        return ApprovalStore(store_file=tmp_path / "approval.json")
     
     @pytest.fixture
     def web_reader(self, memory, trust_matrix, review_queue, approval_store):
@@ -114,18 +114,21 @@ class TestWebReaderRequestJson:
             "component": "WebReader",
             "action": NETWORK_ACCESS,
             "target": "api.example.com",
+            "scheme": "https",
             "method": "POST",
             "has_body": True,
             "content_type": "json",
             "caller_identity": "Test",
-            "task_id": "none"
+            "task_id": "unknown",
+            "allow_internal": False
         }
         
         # Pre-approve the request
-        approval_store.approve(request_id, context, approver="test", notes="Test approval")
+        approval_store.approve(request_id, context=context, approver="test", notes="Test approval")
         
         # Mock urllib.request.urlopen to avoid real network call
         mock_response = MagicMock()
+        mock_response.__enter__.return_value = mock_response
         mock_response.getcode.return_value = 200
         mock_response.headers = {"Content-Type": "application/json"}
         mock_response.read.return_value = b'{"success": true}'
@@ -158,6 +161,7 @@ class TestWebReaderRequestJson:
         
         # Mock urllib to avoid real network call
         mock_response = MagicMock()
+        mock_response.__enter__.return_value = mock_response
         mock_response.getcode.return_value = 200
         mock_response.headers = {}
         mock_response.read.return_value = b'OK'
@@ -183,6 +187,7 @@ class TestWebReaderRequestJson:
         """Verify JSON response is parsed correctly"""
         # Mock urllib
         mock_response = MagicMock()
+        mock_response.__enter__.return_value = mock_response
         mock_response.getcode.return_value = 200
         mock_response.headers = {"Content-Type": "application/json"}
         mock_response.read.return_value = b'{"result": "success", "data": [1, 2, 3]}'

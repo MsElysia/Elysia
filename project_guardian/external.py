@@ -244,11 +244,20 @@ class WebReader:
         
         # Check for replay: if request_id provided and approved, bypass review
         approved_replay = False
-        if request_id and self.approval_store:
-            if self.approval_store.is_approved(request_id, context=gate_context):
+        if request_id is not None:
+            # A supplied replay ID is an authorization request, not a hint to
+            # fall back to the normal gate when its approval cannot be checked.
+            approved = False
+            if isinstance(request_id, str) and request_id.strip() and self.approval_store is not None:
+                try:
+                    approved = self.approval_store.is_approved(request_id, context=gate_context) is True
+                except Exception:
+                    # An unavailable or invalid approval authority cannot grant access.
+                    approved = False
+            if approved:
                 # Approved request with matching context - proceed (skip gate check)
                 self.memory.remember(
-                    f"[WebReader] Using approved request {request_id} for {domain}",
+                    f"[WebReader] Using approved request {request_id} for {host}",
                     category="governance",
                     priority=0.7
                 )
@@ -259,7 +268,7 @@ class WebReader:
                 raise TrustDeniedError(
                     component="WebReader",
                     action=NETWORK_ACCESS,
-                    target=domain,
+                    target=host,
                     reason="APPROVAL_NOT_FOUND_OR_CONTEXT_MISMATCH",
                     context=gate_context
                 )

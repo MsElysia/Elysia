@@ -178,16 +178,20 @@ class ApprovalStore:
             True if approved and context matches, False otherwise
         """
         store = self._load_store()
-        
-        if request_id not in store:
+        if not isinstance(request_id, str) or not request_id.strip() or not isinstance(store, dict):
             return False
-        
-        record_data = store[request_id]
-        record = ApprovalRecord.from_dict(record_data)
-        
-        if not record.approved:
+        record_data = store.get(request_id)
+        if not isinstance(record_data, dict):
             return False
-        
+        try:
+            record = ApprovalRecord.from_dict(record_data)
+        except (TypeError, ValueError):
+            return False
+
+        # Only a real boolean approval for this exact record ID is authority.
+        if record.approved is not True or record.request_id != request_id:
+            return False
+
         # Verify context matches (prevent token reuse)
         if context is not None:
             context_hash = self._hash_context(context)

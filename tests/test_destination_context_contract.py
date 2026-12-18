@@ -1,6 +1,7 @@
 """Contained local-context destination boundary, entirely synthetic/offline."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -193,6 +194,21 @@ class ActualContainedContract(unittest.TestCase):
     ask_wire=fixtures.StructuredMemoryAnswerChat.ask_wire
     other=fixtures.StructuredMemoryAnswerChat.other
 
+    def test_memory_location_stays_on_host_before_digest(self):
+        source = self.save(125)
+        identity = self.adapter.store_identity()
+        self.assertEqual(identity["filepath"], str(Path(self.adapter.memory.filepath).resolve()))
+        with patch.object(self.adapter, "store_identity", return_value={
+                "module": "private-module", "filepath": PRIVATE[7]}) as lookup:
+            bundle = chat.build_context_from_adapter(self.adapter, fixtures.LOOKUP, HEADERS)
+            lookup.assert_not_called()
+        self.assertEqual(self.adapter.store_identity(), identity)
+        self.assertNotIn("memory_store", bundle)
+        self.assertEqual(bundle["evidence"][0]["source_id"], source)
+        self.assertEqual(bundle, chat.build_context_from_adapter(self.adapter, fixtures.LOOKUP, HEADERS))
+        digest = bundle.pop("bundle_sha256")
+        self.assertEqual(digest, hashlib.sha256(chat.canonical(bundle).encode()).hexdigest())
+
     def test_fresh_model_switch_rebuilds_prompt_from_current_evidence(self):
         """Two synthetic model names, one local adapter. No provider or network."""
         source = self.save(125)
@@ -233,6 +249,8 @@ class ActualContainedContract(unittest.TestCase):
             users = [m["content"] for m in json.loads(wire) if m["role"] == "user"]
             self.assertEqual(len(users), 1)
             payload = json.loads(users[0])
+            self.assertNotIn("memory_store", payload["context_bundle"])
+            self.assertNotIn(Path(self.adapter.memory.filepath).parent.name, wire)
             self.assertEqual(payload["question"], fixtures.LOOKUP)
             self.assertEqual(payload["recent_conversation"], [])
             evidence = payload["context_bundle"]["evidence"]
@@ -287,6 +305,9 @@ class ActualContainedContract(unittest.TestCase):
         folder=root/"docs";folder.mkdir()
         (folder/"atlas.txt").write_text("Atlas synthetic workshop price was 125.",encoding="utf-8")
         bundle=chat.build_context_from_adapter(self.adapter,"Search the Atlas file",HEADERS)
+        # A legacy bundle also needs a fresh digest over the minimized view.
+        expected_digest = bundle["bundle_sha256"]
+        bundle = dict(bundle, memory_store={"filepath": PRIVATE[7]}, bundle_sha256="old")
         model=self.model("fixture")
         original=chat.project_context_for_destination
         projected=[];wire=[]
@@ -313,7 +334,15 @@ class ActualContainedContract(unittest.TestCase):
         self.assertEqual(len(projected),3)
         self.assertEqual(projected,wire)
         self.assertTrue(result["document_search_verified"])
+        self.assertEqual(bundle["memory_store"]["filepath"], PRIVATE[7])
+        self.assertEqual(bundle["bundle_sha256"], "old")
+        self.assertEqual(result["bundle_sha256"], expected_digest)
+        self.assertIn(expected_digest, wire[0])
+        self.assertIn(expected_digest, wire[1])
+        self.assertNotIn("context_bundle", wire[2])  # document-only final answer
         for rows in wire:
+            self.assertNotIn(PRIVATE[7], rows)
+            self.assertNotIn("memory_store", rows)
             self.assertLessEqual(len(rows.encode()),chat.PROMPT_BYTE_CAP)
             for dest in ("openai","openrouter"):
                 with self.assertRaises(chat.ChatBoundaryError):

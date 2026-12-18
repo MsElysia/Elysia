@@ -875,12 +875,8 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             budget_omitted += 1
         else:
             break
-    store = {}
-    if hasattr(adapter, "store_identity"):
-        try:
-            store = adapter.store_identity() or {}
-        except Exception:
-            store = {}
+    # Store identity is for host diagnostics. A model needs the evidence
+    # revisions, never the user's absolute storage path or module name.
     bundle = {
         "schema": "elysia.local-context.v1",
         "query": question.strip(),
@@ -888,10 +884,6 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         "selection": "current_revision_only",
         "evidence": selected,
         "no_memory_support": not bool(selected) and budget_omitted == 0,
-        "memory_store": {
-            "module": store.get("module") if isinstance(store, dict) else None,
-            "filepath": store.get("filepath") if isinstance(store, dict) else None,
-        },
     }
     if budget_omitted:
         bundle["evidence_budget"] = {"status": "incomplete", "omitted_items": budget_omitted}
@@ -1382,6 +1374,11 @@ def converse_bundle(
         raise ChatBoundaryError("invalid question")
     if not isinstance(bundle, Mapping) or bundle.get("schema") != "elysia.local-context.v1":
         raise ChatBoundaryError("invalid context bundle")
+    if "memory_store" in bundle:
+        # Older v1 callers may still include the path. Keep their bundle
+        # intact and identify only the view actually used across attempts.
+        bundle = {k: v for k, v in bundle.items() if k not in ("memory_store", "bundle_sha256")}
+        bundle["bundle_sha256"] = hashlib.sha256(canonical(bundle).encode("utf-8")).hexdigest()
     if continuity_context is not None and not isinstance(continuity_context, Mapping):
         raise ChatBoundaryError("invalid continuity context")
     if document_folder is not None and not isinstance(document_folder, str):

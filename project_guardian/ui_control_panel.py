@@ -768,7 +768,7 @@ CONTROL_PANEL_TEMPLATE = """
                         Monitor and control Elysia's learning systems. Test learning from various sources including Reddit, web articles, and RSS feeds.
                     </p>
                     <div style="display: flex; gap: 12px; flex-wrap: wrap;">
-                        <button onclick="testRedditLearning()">Test Reddit Learning</button>
+                        <button onclick="testRedditLearning()"{% if contained_dashboard or not restricted_token %} disabled{% endif %}>Test Reddit Learning</button>
                         <button onclick="getLearningSummary()">Learning Summary</button>
                         <button onclick="refreshLearningStats()">Refresh Stats</button>
                     </div>
@@ -4438,11 +4438,15 @@ CONTROL_PANEL_TEMPLATE = """
 
         // Learning Functions - make globally accessible
         window.testRedditLearning = function() {
+            if (CONTAINED_DASHBOARD || !restrictedReady()) {
+                addLog('Learning test is unavailable in this session', 'error');
+                return;
+            }
             addLog('Testing Reddit learning...', 'info');
             document.getElementById('learning-status').textContent = 'Testing Reddit API...';
             document.getElementById('learning-status').style.color = 'var(--warning)';
             
-            fetch('/api/learning/test-reddit', { method: 'POST' })
+            fetch('/api/learning/test-reddit', { method: 'POST', headers: restrictedHeaders() })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
                     if (data.success) {
@@ -7340,8 +7344,27 @@ class UIControlPanel:
         # Learning API Endpoints (use project_guardian.auto_learning)
         @self.app.route('/api/learning/test-reddit', methods=['POST'])
         def test_reddit_learning():
-            """Test Reddit learning capability."""
+            """Test Reddit learning capability under the existing privileged policy."""
             try:
+                # Containment is immutable, even if an inconsistent autonomy
+                # configuration claims to be enabled.
+                if self._contained_startup_active():
+                    return jsonify({
+                        "success": False,
+                        "error": "contained_immutable",
+                        "detail": "learning tests are unavailable in contained mode",
+                        "executed": False,
+                    }), 403
+                if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
+                    return jsonify({
+                        "success": False,
+                        "error": "forbidden",
+                        "detail": "learning tests require a loopback dashboard and peer",
+                        "executed": False,
+                    }), 403
+                denied = self._deny_privileged_control_if_blocked(kind="learning")
+                if denied is not None:
+                    return denied
                 from project_guardian.auto_learning import fetch_reddit, compress_with_llm
                 llm = None
                 if hasattr(self.orchestrator, 'chat_with_llm'):

@@ -2474,6 +2474,7 @@ CONTROL_PANEL_TEMPLATE = """
             // A late mutation callback for a different conversation cannot clear or restore this one.
             if (conversationId && conversationId !== window._currentTaskConversation()) return;
             var generation = ++window._taskStateLoadGeneration;
+            if (window._invalidateRecommendation) window._invalidateRecommendation();
             window._clearEstimatePresentation();
             if (!conversationId) {
                 if (panel) panel.style.display = 'none';
@@ -2508,10 +2509,19 @@ CONTROL_PANEL_TEMPLATE = """
                         conversationId: conversationId,
                         generation: generation,
                         calculatorFeedback: data.calculator_learning_feedback || {},
+                        stepIds: taskSteps.map(function(step) { return step.step_id; }),
                         outstanding: steps.slice(),
                         next: nextAction,
                         revision: rev
                     };
+                    if (window._selectedPlanStepId &&
+                        (window._selectedPlanStepConversationId !== conversationId ||
+                         window._taskStateSnapshot.stepIds.indexOf(window._selectedPlanStepId) < 0)) {
+                        window._selectedPlanStepId = '';
+                        window._selectedPlanStepConversationId = '';
+                        var selected = document.getElementById('plan-selected-step');
+                        if (selected) selected.textContent = 'none';
+                    }
                     if (panel) panel.style.display = 'block';
                     var titleEl = document.getElementById('task-state-title');
                     var objEl = document.getElementById('task-state-objective');
@@ -3202,6 +3212,13 @@ CONTROL_PANEL_TEMPLATE = """
         window._planReplan = null;
         window._planEvaluation = null;
         window._selectedPlanStepId = '';
+        window._selectedPlanStepConversationId = '';
+        window._recommendationGeneration = 0;
+        window._invalidateRecommendation = function() {
+            ++window._recommendationGeneration;
+            var view = document.getElementById('plan-ranking-view');
+            if (view) view.textContent = '';
+        };
 
         window._planStatus = function(msg) {
             var el = document.getElementById('plan-progress-status');
@@ -3209,7 +3226,9 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.selectPlanStep = function(stepId) {
+            window._invalidateRecommendation();
             window._selectedPlanStepId = stepId || '';
+            window._selectedPlanStepConversationId = window._currentTaskConversation();
             var el = document.getElementById('plan-selected-step');
             if (el) el.textContent = window._selectedPlanStepId || 'none';
             window._planStatus('Selected step ' + (window._selectedPlanStepId || 'none') + ' for evaluate/replan.');
@@ -3225,6 +3244,10 @@ CONTROL_PANEL_TEMPLATE = """
                 window._planStatus('Enter a goal before proposing a plan.');
                 return;
             }
+            window._invalidateRecommendation();
+            var previewGeneration = window._recommendationGeneration;
+            var previewTaskGeneration = window._taskStateLoadGeneration;
+            var previewConversation = window._currentTaskConversation();
             window._planStatus('Proposing plan via local model (not an execution grant)...');
             if (view) view.textContent = 'Working...';
             fetch('/api/composition/propose', {
@@ -3262,7 +3285,10 @@ CONTROL_PANEL_TEMPLATE = """
                     lines.push('');
                     lines.push(data.authorization_note || 'Validated plan is not an execution grant.');
                     if (view) view.textContent = lines.join('\\n');
-                    if (rankView && data.capability_ranking) {
+                    if (rankView && data.capability_ranking &&
+                        previewGeneration === window._recommendationGeneration &&
+                        previewTaskGeneration === window._taskStateLoadGeneration &&
+                        previewConversation === window._currentTaskConversation()) {
                         var rlines = ['Recommendations (not authorization):'];
                         (data.capability_ranking || []).slice(0, 6).forEach(function(item) {
                             rlines.push(
@@ -3283,6 +3309,26 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.rankCapabilitiesForGoal = function() {
             var rankView = document.getElementById('plan-ranking-view');
+            window._invalidateRecommendation();
+            var requestGeneration = window._recommendationGeneration;
+            var taskGeneration = window._taskStateLoadGeneration;
+            var id = window._currentTaskConversation();
+            var snapshot = window._taskStateSnapshot;
+            var stepId = window._selectedPlanStepId;
+            if (id && (!snapshot || snapshot.conversationId !== id || snapshot.generation !== taskGeneration)) {
+                window._planStatus('Load current task state before requesting recommendations.');
+                return;
+            }
+            if (stepId && (!id || window._selectedPlanStepConversationId !== id ||
+                !snapshot || (snapshot.stepIds || []).indexOf(stepId) < 0)) {
+                window._planStatus('Select a current task step before requesting recommendations.');
+                return;
+            }
+            var current = function() {
+                return requestGeneration === window._recommendationGeneration &&
+                    taskGeneration === window._taskStateLoadGeneration &&
+                    id === window._currentTaskConversation() && stepId === window._selectedPlanStepId;
+            };
             var validated = window._planValidated || {};
             var candidates = (validated.steps || []).map(function(s) {
                 return { capability: s.capability, expected_outcome: s.expected_outcome || '' };
@@ -3294,14 +3340,24 @@ CONTROL_PANEL_TEMPLATE = """
                     { capability: 'calculator.labor', expected_outcome: 'usd' }
                 ];
             }
+            // A selected durable binding, not a possibly older proposed plan,
+            // determines the outcome family. Let the host consider all registered
+            // alternatives for that family.
+            var body = stepId ? {} : {candidates: candidates};
+            if (id) {
+                body.conversation_id = id;
+                body.expected_revision = snapshot.revision;
+                if (stepId) body.step_id = stepId;
+            }
             window._planStatus('Refreshing host capability ranking...');
             fetch('/api/composition/rank-capabilities', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ candidates: candidates })
+                body: JSON.stringify(body)
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (!current()) return;
                     var data = res.data || {};
                     if (res.status >= 400 || data.success === false) {
                         if (rankView) rankView.textContent = JSON.stringify(data, null, 2);
@@ -3309,10 +3365,14 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     var lines = [
-                        'Recommended: ' + (data.recommended_capability || '—'),
+                        'Context: ' + (data.context_source === 'selected_bound_step'
+                            ? 'selected bound step (' + ((data.strategy_context || {}).required_output_type || 'unknown output') + ')'
+                            : 'no selected comparable bound step; suitability only'),
+                        'Recommended: '  + (data.recommended_capability || '—'),
                         'Basis: ' + (data.recommendation_basis || '—'),
                         'Rationale: ' + (data.selection_rationale || '—'),
                         'Authorization granted: ' + String(data.authorization_granted === true),
+                        'Observed comparable history is bounded evidence, not a guarantee of future success.',
                         '',
                         'Alternatives:'
                     ];
@@ -3320,14 +3380,14 @@ CONTROL_PANEL_TEMPLATE = """
                         lines.push(
                             '- ' + (item.capability || '?') +
                             ' · basis=' + (item.recommendation_basis || '?') +
-                            ' · ' + String(item.rationale || '').slice(0, 160)
+                            ' · ' + String(item.rationale || '')
                         );
                     });
                     if (rankView) rankView.textContent = lines.join('\\n');
                     window._planStatus('Ranking refreshed (still not an execution grant).');
                 })
                 .catch(function(err) {
-                    window._planStatus('Ranking failed: ' + err);
+                    if (current()) window._planStatus('Ranking failed: ' + err);
                 });
         };
 
@@ -5591,7 +5651,10 @@ class UIControlPanel:
             if not self._contained_startup_active():
                 return jsonify({"success": False, "error": "contained startup required"}), 400
             data = request.get_json(silent=True) or {}
+            if not isinstance(data, dict):
+                return jsonify({"success": False, "error": "invalid recommendation request"}), 400
             from project_guardian.capability_composition import list_composable_capabilities
+            from project_guardian.composition_outcome_feedback import build_strategy_context
             from project_guardian.conversation_continuity import ContinuityError
 
             try:
@@ -5618,12 +5681,54 @@ class UIControlPanel:
             )
             if strategy_context is None and task_class:
                 strategy_context = {"task_class": task_class}
+            context_source = "explicit" if strategy_context else "none"
+            record = None
+            if any(key in data for key in ("conversation_id", "step_id", "expected_revision")):
+                cid = data.get("conversation_id")
+                revision = data.get("expected_revision")
+                step_id = data.get("step_id")
+                if (not isinstance(cid, str) or type(revision) is not int or revision < 0
+                        or (step_id is not None and not isinstance(step_id, str))):
+                    return jsonify({"success": False, "error": "invalid recommendation selection"}), 400
+                try:
+                    record = store.get(cid)
+                except ContinuityError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 404
+                if type(record.get("checkpoint_revision")) is not int or record["checkpoint_revision"] != revision:
+                    return jsonify({"success": False, "error": "stale recommendation revision"}), 409
+                strategy_context = None
+                task_class = None
+                context_source = "none"
+                if step_id:
+                    matches = [step for step in (record.get("task_steps") or [])
+                               if isinstance(step, dict) and step.get("step_id") == step_id]
+                    if len(matches) != 1:
+                        return jsonify({"success": False, "error": "selected step unavailable"}), 404
+                    step = matches[0]
+                    capability = step.get("capability")
+                    if isinstance(capability, str) and any(c["capability"] == capability for c in caps):
+                        strategy_context = build_strategy_context(capability, step=step, conversation=record)
+                        context_source = "selected_bound_step"
+                        if not any((c if isinstance(c, str) else c.get("capability") if isinstance(c, dict) else None)
+                                   == capability for c in candidates):
+                            candidates = [capability, *candidates]
             ranked = outcome_store.rank_capabilities(
                 candidates,
                 available_capabilities=caps,
                 task_class=task_class,
                 strategy_context=strategy_context,
+                read_only_history=True,
+                observation_validator=store.recommendation_observation_matches,
             )
+            if record is not None:
+                try:
+                    current = store.get(cid)
+                except ContinuityError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 404
+                if (current.get("checkpoint_revision") != revision
+                        or current.get("task_steps") != record.get("task_steps")
+                        or current.get("completion_condition") != record.get("completion_condition")):
+                    return jsonify({"success": False, "error": "stale recommendation revision"}), 409
             top = ranked[0] if ranked else None
             return jsonify({
                 "success": True,
@@ -5631,6 +5736,7 @@ class UIControlPanel:
                 "selection_rationale": (top or {}).get("rationale"),
                 "recommendation_basis": (top or {}).get("recommendation_basis"),
                 "strategy_context": (top or {}).get("strategy_context"),
+                "context_source": context_source,
                 "alternatives": ranked[:8],
                 "authorization_granted": False,
             })

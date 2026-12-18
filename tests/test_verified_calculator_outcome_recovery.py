@@ -21,7 +21,7 @@ class CalculatorRecovery(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         path = ROOT / "project_guardian/ui_control_panel.py"
-        names = {"api_execute_task_step", "api_composition_outcome_feedback", "api_conversation_detail"}
+        names = {"api_execute_task_step", "api_composition_outcome_feedback", "api_conversation_detail", "api_composition_rank_capabilities"}
         methods = [n for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
                    if isinstance(n, ast.FunctionDef) and n.name in names]
         for node in methods:
@@ -382,3 +382,108 @@ class CalculatorRecovery(unittest.TestCase):
         self.assertEqual(status,200)
         self.assertEqual(result["outcome_feedback_status"],"recorded")
         self.assertEqual(path.read_bytes(),original)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for embedded ranking round trip")
+    def test_actual_selected_strategy_recommendation_history(self):
+        from project_guardian.composition_outcome_feedback import build_strategy_context
+        # Explicit thresholds, same default policy: 10 attempts, at least 3 task instances.
+        self.store.outcome_store.min_attempts=10
+        self.store.outcome_store.min_task_instances=3
+        cold=self.seed()
+        cold_cid,cold_step,cold_rev=cold
+        self.body={"conversation_id":cold_cid,"step_id":cold_step,"expected_revision":cold_rev}
+        cold_result=self.scope["api_composition_rank_capabilities"]()
+        self.assertEqual(cold_result["recommendation_basis"],"current_suitability")
+        self.assertEqual(cold_result["alternatives"][0]["stats"]["sample_size"],0)
+        self.assertFalse(cold_result["authorization_granted"])
+        for i in range(11):
+            task=self.seed()
+            result,status=self.execute(task,f"exec_{i+100:016x}")
+            self.assertEqual(status,200)
+        cid,step,rev=task
+        detail=self.detail(cid)
+        def bridge(**extra):
+            response=subprocess.run(["node","tests/test_strategy_recommendation_ui.js","--bridge"],
+                cwd=ROOT,input=json.dumps(dict(detail=detail,step=step,**extra)),
+                text=True,capture_output=True,check=True)
+            return json.loads(response.stdout)
+        def rank(body):
+            self.body=body
+            response=self.scope["api_composition_rank_capabilities"]()
+            return response if isinstance(response,tuple) else (response,200)
+        request=bridge()
+        immutable_paths=(self.store._conv_path(cid),self.store._checkpoint_path(cid),self.store.outcome_store.path)
+        immutable_bytes=[p.read_bytes() for p in immutable_paths]
+        response,status=rank(request["body"])
+        self.assertEqual(status,200)
+        view=bridge(response=response)["view"]
+        # Demonstrate the already functioning explicit-context API before demanding the normal UI result.
+        context=build_strategy_context("calculator.labor",step=detail["conversation"]["task_steps"][0],
+                                       conversation=detail["conversation"])
+        explicit,status=rank({"candidates":["calculator.labor"],"strategy_context":context})
+        self.assertEqual(explicit["recommendation_basis"],"measured_history")
+        self.assertEqual(response["recommendation_basis"],"measured_history",view)
+        self.assertIn("11/11",view)
+        self.assertIn("Authorization granted: false",view)
+        self.assertEqual(request["body"]["conversation_id"],cid)
+        self.assertEqual(request["body"]["step_id"],step)
+        self.assertEqual(request["body"]["expected_revision"],rev+1)
+        self.assertEqual(response["alternatives"][0]["stats"]["sample_size"],11)
+        self.assertEqual([p.read_bytes() for p in immutable_paths],immutable_bytes)
+        path=self.store.outcome_store.path
+        original=path.read_bytes()
+        raw=json.loads(original)
+        # Preserve the matching comparison key, but destroy reliability eligibility/identity.
+        raw["entries"][0].pop("entry_id")
+        raw["entries"][1]["strategy_context"]["verification_mode"]="source_span"
+        raw["entries"][2]["strategy_context"]["completion_condition"]="damaged retained context"
+        path.write_text(json.dumps(raw))
+        damaged=path.read_bytes()
+        self.reopen()
+        self.store.outcome_store.min_attempts=10
+        self.store.outcome_store.min_task_instances=3
+        response,status=rank(request["body"])
+        self.assertEqual(status,200)
+        self.assertEqual(response["recommendation_basis"],"current_suitability")
+        self.assertEqual(response["alternatives"][0]["stats"]["sample_size"],8)
+        view=bridge(response=response)["view"]
+        self.assertIn("reliability unknown",view)
+        self.assertEqual(path.read_bytes(),damaged)
+        self.assertIn("excluded 3 damaged",view)
+        # A different bound capability cannot borrow calculator successes.
+        other_task=self.seed()
+        other_cid,other_step,other_rev=other_task
+        other_record=self.store.get(other_cid)
+        other_record_step=other_record["task_steps"][1]["step_id"]
+        bound=self.store.bind_operator_step(other_cid,step_id=other_record_step,
+            expected_revision=other_rev,capability="local.documents.search",arguments={"query":"workshop"})
+        wrong,status=rank({"candidates":["calculator.labor","local.documents.search"],
+            "conversation_id":other_cid,"step_id":other_record_step,
+            "expected_revision":bound["checkpoint"]["revision"]})
+        self.assertEqual(status,200)
+        self.assertEqual(wrong["recommended_capability"],"local.documents.search")
+        self.assertEqual(wrong["recommendation_basis"],"current_suitability")
+        self.assertEqual(wrong["alternatives"][0]["stats"]["sample_size"],0)
+        # Missing/noncomparable context cannot borrow the calculator samples.
+        no_context,status=rank({"candidates":["calculator.labor"]})
+        self.assertEqual(no_context["recommendation_basis"],"current_suitability")
+        for body in (dict(request["body"],expected_revision=rev),dict(request["body"],step_id="step_000000000000")):
+            denied,status=rank(body)
+            self.assertGreaterEqual(status,400)
+        self.request.remote_addr="192.0.2.1"
+        denied,status=rank(request["body"])
+        self.assertEqual(status,403)
+        self.request.remote_addr="127.0.0.1"
+        self.panel._contained_startup_active=lambda:False
+        denied,status=rank(request["body"])
+        self.assertEqual(status,400)
+        self.panel._contained_startup_active=lambda:True
+        self.assertEqual(path.read_bytes(),damaged)
+        path.write_text("broken history")
+        self.reopen()
+        response,status=rank(request["body"])
+        self.assertEqual(status,200)
+        self.assertEqual(response["recommendation_basis"],"current_suitability")
+        self.assertIn("stored history unavailable",response["selection_rationale"])
+        self.assertEqual(path.read_text(),"broken history")
+        path.write_bytes(original)

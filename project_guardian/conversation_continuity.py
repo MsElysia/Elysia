@@ -3536,6 +3536,35 @@ class ConversationStore:
         except Exception:
             return "unavailable"
 
+    def recommendation_observation_matches(self, entry: Mapping[str, Any]) -> bool:
+        """Check retained calculator evidence when available; never change learning state."""
+        if entry.get("capability") != "calculator.labor" or entry.get("success") is not True:
+            # Other capabilities use structural comparable-observation validation.
+            return True
+        try:
+            cid, execution_id = entry["task_instance_id"], entry["receipt_id"]
+            record = self.get(cid)
+            checkpoint = self.get_checkpoint(cid)
+            receipt = (checkpoint or {}).get("last_execution_receipt")
+            if isinstance(receipt, dict) and receipt.get("execution_id") == execution_id:
+                valid_receipt, step = self._validated_calculator_receipt(
+                    cid, record, checkpoint, receipt.get("step_id"), execution_id,
+                    record.get("checkpoint_revision"))
+                return self.outcome_store.calculator_credit_matches(
+                    entry, receipt=valid_receipt, step=step, checkpoint=checkpoint,
+                    conversation_id=cid)
+            # The latest checkpoint may belong to a later step. Keep structurally
+            # valid older observations only when the verified ID remains in the
+            # existing bounded execution history; do not invent historical receipts.
+            return any(
+                step.get("capability") == "calculator.labor"
+                and any(h.get("execution_id") == execution_id and h.get("verified") is True
+                        for h in step.get("execution_history", []))
+                for step in _normalize_task_steps(record.get("task_steps"))
+            )
+        except Exception:
+            return False
+
     def calculator_learning_feedback(self, conversation_id: str, record: Mapping[str, Any],
                                      checkpoint: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
         """Project only recoverable current completed receipts; never write on GET."""

@@ -404,7 +404,23 @@ class OutcomeFeedbackStore:
         if len(entries) != 1 or ctx.get("context_complete") is not True:
             return "unavailable"
 
-        entry = entries[0]
+        return "recorded" if self.calculator_credit_matches(
+            entries[0], receipt=receipt, step=step, checkpoint=checkpoint,
+            conversation_id=conversation_id) else "unavailable"
+
+    @staticmethod
+    def calculator_credit_matches(entry: Mapping[str, Any], *, receipt: Mapping[str, Any],
+                                  step: Mapping[str, Any], checkpoint: Mapping[str, Any],
+                                  conversation_id: str) -> bool:
+        """Compare a single entry with the original validated calculator receipt."""
+        cap = "calculator.labor"
+        execution_id = receipt["execution_id"]
+        ctx = build_strategy_context(cap, step=step, conversation=checkpoint,
+                                     completion_condition_met=True)
+        tc, ck = ctx["task_class"], ctx["comparison_key"]
+        entry_id = _entry_id(execution_id, cap, tc, True, comparison_key=ck)
+        if ctx.get("context_complete") is not True:
+            return False
         strategy = {key: ctx[key] for key in (
             "required_output_type", "input_structure", "verification_mode",
             "completion_condition", "completion_condition_met", "context_complete",
@@ -428,23 +444,23 @@ class OutcomeFeedbackStore:
         if any(key not in entry or (entry[key] is not value if isinstance(value, bool)
                                    else entry[key] != value)
                for key, value in expected.items()):
-            return "unavailable"
+            return False
         stored_ctx = entry["strategy_context"]
         if (stored_ctx["context_complete"] is not True
                 or stored_ctx["completion_condition_met"] is not True):
-            return "unavailable"
+            return False
         if "duration_ms" not in entry or "created_utc" not in entry:
-            return "unavailable"
+            return False
         duration = entry["duration_ms"]
         if duration is not None and (type(duration) is not int or not 0 <= duration <= 3_600_000):
-            return "unavailable"
+            return False
         try:
             created = datetime.fromisoformat(entry["created_utc"].replace("Z", "+00:00"))
             if created.tzinfo is None or created.utcoffset() != timezone.utc.utcoffset(created):
-                return "unavailable"
+                return False
         except (AttributeError, TypeError, ValueError, OverflowError):
-            return "unavailable"
-        return "recorded"
+            return False
+        return True
 
     def export_store(self) -> Dict[str, Any]:
         with self._lock:
@@ -663,6 +679,68 @@ class OutcomeFeedbackStore:
             independent.extend(group[-self.max_observations_per_instance :])
         return independent
 
+    @staticmethod
+    def _valid_comparable_observation(entry: Mapping[str, Any]) -> bool:
+        """Structural eligibility for read-only explanations, not a receipt repair."""
+        try:
+            cap, rid, tc = entry["capability"], entry["receipt_id"], entry["task_class"]
+            ctx = entry["strategy_context"]
+            if (not isinstance(cap, str) or not _CAP_RE.fullmatch(cap)
+                    or not isinstance(rid, str) or not _EXEC_ID_RE.fullmatch(rid)
+                    or not isinstance(tc, str) or not tc.strip() or len(tc) > 80
+                    or not isinstance(ctx, dict) or ctx.get("context_complete") is not True
+                    or any(not isinstance(ctx.get(k), str) or not ctx[k].strip()
+                           for k in ("required_output_type", "input_structure", "verification_mode"))
+                    or not capability_satisfies_output(cap, ctx["required_output_type"])
+                    or "completion_condition" not in ctx
+                    or (ctx["completion_condition"] is not None and not isinstance(ctx["completion_condition"], str))
+                    or "completion_condition_met" not in ctx
+                    or (ctx["completion_condition_met"] is not None and type(ctx["completion_condition_met"]) is not bool)
+                    or type(entry["success"]) is not bool
+                    or entry["provenance"] != "host_verified_receipt"
+                    or entry["host_execution_path"] is not True
+                    or not isinstance(entry["task_instance_id"], str)
+                    or not re.fullmatch(r"conv_[a-f0-9]{16}", entry["task_instance_id"])):
+                return False
+            ck = comparison_key_for(dict(ctx, task_class=tc))
+            if (entry["comparison_key"] != ck
+                    or entry["entry_id"] != _entry_id(rid, cap, tc, entry["success"], comparison_key=ck)
+                    or entry["verification_status"] not in ("verified", "failed")
+                    or (entry["success"] and (entry["verification_status"] != "verified"
+                                             or ctx["completion_condition_met"] is False))):
+                return False
+            category = entry["failure_category"]
+            if (category is not None and (not isinstance(category, str) or not category.strip())
+                    or (entry["success"] and category not in (None, "verified_success"))
+                    or (not entry["success"] and not category)
+                    or entry["failure_class"] != normalize_failure_class(category)):
+                return False
+            eligible = entry["failure_class"] not in {
+                FAILURE_CLASS_UNAUTHORIZED, FAILURE_CLASS_UNAVAILABLE, FAILURE_CLASS_ENVIRONMENT,
+            }
+            if entry["counts_toward_reliability"] is not eligible:
+                return False
+            duration, recovery = entry["duration_ms"], entry["recovery"]
+            if (duration is not None and (type(duration) is not int or not 0 <= duration <= 3_600_000)
+                    or recovery is not None and not isinstance(recovery, str)):
+                return False
+            created = datetime.fromisoformat(entry["created_utc"].replace("Z", "+00:00"))
+            return created.tzinfo is not None and created.utcoffset() == timezone.utc.utcoffset(created)
+        except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+            return False
+
+    def _read_explanation_entries(self) -> tuple[List[Dict[str, Any]], bool]:
+        """Read the primary outcome file without invoking mutating store recovery."""
+        with self._lock:
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or raw.get("schema") != SCHEMA or not isinstance(raw.get("entries"), list):
+                    return [], False
+                entries = [e for e in raw["entries"] if isinstance(e, dict)]
+                return entries, True
+            except (OSError, ValueError):
+                return [], False
+
     def stats_for(
         self,
         capability: str,
@@ -670,20 +748,45 @@ class OutcomeFeedbackStore:
         task_class: Optional[str] = None,
         comparison_key: Optional[str] = None,
         strategy_context: Optional[Mapping[str, Any]] = None,
+        read_only_history: bool = False,
+        observation_validator: Any = None,
     ) -> Dict[str, Any]:
         ctx = strategy_context if isinstance(strategy_context, Mapping) else None
         ck = comparison_key
         if not ck and ctx:
             ck = ctx.get("comparison_key") or comparison_key_for(ctx)
-        with self._lock:
-            store = self._load()
-            entries = [
-                e
-                for e in (store.get("entries") or [])
-                if isinstance(e, dict)
-                and e.get("capability") == capability
-                and e.get("provenance") == "host_verified_receipt"
-            ]
+        excluded_damaged = 0
+        history_available = True
+        if read_only_history:
+            raw, history_available = self._read_explanation_entries()
+            receipt_counts: Dict[str, int] = {}
+            entry_counts: Dict[str, int] = {}
+            for item in raw:
+                for field, counts in (("receipt_id", receipt_counts), ("entry_id", entry_counts)):
+                    value = item.get(field)
+                    if isinstance(value, str):
+                        counts[value] = counts.get(value, 0) + 1
+            entries = []
+            for item in raw:
+                if item.get("capability") != capability:
+                    continue
+                if (not self._valid_comparable_observation(item)
+                        or receipt_counts.get(item["receipt_id"]) != 1
+                        or entry_counts.get(item["entry_id"]) != 1
+                        or (observation_validator is not None and ck and item.get("comparison_key") == ck
+                            and not observation_validator(item))):
+                    excluded_damaged += 1
+                    continue
+                entries.append(item)
+        else:
+            with self._lock:
+                store = self._load()
+                entries = [
+                    e for e in (store.get("entries") or [])
+                    if isinstance(e, dict)
+                    and e.get("capability") == capability
+                    and e.get("provenance") == "host_verified_receipt"
+                ]
         if ck:
             entries = [e for e in entries if e.get("comparison_key") == ck]
         elif task_class:
@@ -741,6 +844,8 @@ class OutcomeFeedbackStore:
             "min_attempts_required": self.min_attempts,
             "min_task_instances_required": self.min_task_instances,
             "max_observations_per_instance": self.max_observations_per_instance,
+            **({"history_available": history_available, "excluded_damaged_entries": excluded_damaged}
+               if read_only_history else {}),
             "authorization_granted": False,
         }
 
@@ -752,6 +857,8 @@ class OutcomeFeedbackStore:
         task_class: Optional[str] = None,
         permitted: Optional[Sequence[str]] = None,
         strategy_context: Optional[Mapping[str, Any]] = None,
+        read_only_history: bool = False,
+        observation_validator: Any = None,
     ) -> List[Dict[str, Any]]:
         """Rank only comparable alternatives for a required outcome family."""
         from project_guardian.capability_composition import (
@@ -843,6 +950,8 @@ class OutcomeFeedbackStore:
                 task_class=(req_ctx or {}).get("task_class") or task_class,
                 comparison_key=cap_ctx.get("comparison_key") if comparable else None,
                 strategy_context=cap_ctx if comparable else None,
+                read_only_history=read_only_history,
+                observation_validator=observation_validator,
             )
             # If contexts aren't comparable, force unknown reliability.
             if not comparable:
@@ -891,6 +1000,14 @@ class OutcomeFeedbackStore:
                 )
                 if meta.get("prefers_deterministic"):
                     rationale_parts.append("prefer deterministic until measured")
+
+            if read_only_history:
+                if not stats.get("history_available"):
+                    rationale_parts.append("stored history unavailable; no observations claimed")
+                elif stats.get("excluded_damaged_entries"):
+                    rationale_parts.append(
+                        f"excluded {stats['excluded_damaged_entries']} damaged/conflicting capability entries"
+                    )
 
             latency_note = "unknown"
             if stats.get("mean_duration_ms") is not None:

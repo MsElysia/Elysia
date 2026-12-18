@@ -5094,28 +5094,34 @@ class UIControlPanel:
         
         @self.app.route('/api/memory/cleanup', methods=['POST'])
         def cleanup_memory():
-            """Cleanup and consolidate memories to reduce memory usage."""
-            try:
-                if not hasattr(self.orchestrator, 'memory') or not self.orchestrator.memory:
-                    return jsonify({"error": "Memory system not available"}), 400
-                
-                # Get parameters from request
-                data = request.get_json() or {}
-                max_memories = data.get("max_memories", 5000)
-                keep_recent_days = data.get("keep_recent_days", 30)
-                
-                # Perform consolidation
-                if hasattr(self.orchestrator.memory, 'consolidate'):
-                    result = self.orchestrator.memory.consolidate(
-                        max_memories=max_memories,
-                        keep_recent_days=keep_recent_days
-                    )
-                    return jsonify({"success": True, "result": result})
-                else:
-                    return jsonify({"error": "Consolidate method not available"}), 400
-            except Exception as e:
-                logger.error(f"Memory cleanup error: {e}", exc_info=True)
-                return jsonify({"error": str(e)}), 500
+            """Fail closed: dashboard identity alone cannot authorize record deletion."""
+            if self._contained_startup_active():
+                return jsonify({
+                    "success": False,
+                    "error": "contained_immutable",
+                    "detail": "Memory cleanup is unavailable in the contained dashboard",
+                    "executed": False,
+                }), 403
+            if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
+                return jsonify({
+                    "success": False,
+                    "error": "forbidden",
+                    "detail": "Memory cleanup requires a loopback dashboard and peer",
+                    "executed": False,
+                }), 403
+            auth_failure = self._dashboard_operator_auth_failure()
+            if auth_failure is not None:
+                return auth_failure
+
+            # The legacy count/age consolidation can discard protected history.
+            # No retention-safe selection and explicit deletion approval are
+            # available here. Do not parse cleanup parameters or touch memory.
+            return jsonify({
+                "success": False,
+                "error": "retention_policy_unavailable",
+                "detail": "Dashboard cleanup requires a retention-safe, explicitly approved workflow",
+                "executed": False,
+            }), 403
 
         @self.app.route('/api/memory/rebuild-vector', methods=['POST'])
         def rebuild_vector():

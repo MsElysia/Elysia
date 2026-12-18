@@ -6262,7 +6262,9 @@ class UIControlPanel:
                     "error": "contained startup required",
                     "saved": False,
                 }), 400
-            from project_guardian.conversation_continuity import ContinuityError, StaleTaskEditError
+            from project_guardian.conversation_continuity import (
+                CalculatorFeedbackUnavailableError, ContinuityError, StaleTaskEditError,
+            )
 
             data = request.get_json(silent=True) or {}
             authorize_calculator = data.get("authorize_calculator") is True
@@ -6379,6 +6381,12 @@ class UIControlPanel:
                     "compose_extract_records_authorized_this_request": authorize_compose_extract_records,
                     "record_completion_authorized_this_request": authorize_record,
                 })
+            except CalculatorFeedbackUnavailableError as exc:
+                return jsonify({
+                    "success": False, "saved": False, "executed": False,
+                    "error": str(exc), "outcome_feedback_status": "unavailable",
+                    "authorization_inherited": False,
+                }), 400
             except StaleTaskEditError as exc:
                 return jsonify({
                     "success": False,

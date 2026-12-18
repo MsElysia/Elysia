@@ -367,7 +367,8 @@ class OutcomeFeedbackStore:
         payload["updated_utc"] = _utc_now()
         _atomic_write_json(self.path, payload)
 
-    def read_receipt_entries(self, execution_id: str) -> list[Dict[str, Any]]:
+    def read_receipt_entries(self, execution_id: str, *,
+                             expected_entry_id: Optional[str] = None) -> list[Dict[str, Any]]:
         """Read matching credit without invoking the mutating corruption recovery."""
         with self._lock:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
@@ -375,7 +376,75 @@ class OutcomeFeedbackStore:
                     or not isinstance(raw.get("entries"), list)
                     or any(not isinstance(entry, dict) for entry in raw["entries"])):
                 raise OutcomeFeedbackError("unavailable outcome evidence")
-            return [entry for entry in raw["entries"] if entry.get("receipt_id") == execution_id]
+            return [entry for entry in raw["entries"]
+                    if entry.get("receipt_id") == execution_id
+                    or (expected_entry_id is not None and entry.get("entry_id") == expected_entry_id)]
+
+    def calculator_credit_status(
+        self, *, receipt: Mapping[str, Any], step: Mapping[str, Any],
+        checkpoint: Mapping[str, Any], conversation_id: str,
+    ) -> str:
+        """Read credit for a previously validated calculator receipt, without repairing it.
+
+        Match by receipt ID or its deterministic entry ID so a damaged identity
+        cannot be mistaken for missing credit. Use the same comparison and
+        entry-ID builders as ingest, rather than treating a success flag as
+        evidence of a usable observation.
+        """
+        cap = "calculator.labor"
+        execution_id = receipt["execution_id"]
+        ctx = build_strategy_context(cap, step=step, conversation=checkpoint,
+                                     completion_condition_met=True)
+        tc = ctx["task_class"]
+        ck = ctx["comparison_key"]
+        entry_id = _entry_id(execution_id, cap, tc, True, comparison_key=ck)
+        entries = self.read_receipt_entries(execution_id, expected_entry_id=entry_id)
+        if not entries:
+            return "pending"
+        if len(entries) != 1 or ctx.get("context_complete") is not True:
+            return "unavailable"
+
+        entry = entries[0]
+        strategy = {key: ctx[key] for key in (
+            "required_output_type", "input_structure", "verification_mode",
+            "completion_condition", "completion_condition_met", "context_complete",
+        )}
+        outcome = receipt.get("outcome")
+        recovery = outcome.get("recovery") if isinstance(outcome, Mapping) else None
+        # The existing calculator ingest supplies this evaluation category on
+        # verified success. Keep its existing normalization (including legacy
+        # classification); do not change ranking or stored history.
+        category = "verified_success"
+        expected = {
+            "entry_id": entry_id, "receipt_id": execution_id, "capability": cap,
+            "task_class": tc, "comparison_key": ck, "strategy_context": strategy,
+            "task_instance_id": conversation_id, "success": True,
+            "verification_status": "verified", "failure_category": category,
+            "failure_class": normalize_failure_class(category),
+            "counts_toward_reliability": True,
+            "recovery": recovery[:80] if isinstance(recovery, str) else None,
+            "provenance": "host_verified_receipt", "host_execution_path": True,
+        }
+        if any(key not in entry or (entry[key] is not value if isinstance(value, bool)
+                                   else entry[key] != value)
+               for key, value in expected.items()):
+            return "unavailable"
+        stored_ctx = entry["strategy_context"]
+        if (stored_ctx["context_complete"] is not True
+                or stored_ctx["completion_condition_met"] is not True):
+            return "unavailable"
+        if "duration_ms" not in entry or "created_utc" not in entry:
+            return "unavailable"
+        duration = entry["duration_ms"]
+        if duration is not None and (type(duration) is not int or not 0 <= duration <= 3_600_000):
+            return "unavailable"
+        try:
+            created = datetime.fromisoformat(entry["created_utc"].replace("Z", "+00:00"))
+            if created.tzinfo is None or created.utcoffset() != timezone.utc.utcoffset(created):
+                return "unavailable"
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return "unavailable"
+        return "recorded"
 
     def export_store(self) -> Dict[str, Any]:
         with self._lock:

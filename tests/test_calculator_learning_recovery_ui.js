@@ -50,6 +50,14 @@ function grants(){
         if(bridge) console.log(JSON.stringify({recorded:true}));
         return;
     }
+    if(projected && projected.status==='unavailable'){
+        assert.match(el('task-steps-list').innerHTML,/Learning feedback unavailable/);
+        assert(!el('task-steps-list').innerHTML.includes('Learning feedback recorded'));
+        assert(!el('task-steps-list').innerHTML.includes('Retry learning feedback only'));
+        assert.equal(requests.length,0);
+        if(bridge) console.log(JSON.stringify({unavailable:true}));
+        return;
+    }
     const retry=action();
     assert.match(el('task-steps-list').innerHTML,/Learning feedback pending/);
     assert.match(el('task-steps-list').innerHTML,/Reopen step/);

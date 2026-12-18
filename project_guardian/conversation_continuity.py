@@ -35,6 +35,10 @@ class ContinuityError(ValueError):
     pass
 
 
+class CalculatorFeedbackUnavailableError(ContinuityError):
+    """Retained learning credit is present but invalid or unavailable."""
+
+
 class StaleTaskEditError(ContinuityError):
     """Competing edit: expected checkpoint revision no longer matches."""
 
@@ -3521,26 +3525,16 @@ class ConversationStore:
 
         return receipt, step
 
-    def _calculator_credit_status(self, conversation_id: str, execution_id: str) -> str:
+    def _calculator_credit_status(self, conversation_id: str, receipt: Mapping[str, Any],
+                                  step: Mapping[str, Any], checkpoint: Mapping[str, Any]) -> str:
         """Distinguish missing, matching and unavailable/conflicting credit, read-only."""
         if self.outcome_store is None:
             return "unavailable"
         try:
-            entries = self.outcome_store.read_receipt_entries(execution_id)
+            return self.outcome_store.calculator_credit_status(
+                receipt=receipt, step=step, checkpoint=checkpoint, conversation_id=conversation_id)
         except Exception:
             return "unavailable"
-        if not entries:
-            return "pending"
-        if len(entries) == 1:
-            entry = entries[0]
-            if (entry.get("capability") == "calculator.labor"
-                    and entry.get("task_instance_id") == conversation_id
-                    and entry.get("provenance") == "host_verified_receipt"
-                    and entry.get("host_execution_path") is True
-                    and entry.get("success") is True
-                    and entry.get("verification_status") == "verified"):
-                return "recorded"
-        return "unavailable"
 
     def calculator_learning_feedback(self, conversation_id: str, record: Mapping[str, Any],
                                      checkpoint: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
@@ -3556,9 +3550,9 @@ class ConversationStore:
                 if type(revision) is not int or revision < 1 or not isinstance(checkpoint, Mapping):
                     continue
                 execution_id = step.get("execution_receipt_id")
-                self._validated_calculator_receipt(
+                receipt, validated_step = self._validated_calculator_receipt(
                     conversation_id, record, checkpoint, step_id, execution_id, revision)
-                status = self._calculator_credit_status(conversation_id, execution_id)
+                status = self._calculator_credit_status(conversation_id, receipt, validated_step, checkpoint)
                 result[step_id] = {"status": status}
                 if status == "pending":
                     result[step_id].update(execution_id=execution_id, expected_revision=revision - 1)
@@ -3575,12 +3569,12 @@ class ConversationStore:
         """Credit a matching durable receipt, never replay execution or mutate its checkpoint."""
         receipt, step = self._validated_calculator_receipt(
             conversation_id, record, checkpoint, step_id, execution_id, revision)
-        prior = self._calculator_credit_status(conversation_id, execution_id)
+        prior = self._calculator_credit_status(conversation_id, receipt, step, checkpoint)
         if prior == "recorded":
             return prior
         if prior == "unavailable":
             if recovery_only:
-                raise ContinuityError("calculator learning feedback unavailable")
+                raise CalculatorFeedbackUnavailableError("calculator learning feedback unavailable")
             return "pending"
         try:
             # Reuse the host outcome helper and original checkpoint context.
@@ -3592,9 +3586,14 @@ class ConversationStore:
                 evaluation={"met": True, "category": "verified_success",
                             "reason": "host-verified execution with durable receipt"},
             )
-            return "recorded" if self._calculator_credit_status(conversation_id, execution_id) == "recorded" else "pending"
         except Exception:
+            pass
+        status = self._calculator_credit_status(conversation_id, receipt, step, checkpoint)
+        if status == "unavailable":
+            if recovery_only:
+                raise CalculatorFeedbackUnavailableError("calculator learning feedback unavailable")
             return "pending"
+        return status
 
     def _record_outcome_feedback(
         self,

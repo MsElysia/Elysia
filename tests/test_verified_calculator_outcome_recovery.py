@@ -306,3 +306,79 @@ class CalculatorRecovery(unittest.TestCase):
         self.assertEqual(render(),{"recorded":True})
         self.assertEqual(len(self.entries()),1)
         self.assertEqual(before,self.store._checkpoint_path(cid).read_bytes())
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for embedded dashboard round trip")
+    def test_damaged_matching_credit_is_unavailable_without_repair(self):
+        task=self.seed()
+        cid,step,rev=task
+        result,status=self.execute(task)
+        self.assertEqual(status,200)
+        self.assertEqual(result["outcome_feedback_status"],"recorded")
+        path=self.store.outcome_store.path
+        original=path.read_bytes()
+        credit=json.loads(original)["entries"][0]
+        key=credit["comparison_key"]
+        self.assertEqual(self.store.outcome_store.stats_for("calculator.labor",comparison_key=key)["sample_size"],1)
+        before=(self.store._conv_path(cid).read_bytes(),self.store._checkpoint_path(cid).read_bytes())
+        def render(detail):
+            response=subprocess.run(
+                ["node","tests/test_calculator_learning_recovery_ui.js","--bridge"],
+                cwd=ROOT,input=json.dumps(detail),text=True,capture_output=True,check=True)
+            return json.loads(response.stdout)
+        self.assertEqual(render(self.detail(cid)),{"recorded":True})
+        # Every persisted field is required, even when its legitimate value is null.
+        mutations=[("missing "+k,lambda e,k=k:e.pop(k)) for k in credit]
+        mutations += [
+            ("different comparison key",lambda e:e.update(comparison_key="ck_"+"0"*16)),
+            ("different entry ID",lambda e:e.update(entry_id="out_"+"0"*20)),
+            ("different class",lambda e:e.update(task_class="grounded_synthesis")),
+            ("not eligible",lambda e:e.update(counts_toward_reliability=False)),
+            ("forged numeric true",lambda e:e.update(counts_toward_reliability=1)),
+            ("incomplete context",lambda e:e["strategy_context"].update(context_complete=False)),
+            ("wrong completion condition",lambda e:e["strategy_context"].update(completion_condition="other")),
+            ("wrong verification",lambda e:e["strategy_context"].update(verification_mode="source_span")),
+            ("unmet completion",lambda e:e["strategy_context"].update(completion_condition_met=False)),
+            ("missing context field",lambda e:e["strategy_context"].pop("input_structure")),
+            ("invalid timestamp",lambda e:e.update(created_utc="broken")),
+            ("invalid duration",lambda e:e.update(duration_ms=-1)),
+        ]
+        def coherent_alternate_context(entry):
+            from project_guardian.composition_outcome_feedback import comparison_key_for, _entry_id
+            entry["strategy_context"]["verification_mode"]="source_span"
+            ctx=dict(entry["strategy_context"],task_class=entry["task_class"])
+            entry["comparison_key"]=comparison_key_for(ctx)
+            entry["entry_id"]=_entry_id(entry["receipt_id"],entry["capability"],
+                                        entry["task_class"],True,entry["comparison_key"])
+        mutations.append(("internally coherent wrong comparison",coherent_alternate_context))
+        mutations.append(("wrong receipt ID with matching entry ID",lambda e:e.update(receipt_id="exec_"+"0"*16)))
+        mutations.sort(key=lambda x:x[0]!="missing comparison_key")
+        for label,damage in mutations:
+            with self.subTest(label=label):
+                raw=json.loads(original)
+                damage(raw["entries"][0])
+                path.write_text(json.dumps(raw))
+                damaged=path.read_bytes()
+                self.reopen()
+                if label=="missing comparison_key":
+                    self.assertEqual(self.store.outcome_store.stats_for("calculator.labor",comparison_key=key)["sample_size"],0)
+                with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")),patch.object(
+                        self.store.outcome_store,"ingest_receipt",side_effect=AssertionError("credit overwrite")) as ingest:
+                    detail=self.detail(cid)
+                    self.assertEqual(render(detail),{"unavailable":True})
+                    self.assertEqual(detail["calculator_learning_feedback"],{step:{"status":"unavailable"}})
+                    rejected,status=self.execute(task,recovery=True)
+                    self.assertEqual(status,400)
+                    self.assertIn("unavailable",rejected["error"])
+                    self.assertEqual(rejected["outcome_feedback_status"],"unavailable")
+                    self.assertFalse(rejected["executed"])
+                    ingest.assert_not_called()
+                self.assertEqual(path.read_bytes(),damaged)
+                self.assertEqual(before,(self.store._conv_path(cid).read_bytes(),self.store._checkpoint_path(cid).read_bytes()))
+        path.write_bytes(original)
+        self.reopen()
+        self.assertEqual(render(self.detail(cid)),{"recorded":True})
+        with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+            result,status=self.execute(task,recovery=True)
+        self.assertEqual(status,200)
+        self.assertEqual(result["outcome_feedback_status"],"recorded")
+        self.assertEqual(path.read_bytes(),original)

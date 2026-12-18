@@ -76,6 +76,14 @@ class CompositionError(ValueError):
     pass
 
 
+def checked_plan_goal(goal: str) -> str:
+    """Honor the existing objective budget without dropping instructions."""
+    cleaned = goal.strip()
+    if len(cleaned) > 800:
+        raise CompositionError("Shorten the goal to 800 characters or fewer.")
+    return cleaned
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -772,7 +780,7 @@ def compose_plan_prompt(
         "Propose a short capability plan for the operator goal below. "
         "Use only listed capabilities. Do not claim authorization or invent results.\n"
         f"Available capabilities:\n{catalog}\n\n"
-        f"Goal: {goal.strip()[:800]}\n\n"
+        f"Goal: {checked_plan_goal(goal)}\n\n"
         'Return JSON only: {"objective":"...","steps":['
         '{"capability":"...","expected_outcome":"...","depends_on":[],"notes":""}]}'
     )
@@ -810,6 +818,7 @@ def validate_proposed_plan(
     objective = proposal.get("objective")
     if not isinstance(objective, str) or not objective.strip():
         raise CompositionError("plan objective is required")
+    objective = checked_plan_goal(objective)
     steps = proposal.get("steps")
     if not isinstance(steps, list) or not steps or len(steps) > 12:
         raise CompositionError("plan requires 1..12 steps")
@@ -851,7 +860,7 @@ def validate_proposed_plan(
     selected = ranked[0] if ranked else None
     return {
         "ok": True,
-        "objective": objective.strip()[:800],
+        "objective": objective,
         "steps": validated,
         "ranked_alternatives": ranked,
         "selected_next_capability": (selected or {}).get("capability"),
@@ -1227,7 +1236,7 @@ def compose_replan_prompt(
         "completion. Prefer deterministic local capabilities when they can fully "
         "satisfy the need. Do not repeat the identical failing approach.\n"
         f"Available capabilities:\n{catalog}\n\n"
-        f"Goal (immutable): {goal.strip()[:800]}\n"
+        f"Goal (immutable): {checked_plan_goal(goal)}\n"
         f"Failure category: {evaluation.get('category')}\n"
         f"Failure reason: {str(evaluation.get('reason') or '')[:400]}\n"
         f"Failed capability: {failed.get('capability')}\n"
@@ -1268,7 +1277,7 @@ def validate_replan_proposal(
 
     # Objective must remain the original operator goal (model cannot redefine it).
     forced = dict(proposal) if isinstance(proposal, Mapping) else {}
-    forced["objective"] = (original_objective or "").strip()[:800]
+    forced["objective"] = checked_plan_goal(original_objective or "")
     if not forced["objective"]:
         raise CompositionError("original objective required for replan")
 

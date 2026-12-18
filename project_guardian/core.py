@@ -482,7 +482,9 @@ class GuardianCore:
             web_reader=self.web_reader,
             repo_root=analysis_repo_root
         )
-        self.voice = VoiceThread(self.memory)
+        self.voice = VoiceThread(
+            self.memory, enabled=not self.config.get("contained_startup", False)
+        )
         self.ai_interaction = AIInteraction(self.memory)
         
         # Initialize mission management

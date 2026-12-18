@@ -3,7 +3,6 @@
 
 import requests
 import threading
-import pyttsx3
 import json
 import urllib.request
 import urllib.parse
@@ -780,15 +779,22 @@ class VoiceThread:
     Provides voice interaction with personality modes.
     """
     
-    def __init__(self, memory: MemoryCore, mode: str = "warm_guide", voice_index: int = 1):
+    def __init__(self, memory: MemoryCore, mode: str = "warm_guide", voice_index: int = 1, *, enabled: bool = True):
         self.memory = memory
         self.mode = mode
         self.voice_index = voice_index
         self.lock = threading.Lock()
         self.speech_count = 0
         
-        # Initialize text-to-speech engine
+        # Contained startup disables voice entirely. Do not import a speech
+        # SDK or initialize an audio driver on that path.
+        self.engine = None
+        if not enabled:
+            return
+
+        # Retain normal voice initialization and unavailable-engine handling.
         try:
+            import pyttsx3
             self.engine = pyttsx3.init()
             voices = self.engine.getProperty('voices')
             if 0 <= voice_index < len(voices):

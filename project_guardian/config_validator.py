@@ -4,6 +4,10 @@
 import logging
 import os
 import json
+import stat
+import sys
+import tempfile
+from contextlib import contextmanager
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 from enum import Enum
@@ -138,7 +142,7 @@ class ConfigValidator:
                         ConfigIssueSeverity.ERROR,
                         "directories",
                         f"Cannot create {description}: {e}",
-                        f"Create directory manually: {dir_name}"
+                        f"Create directory manually: {dir_path}"
                     ))
         
         return issues
@@ -228,59 +232,95 @@ class ConfigValidator:
         
         return issues
     
+    @staticmethod
+    def _require_owned_probe(path: Path, identity: os.stat_result) -> None:
+        """Refuse to operate on an absent, replaced, or redirected probe."""
+        current = path.lstat()
+        if (
+            not identity.st_ino
+            or not os.path.samestat(identity, current)
+            or not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1
+            or getattr(current, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise OSError(f"Startup probe ownership changed: {path}")
+
+    @contextmanager
+    def _owned_probe(self, *, prefix: str, suffix: str, payload: Optional[bytes] = None):
+        """Reserve a unique file exclusively in the configured data directory.
+
+        Cleanup only the file whose identity was captured from our creation
+        descriptor, including on failures/interruption. No stale-name
+        scavenging or recursive deletion. As with startup path admission, this
+        is not a sandbox against concurrent hostile filesystem substitution
+        between a path check and a path-based operation.
+        """
+        fd, name = tempfile.mkstemp(dir=self.data_dir, prefix=prefix, suffix=suffix)
+        path = Path(name)
+        identity = None
+        try:
+            try:
+                identity = os.fstat(fd)
+                if payload is not None and os.write(fd, payload) != len(payload):
+                    raise OSError("Incomplete startup permission probe write")
+            finally:
+                os.close(fd)
+            self._require_owned_probe(path, identity)
+            yield path
+        finally:
+            # If descriptor identity could not be obtained, fail closed rather
+            # than unlink a name that cannot be authenticated.
+            if identity is not None:
+                active_error = sys.exc_info()[1]
+                try:
+                    self._require_owned_probe(path, identity)
+                    path.unlink()
+                except Exception as cleanup_error:
+                    if active_error is None or isinstance(active_error, Exception):
+                        raise
+                    # Do not convert a shutdown/interrupt into an ordinary
+                    # validation error if cleanup also fails.
+                    logger.warning("Interrupted startup probe cleanup failed: %s", cleanup_error)
+
     def _check_permissions(self) -> List[ConfigIssue]:
-        """Check file system permissions."""
-        issues = []
-        
-        # Check write permissions for data directory (overridable for contained startups)
-        data_dir = self.data_dir
-        if data_dir.exists():
-            test_file = data_dir / ".permission_test"
-            try:
-                test_file.write_text("test")
-                test_file.unlink()
-            except Exception as e:
-                issues.append(ConfigIssue(
-                    ConfigIssueSeverity.ERROR,
-                    "permissions",
-                    f"Cannot write to data directory: {e}",
-                    "Check directory permissions"
-                ))
-        else:
-            try:
-                data_dir.mkdir(parents=True, exist_ok=True)
-            except Exception as e:
-                issues.append(ConfigIssue(
-                    ConfigIssueSeverity.ERROR,
-                    "permissions",
-                    f"Cannot create data directory: {e}",
-                    "Check parent directory permissions"
-                ))
-        
-        return issues
-    
+        """Check actual file creation, writing and cleanup in the data directory."""
+        try:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            with self._owned_probe(
+                prefix=".elysia-permission-", suffix=".tmp", payload=b"test"
+            ):
+                pass
+        except Exception as e:
+            return [ConfigIssue(
+                ConfigIssueSeverity.ERROR,
+                "permissions",
+                f"Cannot write to data directory: {e}",
+                "Check directory permissions"
+            )]
+        return []
+
     def _check_database(self) -> List[ConfigIssue]:
-        """Check database setup."""
-        issues = []
-        
-        # Check SQLite availability
+        """Check SQLite against an exclusively reserved local probe file."""
         try:
             import sqlite3
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            test_db = self.data_dir / "test.db"
-            conn = sqlite3.connect(str(test_db))
-            conn.close()
-            test_db.unlink()
+            with self._owned_probe(prefix=".elysia-sqlite-", suffix=".db") as test_db:
+                # mode=rw disallows silently creating a new file if the
+                # reserved path disappears. No transaction or sidecars needed.
+                conn = sqlite3.connect(test_db.absolute().as_uri() + "?mode=rw", uri=True)
+                try:
+                    conn.execute("PRAGMA schema_version").fetchone()
+                finally:
+                    conn.close()
         except Exception as e:
-            issues.append(ConfigIssue(
+            return [ConfigIssue(
                 ConfigIssueSeverity.ERROR,
                 "database",
-                f"SQLite not available: {e}",
-                "SQLite should be included with Python"
-            ))
-        
-        return issues
-    
+                f"SQLite setup probe failed: {e}",
+                "Check SQLite availability and data directory permissions"
+            )]
+        return []
+
     def get_configuration_summary(self) -> Dict[str, Any]:
         """Get summary of current configuration."""
         return {

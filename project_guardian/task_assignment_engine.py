@@ -488,6 +488,35 @@ class TaskAssignmentEngine:
         }
 
 
+def configure_task_assignment_engine(
+    *,
+    runtime_loop: Optional[RuntimeLoop] = None,
+    trust_registry_path: str,
+    min_trust_for_assignment: float = 0.3,
+    trial_task_probability: float = 0.1,
+) -> TaskAssignmentEngine:
+    """Build the existing assignment engine for the orchestrator.
+
+    The configured registry path is explicit and separate from the other
+    trust registries. This only wires dependencies: it does not start a
+    runtime, register nodes, submit tasks, or grant execution authority.
+    """
+    for name, value in (
+        ("min_trust_for_assignment", min_trust_for_assignment),
+        ("trial_task_probability", trial_task_probability),
+    ):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not 0.0 <= value <= 1.0):
+            raise ValueError(f"{name} must be a number between 0 and 1")
+
+    return TaskAssignmentEngine(
+        runtime_loop=runtime_loop,
+        trust_registry=TrustRegistry(storage_path=trust_registry_path),
+        min_trust_for_assignment=min_trust_for_assignment,
+        trial_task_probability=trial_task_probability,
+    )
+
+
 # Example usage
 if __name__ == "__main__":
     import asyncio

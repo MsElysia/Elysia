@@ -7851,13 +7851,16 @@ class GuardianCore:
         panel.start(debug=debug, source="GuardianCore.start_ui_panel")
         actual_host = getattr(panel, "host", host)
         actual_port = getattr(panel, "port", port)
-        logger.info(f"UI Control Panel started on http://{actual_host}:{actual_port}")
+        if panel.is_ready():
+            logger.info("UI Control Panel verified ready on http://%s:%s", actual_host, actual_port)
+        else:
+            logger.info("UI Control Panel start attempted; readiness not verified")
         
     def stop_ui_panel(self) -> None:
         """Stop the UI Control Panel."""
         if self.ui_panel and self.ui_panel.running:
             self.ui_panel.stop()
-            logger.info("UI Control Panel stopped")
+            logger.info("UI Control Panel stop requested")
     
     def shutdown(self) -> None:
         """

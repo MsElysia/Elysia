@@ -18,6 +18,7 @@ except ImportError:
 
 import hashlib
 import hmac
+import http.client
 import threading
 import json
 import logging
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 # Module-level guard for dashboard start (idempotent across all instances)
 _dashboard_started = False
+_dashboard_owner = None  # per-attempt marker; held until the server exits
 _dashboard_start_lock = threading.Lock()
 _dashboard_start_attempts = 0
 
@@ -4764,14 +4766,32 @@ class UIControlPanel:
         self._server_ready = threading.Event()
         self._server_error = None
         self._actual_port = None
+        self._server_attempt = None
+        self._server_thread = None
 
     def is_ready(self) -> bool:
+        """Return verified readiness for the current live server attempt.
+
+        A late listener may become ready on a subsequent status check. A
+        timeout or completed server attempt never sets the readiness event.
         """
-        Return True only when the dashboard server is actually ready/listening.
-        Uses the running flag and the internal _server_ready event.
-        """
-        return bool(self.running) and self._server_ready.is_set()
-        
+        with _dashboard_start_lock:
+            attempt = self._server_attempt
+            if not self.running or attempt is None or _dashboard_owner != attempt:
+                return False
+            if self._server_ready.is_set():
+                return True
+            host, port = self.host, self._actual_port
+
+        # Do not hold the lifecycle lock during I/O (the ping route also uses it).
+        if not self._probe_server_ready(host, port, attempt):
+            return False
+        with _dashboard_start_lock:
+            if self.running and self._server_attempt == attempt and _dashboard_owner == attempt:
+                self._server_ready.set()
+                return True
+            return False
+
     def _setup_routes(self):
         """Setup Flask routes."""
         
@@ -4918,12 +4938,25 @@ class UIControlPanel:
         @self.app.route('/api/ping')
         def ping():
             """Quick connectivity check - returns immediately."""
-            return jsonify({
+            response = jsonify({
                 "ok": True,
                 "service": "elysia-control-panel",
                 "port": getattr(self, 'port', None),
                 "orchestrator": self.orchestrator is not None if hasattr(self, 'orchestrator') else False,
-            }), 200
+            })
+            # Noncredential per-attempt proof only for an explicit local probe.
+            # A generic ping or Flask test-client response does not set readiness.
+            if request.headers.get("X-Elysia-Readiness-Probe") == "1" and _is_loopback_addr(request.remote_addr):
+                try:
+                    local_host = _is_loopback_addr(urlsplit("//" + request.host).hostname)
+                except ValueError:
+                    local_host = False
+                if local_host:
+                    with _dashboard_start_lock:
+                        if self.running and self._server_attempt and _dashboard_owner == self._server_attempt:
+                            response.headers["X-Elysia-Dashboard-Attempt"] = self._server_attempt
+                            response.headers["Cache-Control"] = "no-store"
+            return response, 200
 
         @self.app.route('/api/debug')
         def debug_info():
@@ -8566,154 +8599,137 @@ class UIControlPanel:
                 return port
         raise OSError(f"Could not find available port in range {start_port}-{start_port + max_attempts - 1}")
     
-    def _wait_for_server_ready(self, timeout: float = 10.0) -> bool:
-        """Wait for server to be ready by checking if port is listening."""
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            # Check for server errors first (fast failure)
-            if self._server_error:
-                logger.error(f"[DASHBOARD] Server error detected during readiness check: {self._server_error}")
-                return False
-            
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.settimeout(0.5)
-                    result = s.connect_ex((self.host, self._actual_port or self.port))
-                    if result == 0:  # Port is listening
-                        return True
-            except Exception:
-                pass
-            time.sleep(0.1)
+    def _probe_server_ready(self, host: str, port: int, attempt: str) -> bool:
+        """Bounded local HTTP proof of this panel attempt, not just an open port."""
+        host = _normalize_loopback_addr(host)
+        if host == "0.0.0.0":
+            host = "127.0.0.1"
+        elif host == "::":
+            host = "::1"
+        if not _is_loopback_addr(host) or port is None:
+            return False
+        connection = http.client.HTTPConnection(host, port, timeout=0.25)
+        try:
+            connection.request("GET", "/api/ping", headers={
+                "X-Elysia-Readiness-Probe": "1", "Connection": "close",
+            })
+            response = connection.getresponse()
+            return response.status == 200 and response.getheader("X-Elysia-Dashboard-Attempt") == attempt
+        except (OSError, http.client.HTTPException, ValueError):
+            return False
+        finally:
+            connection.close()
+
+    def _wait_for_server_ready(self, timeout: float = 10.0, *, attempt: Optional[str] = None) -> bool:
+        """Wait briefly for verified readiness, stopping if the attempt exits."""
+        with _dashboard_start_lock:
+            if attempt is None:
+                attempt = self._server_attempt
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with _dashboard_start_lock:
+                if not self.running or self._server_attempt != attempt:
+                    return False
+            if self.is_ready():
+                with _dashboard_start_lock:
+                    return self._server_attempt == attempt and self.running
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
         return False
-            
+
+    def _finish_server_attempt(self, attempt: str, error: Optional[str]) -> None:
+        global _dashboard_started, _dashboard_owner
+        with _dashboard_start_lock:
+            # A stale callback must not reset a later attempt or another panel.
+            if self._server_attempt == attempt:
+                self._server_error = error
+                self.running = False
+                self._server_ready.clear()
+                self._server_attempt = None
+            if _dashboard_owner == attempt:
+                _dashboard_owner = None
+                _dashboard_started = False
+
     def start(self, debug: bool = False, source: str = "unknown"):
-        """
-        Start the web server (idempotent - only starts once per process).
-        
-        Args:
-            debug: Enable debug mode
-            source: Call site identifier for instrumentation
-        """
-        global _dashboard_started, _dashboard_start_attempts
-        
-        # Module-level guard: prevent multiple dashboard starts
+        """Start one server attempt; running does not imply listening."""
+        global _dashboard_started, _dashboard_owner, _dashboard_start_attempts
+
         with _dashboard_start_lock:
             _dashboard_start_attempts += 1
             attempt_num = _dashboard_start_attempts
-            thread_name = threading.current_thread().name
-            
-            if _dashboard_started:
+            if _dashboard_started or self._server_attempt is not None or self.running:
                 logger.info(
-                    "[DASHBOARD] start attempt %d source=%s thread=%s - Already started; skipping",
-                    attempt_num, source, thread_name
+                    "[DASHBOARD] start attempt %d source=%s - Active attempt; skipping",
+                    attempt_num, source,
                 )
                 return
-            
-            # Instance-level guard (defensive)
-            if self.running:
-                logger.warning(
-                    "[DASHBOARD] start attempt %d source=%s thread=%s - Instance already running; skipping",
-                    attempt_num, source, thread_name
-                )
-                return
-            
-            # Check port availability and find alternative if needed
+
             if not self._check_port_available(self.host, self.port):
-                logger.warning(
-                    f"[DASHBOARD] Port {self.port} is in use, attempting to find alternative..."
-                )
-                try:
-                    self.port = self._find_available_port(self.port)
-                    logger.info(f"[DASHBOARD] Using port {self.port} instead")
-                except OSError as e:
-                    logger.error(f"[DASHBOARD] Could not find available port: {e}")
-                    raise
-            
-            # Reset readiness event
+                logger.warning("[DASHBOARD] Port %s in use; seeking alternative", self.port)
+                self.port = self._find_available_port(self.port)
+
             self._server_ready.clear()
             self._server_error = None
             self._actual_port = self.port
-            
-            # Mark as started BEFORE actually starting (prevents race conditions)
+            attempt = secrets.token_hex(16)
+            self._server_attempt = attempt
+            _dashboard_owner = attempt
             _dashboard_started = True
             self.running = True
-            
-            logger.info(
-                "[DASHBOARD] start attempt %d source=%s thread=%s - Starting Elysia Control Panel on http://%s:%s",
-                attempt_num, source, thread_name, self.host, self.port
-            )
-        
-        # Start in background thread
+            host, port = self.host, self.port
+
         def run_server():
-            global _dashboard_started
+            error = None
             try:
-                logger.info(
-                    f"[DASHBOARD] Server thread starting - binding to {self.host}:{self.port} (PID: {os.getpid()})"
-                )
+                with _dashboard_start_lock:
+                    if not self.running or self._server_attempt != attempt or _dashboard_owner != attempt:
+                        return
+                logger.info("[DASHBOARD] Server thread starting - binding to %s:%s (PID: %s)",
+                            host, port, os.getpid())
                 self.socketio.run(
-                    self.app,
-                    host=self.host,
-                    port=self.port,
-                    debug=debug,
-                    use_reloader=False,
-                    allow_unsafe_werkzeug=True
+                    self.app, host=host, port=port, debug=debug,
+                    use_reloader=False, allow_unsafe_werkzeug=True,
                 )
-            except OSError as e:
-                if "Address already in use" in str(e) or "address is already in use" in str(e).lower():
-                    logger.error(f"[DASHBOARD] Port {self.port} is already in use: {e}")
-                    self._server_error = f"Port {self.port} already in use"
-                else:
-                    logger.error(f"[DASHBOARD] Server OSError: {e}")
-                    self._server_error = str(e)
-                # Reset flag on error so it can be retried
-                with _dashboard_start_lock:
-                    _dashboard_started = False
-                    self.running = False
-            except Exception as e:
-                logger.error(f"[DASHBOARD] Server error: {e}", exc_info=True)
-                self._server_error = str(e)
-                # Reset flag on error so it can be retried
-                with _dashboard_start_lock:
-                    _dashboard_started = False
-                    self.running = False
+            except Exception as exc:
+                error = str(exc)
+                logger.error("[DASHBOARD] Server error: %s", exc, exc_info=True)
             finally:
-                self._server_ready.set()  # Signal even on error
-            
-        server_thread = threading.Thread(target=run_server, daemon=True, name="UIControlPanel-Server")
-        server_thread.start()
-        
-        # Wait briefly so startup doesn't stall the main thread (was 10s, now 2s max; never raise)
-        time.sleep(0.3)
-        if self._wait_for_server_ready(timeout=2.0):
-            self._server_ready.set()
-            logger.info(
-                f"[DASHBOARD] Server is listening on http://{self.host}:{self.port} (PID: {os.getpid()})"
-            )
+                self._finish_server_attempt(attempt, error)
+
+        try:
+            server_thread = threading.Thread(target=run_server, daemon=True, name="UIControlPanel-Server")
+            self._server_thread = server_thread
+            server_thread.start()
+        except BaseException as exc:
+            self._finish_server_attempt(attempt, str(exc))
+            raise
+
+        if self._wait_for_server_ready(timeout=2.0, attempt=attempt):
+            logger.info("[DASHBOARD] Verified serving on http://%s:%s", host, port)
+        elif self._server_error:
+            logger.warning("[DASHBOARD] Server startup failed: %s", self._server_error)
         else:
-            self._server_ready.set()
-            if self._server_error:
-                logger.warning(f"[DASHBOARD] Server may still be starting: {self._server_error}")
-            else:
-                logger.warning(
-                    "[DASHBOARD] Server did not become ready in 2s (panel may load in a few seconds); continuing startup"
-                )
-        
+            logger.warning("[DASHBOARD] Server not verified ready; continuing startup")
+
     def stop(self):
-        """Stop the web server."""
-        global _dashboard_started
+        """Withdraw readiness; keep the start guard until the server returns.
+
+        SocketIO.run owns the listener lifetime. This method cannot safely
+        terminate that listener from an arbitrary thread.
+        """
         with _dashboard_start_lock:
-            _dashboard_started = False
             self.running = False
-        logger.info("Control panel stopped")
+            self._server_ready.clear()
+        logger.info("Control panel stop requested; any active server retains its guard until exit")
 
 
 def reset_dashboard_guard():
     """
     Reset the dashboard start guard (for testing only).
     """
-    global _dashboard_started, _dashboard_start_attempts
+    global _dashboard_started, _dashboard_owner, _dashboard_start_attempts
     with _dashboard_start_lock:
         _dashboard_started = False
+        _dashboard_owner = None
         _dashboard_start_attempts = 0
     logger.debug("[DASHBOARD] Guard reset (for testing)")
 

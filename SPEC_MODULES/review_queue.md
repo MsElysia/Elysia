@@ -57,6 +57,16 @@ Appends a new review request to JSONL file.
 - **Returns**: UUID string (request_id)
 - **Side effect**: Creates file if it doesn't exist
 
+### `list_requests() -> List[ReviewRequest]`
+
+Read-only complete latest-state projection using the same validated fold.
+Missing/empty queues return an empty list. Invalid records (including duplicate
+events, identity drift and torn tails) or I/O failures raise rather than
+presenting an incomplete list as complete. The local-only review list uses one
+snapshot for rows and counters and returns HTTP 503 when unavailable.
+Queue decision provenance is shown; queue status does not confer authority.
+Existing point-read quarantine and append fences remain unchanged.
+
 ### `list_pending() -> List[ReviewRequest]`
 
 Returns all requests with `status="pending"`.

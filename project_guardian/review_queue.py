@@ -135,29 +135,39 @@ class ReviewQueue:
             f.flush()
             os.fsync(f.fileno())
 
-    def _latest_requests(self) -> Dict[str, ReviewRequest]:
+    def _latest_requests(self, *, require_complete: bool = False) -> Dict[str, ReviewRequest]:
         """Fold complete events, with identity-bound monotonic transitions.
 
         Invalid standalone lines are ignored as before. A recognizable but
         invalid request event quarantines that ID rather than reviving an
         earlier pending state. An uncommitted final line fences the queue.
+        Complete-list callers require a truthful snapshot: damage raises
+        instead of implying a partial or empty queue is the complete state.
         """
-        if not self.queue_file.exists():
+        try:
+            f = open(self.queue_file, "rb")
+        except FileNotFoundError:
             return {}
         latest: Dict[str, ReviewRequest] = {}
         invalid = set()
-        with open(self.queue_file, "rb") as f:
+        with f:
             for raw in f:
                 if not raw.endswith(b"\n"):
+                    if require_complete:
+                        raise ValueError("Incomplete review queue record")
                     return {}
                 if not raw.strip():
                     continue
                 try:
                     data = json.loads(raw)
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    if require_complete:
+                        raise ValueError("Invalid review queue record") from exc
                     continue
                 request_id = data.get("request_id") if isinstance(data, dict) else None
                 if not isinstance(request_id, str) or not request_id.strip():
+                    if require_complete:
+                        raise ValueError("Invalid review queue identity")
                     continue
                 if request_id in invalid:
                     continue
@@ -175,10 +185,20 @@ class ReviewQueue:
                           != json.dumps(request.context, sort_keys=True, allow_nan=False)):
                         raise ValueError("Invalid review status transition or context")
                     latest[request_id] = request
-                except (TypeError, ValueError):
+                except (TypeError, ValueError) as exc:
+                    if require_complete:
+                        raise ValueError("Invalid review queue state") from exc
                     latest.pop(request_id, None)
                     invalid.add(request_id)
         return latest
+
+    def list_requests(self) -> List[ReviewRequest]:
+        """Return the complete validated latest state, or raise if unavailable.
+
+        Read-only projection; a terminal queue event is not an authority grant.
+        Existing point reads retain their quarantine and torn-tail semantics.
+        """
+        return list(self._latest_requests(require_complete=True).values())
 
     def list_pending(self) -> List[ReviewRequest]:
         """Return only the latest valid pending requests, never historical rows."""

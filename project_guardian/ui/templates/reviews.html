@@ -83,6 +83,7 @@
         
         <div class="card" style="margin-top: 20px;">
             <h2>Review Requests</h2>
+            <p>Queue status does not grant authority; execution requires the separate approval record.</p>
             
             <div style="margin-bottom: 20px;">
                 <strong>Filter by Status:</strong>
@@ -113,7 +114,11 @@
                         </div>
                     </div>
                     <div class="review-details">
-                        <div><strong>Status:</strong> <span style="color: {% if review.status == 'approved' %}#10b981{% elif review.status == 'denied' %}#ef4444{% else %}#f59e0b{% endif %};">{{ review.status.upper() }}</span></div>
+                        <div><strong>Queue status:</strong> <span style="color: {% if review.status == 'approved' %}#10b981{% elif review.status == 'denied' %}#ef4444{% else %}#f59e0b{% endif %};">{{ review.status.upper() }}</span></div>
+                        {% if review.approver %}
+                        <div><strong>Decided by:</strong> {{ review.approver }}</div>
+                        <div><strong>Decision recorded:</strong> {{ review.updated_at }}</div>
+                        {% endif %}
                         <div><strong>Component:</strong> {{ review.component }}</div>
                         <div><strong>Action:</strong> {{ review.action }}</div>
                         <div><strong>Target:</strong> {{ review.context.get('target', 'unknown') }}</div>

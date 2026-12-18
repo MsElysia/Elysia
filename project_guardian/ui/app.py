@@ -699,76 +699,38 @@ async def list_reviews(request: Request, status: str = "pending"):
     if not FASTAPI_AVAILABLE:
         return HTMLResponse("<h1>FastAPI not available</h1>")
     
-    # Parse review queue to get all requests (latest per request_id)
-    all_requests = {}
-    queue_file = project_root / "REPORTS" / "review_queue.jsonl"
-    
-    if queue_file.exists():
-        try:
-            with open(queue_file, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        req_data = json.loads(line)
-                        request_id = req_data.get("request_id")
-                        if request_id:
-                            # Keep latest record per request_id
-                            all_requests[request_id] = req_data
-                    except json.JSONDecodeError:
-                        continue
-        except IOError:
-            pass
-    
-    # Filter by status
-    if status == "all":
-        filtered = list(all_requests.values())
-    else:
-        filtered = [req for req in all_requests.values() if req.get("status", "pending") == status]
-    
-    # Convert to ReviewRequest objects for display
-    reviews_display = []
-    for req_data in filtered:
-        # Check approval status
-        approval = None
-        try:
-            approval = approval_store.get_approval(req_data.get("request_id"))
-        except Exception:
-            pass
-        
-        # Determine final status
-        final_status = req_data.get("status", "pending")
-        if approval:
-            final_status = approval.status
-        
-        # Redact context
-        redacted_context = _redact_sensitive_context(req_data.get("context", {}).copy())
-        
-        reviews_display.append({
-            "request_id": req_data.get("request_id"),
-            "component": req_data.get("component", "unknown"),
-            "action": req_data.get("action", "unknown"),
-            "target": req_data.get("context", {}).get("target", "unknown"),
-            "created_at": req_data.get("created_at", "unknown"),
-            "status": final_status,
-            "context": redacted_context
-        })
-    
-    # Count by status
+    # Use one complete validated fold for both the rows and counters. The
+    # authority store is not a substitute for queue state (and a terminal
+    # queue row is not itself an authorization grant).
+    try:
+        all_requests = review_queue.list_requests()
+    except (OSError, ValueError, RecursionError):
+        return _render_template("error.html", {
+            "request": request,
+            "error_title": "Review queue unavailable",
+            "error_message": "The review queue could not be read as a complete valid state. Reconciliation is required; no decisions were changed.",
+            "status_code": 503
+        }, status_code=503)
+
     counts = {"pending": 0, "approved": 0, "denied": 0, "all": len(all_requests)}
-    for req_data in all_requests.values():
-        approval = None
-        try:
-            approval = approval_store.get_approval(req_data.get("request_id"))
-        except Exception:
-            pass
-        
-        if approval:
-            counts[approval.status] = counts.get(approval.status, 0) + 1
-        else:
-            counts["pending"] = counts.get("pending", 0) + 1
-    
+    reviews_display = []
+    for req in all_requests:
+        counts[req.status] += 1
+        if status != "all" and req.status != status:
+            continue
+        redacted_context = _redact_sensitive_context(req.context.copy())
+        reviews_display.append({
+            "request_id": req.request_id,
+            "component": req.component,
+            "action": req.action,
+            "target": redacted_context.get("target", "unknown"),
+            "created_at": req.created_at,
+            "status": req.status,
+            "context": redacted_context,
+            "approver": req.approver,
+            "updated_at": req.updated_at,
+        })
+
     return _render_template("reviews.html", {
         "request": request,
         "reviews": reviews_display,

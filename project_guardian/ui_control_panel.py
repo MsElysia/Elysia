@@ -696,7 +696,7 @@ CONTROL_PANEL_TEMPLATE = """
                     <p style="font-size: 11px; color: var(--text-secondary); margin-bottom: 8px;">Elysia acts on its own when enabled</p>
                     <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 8px;">
                         <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-                            <input type="checkbox" id="autonomy-enabled" onchange="toggleAutonomy(this.checked)">
+                            <input type="checkbox" id="autonomy-enabled" onchange="toggleAutonomy(this.checked)"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>
                             <span>Enabled</span>
                         </label>
                         <span id="autonomy-status" style="font-size: 12px; color: var(--text-secondary);">-</span>
@@ -827,7 +827,7 @@ CONTROL_PANEL_TEMPLATE = """
                             <span>Yes (Playwright – for JS-heavy or bot-blocking sites)</span>
                         </label>
                     </div>
-                    <button onclick="startLearning()">Start Learning</button>
+                    <button onclick="startLearning()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Start Learning</button>
                     <div id="learning-results" style="margin-top: 16px; padding: 12px; background: var(--bg-dark); border-radius: 8px; min-height: 60px;">
                         <em style="color: var(--text-secondary);">Click "Start Learning" to begin...</em>
                     </div>
@@ -1073,10 +1073,10 @@ CONTROL_PANEL_TEMPLATE = """
         <div id="control" class="tab-content">
             <div class="controls">
                 <h2>System Controls</h2>
-                <button onclick="pauseLoop()">Pause Event Loop</button>
-                <button onclick="resumeLoop()">Resume Event Loop</button>
+                <button onclick="pauseLoop()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Pause Event Loop</button>
+                <button onclick="resumeLoop()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Resume Event Loop</button>
                 <button id="create-snapshot-btn" onclick="createSnapshot()" disabled title="Memory snapshot API is not available in this contained Windows install. Use Add to Memory for document imports, or restricted-fact Save on the Memory tab.">Create Memory Snapshot (unavailable)</button>
-                <button onclick="triggerDreamCycle()" class="danger">Trigger Dream Cycle</button>
+                <button onclick="triggerDreamCycle()" class="danger"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Trigger Dream Cycle</button>
                 
                 <div class="input-group" style="margin-top: 16px;">
                     <label>Speak (TTS):</label>
@@ -1087,25 +1087,25 @@ CONTROL_PANEL_TEMPLATE = """
                         <option value="sharp_analyst">Sharp Analyst</option>
                         <option value="poetic_oracle">Poetic Oracle</option>
                     </select>
-                    <button onclick="speakMessage()">Speak</button>
+                    <button onclick="speakMessage()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Speak</button>
                 </div>
                 
                 <div class="input-group">
                     <label>Submit Task:</label>
                     <textarea id="task-code" placeholder="async def task():&#10;    # Your task code here&#10;    return 'result'"></textarea>
                     <input type="number" id="task-priority" placeholder="Priority (1-10)" value="5" min="1" max="10">
-                    <button onclick="submitTask()">Submit Task</button>
+                    <button onclick="submitTask()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Submit Task</button>
                 </div>
 
                 <h3 style="margin-top: 24px;">APIs &amp; Tools</h3>
                 <p style="color: var(--text-secondary); font-size: 12px; margin-bottom: 12px;">Trigger income, research, harvest, and AI chat from the dashboard.</p>
                 <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;">
                     <button onclick="refreshIncomeStatus()">Income / API Status</button>
-                    <button onclick="runHarvestReport()">Harvest Report</button>
+                    <button onclick="runHarvestReport()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Harvest Report</button>
                     <label for="research-topic">Research topic:</label>
                     <input id="research-topic" type="text" value="AI safety" maxlength="500">
-                    <button onclick="runResearchProposal()">Research Proposal (WebScout)</button>
-                    <button onclick="runPromptEvolution()">Run Prompt Evolution</button>
+                    <button onclick="runResearchProposal()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Research Proposal (WebScout)</button>
+                    <button onclick="runPromptEvolution()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Run Prompt Evolution</button>
                 </div>
                 <h4 style="margin: 16px 0 8px 0;">Wallet accounts</h4>
                 <p style="color: var(--text-secondary); font-size: 12px; margin-bottom: 8px;">
@@ -1115,7 +1115,7 @@ CONTROL_PANEL_TEMPLATE = """
                     <input type="text" id="wallet-new-name" placeholder="Display name (e.g. Tax reserve)" style="min-width: 160px; flex: 1;">
                     <input type="text" id="wallet-new-id" placeholder="Optional id (slug)" style="width: 140px;">
                     <button onclick="refreshWalletAccounts()">List accounts</button>
-                    <button onclick="addWalletAccount()">Add account</button>
+                    <button onclick="addWalletAccount()"{% if contained_dashboard %} disabled title="Unavailable in contained mode"{% endif %}>Add account</button>
                 </div>
                 <div id="api-tools-result" style="padding: 10px; background: var(--bg-dark); border-radius: 8px; font-size: 12px; min-height: 40px; white-space: pre-wrap;"></div>
             </div>
@@ -1582,8 +1582,15 @@ CONTROL_PANEL_TEMPLATE = """
 
         // addLog function moved to top of script for early availability
 
+        function containedLegacyUnavailable() {
+            if (!CONTAINED_DASHBOARD) return false;
+            addLog('This legacy control is unavailable in the contained session.', 'warning');
+            return true;
+        }
+
         // Make all control functions globally accessible
         window.pauseLoop = function() {
+            if (containedLegacyUnavailable()) return;
             addLog('Pause requested...', 'info');
             fetch('/api/control/pause', { method: 'POST' })
                 .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
@@ -1592,6 +1599,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.resumeLoop = function() {
+            if (containedLegacyUnavailable()) return;
             addLog('Resume requested...', 'info');
             fetch('/api/control/resume', { method: 'POST' })
                 .then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); })
@@ -1624,6 +1632,7 @@ CONTROL_PANEL_TEMPLATE = """
                 .catch(function() {});
         };
         window.toggleAutonomy = function(enabled) {
+            if (containedLegacyUnavailable()) return;
             var headers = { 'Content-Type': 'application/json' };
             if (restrictedReady()) {
                 headers = restrictedHeaders();
@@ -1662,7 +1671,7 @@ CONTROL_PANEL_TEMPLATE = """
                     html += '<strong>Reason:</strong> ' + (data.reason || '-') + '<br>';
                     if (data.ask_user_question) {
                         html += '<strong style="color: var(--accent);">Ask operator:</strong> ' + (data.ask_user_question || '') + ' ';
-                        html += '<button type="button" onclick="ackOperatorQuestion()" style="margin-left:4px; font-size:10px;">Ack</button><br>';
+                        if (!CONTAINED_DASHBOARD) html += '<button type="button" onclick="ackOperatorQuestion()" style="margin-left:4px; font-size:10px;">Ack</button><br>';
                     }
                     if (data.override_reason) {
                         html += '<span style="color: var(--text-secondary); font-size: 11px;">Governor override: ' + (data.override_reason || '') + '</span><br>';
@@ -1672,10 +1681,11 @@ CONTROL_PANEL_TEMPLATE = """
                     }
                     div.innerHTML = html;
                     if (execBtn) {
-                        execBtn.style.display = (data.can_auto_execute && data.action) ? 'inline-block' : 'none';
+                        execBtn.style.display = (!CONTAINED_DASHBOARD && data.can_auto_execute && data.action) ? 'inline-block' : 'none';
                         execBtn.disabled = CONTAINED_DASHBOARD;
                         execBtn.title = CONTAINED_DASHBOARD ? 'Autonomy execution is disabled in this contained session' : '';
                         execBtn.onclick = function() {
+                            if (containedLegacyUnavailable()) return;
                             if (data.action === 'consider_learning') {
                                 var learnHeaders = { 'Content-Type': 'application/json' };
                                 if (restrictedReady()) { learnHeaders = restrictedHeaders(); }
@@ -1713,6 +1723,7 @@ CONTROL_PANEL_TEMPLATE = """
         window.executeNextAction = function() { /* Set by suggestNextAction */ };
 
         window.ackOperatorQuestion = function() {
+            if (containedLegacyUnavailable()) return;
             fetch('/api/operator/ack-question', { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .then(function(d) {
@@ -1723,6 +1734,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.speakMessage = function() {
+            if (containedLegacyUnavailable()) return;
             const el = document.getElementById('speak-text');
             const text = (el && el.value) ? String(el.value).trim() : '';
             const mode = document.getElementById('speak-mode').value;
@@ -1743,6 +1755,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.triggerDreamCycle = function() {
+            if (containedLegacyUnavailable()) return;
             var dreamOpts = { method: 'POST' };
             if (restrictedReady()) { dreamOpts.headers = restrictedHeaders(); }
             fetch('/api/control/dream-cycle', dreamOpts)
@@ -1757,6 +1770,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.submitTask = function() {
+            if (containedLegacyUnavailable()) return;
             const code = document.getElementById('task-code').value.trim();
             const priority = Number(document.getElementById('task-priority').value);
             if (!code || !Number.isInteger(priority) || priority < 1 || priority > 10) {
@@ -3733,6 +3747,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.addWalletAccount = function() {
+            if (containedLegacyUnavailable()) return;
             const nameEl = document.getElementById('wallet-new-name');
             const idEl = document.getElementById('wallet-new-id');
             const el = document.getElementById('api-tools-result');
@@ -3766,6 +3781,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.runHarvestReport = function() {
+            if (containedLegacyUnavailable()) return;
             const el = document.getElementById('api-tools-result');
             if (el) el.textContent = 'Running harvest report...';
             fetch('/api/harvest-report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
@@ -3778,6 +3794,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.runResearchProposal = function() {
+            if (containedLegacyUnavailable()) return;
             const el = document.getElementById('api-tools-result');
             if (el) el.textContent = 'Creating research proposal...';
             const topic = (document.getElementById('research-topic').value || '').trim();
@@ -3792,6 +3809,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.runPromptEvolution = function() {
+            if (containedLegacyUnavailable()) return;
             const el = document.getElementById('api-tools-result');
             if (el) el.textContent = 'Running prompt evolution...';
             fetch('/api/prompts/evolve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
@@ -4603,6 +4621,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.startLearning = function() {
+            if (containedLegacyUnavailable()) return;
             const platform = document.getElementById('learning-platform').value;
             const query = document.getElementById('learning-query').value;
             const maxItems = parseInt(document.getElementById('learning-max').value);
@@ -4828,6 +4847,9 @@ class UIControlPanel:
         @self.app.route('/api/operator/ack-question', methods=['POST'])
         def ack_operator_question():
             """Clear pending operator question after acknowledgment. Resumes normal auto-execute."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 if hasattr(self.orchestrator, "_pending_operator_question"):
                     self.orchestrator._pending_operator_question = None
@@ -5083,6 +5105,9 @@ class UIControlPanel:
         @self.app.route('/api/control/pause', methods=['POST'])
         def pause_loop():
             """Pause the event loop."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 if self.orchestrator.elysia_loop and hasattr(self.orchestrator.elysia_loop, 'pause'):
                     self.orchestrator.elysia_loop.pause()
@@ -5094,6 +5119,9 @@ class UIControlPanel:
         @self.app.route('/api/control/resume', methods=['POST'])
         def resume_loop():
             """Resume the event loop."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 if self.orchestrator.elysia_loop and hasattr(self.orchestrator.elysia_loop, 'resume'):
                     self.orchestrator.elysia_loop.resume()
@@ -5105,6 +5133,9 @@ class UIControlPanel:
         @self.app.route('/api/memory/snapshot', methods=['POST'])
         def create_snapshot():
             """Create memory snapshot."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 # Use MemoryCore if available
                 if self.orchestrator.memory and hasattr(self.orchestrator.memory, 'save'):
@@ -5149,6 +5180,9 @@ class UIControlPanel:
         @self.app.route('/api/memory/rebuild-vector', methods=['POST'])
         def rebuild_vector():
             """Manually trigger vector index rebuild when degraded or rebuild pending."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 if not hasattr(self.orchestrator, 'rebuild_vector_memory_if_pending'):
                     return jsonify({"error": "Vector rebuild not available"}), 400
@@ -5185,6 +5219,9 @@ class UIControlPanel:
         @self.app.route('/api/prompts/evolve', methods=['POST'])
         def run_prompt_evolution():
             """Run AI-powered prompt evolution on low-scoring prompts."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 if not hasattr(self.orchestrator, 'prompt_evolver') or not self.orchestrator.prompt_evolver:
                     return jsonify({"error": "Prompt evolution not available"}), 400
@@ -6787,6 +6824,9 @@ class UIControlPanel:
         @self.app.route('/api/wallet/accounts', methods=['POST'])
         def api_wallet_accounts_post():
             """Add a wallet sub-account (display name + optional id slug)."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 us = _get_unified_system()
                 if not us or not hasattr(us, "modules"):
@@ -6816,6 +6856,9 @@ class UIControlPanel:
         @self.app.route('/api/harvest-report', methods=['POST'])
         def api_harvest_report():
             """Request a harvest/income report from HarvestEngine (Alpha Vantage, etc.)."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 us = _get_unified_system()
                 if not us or not hasattr(us, 'modules'):
@@ -6838,6 +6881,9 @@ class UIControlPanel:
         @self.app.route('/api/research-proposal', methods=['POST'])
         def api_research_proposal():
             """Create a research proposal via Architect/WebScout (Brave Search)."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 us = _get_unified_system()
                 if not us or not getattr(us, 'architect', None):
@@ -6927,6 +6973,9 @@ class UIControlPanel:
         @self.app.route('/api/speak', methods=['POST'])
         def speak_message():
             """Trigger TTS speech via VoiceThread."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 data = request.get_json() or {}
                 message = (data.get("message") or "").strip()
@@ -6984,6 +7033,9 @@ class UIControlPanel:
         @self.app.route('/api/tasks/submit', methods=['POST'])
         def submit_task():
             """Submit a task to the system."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 data = request.get_json() or {}
                 # Support both formats: {type, payload, priority} and {code, priority} from Control tab
@@ -7062,6 +7114,9 @@ class UIControlPanel:
         @self.app.route('/api/gaps/create', methods=['POST'])
         def create_module_for_gap():
             """Manually trigger module creation for a gap."""
+            denied = self._deny_unavailable_contained_control()
+            if denied is not None:
+                return denied
             try:
                 data = request.get_json() or {}
                 gap_id = data.get('gap_id')
@@ -7785,6 +7840,22 @@ class UIControlPanel:
         response, status = denial
         return jsonify({**response.get_json(), "saved": False, "executed": False}), status
 
+    def _deny_unavailable_contained_control(self):
+        """Legacy mutations are not capabilities of the contained runtime.
+
+        Authentication cannot grant an unavailable capability. Leave the
+        non-contained legacy runtime and supported contained workflows alone.
+        Call at route entry, before accessing payloads, modules or state.
+        """
+        if not self._contained_startup_active():
+            return None
+        return jsonify({
+            "success": False,
+            "error": "contained_unavailable",
+            "detail": "legacy control is unavailable in contained mode",
+            "executed": False,
+        }), 403
+
     def _contained_startup_active(self) -> bool:
         config = getattr(self.orchestrator, "config", None)
         return isinstance(config, dict) and bool(config.get("contained_startup"))
@@ -7810,7 +7881,7 @@ class UIControlPanel:
         kind:
           - configure: auth + contained immutability (does not require autonomy enabled)
           - learning_configure: same configure policy, plus loopback bind and peer
-          - execute / dream / learning: enabled-state then auth (auth never overrides disable)
+          - execute / dream / learning: contained deny, then enabled-state and auth
         """
         if kind == "learning_configure" and (
             not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr)
@@ -7845,6 +7916,15 @@ class UIControlPanel:
                 "error": "invalid_gate_kind",
                 "detail": f"unknown privileged control kind: {kind}",
             }), 500
+
+        # Contained mode imposes a hard ceiling even if configuration is stale.
+        if self._contained_startup_active():
+            return jsonify({
+                "success": False,
+                "error": "autonomy_disabled",
+                "detail": f"privileged {kind} unavailable in contained mode",
+                "executed": False,
+            }), 403
 
         allowed, reason = self._autonomy_execute_enabled()
         if not allowed:

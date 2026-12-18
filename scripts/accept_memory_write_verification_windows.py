@@ -47,7 +47,7 @@ def wait_ready(proc: subprocess.Popen, seconds: float = 90.0) -> None:
         if proc.poll() is not None:
             raise RuntimeError(f"exited {proc.returncode}")
         try:
-            status, body = http_json("GET", "/api/local-model/capabilities", timeout=3.0)
+            status, body = http_json("GET", "/api/ping", timeout=3.0)
             if status == 200 and body.get("ok"):
                 return
         except Exception:
@@ -95,7 +95,7 @@ def main() -> int:
 
     try:
         wait_ready(proc)
-        _, caps0 = http_json("GET", "/api/local-model/capabilities")
+        _, caps0 = http_json("GET", "/api/local-model/capabilities", headers=rh)
         by0 = {c["id"]: c for c in caps0.get("capabilities") or []}
 
         # A — teach + readback → verified
@@ -109,7 +109,7 @@ def main() -> int:
         status_h, hist = http_json(
             "GET", f"/api/restricted/v1/facts/{fact_id}/history", headers=rh
         )
-        _, caps1 = http_json("GET", "/api/local-model/capabilities")
+        _, caps1 = http_json("GET", "/api/local-model/capabilities", headers=rh)
         by1 = {c["id"]: c for c in caps1.get("capabilities") or []}
         a_pass = (
             status_t == 201
@@ -135,7 +135,7 @@ def main() -> int:
         status_h2, hist2 = http_json(
             "GET", f"/api/restricted/v1/facts/{fact_id}/history", headers=rh
         )
-        _, caps2 = http_json("GET", "/api/local-model/capabilities")
+        _, caps2 = http_json("GET", "/api/local-model/capabilities", headers=rh)
         by2 = {c["id"]: c for c in caps2.get("capabilities") or []}
         revs = hist2.get("revisions") or []
         b_pass = (
@@ -181,7 +181,7 @@ def main() -> int:
         status_h3, hist3 = http_json(
             "GET", f"/api/restricted/v1/facts/{fact_id}/history", headers=rh
         )
-        _, caps3 = http_json("GET", "/api/local-model/capabilities")
+        _, caps3 = http_json("GET", "/api/local-model/capabilities", headers=rh)
         by3 = {c["id"]: c for c in caps3.get("capabilities") or []}
         e_pass = (
             status_h3 == 200
@@ -202,8 +202,8 @@ def main() -> int:
         before_ev = len(caps3.get("execution_evidence") or [])
         mem_path = store / "memory" / "guardian_memory.json"
         before_size = mem_path.stat().st_size if mem_path.exists() else -1
-        http_json("GET", "/api/local-model/capabilities")
-        _, caps4 = http_json("GET", "/api/local-model/capabilities")
+        http_json("GET", "/api/local-model/capabilities", headers=rh)
+        _, caps4 = http_json("GET", "/api/local-model/capabilities", headers=rh)
         after_size = mem_path.stat().st_size if mem_path.exists() else -1
         g_pass = before_ev == len(caps4.get("execution_evidence") or []) and before_size == after_size
         results["acceptance"]["G"] = {

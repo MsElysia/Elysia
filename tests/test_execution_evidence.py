@@ -15,7 +15,6 @@ from project_guardian.capability_awareness import (
     reset_execution_evidence_for_tests,
 )
 from project_guardian.local_memory_chat import (
-    ChatBoundaryError,
     LocalOllama,
     ManualAuthorization,
     build_context_from_adapter,
@@ -218,14 +217,24 @@ class ExecutionEvidenceTests(unittest.TestCase):
                 },
             }
         )
-        with mock.patch.object(LocalOllama, "generate", return_value=proposal):
-            with self.assertRaises(ChatBoundaryError):
-                converse_bundle(
-                    bundle,
-                    "estimate labor",
-                    _auth("local.chat", "memory.read"),
-                    model,
-                )
+        # The current chat contract returns an explicit refusal rather than
+        # throwing; assert the protected action and evidence never occur.
+        with mock.patch.object(LocalOllama, "generate", return_value=proposal), mock.patch(
+            "project_guardian.local_memory_chat.calculate_local",
+            side_effect=AssertionError("unauthorized calculator executed"),
+        ) as calculate:
+            result = converse_bundle(
+                bundle,
+                "estimate labor",
+                _auth("local.chat", "memory.read"),
+                model,
+            )
+        calculate.assert_not_called()
+        self.assertIn("did not authorize", result["answer"])
+        self.assertEqual(result["tools_executed"], [])
+        self.assertIs(result["calculation_verified"], False)
+        self.assertIs(result["memory_written"], False)
+        self.assertIsNone(get_execution_evidence_store().get("tools.calculator.labor"))
         snap = discover_capabilities(
             _auth("local.chat", "memory.read"),
             contained=True,

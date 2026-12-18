@@ -82,7 +82,7 @@ try:
     headers = {"X-Elysia-Identity": "dashboard-operator",
                "X-Elysia-Token": panel._dashboard_operator_token()}
     assert client.get("/api/status").status_code == 200
-    status = client.get("/api/local-model/status").get_json()
+    status = client.get("/api/local-model/status", headers=headers).get_json()
     assert not status["configured"] and not status["connected"] and not status["available"]
     assert status["cloud_fallback"] is False
     assert not local_calls and not attempts
@@ -116,14 +116,14 @@ try:
     # Explicitly selected local model uses the existing loopback-only catalog path,
     # not the legacy planner or cloud transport. Test exact tag, missing tag, offline.
     os.environ["ELYSIA_LOCAL_MODEL"] = "synthetic:1b"
-    status = client.get("/api/local-model/status").get_json()
+    status = client.get("/api/local-model/status", headers=headers).get_json()
     assert status["configured"] and status["connected"] and status["available"]
     assert status["cloud_fallback"] is False
     catalog = {"models": [{"name": "synthetic:2b"}]}
-    status = client.get("/api/local-model/status").get_json()
+    status = client.get("/api/local-model/status", headers=headers).get_json()
     assert status["configured"] and status["connected"] and not status["available"]
     catalog = None
-    status = client.get("/api/local-model/status").get_json()
+    status = client.get("/api/local-model/status", headers=headers).get_json()
     assert status["configured"] and not status["connected"] and not status["available"]
     assert status["cloud_fallback"] is False
     assert local_calls == [("GET", "/api/tags")] * 3 and not attempts

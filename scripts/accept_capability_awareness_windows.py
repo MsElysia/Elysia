@@ -30,7 +30,7 @@ def http_json(method: str, path: str, body: dict | None = None, timeout: float =
         method=method,
         headers={"Content-Type": "application/json", "Accept": "application/json"},
     )
-    if path == "/api/chat":
+    if path in ("/api/chat", "/api/local-model/capabilities"):
         req.add_header("X-Elysia-Identity", "dashboard-operator")
         req.add_header("X-Elysia-Token", TOKEN)
     try:
@@ -52,13 +52,13 @@ def wait_ready(proc: subprocess.Popen, seconds: float = 90.0) -> None:
         if proc.poll() is not None:
             raise RuntimeError(f"process exited: {proc.returncode}")
         try:
-            status, body = http_json("GET", "/api/local-model/capabilities", timeout=3.0)
+            status, body = http_json("GET", "/api/ping", timeout=3.0)
             if status == 200 and body.get("ok"):
                 return
         except Exception:
             pass
         time.sleep(0.5)
-    raise RuntimeError("capabilities endpoint not ready")
+    raise RuntimeError("dashboard endpoint not ready")
 
 
 def main() -> int:

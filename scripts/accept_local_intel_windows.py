@@ -58,7 +58,7 @@ def wait_ready(proc: subprocess.Popen, seconds: float = 90.0) -> None:
         if proc.poll() is not None:
             raise RuntimeError(f"pilot exited early: {proc.returncode}")
         try:
-            status, body = http_json("GET", "/api/local-model/status", timeout=2.0)
+            status, body = http_json("GET", "/api/ping", timeout=2.0)
             if status == 200 and body.get("ok"):
                 return
         except Exception:

@@ -1246,8 +1246,11 @@ CONTROL_PANEL_TEMPLATE = """
                     if (localControls) localControls.style.display = 'block';
                     window.setDocumentReviewConversation(null);
                     if (typeof window.refreshConversations === 'function') window.refreshConversations();
-                    fetch('/api/local-model/status')
-                        .then(function(r) { return r.json(); })
+                    dashboardTelemetryFetch('/api/local-model/status')
+                        .then(function(r) {
+                            if (!r.ok) throw new Error('Model status unavailable (HTTP ' + r.status + ')');
+                            return r.json();
+                        })
                         .then(function(data) {
                             var home = document.getElementById('home-model-status');
                             if (home) {
@@ -1895,8 +1898,10 @@ CONTROL_PANEL_TEMPLATE = """
             var nextEl = document.getElementById('capabilities-next');
             var status = document.getElementById('capabilities-status');
             if (panel) panel.textContent = 'Loading capability status...';
+            if (summary) summary.textContent = '';
+            if (nextEl) nextEl.textContent = '';
             if (status) status.textContent = '';
-            fetch('/api/local-model/capabilities')
+            dashboardTelemetryFetch('/api/local-model/capabilities')
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
                     var data = res.data || {};
@@ -5329,9 +5334,24 @@ class UIControlPanel:
             """Unified Elysia system when guardian is run under Elysia (for chat, income, harvest, etc.)."""
             return getattr(self.orchestrator, '_unified_system', None)
 
+        @self.app.after_request
+        def prevent_contained_capability_cache(response):
+            if request.endpoint in ("api_local_model_status", "api_local_model_capabilities") and self._contained_startup_active():
+                response.headers["Cache-Control"] = "no-store"
+            return response
+
         @self.app.route('/api/local-model/status', methods=['GET'])
         def api_local_model_status():
-            """Loopback-only status for the configured local Ollama model (no probe downloads)."""
+            """Minimal local readiness or admitted detailed local-model status."""
+            if self._contained_startup_active():
+                if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
+                    return jsonify({"ok": False, "error": "forbidden"}), 403
+                if "X-Elysia-Identity" not in request.headers and "X-Elysia-Token" not in request.headers:
+                    # Connectivity only: no model configuration, probes or evidence.
+                    return jsonify({"ok": True, "contained": True, "detail_level": "minimal"})
+                denied = self._contained_private_telemetry_failure()
+                if denied is not None:
+                    return denied
             if not _is_loopback_addr(request.remote_addr):
                 return jsonify({"ok": False, "error": "forbidden", "detail": "loopback only"}), 403
             from project_guardian.local_memory_chat import configured_local_model_name
@@ -6699,6 +6719,9 @@ class UIControlPanel:
         @self.app.route('/api/local-model/capabilities', methods=['GET'])
         def api_local_model_capabilities():
             """Read-only capability snapshot. Never activates tools or changes permissions."""
+            denied = self._contained_private_telemetry_failure()
+            if denied is not None:
+                return denied
             if not _is_loopback_addr(request.remote_addr):
                 return jsonify({
                     "ok": False,
@@ -6725,8 +6748,10 @@ class UIControlPanel:
                     except Exception:
                         memory_attached = False
                         memory_filepath = None
-                # Dashboard view: chat/memory read scopes; calculator remains per-request
-                # (not granted here). Discovery cannot elevate privileges.
+                # For contained mode, operator admission above precedes this
+                # inspection-only projection. Chat/memory read scopes describe the
+                # authenticated dashboard; calculator/doc search grants remain
+                # per-request. Discovery cannot elevate privileges.
                 authorization = ManualAuthorization(
                     secrets.token_hex(16),
                     True,

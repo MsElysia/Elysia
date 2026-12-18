@@ -221,8 +221,8 @@ def main() -> int:
         set_ap("C", has_caps)
         demo["2_dashboard"] = {"ok": True, "capabilities_tab": has_caps}
 
-        st, status = http("GET", "/api/local-model/status")
-        st2, caps = http("GET", "/api/local-model/capabilities")
+        st, status = http("GET", "/api/local-model/status", headers=restricted())
+        st2, caps = http("GET", "/api/local-model/capabilities", headers=restricted())
         cap_list = caps.get("capabilities") or []
         blob = json.dumps({"status": status, "caps": caps}).casefold()
         model_seen = MODEL.casefold() in blob or status.get("model") == MODEL
@@ -675,7 +675,7 @@ def main() -> int:
         mem_ok = st_look in (200, 201)
         set_ap("N", degraded and mem_ok and not email_op, degraded_model=degraded, memory_ok=mem_ok)
 
-        st, caps2 = http("GET", "/api/local-model/capabilities")
+        st, caps2 = http("GET", "/api/local-model/capabilities", headers=restricted())
         blob2 = json.dumps(caps2).casefold()
         leak = any(x in blob2 for x in ("api_key", "sk-live", "password=", TOKEN.casefold(), "zyphora"))
         set_ap("security_caps", not leak and not sensitive, leak=leak)

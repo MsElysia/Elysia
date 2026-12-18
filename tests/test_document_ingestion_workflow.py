@@ -178,10 +178,10 @@ def test_model_status_does_not_confuse_configuration_with_connectivity(tmp_path,
     def fail(self):
         raise ChatBoundaryError('Ollama disconnected')
     monkeypatch.setattr(LocalOllama, 'installed_models', fail)
-    status = panel.app.test_client().get('/api/local-model/status').get_json()
+    status = panel.app.test_client().get('/api/local-model/status', headers=_auth(panel)).get_json()
     assert status['configured'] and not status['connected'] and not status['available']
     monkeypatch.setattr(LocalOllama, 'installed_models', lambda self: ['test-local:1'])
-    assert panel.app.test_client().get('/api/local-model/status').get_json()['available']
+    assert panel.app.test_client().get('/api/local-model/status', headers=_auth(panel)).get_json()['available']
 
 
 def test_first_homepage_send_persists_without_start_new(tmp_path, monkeypatch):

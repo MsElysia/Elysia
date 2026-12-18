@@ -94,39 +94,56 @@ class MetaCoder:
         Returns:
             Backup file path or None if failed
         """
-        file_path = self.project_root / module_path
-        
-        if not file_path.exists():
-            logger.error(f"Cannot backup non-existent file: {module_path}")
-            return None
-        
-        # Create backup filename with timestamp
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        backup_filename = f"{file_path.stem}_{timestamp}{file_path.suffix}"
-        backup_path = self.backup_dir / backup_filename
-        
         try:
-            # Route backup through FileWriter gateway
-            if self.file_writer:
-                # Read original content
-                original_content = file_path.read_text(encoding='utf-8')
-                # Write backup via gateway (use full path)
-                self.file_writer.write_file(
-                    file_path=str(backup_path),
-                    content=original_content,
-                    mode="w",
-                    caller_identity="MetaCoder",
-                    task_id=None
-                )
-                logger.info(f"Backed up {module_path} to {backup_path}")
-                return str(backup_path)
-            else:
+            if not self.file_writer:
                 logger.error("FileWriter not available for backup")
                 return None
+
+            # Caller paths are project-relative. Reject explicit traversal and
+            # absolute/drive-relative paths before resolving any source.
+            source = Path(module_path)
+            if source.anchor or ".." in source.parts:
+                raise ValueError("Backup source must be project-relative")
+            project_root = self.project_root.resolve()
+            gateway_root = Path(self.file_writer.repo_root).resolve()
+            project_root.relative_to(gateway_root)
+            file_path = (project_root / source).resolve(strict=True)
+            file_path.relative_to(project_root)
+            if not file_path.is_file():
+                raise ValueError("Backup source is not a file")
+
+            # Never normalize an escaped destination into a gateway-relative
+            # target. Keep backups in the existing project backup directory.
+            backup_dir = self.backup_dir.resolve()
+            if backup_dir != project_root / "backups" / "metacoder":
+                raise ValueError("Backup directory is outside its configured location")
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            backup_filename = f"{source.stem}_{timestamp}_{uuid.uuid4().hex}{source.suffix}"
+            backup_path = backup_dir / backup_filename
+            if backup_path.exists() or backup_path.is_symlink():
+                raise ValueError("Backup destination already exists")
+            relative_target = backup_path.relative_to(gateway_root)
+
+            # Binary mode preserves line endings and every byte on Windows as
+            # well as POSIX. FileWriter still performs path and trust checks.
+            original_content = file_path.read_bytes()
+            result = self.file_writer.write_file(
+                file_path=str(relative_target),
+                content=original_content,
+                mode="wb",
+                caller_identity="MetaCoder",
+                task_id=None
+            )
+            if not isinstance(result, str) or not result.startswith("[FileWriter] Successfully wrote "):
+                raise OSError("FileWriter did not confirm backup")
+            if not backup_path.is_file() or backup_path.read_bytes() != original_content:
+                raise OSError("Backup contents not confirmed")
+            logger.info(f"Backed up {module_path} to {backup_path}")
+            return str(backup_path)
         except Exception as e:
             logger.error(f"Error backing up {module_path}: {e}")
             return None
-    
+
     def validate_code_syntax(self, code: str) -> Dict[str, Any]:
         """
         Validate Python code syntax.

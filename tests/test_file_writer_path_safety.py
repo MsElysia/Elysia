@@ -29,12 +29,12 @@ class TestFileWriterPathSafety:
     @pytest.fixture
     def memory(self):
         """Create MemoryCore instance"""
-        return MemoryCore()
+        return Mock(spec=MemoryCore)
     
     @pytest.fixture
-    def trust_matrix(self):
+    def trust_matrix(self, memory):
         """Create TrustMatrix that allows all actions"""
-        trust = TrustMatrix()
+        trust = TrustMatrix(memory)
         trust.validate_trust_for_action = Mock(return_value=TrustDecision(
             allowed=True,
             decision="allow",
@@ -45,14 +45,14 @@ class TestFileWriterPathSafety:
         return trust
     
     @pytest.fixture
-    def review_queue(self):
+    def review_queue(self, tmp_path):
         """Create ReviewQueue"""
-        return ReviewQueue()
+        return ReviewQueue(tmp_path / "review.jsonl")
     
     @pytest.fixture
-    def approval_store(self):
+    def approval_store(self, tmp_path):
         """Create ApprovalStore"""
-        return ApprovalStore()
+        return ApprovalStore(tmp_path / "approval.json")
     
     @pytest.fixture
     def file_writer(self, memory, trust_matrix, review_queue, approval_store, tmp_path):
@@ -70,10 +70,10 @@ class TestFileWriterPathSafety:
         if sys.platform == "win32":
             pytest.skip("POSIX-specific test")
         
-        # Try to write to /etc/passwd
+        # Use a synthetic absolute path inside the disposable root.
         with pytest.raises(TrustDeniedError) as exc_info:
             file_writer.write_file(
-                file_path="/etc/passwd",
+                file_path=str(tmp_path / "blocked.txt"),
                 content="test",
                 caller_identity="TestCaller",
                 task_id="TASK-001"
@@ -87,8 +87,8 @@ class TestFileWriterPathSafety:
         if sys.platform != "win32":
             pytest.skip("Windows-specific test")
         
-        # Try to write to Windows system file
-        windows_path = r"C:\Windows\system32\drivers\etc\hosts"
+        # Use a synthetic absolute Windows path.
+        windows_path = str(tmp_path / "blocked.txt")
         with pytest.raises(TrustDeniedError) as exc_info:
             file_writer.write_file(
                 file_path=windows_path,
@@ -173,29 +173,18 @@ class TestFileWriterPathSafety:
         assert created_file.read_text(encoding='utf-8') == "test content"
         assert "Successfully wrote" in result
     
-    def test_blocks_path_outside_repo_via_resolve(self, file_writer, tmp_path):
-        """Verify paths that resolve outside repo root are blocked"""
-        # Create a subdirectory structure
-        subdir = tmp_path / "inside"
-        subdir.mkdir()
-        
-        # Try to write a path that would resolve outside (even without explicit ..)
-        # This tests the resolve() + relative_to() check
+    def test_blocks_absolute_inside_root_but_allows_relative(self, file_writer, tmp_path):
+        """An absolute spelling is forbidden even if the resolved path is safe."""
+        inside = tmp_path / "inside" / "test.txt"
         with pytest.raises(TrustDeniedError) as exc_info:
-            # Use a path that would escape via symlink or other means
-            # Since we can't easily create symlinks in tests, we'll test the relative_to check
-            # by using a path that doesn't start with repo_root
-            pass  # This is handled by the traversal check above
-        
-        # Instead, test that a valid path within repo works
-        result = file_writer.write_file(
-            file_path="inside/test.txt",
-            content="test",
-            caller_identity="TestCaller",
-            task_id="TASK-001"
-        )
+            file_writer.write_file(str(inside), "blocked")
+        assert exc_info.value.reason == "PATH_TRAVERSAL_BLOCKED"
+        assert exc_info.value.context["reason"] == "absolute_path_rejected"
+        assert not inside.exists()
+        result = file_writer.write_file("inside/test.txt", "allowed")
         assert "Successfully wrote" in result
-    
+        assert inside.read_text(encoding="utf-8") == "allowed"
+
     @pytest.mark.skipif(not hasattr(os, 'symlink'), reason="Symlinks not supported on this platform")
     def test_blocks_path_via_symlink(self, file_writer, tmp_path, tmp_path_factory):
         """Verify paths that escape via symlink are blocked"""
@@ -206,7 +195,7 @@ class TestFileWriterPathSafety:
         # Create symlink inside repo pointing outside
         symlink_path = tmp_path / "link_to_outside"
         try:
-            os.symlink(str(outside_dir), str(symlink_path))
+            os.symlink(str(outside_dir), str(symlink_path), target_is_directory=True)
         except (OSError, NotImplementedError):
             pytest.skip("Symlink creation not supported")
         
@@ -221,6 +210,7 @@ class TestFileWriterPathSafety:
         
         assert exc_info.value.reason == "PATH_TRAVERSAL_BLOCKED"
         assert "path_outside_repo_root" in str(exc_info.value.context.get("reason", ""))
+        assert not outside_file.exists()
     
     def test_blocks_writing_to_directory(self, file_writer, tmp_path):
         """Verify writing directly to a directory is blocked"""
@@ -255,7 +245,7 @@ class TestFileWriterPathSafety:
         # Try to write absolute path (should fail before gating)
         with pytest.raises(TrustDeniedError) as exc_info:
             file_writer.write_file(
-                file_path="/etc/passwd" if sys.platform != "win32" else r"C:\Windows\system32\hosts",
+                file_path=str(tmp_path / "blocked.txt"),
                 content="test",
                 caller_identity="TestCaller",
                 task_id="TASK-001"
@@ -298,7 +288,7 @@ class TestFileWriterPathSafety:
         assert call_args[0][0] == "FileWriter"
         assert call_args[0][1] == FILE_WRITE
         context = call_args[1]["context"]
-        assert context["target"] == "REPORTS/test.txt"  # Relative path
+        assert Path(context["target"]) == Path("REPORTS/test.txt")  # Relative path
         assert "bytes" in context
         assert "mode" in context
     
@@ -354,6 +344,6 @@ class TestFileWriterPathSafety:
         
         # Should be relative, not absolute
         assert not Path(target).is_absolute()
-        assert target == "REPORTS/test.txt"
+        assert Path(target) == Path("REPORTS/test.txt")
         assert "bytes" in context
         assert "allow_overwrite" in context

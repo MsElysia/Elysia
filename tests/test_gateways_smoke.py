@@ -200,7 +200,7 @@ class TestFileWriterDenyPath:
     
     def test_deny_raises_exception_no_write(self):
         """Verify deny decision raises TrustDeniedError and no file write occurs"""
-        memory = MemoryCore()
+        memory = Mock(spec=MemoryCore)
         trust = TrustMatrix(memory)
         
         # Mock trust to return deny decision
@@ -213,16 +213,16 @@ class TestFileWriterDenyPath:
         )
         trust.validate_trust_for_action = Mock(return_value=deny_decision)
         
-        writer = FileWriter(memory, trust_matrix=trust, review_queue=None, approval_store=None)
-        
         with tempfile.TemporaryDirectory() as tmpdir:
+            writer = FileWriter(memory, trust_matrix=trust, review_queue=None,
+                                approval_store=None, repo_root=Path(tmpdir))
             test_file = Path(tmpdir) / "test.txt"
             
             # Verify file doesn't exist before
             assert not test_file.exists()
             
             with pytest.raises(TrustDeniedError) as exc_info:
-                writer.write_file(str(test_file), "test content", caller_identity="test", task_id="test")
+                writer.write_file(test_file.name, "test content", caller_identity="test", task_id="test")
             
             # Verify exception details
             assert exc_info.value.reason == "INSUFFICIENT_TRUST_FILE_WRITE"
@@ -237,7 +237,7 @@ class TestFileWriterReviewPath:
     
     def test_review_enqueues_request_and_raises_exception(self):
         """Verify review decision enqueues request and raises TrustReviewRequiredError"""
-        memory = MemoryCore()
+        memory = Mock(spec=MemoryCore)
         trust = TrustMatrix(memory)
         
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -248,7 +248,7 @@ class TestFileWriterReviewPath:
             review_queue = ReviewQueue(queue_file=queue_file)
             approval_store = ApprovalStore(store_file=store_file)
             
-            writer = FileWriter(memory, trust_matrix=trust, review_queue=review_queue, approval_store=approval_store)
+            writer = FileWriter(memory, trust_matrix=trust, review_queue=review_queue, approval_store=approval_store, repo_root=Path(tmpdir))
             
             # Mock trust to return review decision
             review_decision = TrustDecision(
@@ -261,7 +261,7 @@ class TestFileWriterReviewPath:
             trust.validate_trust_for_action = Mock(return_value=review_decision)
             
             with pytest.raises(TrustReviewRequiredError) as exc_info:
-                writer.write_file(str(test_file), "test content", caller_identity="test", task_id="test")
+                writer.write_file(test_file.name, "test content", caller_identity="test", task_id="test")
             
             # Verify exception has request_id
             assert exc_info.value.request_id is not None
@@ -282,7 +282,7 @@ class TestFileWriterApprovalReplay:
     
     def test_approved_replay_allows_write(self):
         """Verify approved request_id allows write to temp file"""
-        memory = MemoryCore()
+        memory = Mock(spec=MemoryCore)
         trust = TrustMatrix(memory)
         
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -293,22 +293,32 @@ class TestFileWriterApprovalReplay:
             review_queue = ReviewQueue(queue_file=queue_file)
             approval_store = ApprovalStore(store_file=store_file)
             
-            writer = FileWriter(memory, trust_matrix=trust, review_queue=review_queue, approval_store=approval_store)
+            writer = FileWriter(memory, trust_matrix=trust, review_queue=review_queue, approval_store=approval_store, repo_root=Path(tmpdir))
             
-            # Create and approve a request
-            context = {
-                "component": "FileWriter",
-                "action": FILE_WRITE,
-                "target": "test.txt",
-                "mode": "w",
-                "caller_identity": "test",
-                "task_id": "test"
-            }
-            request_id = review_queue.enqueue("FileWriter", FILE_WRITE, context)
-            approval_store.approve(request_id, context=context)
-            
+            # Generate the actual gateway review context, not a stale hand-built
+            # approximation. A queue decision alone must not authorize a replay.
+            trust.validate_trust_for_action = Mock(return_value=TrustDecision(
+                allowed=False, decision="review", reason_code="BORDERLINE_TRUST_FILE_WRITE",
+                message="Review", risk_score=0.6))
+            with pytest.raises(TrustReviewRequiredError) as review:
+                writer.write_file(test_file.name, "test content", mode="w", caller_identity="test", task_id="test")
+            request_id = review.value.request_id
+            context = review_queue.get_request(request_id).context
+            assert context["bytes"] == len(b"test content")
+            assert context["allow_overwrite"] is False
+            assert review_queue.update_status(request_id, "approved", approver="test-reviewer")
+            with pytest.raises(TrustDeniedError) as denied:
+                writer.write_file(test_file.name, "test content", mode="w", caller_identity="test", task_id="test", request_id=request_id)
+            assert denied.value.reason == "APPROVAL_NOT_FOUND_OR_CONTEXT_MISMATCH"
+            assert not test_file.exists()
+            assert approval_store.approve(request_id, context=context, approver="test-reviewer")
+            with pytest.raises(TrustDeniedError) as mismatch:
+                writer.write_file(test_file.name, "different length", mode="w", caller_identity="test", task_id="test", request_id=request_id)
+            assert mismatch.value.reason == "APPROVAL_NOT_FOUND_OR_CONTEXT_MISMATCH"
+            assert not test_file.exists()
+
             # Call write_file with approved request_id
-            result = writer.write_file(str(test_file), "test content", mode="w", caller_identity="test", task_id="test", request_id=request_id)
+            result = writer.write_file(test_file.name, "test content", mode="w", caller_identity="test", task_id="test", request_id=request_id)
             
             # Verify file was written
             assert test_file.exists(), "File should be written on approved replay"
@@ -323,7 +333,7 @@ class TestFileWriterModeRestrictions:
     
     def test_allowed_modes_work(self):
         """Verify allowed modes (w/a/wb/ab) work"""
-        memory = MemoryCore()
+        memory = Mock(spec=MemoryCore)
         trust = TrustMatrix(memory)
         
         # Mock trust to return allow decision
@@ -336,32 +346,34 @@ class TestFileWriterModeRestrictions:
         )
         trust.validate_trust_for_action = Mock(return_value=allow_decision)
         
-        writer = FileWriter(memory, trust_matrix=trust, review_queue=None, approval_store=None)
-        
         with tempfile.TemporaryDirectory() as tmpdir:
+            writer = FileWriter(memory, trust_matrix=trust, review_queue=None,
+                                approval_store=None, repo_root=Path(tmpdir))
             # Test "w" mode
             test_file_w = Path(tmpdir) / "test_w.txt"
-            writer.write_file(str(test_file_w), "content", mode="w")
-            assert test_file_w.exists()
+            writer.write_file(test_file_w.name, "content", mode="w")
+            assert test_file_w.read_text(encoding="utf-8") == "content"
             
             # Test "a" mode
             test_file_a = Path(tmpdir) / "test_a.txt"
-            writer.write_file(str(test_file_a), "content", mode="a")
-            assert test_file_a.exists()
+            writer.write_file(test_file_a.name, "content", mode="w")
+            writer.write_file(test_file_a.name, "-append", mode="a")
+            assert test_file_a.read_text(encoding="utf-8") == "content-append"
             
             # Test "wb" mode (binary)
             test_file_wb = Path(tmpdir) / "test_wb.bin"
-            writer.write_file(str(test_file_wb), "content", mode="wb")
-            assert test_file_wb.exists()
+            writer.write_file(test_file_wb.name, "content", mode="wb")
+            assert test_file_wb.read_bytes() == b"content"
             
             # Test "ab" mode (binary append)
             test_file_ab = Path(tmpdir) / "test_ab.bin"
-            writer.write_file(str(test_file_ab), "content", mode="ab")
-            assert test_file_ab.exists()
+            writer.write_file(test_file_ab.name, b"content", mode="wb")
+            writer.write_file(test_file_ab.name, b"-append", mode="ab")
+            assert test_file_ab.read_bytes() == b"content-append"
     
     def test_invalid_mode_raises_error(self):
         """Verify invalid mode raises ValueError"""
-        memory = MemoryCore()
+        memory = Mock(spec=MemoryCore)
         trust = TrustMatrix(memory)
         
         # Mock trust to return allow decision
@@ -374,16 +386,18 @@ class TestFileWriterModeRestrictions:
         )
         trust.validate_trust_for_action = Mock(return_value=allow_decision)
         
-        writer = FileWriter(memory, trust_matrix=trust, review_queue=None, approval_store=None)
-        
         with tempfile.TemporaryDirectory() as tmpdir:
+            writer = FileWriter(memory, trust_matrix=trust, review_queue=None,
+                                approval_store=None, repo_root=Path(tmpdir))
             test_file = Path(tmpdir) / "test.txt"
             
             # Invalid mode should raise ValueError
             with pytest.raises(ValueError) as exc_info:
-                writer.write_file(str(test_file), "content", mode="x")  # Invalid mode
+                writer.write_file(test_file.name, "content", mode="x")  # Invalid mode
             
             assert "Invalid mode" in str(exc_info.value)
+            assert not test_file.exists()
+            assert not test_file.with_suffix(".txt.tmp").exists()
 
 
 class TestSubprocessRunnerDenyPath:

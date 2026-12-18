@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import os
 import subprocess
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -77,6 +78,15 @@ def launch_claim_path(data_root: Path = PILOT_DATA_ROOT) -> Path:
     return Path(data_root) / "runtime" / "launch.claim"
 
 
+def _lock_claim_byte(fh, mode: int) -> None:
+    """Lock or unlock byte zero at the CRT descriptor's actual position."""
+    import msvcrt
+
+    fd = fh.fileno()
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, mode, 1)
+
+
 @dataclass
 class LaunchClaim:
     """Exclusive lifecycle status reservation; retain its lock file across releases."""
@@ -89,8 +99,7 @@ class LaunchClaim:
             try:
                 import msvcrt
 
-                self._fh.seek(0)
-                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                _lock_claim_byte(self._fh, msvcrt.LK_UNLCK)
             except OSError:
                 pass
             try:
@@ -135,14 +144,14 @@ def try_acquire_launch_claim(
     claim = LaunchClaim(path=path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        claim._fh = open(path, "a+b")
-        claim._fh.seek(0)
-        if claim._fh.tell() == 0 and claim._fh.read(1) == b"":
+        # Never mix buffered reads/seeks with CRT descriptor-position locking.
+        # Seed a new empty file without reading it; all contenders explicitly
+        # position the raw descriptor at byte zero before locking.
+        claim._fh = open(path, "a+b", buffering=0)
+        if os.fstat(claim._fh.fileno()).st_size == 0:
             claim._fh.write(b"claim")
-            claim._fh.flush()
-        claim._fh.seek(0)
         flags = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
-        msvcrt.locking(claim._fh.fileno(), flags, 1)
+        _lock_claim_byte(claim._fh, flags)
         # Clear stale ready marker from a previous instance
         if clear_lifetime_ready:
             lifetime_ready_path(data_root).unlink(missing_ok=True)

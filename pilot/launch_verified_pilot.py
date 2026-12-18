@@ -29,6 +29,7 @@ if str(_PILOT_DIR) not in sys.path:
 from pilot_identity import (
     expected_entry_path,
     format_identity_report,
+    load_runtime_record,
     query_process_snapshot,
     read_delivery_identity,
     verify_live_ownership,
@@ -297,20 +298,25 @@ def _launch_under_claim(entry: Path, delivery: dict, claim) -> int:
         except Exception as exc:
             print(f"WARNING: inbox scan skipped ({exc})", flush=True)
 
-        # Stale PID file pointing at unrelated/dead process: clear before launch
+        # Exclusive writer ownership is established. Invalidate the previous
+        # readiness record before removing its PID recovery evidence. Keep a
+        # matching prior identity in the intermediate record so STOP can still
+        # reconcile if PID unlink fails or the launcher is interrupted.
+        pending = {"process_started": False, "marker": PILOT_MARKER}
         if PID_FILE.exists():
-            print(
-                "Stale or unverified PID/runtime record present; clearing before launch "
-                "(refused to treat as live pilot).",
-                flush=True,
-            )
+            stale_pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+            prior, _ = load_runtime_record(RUNTIME_JSON)
+            same_pid = prior is not None and type(prior.get("pid")) is int and prior["pid"] == stale_pid
+            invalidated = dict(prior) if same_pid else {}
+            invalidated.pop("stopped_utc", None)
+            invalidated.update(pid=stale_pid, process_started=False, stop_ok=False, marker=PILOT_MARKER)
+            _set_launch_status(invalidated, "previous_process_invalidated")
+            print("Stale PID/runtime record invalidated; clearing PID before new launch.", flush=True)
             PID_FILE.unlink(missing_ok=True)
 
         # Only the exclusive new launch may clear the previous lifetime marker.
         lifetime_ready_path(PILOT_DATA_ROOT).unlink(missing_ok=True)
         host = PREFERRED_UI_HOST
-        # Invalidate a stale success only after exclusive writer ownership.
-        pending = {"process_started": False, "marker": PILOT_MARKER}
         _set_launch_status(pending, "launching")
         port = _choose_port(host)
 

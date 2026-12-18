@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import json
+import os
 import sys
 import tempfile
 import types
@@ -36,6 +37,29 @@ def _load_modules():
             import pilot_exclusion as exclusion
             import pilot_winprocess as winprocess
     return launcher, exclusion, winprocess
+
+
+class _RawByteRangeSimulator:
+    """Model the CRT locking call at the OS descriptor offset, not file.tell()."""
+    LK_LOCK, LK_NBLCK, LK_UNLCK = 1, 2, 3
+
+    def __init__(self):
+        self.locks = {}
+        self.offsets = []
+
+    def locking(self, fd, mode, length):
+        pos = os.lseek(fd, 0, os.SEEK_CUR)
+        info = os.fstat(fd)
+        key = (info.st_dev, info.st_ino, pos, length)
+        self.offsets.append(pos)
+        if mode == self.LK_UNLCK:
+            if self.locks.get(key) != fd:
+                raise OSError("unlock not owned")
+            del self.locks[key]
+        else:
+            if key in self.locks:
+                raise OSError("byte already locked")
+            self.locks[key] = fd
 
 
 class TestLauncherStatusContract(unittest.TestCase):
@@ -478,6 +502,150 @@ class TestLauncherStatusContract(unittest.TestCase):
             self.assertTrue(self.excl.launch_claim_path(self.tmp).exists())
             self.assertFalse(self.real_claim_is_held(self.tmp))
         self.assertTrue(marker.exists())
+
+    def test_actual_claim_helpers_contend_at_same_raw_byte_after_reacquire(self):
+        self.runtime.parent.mkdir(exist_ok=True)
+        sim = _RawByteRangeSimulator()
+        with patch.dict(sys.modules, {"msvcrt": sim}):
+            claim, _ = self.real_acquire_claim(data_root=self.tmp, clear_lifetime_ready=False)
+            self.assertIsNotNone(claim)
+            try:
+                self.assertTrue(self.real_claim_is_held(self.tmp))
+                other, _ = self.real_acquire_claim(data_root=self.tmp, clear_lifetime_ready=False)
+                if other:
+                    other.release()
+                self.assertIsNone(other)
+            finally:
+                claim.release()
+            self.assertFalse(self.real_claim_is_held(self.tmp))
+            claim, _ = self.real_acquire_claim(data_root=self.tmp, clear_lifetime_ready=False)
+            self.assertIsNotNone(claim)
+            try:
+                self.assertTrue(self.real_claim_is_held(self.tmp))
+            finally:
+                claim.release()
+            self.assertFalse(self.real_claim_is_held(self.tmp))
+        self.assertEqual(set(sim.offsets), {0})
+        self.assertEqual(sim.locks, {})
+
+    def test_actual_claim_boundary_blocks_stop_during_existing_owner_probe(self):
+        self._seed_owned_ready()
+        sim = _RawByteRangeSimulator()
+        codes = []
+        with patch.dict(sys.modules, {"msvcrt": sim}), patch.object(
+            self.excl, "try_acquire_launch_claim", side_effect=self.real_acquire_claim
+        ), self._stop_controls() as stop:
+            def probe(runtime):
+                codes.append(stop.main())
+                return True
+            with patch.object(self.launch, "_matching_dashboard_ready", side_effect=probe):
+                self.assertEqual(self.launch.main(), 0)
+            self.assertEqual(codes, [3])
+            self.assertTrue(self.pid.exists())
+            self.assertEqual(stop.main(), 0)
+        self.assertFalse(json.loads(self.runtime.read_text())["dashboard_ready"])
+        self.assertEqual(sim.locks, {})
+        self.assertEqual(set(sim.offsets), {0})
+
+    def test_relaunch_failed_invalidation_keeps_stale_pid_for_stop_retry(self):
+        prior = self._seed_owned_ready()
+        with patch.object(self.launch, "_already_running", return_value=False), patch.object(
+            self.launch, "write_runtime_record", side_effect=OSError("synthetic replace failure")
+        ):
+            with self.assertRaises(OSError):
+                self.launch.main()
+        self.popen.assert_not_called()
+        self.assertTrue(self.pid.exists())
+        self.assertEqual(json.loads(self.runtime.read_text()), prior)
+        with self._stop_controls(absent=True) as stop:
+            self.assertEqual(stop.main(), 0)
+        self.assertFalse(self.pid.exists())
+        self.assertFalse(json.loads(self.runtime.read_text())["dashboard_ready"])
+
+    def test_actual_claim_boundary_blocks_launch_during_stop(self):
+        self._seed_owned_ready()
+        sim = _RawByteRangeSimulator()
+        with patch.dict(sys.modules, {"msvcrt": sim}), patch.object(
+            self.excl, "try_acquire_launch_claim", side_effect=self.real_acquire_claim
+        ), self._stop_controls() as stop, patch.object(
+            self.launch, "_matching_dashboard_ready") as probe:
+            def during_shutdown(token):
+                self.assertEqual(self.launch.main(), 3)
+                self.assertTrue(self.real_claim_is_held(self.tmp))
+            stop.write_shutdown_request.side_effect = during_shutdown
+            self.assertEqual(stop.main(), 0)
+        probe.assert_not_called()
+        self.popen.assert_not_called()
+        self.assertFalse(self.pid.exists())
+        self.assertFalse(json.loads(self.runtime.read_text())["dashboard_ready"])
+        self.assertEqual(set(sim.offsets), {0})
+        self.assertEqual(sim.locks, {})
+
+    def test_raw_claim_handles_existing_files_of_various_lengths(self):
+        self.runtime.parent.mkdir(exist_ok=True)
+        path = self.excl.launch_claim_path(self.tmp)
+        for data in (b"", b"x", b"claim", b"old claim contents"):
+            with self.subTest(data=data):
+                path.write_bytes(data)
+                sim = _RawByteRangeSimulator()
+                with patch.dict(sys.modules, {"msvcrt": sim}):
+                    for _ in range(2):
+                        claim, _ = self.real_acquire_claim(data_root=self.tmp, clear_lifetime_ready=False)
+                        self.assertIsNotNone(claim)
+                        try:
+                            self.assertTrue(self.real_claim_is_held(self.tmp))
+                            other, _ = self.real_acquire_claim(data_root=self.tmp, clear_lifetime_ready=False)
+                            self.assertIsNone(other)
+                        finally:
+                            claim.release()
+                        self.assertFalse(self.real_claim_is_held(self.tmp))
+                self.assertEqual(set(sim.offsets), {0})
+                self.assertEqual(sim.locks, {})
+                if data:
+                    self.assertEqual(path.read_bytes(), data)
+
+    def test_relaunch_pid_unlink_failure_retains_invalidated_identity(self):
+        prior = self._seed_owned_ready()
+        actual_unlink = Path.unlink
+        def unlink(path, *args, **kwargs):
+            if path == self.pid:
+                rec = json.loads(self.runtime.read_text())
+                self.assertFalse(rec["ok"] or rec["dashboard_ready"])
+                self.assertEqual(rec["pid"], prior["pid"])
+                self.assertEqual(rec["process_create_filetime"], prior["process_create_filetime"])
+                raise OSError("synthetic PID cleanup failure")
+            return actual_unlink(path, *args, **kwargs)
+        with patch.object(self.launch, "_already_running", return_value=False), patch.object(
+            Path, "unlink", new=unlink
+        ):
+            with self.assertRaises(OSError):
+                self.launch.main()
+        self.assertTrue(self.pid.exists())
+        self.popen.assert_not_called()
+        with self._stop_controls(absent=True) as stop:
+            self.assertEqual(stop.main(), 0)
+        self.assertFalse(self.pid.exists())
+
+    def test_relaunch_second_status_failure_after_pid_removal_not_ready(self):
+        self._seed_owned_ready()
+        actual = self.launch.write_runtime_record
+        def record(path, runtime):
+            if runtime["launch_status"] == "launching":
+                self.assertFalse(self.pid.exists())
+                raise OSError("synthetic second status failure")
+            actual(path, runtime)
+        with patch.object(self.launch, "_already_running", return_value=False), patch.object(
+            self.launch, "write_runtime_record", side_effect=record
+        ):
+            with self.assertRaises(OSError):
+                self.launch.main()
+        self.popen.assert_not_called()
+        self.assertFalse(self.pid.exists())
+        rec = json.loads(self.runtime.read_text())
+        self.assertFalse(rec["ok"] or rec["dashboard_ready"])
+        self.assertEqual(rec["launch_status"], "previous_process_invalidated")
+        with self._stop_controls(absent=True) as stop:
+            self.assertEqual(stop.main(), 0)
 
     def test_cli_identity_uses_current_observation_or_unknown(self):
         from scripts import start_contained_browser_memory as cli

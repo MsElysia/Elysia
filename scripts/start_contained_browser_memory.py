@@ -28,6 +28,31 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 
+def _cli_delivery_identity() -> dict:
+    """Report checkout identity when available, never a historical patch claim."""
+    identity = {
+        "application_base_sha": None,
+        "delivery_commit": None,
+        "delivery_status": "unavailable",
+        "delivery_tree_clean": False,
+        "exact_verified_delivery": False,
+    }
+    try:
+        from pilot.pilot_paths import APPLICATION_BASE_SHA
+        identity["application_base_sha"] = APPLICATION_BASE_SHA
+        from pilot.pilot_identity import read_delivery_identity
+
+        observed = read_delivery_identity(_ROOT)
+        for key in identity:
+            if key in observed:
+                identity[key] = observed[key]
+    except Exception:
+        # The Windows identity helper or local git may be unavailable (e.g.
+        # an exported source snapshot). Identity absence is not startup failure.
+        pass
+    return identity
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Contained Guardian startup for browser-memory acceptance")
     parser.add_argument(
@@ -121,20 +146,22 @@ def main(argv: list[str] | None = None) -> int:
             exclusion_hold.release()
         return 1
 
+    panel = getattr(guardian, "ui_panel", None)
     status = {
         "ok": True,
+        "ok_scope": "core_startup",
+        **_cli_delivery_identity(),
         "contained_startup": True,
         "disposable_root": str(Path(config["disposable_root"]).resolve()),
         "memory_filepath": config["memory_filepath"],
         "autonomy_enabled": guardian._load_autonomy_config().get("enabled", True),
         "ui_enabled": bool(config.get("ui_config", {}).get("enabled")),
         "ui_auto_start": bool(config.get("ui_config", {}).get("auto_start")),
-        "ui_panel_present": getattr(guardian, "ui_panel", None) is not None,
+        "ui_panel_present": panel is not None,
+        "dashboard_ready": bool(panel is not None and panel.is_ready()),
         "skip_api_key_load": bool(config.get("_skip_api_key_load")),
         "external_storage_skipped": bool(config.get("_test_skip_external_storage")),
         "background_workers": bool(config.get("start_background_workers")),
-        "datetime_fix_included": False,
-        "base_sha_note": "Branch cursor/contained-startup-browser-memory-001 from c7f6ad1; Codex dff2ead datetime fix NOT included",
         "security_note": "privileged routes (execute-cycle, autonomy configure, dream-cycle, learning/start) require dashboard-operator auth + enabled/contained checks; other legacy control routes may remain open — do not declare the entire dashboard secure.",
     }
 

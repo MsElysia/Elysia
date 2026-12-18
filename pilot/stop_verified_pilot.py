@@ -206,6 +206,15 @@ def main() -> int:
                     "Not claiming successful stop.",
                     file=sys.stderr,
                 )
+                # Process exit is verified even though a listener remains.
+                # Preserve stop failure without retaining a stale ready claim.
+                runtime.update(ok=False, dashboard_ready=False, stop_ok=False,
+                               launch_status="process_exited_port_busy",
+                               readiness_checked_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+                try:
+                    RUNTIME_JSON.write_text(json.dumps(runtime, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
                 clear_shutdown_request()
                 return 1
 
@@ -213,6 +222,10 @@ def main() -> int:
         clear_shutdown_request()
         runtime["stopped_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         runtime["stop_ok"] = True
+        runtime["ok"] = False
+        runtime["dashboard_ready"] = False
+        runtime["launch_status"] = "stopped"
+        runtime["readiness_checked_utc"] = runtime["stopped_utc"]
         try:
             RUNTIME_JSON.write_text(json.dumps(runtime, indent=2), encoding="utf-8")
         except OSError:

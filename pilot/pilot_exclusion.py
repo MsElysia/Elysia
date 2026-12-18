@@ -244,6 +244,7 @@ def find_conflicting_listener(
     entry: Path,
     data_root: Path,
     host: str = PREFERRED_UI_HOST,
+    target_port: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """None ONLY after an unambiguous successful Windows listener inventory.
 
@@ -252,6 +253,16 @@ def find_conflicting_listener(
     No command lines or stderr details are returned on an uncertain result.
     """
     uncertain = {"uncertain": True, "reason": "listener_query_unverified"}
+    if target_port is not None:
+        if (host not in {"127.0.0.1", "::1"} or type(target_port) is not int
+                or not 1 <= target_port <= 65535):
+            return uncertain
+        listener_filter = f"$_.LocalAddress -eq '{host}' -and $_.LocalPort -eq {target_port}"
+    else:
+        listener_filter = (
+            "$_.LocalAddress -in @('127.0.0.1','::1') -and "
+            f"$_.LocalPort -ge {PREFERRED_UI_PORT} -and $_.LocalPort -le {PORT_SCAN_END}"
+        )
     try:
         out = subprocess.run(
             [
@@ -261,8 +272,7 @@ def find_conflicting_listener(
                 "-Command",
                 "$ErrorActionPreference = 'Stop'; "
                 "$conns = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | "
-                "Where-Object { $_.LocalAddress -in @('127.0.0.1','::1') -and "
-                f"$_.LocalPort -ge {PREFERRED_UI_PORT} -and $_.LocalPort -le {PORT_SCAN_END} }}); "
+                f"Where-Object {{ {listener_filter} }}); "
                 "foreach ($c in $conns) { "
                 "$p = Get-CimInstance Win32_Process -Filter \"ProcessId=$($c.OwningProcess)\" "
                 "-ErrorAction Stop; "
@@ -285,6 +295,7 @@ def find_conflicting_listener(
         return None
     # A successful command with unexpected output is UNKNOWN, not a negative
     # match. Every loopback listener must have an inspectable process identity.
+    targeted = []
     for line in raw.splitlines():
         line = line.strip()
         if not line:
@@ -302,13 +313,21 @@ def find_conflicting_listener(
                 return uncertain
         except (json.JSONDecodeError, TypeError, ValueError):
             return uncertain
-        if _cmdline_matches_pilot(cl, entry=entry, data_root=data_root):
-            return {
-                "pid": pid,
-                "port": port,
-                "command_line": cl,
-                "name": obj.get("Name"),
-            }
+        matches = _cmdline_matches_pilot(cl, entry=entry, data_root=data_root)
+        result = {"pid": pid, "port": port, "command_line": cl, "name": obj.get("Name")}
+        if target_port is not None:
+            if port != target_port:
+                return uncertain
+            targeted.append((matches, result))
+        elif matches:
+            return result
+    if targeted:
+        # A targeted verification must identify exactly one owner, not choose
+        # a matching row from ambiguous inventory.
+        if len(targeted) != 1:
+            return uncertain
+        matches, result = targeted[0]
+        return result if matches else None
     return None
 
 def writer_exclusion_status(

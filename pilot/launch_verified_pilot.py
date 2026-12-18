@@ -11,6 +11,7 @@ Launch Elysia Verified Pilot (contained runtime + dedicated persistent store).
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import secrets
@@ -18,6 +19,7 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -75,24 +77,86 @@ def _choose_port(host: str) -> int:
     )
 
 
+def _owned_process(pid: int, runtime: dict) -> bool:
+    """Revalidate the bound process, closing temporary handles on every path."""
+    verdict = verify_live_ownership(pid, runtime)
+    bound = verdict.bound
+    try:
+        return bool(verdict.owned and bound is not None and bound.is_still_running()
+                    and bound.refresh_times_match(str(runtime.get("process_create_filetime") or "")))
+    finally:
+        if bound is not None:
+            bound.close()
+
+
 def _already_running() -> bool:
-    """True only when PID file + runtime identify a live owned pilot instance."""
-    if not PID_FILE.exists():
-        return False
+    """True only for a live owned process, not a ready dashboard."""
     try:
         pid = int(PID_FILE.read_text(encoding="utf-8").strip())
-    except ValueError:
-        return False
-    if not RUNTIME_JSON.is_file():
-        return False
-    try:
         runtime = json.loads(RUNTIME_JSON.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return False
-    if not isinstance(runtime, dict):
+    return isinstance(runtime, dict) and _owned_process(pid, runtime)
+
+
+def _dashboard_attempt(host: str, port: int) -> str | None:
+    """Direct local HTTP proof from the existing dashboard readiness route."""
+    if host != PREFERRED_UI_HOST or type(port) is not int or not 1 <= port <= 65535:
+        return None
+    connection = http.client.HTTPConnection(host, port, timeout=0.4)
+    try:
+        connection.request("GET", "/api/ping", headers={
+            "X-Elysia-Readiness-Probe": "1", "Connection": "close",
+        })
+        response = connection.getresponse()
+        marker = response.getheader("X-Elysia-Dashboard-Attempt")
+        if (response.status == 200 and isinstance(marker, str) and len(marker) == 32
+                and all(c in "0123456789abcdef" for c in marker)):
+            return marker
+        return None
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        connection.close()
+
+
+def _matching_dashboard_ready(runtime: dict) -> bool:
+    """Require matching HTTP attempt, OS listener owner and live process identity."""
+    from pilot_exclusion import find_conflicting_listener
+
+    host, port, pid = runtime.get("ui_host"), runtime.get("ui_port"), runtime.get("pid")
+    if type(pid) is not int or pid <= 0:
         return False
-    verdict = verify_live_ownership(pid, runtime)
-    return bool(verdict.owned)
+    first = _dashboard_attempt(host, port)
+    if first is None:
+        return False
+    owner = find_conflicting_listener(
+        entry=expected_entry_path(), data_root=PILOT_DATA_ROOT, host=host, target_port=port,
+    )
+    if not owner or owner.get("uncertain") or owner.get("pid") != pid or owner.get("port") != port:
+        return False
+    # Re-probe the same dashboard attempt across the OS ownership observation.
+    return _dashboard_attempt(host, port) == first and _owned_process(pid, runtime)
+
+
+def _write_runtime(runtime: dict) -> None:
+    """Replace one complete status record; avoid exposing partial JSON to readers."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=RUNTIME_JSON.parent, delete=False) as stream:
+            tmp = Path(stream.name)
+            json.dump(runtime, stream, indent=2)
+        os.replace(tmp, RUNTIME_JSON)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _set_launch_status(runtime: dict, status: str, *, ready: bool = False) -> None:
+    runtime.update(ok=ready, dashboard_ready=ready, launch_status=status,
+                   readiness_checked_utc=datetime.now(timezone.utc).isoformat())
+    _write_runtime(runtime)
 
 
 def _optional_startup_sync_check() -> None:
@@ -163,21 +227,27 @@ def main() -> int:
             runtime = json.loads(RUNTIME_JSON.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             runtime = {}
-        port = runtime.get("ui_port", PREFERRED_UI_PORT)
-        print(
-            f"Pilot already running (verified live ownership; pid file {PID_FILE}). "
-            f"Open http://{PREFERRED_UI_HOST}:{port}/  — or run STOP_ELYSIA_VERIFIED_PILOT.bat first.",
-            flush=True,
-        )
+        if not isinstance(runtime, dict):
+            return 1
+        ready = _matching_dashboard_ready(runtime)
+        # A launcher still holding its claim owns the in-progress status record.
+        # Revalidation may report a result, but must not overwrite that record.
+        from pilot_exclusion import launch_claim_is_held
+        if not launch_claim_is_held(data_root=PILOT_DATA_ROOT):
+            runtime["process_started"] = True
+            _set_launch_status(runtime, "ready" if ready else "owned_process_not_ready", ready=ready)
+        if not ready:
+            print("Pilot process exists, but matching dashboard readiness is not verified. "
+                  "Use STOP script before retrying.", file=sys.stderr, flush=True)
+            return 1
+        print(f"Pilot already running with verified matching dashboard at {runtime.get('url')}.",
+              flush=True)
         return 0
 
-    from pilot_exclusion import (
-        try_acquire_launch_claim,
-        wait_for_lifetime_ready,
-        writer_exclusion_status,
-    )
+    from pilot_exclusion import try_acquire_launch_claim
 
-    # Launch claim spans spawn→child-ready so a second launcher cannot open the same store.
+    # Launch claim spans spawn through final readiness status so a second
+    # launcher cannot open the same store or overwrite an in-progress record.
     claim, claim_reason = try_acquire_launch_claim(data_root=PILOT_DATA_ROOT, blocking=False)
     if claim is None:
         print(
@@ -185,6 +255,15 @@ def main() -> int:
             file=sys.stderr,
         )
         return 3
+
+    try:
+        return _launch_under_claim(entry, delivery, claim)
+    finally:
+        claim.release()
+
+
+def _launch_under_claim(entry: Path, delivery: dict, claim) -> int:
+    from pilot_exclusion import wait_for_lifetime_ready, writer_exclusion_status
 
     # Own claim must be passed through: launch_claim_is_held cannot see self-held locks.
     # Pass this module's PID/runtime paths so disposable/configured roots are not
@@ -203,116 +282,114 @@ def main() -> int:
             f"({excl.get('reason')}).",
             file=sys.stderr,
         )
-        claim.release()
         return 3
 
-    # Startup inbox scan only after exclusion — still before UI spawn.
     try:
-        from inbox_import import scan_inbox_to_memory
+        # Startup inbox scan only after exclusion — still before UI spawn.
+        try:
+            from inbox_import import scan_inbox_to_memory
 
-        inbox_report = scan_inbox_to_memory(
-            apply=True,
-            allow_while_pilot_running=False,
-            exclusion_hold=launch_hold,
+            inbox_report = scan_inbox_to_memory(
+                apply=True,
+                allow_while_pilot_running=False,
+                exclusion_hold=launch_hold,
+            )
+            print(
+                f"Inbox scan: scanned={inbox_report['scanned']} "
+                f"imported={inbox_report['imported']} "
+                f"duplicates={inbox_report['duplicates']} "
+                f"rejected={inbox_report['rejected']} "
+                f"path={inbox_report['inbox_dir']}",
+                flush=True,
+            )
+            for err in inbox_report.get("errors") or []:
+                print(f"Inbox reject: {err}", flush=True)
+            if not inbox_report.get("ok", True) and any(
+                str(e).startswith("REFUSING") for e in (inbox_report.get("errors") or [])
+            ):
+                return 3
+        except Exception as exc:
+            print(f"WARNING: inbox scan skipped ({exc})", flush=True)
+
+        # Stale PID file pointing at unrelated/dead process: clear before launch
+        if PID_FILE.exists():
+            print(
+                "Stale or unverified PID/runtime record present; clearing before launch "
+                "(refused to treat as live pilot).",
+                flush=True,
+            )
+            PID_FILE.unlink(missing_ok=True)
+
+        host = PREFERRED_UI_HOST
+        # Invalidate a stale success only after exclusive writer ownership.
+        pending = {"process_started": False, "marker": PILOT_MARKER}
+        _set_launch_status(pending, "launching")
+        port = _choose_port(host)
+
+        shutdown_token = secrets.token_hex(16)
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["ELYSIA_DISPOSABLE_ROOT"] = str(PILOT_DATA_ROOT)
+        env["TEMP"] = str(PILOT_DATA_ROOT / "temp")
+        env["TMP"] = str(PILOT_DATA_ROOT / "temp")
+        env["ELYSIA_PILOT_MARKER"] = PILOT_MARKER
+        env["ELYSIA_PILOT_SHUTDOWN_TOKEN"] = shutdown_token
+        # Local intelligence: explicit installed Ollama model only (no download / no cloud).
+        # Operator may override ELYSIA_LOCAL_MODEL before launch; unset disables Ask local model.
+        env.setdefault("ELYSIA_LOCAL_MODEL", "llama3.2:3b")
+
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+
+        cmd = [
+            str(PILOT_PYTHON),
+            str(entry),
+            "--disposable-root",
+            str(PILOT_DATA_ROOT),
+            "--enable-ui",
+            "--auto-start-ui",
+            "--ui-host",
+            host,
+            "--ui-port",
+            str(port),
+            "--keep-alive",
+        ]
+
+        log_f = LAUNCH_LOG.open("a", encoding="utf-8")
+        log_f.write(
+            f"\n--- launch {datetime.now(timezone.utc).isoformat()} "
+            f"base={APPLICATION_BASE_SHA} delivery={delivery.get('delivery_commit')} "
+            f"status={delivery.get('delivery_status')} port={port} ---\n"
         )
-        print(
-            f"Inbox scan: scanned={inbox_report['scanned']} "
-            f"imported={inbox_report['imported']} "
-            f"duplicates={inbox_report['duplicates']} "
-            f"rejected={inbox_report['rejected']} "
-            f"path={inbox_report['inbox_dir']}",
-            flush=True,
-        )
-        for err in inbox_report.get("errors") or []:
-            print(f"Inbox reject: {err}", flush=True)
-        if not inbox_report.get("ok", True) and any(
-            str(e).startswith("REFUSING") for e in (inbox_report.get("errors") or [])
-        ):
-            if launch_hold is not None:
-                launch_hold.release()
-            claim.release()
-            return 3
-    except Exception as exc:
-        print(f"WARNING: inbox scan skipped ({exc})", flush=True)
+        log_f.flush()
 
-    # Stale PID file pointing at unrelated/dead process: clear before launch
-    if PID_FILE.exists():
-        print(
-            "Stale or unverified PID/runtime record present; clearing before launch "
-            "(refused to treat as live pilot).",
-            flush=True,
-        )
-        PID_FILE.unlink(missing_ok=True)
+        # Keep mutex held through Popen so an interloper at the spawn boundary cannot
+        # acquire the instance mutex. Release immediately after spawn returns so the
+        # child can take the lifetime hold; launch claim remains until final status.
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(PILOT_SOURCE_ROOT),
+                env=env,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                creationflags=creationflags,
+            )
+        except Exception:
+            _set_launch_status(pending, "spawn_failed")
+            raise
+        finally:
+            log_f.close()
 
-    host = PREFERRED_UI_HOST
-    port = _choose_port(host)
-
-    shutdown_token = secrets.token_hex(16)
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["ELYSIA_DISPOSABLE_ROOT"] = str(PILOT_DATA_ROOT)
-    env["TEMP"] = str(PILOT_DATA_ROOT / "temp")
-    env["TMP"] = str(PILOT_DATA_ROOT / "temp")
-    env["ELYSIA_PILOT_MARKER"] = PILOT_MARKER
-    env["ELYSIA_PILOT_SHUTDOWN_TOKEN"] = shutdown_token
-    # Local intelligence: explicit installed Ollama model only (no download / no cloud).
-    # Operator may override ELYSIA_LOCAL_MODEL before launch; unset disables Ask local model.
-    env.setdefault("ELYSIA_LOCAL_MODEL", "llama3.2:3b")
-
-    creationflags = 0
-    if sys.platform == "win32":
-        creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-
-    cmd = [
-        str(PILOT_PYTHON),
-        str(entry),
-        "--disposable-root",
-        str(PILOT_DATA_ROOT),
-        "--enable-ui",
-        "--auto-start-ui",
-        "--ui-host",
-        host,
-        "--ui-port",
-        str(port),
-        "--keep-alive",
-    ]
-
-    log_f = LAUNCH_LOG.open("a", encoding="utf-8")
-    log_f.write(
-        f"\n--- launch {datetime.now(timezone.utc).isoformat()} "
-        f"base={APPLICATION_BASE_SHA} delivery={delivery.get('delivery_commit')} "
-        f"status={delivery.get('delivery_status')} port={port} ---\n"
-    )
-    log_f.flush()
-
-    # Keep mutex held through Popen so an interloper at the spawn boundary cannot
-    # acquire the instance mutex. Release immediately after spawn returns so the
-    # child can take the lifetime hold; launch claim remains until lifetime.ready.
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(PILOT_SOURCE_ROOT),
-            env=env,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            creationflags=creationflags,
-        )
-    except Exception:
+    finally:
         if launch_hold is not None:
             launch_hold.release()
-            launch_hold = None
-        claim.release()
-        claim = None
-        try:
-            log_f.close()
-        except Exception:
-            pass
-        raise
-    if launch_hold is not None:
-        launch_hold.release()
-        launch_hold = None
 
+    pending.update(process_started=True, pid=proc.pid)
+    _set_launch_status(pending, "waiting_for_lifetime")
     if not wait_for_lifetime_ready(data_root=PILOT_DATA_ROOT, timeout_sec=90.0):
+        _set_launch_status(pending, "lifetime_unverified")
         print(
             "ERROR: child did not publish lifetime.ready under launch claim. "
             "Refusing to treat this as a successful exclusive launch.",
@@ -322,18 +399,18 @@ def main() -> int:
             proc.terminate()
         except OSError:
             pass
-        claim.release()
-        claim = None
         return 1
-    claim.release()
-    claim = None
 
+    # Keep the launch claim through the final readiness status: a second
+    # launcher cannot publish a new attempt while this one still finalizes.
     # Capture live identity via OS handle (creation time + image path), then cmdline
     from pilot_winprocess import BoundProcess
 
     bound = None
     snap = None
     for _ in range(30):
+        if proc.poll() is not None:
+            break
         bound, berr = BoundProcess.open(proc.pid)
         if bound is not None:
             snap = query_process_snapshot(proc.pid)
@@ -342,7 +419,10 @@ def main() -> int:
             bound.close()
             bound = None
         time.sleep(0.1)
-    if bound is None or snap is None:
+    if bound is None or snap is None or proc.poll() is not None:
+        if bound is not None:
+            bound.close()
+        _set_launch_status(pending, "process_exited" if proc.poll() is not None else "identity_unverified")
         print(
             f"ERROR: spawned pid {proc.pid} but could not bind process identity. Aborting.",
             file=sys.stderr,
@@ -351,8 +431,6 @@ def main() -> int:
             proc.terminate()
         except OSError:
             pass
-        if launch_hold is not None:
-            launch_hold.release()
         return 1
 
     create_ft = bound.create_filetime
@@ -361,7 +439,9 @@ def main() -> int:
 
     PID_FILE.write_text(str(proc.pid), encoding="utf-8")
     runtime = {
-        "ok": True,
+        "ok": False,
+        "dashboard_ready": False,
+        "process_started": True,
         "marker": PILOT_MARKER,
         "application_base_sha": APPLICATION_BASE_SHA,
         "delivery_commit": delivery.get("delivery_commit"),
@@ -389,22 +469,40 @@ def main() -> int:
             "legacy dashboard is not claimed fully secure."
         ),
     }
-    RUNTIME_JSON.write_text(json.dumps(runtime, indent=2), encoding="utf-8")
+    _set_launch_status(runtime, "waiting_for_dashboard")
+    if not _owned_process(proc.pid, runtime):
+        _set_launch_status(runtime, "identity_unverified")
+        print("ERROR: spawned process identity is not verified; refusing dashboard success.",
+              file=sys.stderr)
+        # Popen owns the handle to this specific spawned process, never a PID retarget.
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        return 1
 
     listening = False
+    deadline = time.monotonic() + 30.0
     for _ in range(60):
         if proc.poll() is not None:
+            _set_launch_status(runtime, "process_exited")
             print(
                 f"ERROR: pilot process exited early (code {proc.returncode}). See {LAUNCH_LOG}",
                 file=sys.stderr,
             )
             return 1
-        if _port_in_use(host, port):
+        if _matching_dashboard_ready(runtime):
+            if proc.poll() is not None:
+                _set_launch_status(runtime, "process_exited")
+                return 1
             listening = True
+            break
+        if time.monotonic() >= deadline:
             break
         time.sleep(0.5)
 
     if not listening:
+        _set_launch_status(runtime, "process_exited" if proc.poll() is not None else "readiness_timeout")
         print(
             f"ERROR: timed out waiting for {host}:{port}. "
             f"Process still running (pid {proc.pid}); use STOP script. Log: {LAUNCH_LOG}",
@@ -412,8 +510,12 @@ def main() -> int:
         )
         return 1
 
-    print(json.dumps(runtime, indent=2), flush=True)
-    print(f"Pilot listening at http://{host}:{port}/", flush=True)
+    _set_launch_status(runtime, "ready", ready=True)
+    # The shutdown token remains in the local runtime record for the stop path,
+    # not in console output.
+    print(json.dumps({key: value for key, value in runtime.items() if key != "shutdown_token"},
+                     indent=2), flush=True)
+    print(f"Pilot dashboard verified at http://{host}:{port}/", flush=True)
     print(
         "Stop with STOP_ELYSIA_VERIFIED_PILOT.bat "
         "(cooperative shutdown; hard-kill only after live identity re-check).",

@@ -47,6 +47,16 @@ class _ReadSpy:
         return getattr(self._stream, name)
 
 
+class _ModeReadSpy(_ReadSpy):
+    def __init__(self, stream, mode, requested_sizes):
+        super().__init__(stream, requested_sizes)
+        self._mode = mode
+
+    def read(self, size=-1):
+        self._requested_sizes.append((self._mode, size))
+        return self._stream.read(size)
+
+
 def _grow_when_opened_for_read(monkeypatch, path: Path, growth: bytes):
     """Grow one source after its stat but before the first actual read."""
     original_open = Path.open
@@ -62,6 +72,37 @@ def _grow_when_opened_for_read(monkeypatch, path: Path, growth: bytes):
                 with original_open(self, "ab") as stream:
                     stream.write(growth)
             return _ReadSpy(original_open(self, *args, **kwargs), requested_sizes)
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", instrumented_open)
+    return requested_sizes
+
+
+def _change_on_certification_open(
+    monkeypatch,
+    path: Path,
+    *,
+    append: bytes = b"",
+    replacement: bytes | None = None,
+):
+    """Change one source between its bounded capture and certification read."""
+    original_open = Path.open
+    requested_sizes = []
+    read_opens = 0
+
+    def instrumented_open(self, *args, **kwargs):
+        nonlocal read_opens
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if self == path and "r" in mode:
+            read_opens += 1
+            if read_opens == 2:
+                write_mode = "wb" if replacement is not None else "ab"
+                payload = replacement if replacement is not None else append
+                with original_open(self, write_mode) as stream:
+                    stream.write(payload)
+            return _ModeReadSpy(
+                original_open(self, *args, **kwargs), mode, requested_sizes
+            )
         return original_open(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", instrumented_open)
@@ -277,6 +318,145 @@ def test_exact_file_cap_verifies_but_appended_source_is_refused(tmp_path: Path):
         stream.write(b"appended")
     with pytest.raises(DocumentSearchError, match="exceeds file limit"):
         verify_document_matches(str(folder), result["matches"], authorize_search=True)
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "query"),
+    [
+        ("text.md", b"needle value x\n", "needle"),
+        ("tokens.md", b"alpha x\nbeta y\n", "alpha beta"),
+        ("needle-file.md", b"plain content x\n", "needle-file"),
+    ],
+)
+def test_post_capture_append_is_rejected_for_every_match_kind(
+    tmp_path: Path, monkeypatch, filename: str, content: bytes, query: str
+):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    source = folder / filename
+    source.write_bytes(content)
+    requested_sizes = _change_on_certification_open(
+        monkeypatch, source, append=b"!"
+    )
+    limit = len(content)
+
+    with pytest.raises(DocumentSearchError, match="captured limit"):
+        search_local_documents(
+            str(folder),
+            query,
+            authorize_search=True,
+            limits=SearchLimits(max_file_bytes=limit, max_total_bytes=limit),
+        )
+
+    assert requested_sizes == [("rb", limit + 1), ("rb", limit + 1)]
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "replacement", "query"),
+    [
+        ("text.md", b"needle value x\n", b"needle value y\n", "needle"),
+        ("tokens.md", b"alpha x\nbeta y\n", b"alpha x\nbeta z\n", "alpha beta"),
+        ("needle-file.md", b"plain content x\n", b"plain content y\n", "needle-file"),
+    ],
+)
+def test_same_length_post_capture_change_is_rejected_for_every_match_kind(
+    tmp_path: Path,
+    monkeypatch,
+    filename: str,
+    content: bytes,
+    replacement: bytes,
+    query: str,
+):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    source = folder / filename
+    source.write_bytes(content)
+    requested_sizes = _change_on_certification_open(
+        monkeypatch, source, replacement=replacement
+    )
+    limit = len(content)
+
+    with pytest.raises(DocumentSearchError, match="changed between capture and certification"):
+        search_local_documents(
+            str(folder),
+            query,
+            authorize_search=True,
+            limits=SearchLimits(max_file_bytes=limit, max_total_bytes=limit),
+        )
+
+    assert requested_sizes == [("rb", limit + 1), ("rb", limit + 1)]
+
+
+def test_unchanged_multiple_hits_share_one_bounded_certification_read(
+    tmp_path: Path, monkeypatch
+):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    source = folder / "repeat.md"
+    content = b"needle one\nneedle two\n"
+    source.write_bytes(content)
+    requested_sizes = _change_on_certification_open(monkeypatch, source)
+    limit = len(content)
+
+    result = search_local_documents(
+        str(folder),
+        "needle",
+        authorize_search=True,
+        limits=SearchLimits(max_file_bytes=limit, max_total_bytes=limit),
+    )
+
+    assert result["match_count"] == 2
+    assert result["receipt"]["verified_excerpts"] == 2
+    assert result["receipt"]["bytes_read"] == limit
+    assert requested_sizes == [("rb", limit + 1), ("rb", limit + 1)]
+
+
+def test_certification_fails_closed_if_deadline_expires_during_reread(
+    tmp_path: Path, monkeypatch
+):
+    from project_guardian import local_documents_search as docs
+
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    source = folder / "deadline.md"
+    content = b"needle\n"
+    source.write_bytes(content)
+    original_open = Path.open
+    requested_sizes = []
+    state = {"read_opens": 0, "certification_started": False}
+
+    def instrumented_open(self, *args, **kwargs):
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if self == source and "r" in mode:
+            state["read_opens"] += 1
+            if state["read_opens"] == 2:
+                state["certification_started"] = True
+            return _ModeReadSpy(
+                original_open(self, *args, **kwargs), mode, requested_sizes
+            )
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", instrumented_open)
+    monkeypatch.setattr(
+        docs.time,
+        "monotonic",
+        lambda: 2.0 if state["certification_started"] else 0.0,
+    )
+    limit = len(content)
+
+    with pytest.raises(DocumentSearchError, match="deadline reached"):
+        search_local_documents(
+            str(folder),
+            "needle",
+            authorize_search=True,
+            limits=SearchLimits(
+                max_file_bytes=limit,
+                max_total_bytes=limit,
+                deadline_seconds=1.0,
+            ),
+        )
+
+    assert requested_sizes == [("rb", limit + 1), ("rb", limit + 1)]
 
 
 def test_token_and_fallback_finds_split_phrase(docs_dir: Path):

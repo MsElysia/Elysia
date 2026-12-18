@@ -180,6 +180,7 @@ def search_local_documents(
     files_examined = 0
     bytes_read = 0
     skipped: List[Dict[str, str]] = []
+    captured_limits: Dict[str, int] = {}
     query_l = q.casefold()
 
     def timed_out() -> bool:
@@ -265,6 +266,7 @@ def search_local_documents(
                     skipped.append({"path": _safe_relative(root, entry_path), "reason": "decode_failed"})
                     continue
             rel = _safe_relative(root, entry_path)
+            captured_limits[rel] = read_limit
             name_hit = query_l in entry_path.name.casefold()
             # Filename match counts as a hit with first lines as excerpt.
             if name_hit and len(matches) < lim.max_matches:
@@ -381,21 +383,44 @@ def search_local_documents(
                         }
                     )
 
-    elapsed_ms = int((time.monotonic() - started) * 1000)
     receipt_id = "dsearch_" + uuid.uuid4().hex[:16]
-    # Verify excerpts still match source bytes for returned text matches (sample).
+    # Re-read each matched source once, with the limit used for its capture.
+    # Certification must bind every match kind to the complete admitted bytes.
     verified_excerpts = 0
+    verified_sources: Dict[str, Tuple[str, str]] = {}
     for m in matches:
+        rel = m["relative_path"]
+        if rel not in verified_sources:
+            if timed_out():
+                raise DocumentSearchError("deadline reached during source certification")
+            src = root / Path(rel)
+            if not _is_within_root(root, src) or _is_reparse_point(src):
+                raise DocumentSearchError("result path escaped authorized root")
+            read_limit = captured_limits.get(rel)
+            if not isinstance(read_limit, int) or read_limit < 0:
+                raise DocumentSearchError("missing captured source limit")
+            try:
+                data = _read_bounded(src, read_limit)
+            except OSError as exc:
+                raise DocumentSearchError("could not verify match against source") from exc
+            if len(data) > read_limit:
+                raise DocumentSearchError("source exceeds captured limit during certification")
+            digest = hashlib.sha256(data).hexdigest()
+            if digest != m["source_sha256"]:
+                raise DocumentSearchError("source changed between capture and certification")
+            if timed_out():
+                raise DocumentSearchError("deadline reached during source certification")
+            try:
+                body = data.decode("utf-8", errors="replace")
+            except Exception as exc:
+                raise DocumentSearchError("could not decode source for certification") from exc
+            verified_sources[rel] = (digest, body)
+        digest, body = verified_sources[rel]
+        if digest != m["source_sha256"]:
+            raise DocumentSearchError("source changed between capture and certification")
         if m["match_kind"] not in {"text", "token_and"}:
             verified_excerpts += 1
             continue
-        src = root / Path(m["relative_path"])
-        if not _is_within_root(root, src) or _is_reparse_point(src):
-            raise DocumentSearchError("result path escaped authorized root")
-        try:
-            body = src.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            raise DocumentSearchError("could not verify match against source") from exc
         core = m["excerpt"].replace("…", "").replace("...", "").strip()
         body_l = body.casefold()
         if core and core.casefold() not in body_l:
@@ -406,6 +431,7 @@ def search_local_documents(
                 raise DocumentSearchError("excerpt failed source verification")
         verified_excerpts += 1
 
+    elapsed_ms = int((time.monotonic() - started) * 1000)
     status = "ok"
     if timed_out():
         status = "deadline_reached"

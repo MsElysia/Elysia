@@ -1663,6 +1663,9 @@ class ConversationStore:
                             steps[idx] = target
                             break
                     record["task_steps"] = steps
+                    self._persist_step_failure_unlocked(
+                        record, step=target, execution_id=execution_id
+                    )
                     raise ContinuityError(f"document search failed: {exc}") from exc
 
                 matches = search.get("matches") or []
@@ -1681,6 +1684,9 @@ class ConversationStore:
                             steps[idx] = target
                             break
                     record["task_steps"] = steps
+                    self._persist_step_failure_unlocked(
+                        record, step=target, execution_id=execution_id
+                    )
                     raise ContinuityError(f"document evidence verification failed: {exc}") from exc
 
                 ok, reason = meets_evidence_criteria(

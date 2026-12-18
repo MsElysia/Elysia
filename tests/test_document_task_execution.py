@@ -184,7 +184,7 @@ def test_zero_match_does_not_complete(store: ConversationStore, estimates: Path)
 
 
 def test_source_change_invalidates_verification(
-    store: ConversationStore, estimates: Path, monkeypatch
+    store: ConversationStore, estimates: Path, monkeypatch, tmp_path: Path
 ):
     cid, step_id, rev = _seed_docs_bound(store, estimates)
 
@@ -208,7 +208,58 @@ def test_source_change_invalidates_verification(
             authorize_record_completion=True,
             documents_folder=str(estimates),
         )
-    assert store.get(cid)["task_steps"][0]["status"] == "pending"
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    loaded = reopened.get(cid)
+    checkpoint = reopened.get_checkpoint(cid)
+    step = loaded["task_steps"][0]
+    assert step["status"] == "pending"
+    assert step["execution_status"] == "succeeded"
+    assert step["verification_status"] == "failed"
+    assert step["last_failure_category"] == "incorrect_result"
+    assert loaded["checkpoint_revision"] == rev
+    assert checkpoint["revision"] == rev
+    assert "last_execution_receipt" not in checkpoint
+    assert loaded["next_safe_action"] == "Find material costs from previous estimates"
+
+
+def test_document_search_exception_persists_failure_diagnostics(
+    store: ConversationStore, estimates: Path, monkeypatch, tmp_path: Path
+):
+    cid, step_id, rev = _seed_docs_bound(store, estimates)
+
+    from project_guardian import local_documents_search as docs
+
+    def fail_search(*args, **kwargs):
+        raise docs.DocumentSearchError("synthetic search failure")
+
+    monkeypatch.setattr(docs, "search_local_documents", fail_search)
+    with pytest.raises(ContinuityError, match="document search failed"):
+        store.execute_verified_bound_step(
+            cid,
+            step_id=step_id,
+            expected_revision=rev,
+            authorize_documents_search=True,
+            authorize_record_completion=True,
+            documents_folder=str(estimates),
+            execution_id="exec_" + "e" * 16,
+        )
+
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    loaded = reopened.get(cid)
+    checkpoint = reopened.get_checkpoint(cid)
+    step = loaded["task_steps"][0]
+    assert step["status"] == "pending"
+    assert step["execution_status"] == "failed"
+    assert step["verification_status"] == "failed"
+    assert step["last_failure_category"] == "tool_exception"
+    assert loaded["checkpoint_revision"] == rev
+    assert checkpoint["revision"] == rev
+    assert "last_execution_receipt" not in checkpoint
+    assert loaded["next_safe_action"] == "Find material costs from previous estimates"
+    persisted = json.dumps(loaded)
+    assert str(estimates) not in persisted
+    assert "authorize_documents_search" not in persisted
+    assert "synthetic search failure" not in persisted
 
 
 def test_docs_duplicate_and_stale(store: ConversationStore, estimates: Path):

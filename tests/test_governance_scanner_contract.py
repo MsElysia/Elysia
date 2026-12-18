@@ -223,3 +223,130 @@ def test_unknown_file_mode_and_reflective_os_call_remain_blocking():
     """)
     assert [(f.line, f.kind) for f in operations(fs, "file_write")] == [(2, "uncertain"), (5, "uncertain")]
     assert any(f.line == 3 and f.category == "analysis" and f.unresolved for f in fs)
+
+
+def test_known_path_parent_and_derived_paths_keep_open_write_classification():
+    fs = scan("""
+        from pathlib import Path
+        p = Path("x").parent
+        p.open("w")
+        p.open("r")
+        p.open()
+        p.parent.joinpath("y").open(mode="a")
+        Path("x").parents[0].open("x")
+        p.resolve().open("r+")
+        p.with_suffix(".txt").open(mode=unknown)
+        p.with_name("z").open("rb")
+    """)
+    got = operations(fs, "file_write")
+    assert [(f.line, f.symbol, f.kind) for f in got] == [
+        (3, "pathlib.Path.open", "operation"),
+        (6, "pathlib.Path.open", "operation"),
+        (7, "pathlib.Path.open", "operation"),
+        (8, "pathlib.Path.open", "operation"),
+        (9, "pathlib.Path.open", "uncertain"),
+    ]
+    assert all(f.unresolved for f in got)
+
+
+def test_resolved_unknown_open_explicit_write_remains_uncertain():
+    fs = scan("""
+        import unknown_library as lib
+        lib.object.open("w")
+        lib.object.open("file", "a")
+        lib.object.open(mode=mode)
+        lib.object.open("r")
+        lib.object.open("file", "rb")
+        lib.object.open("ordinary_filename")
+        lib.object.open()
+        from urllib.request import urlopen
+        urlopen("https://example.invalid")
+    """)
+    got = operations(fs, "file_write")
+    assert [(f.line, f.kind) for f in got] == [
+        (2, "uncertain"), (3, "uncertain"), (4, "uncertain"),
+    ]
+    assert all(f.unresolved for f in got)
+    assert [(f.line, f.symbol) for f in operations(fs, "network")] == [(10, "urllib.request.urlopen")]
+
+
+def test_local_alias_of_known_instance_receiver_inside_and_outside_gateway():
+    source = """
+        import requests as r
+        class WebReader:
+            def __init__(self):
+                self.session = r.Session()
+            def fetch(self):
+                client = self.session
+                second = client
+                second.get("x")
+            def sibling(self):
+                client = self.session
+                client.get("x")
+        class Other:
+            def f(self):
+                client = self.session
+                client.get("x")
+        def separate(client):
+            client.get("x")
+    """
+    actual = operations(scan(source, "project_guardian/external.py"), "network")
+    assert [(f.line, f.symbol, f.classification) for f in actual] == [
+        (8, "requests.Session.get", "gateway"),
+        (11, "requests.Session.get", "unresolved"),
+    ]
+    assert all(f.unresolved for f in operations(scan(source), "network"))
+
+
+def test_alias_of_instance_method_with_local_shadow_and_async_is_scoped():
+    fs = scan("""
+        import httpx as h
+        class A:
+            def __init__(self):
+                self.session = h.AsyncClient()
+            async def f(self):
+                sender = self.session.post
+                await sender("x")
+            async def unrelated(self, sender):
+                await sender("x")
+        class B:
+            async def f(self):
+                sender = self.session.post
+                await sender("x")
+    """)
+    actual = operations(fs, "network")
+    assert [(f.line, f.symbol, f.scope) for f in actual] == [
+        (7, "httpx.AsyncClient.post", ("class:A", "def:f"))
+    ]
+    assert actual[0].unresolved
+
+
+def test_nested_receiver_alias_keeps_nested_scope_but_shadowed_self_is_not_borrowed():
+    fs = scan("""
+        import requests
+        class WebReader:
+            def __init__(self):
+                self.client = requests.Session()
+            def fetch(self):
+                def captured():
+                    c = self.client
+                    c.get("x")
+                def shadowed(self):
+                    c = self.client
+                    c.get("x")
+    """, "project_guardian/external.py")
+    assert [(f.line, f.scope, f.classification) for f in operations(fs, "network")] == [
+        (8, ("class:WebReader", "def:fetch", "def:captured"), "unresolved"),
+    ]
+
+
+def test_derived_path_open_method_alias_resolves_without_adding_authority():
+    fs = scan("""
+        from pathlib import Path as P
+        writer = getattr(P("x"), "parent").open
+        writer("wb")
+        writer("rb")
+    """)
+    assert [(f.line, f.symbol, f.classification) for f in operations(fs, "file_write")] == [
+        (3, "pathlib.Path.open", "unresolved"),
+    ]

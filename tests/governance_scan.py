@@ -43,12 +43,17 @@ OS_PROCESS = {"system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp
 OS_WRITES = {"remove", "unlink", "rename", "replace", "mkdir", "makedirs", "rmdir", "removedirs", "chmod", "chown", "truncate", "write", "symlink", "link"}
 SHUTIL_WRITES = {"move", "copy", "copy2", "copyfile", "copytree", "copymode", "copystat", "rmtree"}
 PATH_WRITES = {"write_text", "write_bytes", "unlink", "rename", "replace", "mkdir", "rmdir", "touch", "chmod", "symlink_to", "hardlink_to"}
+PATH_TYPES = {"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"}
+PATH_RESULT_METHODS = {
+    "absolute", "cwd", "expanduser", "home", "joinpath", "readlink", "relative_to",
+    "resolve", "with_name", "with_stem", "with_suffix", "with_segments",
+}
 CONSTRUCTORS = {
     "requests.Session", "requests.sessions.Session", "httpx.Client", "httpx.AsyncClient",
     "aiohttp.ClientSession", "http.client.HTTPConnection", "http.client.HTTPSConnection",
     "socket.socket", "pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath",
 }
-SETUP = (CONSTRUCTORS - {"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"}) | {
+SETUP = (CONSTRUCTORS - PATH_TYPES) | {
     "urllib.request.Request", "requests.Request", "httpx.Request", "httpx.Timeout",
 }
 NETWORK_OPERATIONS = {
@@ -147,7 +152,7 @@ class Bindings(ast.NodeVisitor):
 
 
 class Scope:
-    def __init__(self, nodes, parent=None, args=None):
+    def __init__(self, nodes, parent=None, args=None, receivers=None):
         self.parent = parent
         self.bindings = Bindings()
         if args:
@@ -163,7 +168,7 @@ class Scope:
             for target, value in self.bindings.assignments:
                 if not isinstance(target, ast.Name):
                     continue
-                resolved = self.resolve(value)
+                resolved = self.resolve(value, receivers)
                 before = len(self.bindings.names[target.id])
                 self.bindings.names[target.id].update(resolved)
                 changed |= len(self.bindings.names[target.id]) != before
@@ -179,6 +184,13 @@ class Scope:
             return {"builtins." + name}
         return set()
 
+    @staticmethod
+    def _attribute(bases, attr):
+        # These are documented Path-valued properties, rather than a new
+        # arbitrary receiver inference. Keep callable members qualified.
+        return {base if base in PATH_TYPES and attr == "parent" else f"{base}.{attr}"
+                for base in bases}
+
     def resolve(self, node, receivers=None):
         if isinstance(node, ast.Name):
             return self.names(node.id)
@@ -186,9 +198,12 @@ class Scope:
             if isinstance(node.value, ast.Name) and node.value.id == "self" and receivers:
                 if node.attr in receivers:
                     return receivers[node.attr]
-            return {f"{base}.{node.attr}" for base in self.resolve(node.value, receivers)}
+            return self._attribute(self.resolve(node.value, receivers), node.attr)
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice):
+            return {name.rsplit(".", 1)[0] for name in self.resolve(node.value, receivers)
+                    if name.endswith(".parents") and name.rsplit(".", 1)[0] in PATH_TYPES}
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            return self.resolve(node.left, receivers) & {"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"}
+            return self.resolve(node.left, receivers) & PATH_TYPES
         if isinstance(node, ast.Call):
             names = self.resolve(node.func, receivers)
             if names & {"builtins.__import__", "importlib.import_module"} and node.args:
@@ -202,8 +217,11 @@ class Scope:
             if "builtins.getattr" in names and len(node.args) >= 2:
                 attr = node.args[1]
                 if isinstance(attr, ast.Constant) and isinstance(attr.value, str):
-                    return {f"{base}.{attr.value}" for base in self.resolve(node.args[0], receivers)}
-            return names & CONSTRUCTORS
+                    return self._attribute(self.resolve(node.args[0], receivers), attr.value)
+            derived_paths = {name.rsplit(".", 1)[0] for name in names
+                             if name.rsplit(".", 1)[0] in PATH_TYPES
+                             and name.rsplit(".", 1)[-1] in PATH_RESULT_METHODS}
+            return (names & CONSTRUCTORS) | derived_paths
         return set()
 
 
@@ -249,10 +267,18 @@ class Scanner(ast.NodeVisitor):
     def _body(self, node, kind, args=None, parent=None):
         old_context, old_scope, old_receivers = self.context, self.scope, self.receivers
         self.context += (f"{kind}:{getattr(node, 'name', '<lambda>')}",)
-        self.scope = Scope(node.body if isinstance(node.body, list) else [node.body],
-                           parent if parent is not None else old_scope, args)
+        # The instance receiver map is already known when visiting a method.
+        # Pass it to local alias resolution as well as to individual calls.
+        # A new class or a nested callable rebinding self must not borrow it.
         if kind == "class":
             self.receivers = {}
+        elif args is not None and not (old_context and old_context[-1].startswith("class:")):
+            parameters = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+            if any(arg is not None and arg.arg == "self" for arg in parameters):
+                self.receivers = {}
+        self.scope = Scope(node.body if isinstance(node.body, list) else [node.body],
+                           parent if parent is not None else old_scope, args, self.receivers)
+        if kind == "class":
             # Instance receivers written in direct methods only. Module names
             # resolve in the method's own scope; no file-wide receiver aliases.
             for method in node.body:
@@ -306,6 +332,29 @@ class Scanner(ast.NodeVisitor):
         elif mode is not None or any(kw.arg is None for kw in node.keywords) or any(isinstance(a, ast.Starred) for a in node.args):
             self.record(node, "file_write", symbol, "uncertain")
 
+    def _unknown_open(self, node, symbol):
+        """Retain obvious write modes even when an open receiver is not typed."""
+        explicit = next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+        if explicit is not None:
+            if not isinstance(explicit, ast.Constant) or not isinstance(explicit.value, str):
+                self.record(node, "file_write", symbol, "uncertain")
+            elif any(c in explicit.value for c in "wax+"):
+                self.record(node, "file_write", symbol, "uncertain")
+            return
+        # Unknown open API may take a mode at position 0 (bound Path) or 1
+        # (file-like factory). Only a plausible literal mode is evidence here.
+        for arg in node.args[:2]:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                mode = arg.value
+                if (set(mode) <= set("rwaxbt+") and
+                    sum(mode.count(c) for c in "rwax") == 1 and
+                    mode.count("+") <= 1 and sum(mode.count(c) for c in "bt") <= 1 and
+                    any(c in mode for c in "wax+")):
+                    self.record(node, "file_write", symbol, "uncertain")
+                    return
+        if any(kw.arg is None for kw in node.keywords) or any(isinstance(a, ast.Starred) for a in node.args):
+            self.record(node, "file_write", symbol, "uncertain")
+
     def visit_Call(self, node):
         names = self.scope.resolve(node.func, self.receivers)
         for name in sorted(names):
@@ -346,8 +395,10 @@ class Scanner(ast.NodeVisitor):
                     self.record(node, "file_write", name, "uncertain")
             elif name in {"builtins.open", "io.open"}:
                 self._open(node, name, 1)
-            elif base in {"pathlib.Path", "pathlib.PosixPath", "pathlib.WindowsPath"} and attr == "open":
+            elif base in PATH_TYPES and attr == "open":
                 self._open(node, name, 0)
+            elif attr == "open":
+                self._unknown_open(node, name)
         if isinstance(node.func, ast.Attribute):
             attr = node.func.attr
             if attr in PATH_WRITES and not any(n.rsplit(".", 1)[0] in {"os", "shutil"} for n in names):

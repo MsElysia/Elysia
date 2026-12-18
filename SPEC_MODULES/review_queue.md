@@ -111,8 +111,12 @@ Appends a new line with updated status (append-only design).
 1. Gateway calls `TrustMatrix.validate_trust_for_action()`
 2. If `decision == "review"`, gateway calls `review_queue.enqueue()`
 3. Gateway raises `TrustReviewRequiredError` with request_id
-4. Human approves/denies via UI → `update_status()` called
+4. Human approves/denies via UI → validate provenance and pending status, then persist the queue decision before writing the authority record. A rejected queue update creates no authority; success requires both writes.
 5. Gateway replays with `request_id` → checks `approval_store.is_approved()`
+
+The two files are not a transaction. If the authority write fails after a queue
+append, the endpoint reports failure and does not retry or infer approval from
+the terminal queue row. This state requires explicit reconciliation.
 
 ## Performance Characteristics
 

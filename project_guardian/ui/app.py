@@ -812,71 +812,86 @@ async def review_detail(request: Request, request_id: str):
 
 @app.post("/reviews/{request_id}/approve")
 async def approve_review(request_id: str, notes: str = Form(""), approver: str = Form("human")):
-    """Approve a review request"""
-    # Sanitize inputs
-    approver = approver[:100] if approver else "human"  # Limit length
-    notes = notes[:1000] if notes else ""  # Limit length
-    
-    req = review_queue.get_request(request_id)
-    if not req:
-        raise HTTPException(status_code=404, detail="Review request not found")
-    
+    """Approve a review request."""
+    # Use the same validated provenance for both durable records.
+    if not isinstance(approver, str) or not isinstance(notes, str):
+        raise HTTPException(status_code=400, detail="Invalid decision provenance")
+    approver = approver.strip()[:100].strip()
+    notes = notes[:1000]
+    if not approver:
+        raise HTTPException(status_code=400, detail="Approver cannot be blank")
+
     try:
-        # Approve with original context
+        req = review_queue.get_request(request_id)
+        if not req:
+            raise HTTPException(status_code=404, detail="Review request not found")
+        if req.status != "pending" or approval_store.get_approval(request_id) is not None:
+            raise HTTPException(status_code=400, detail="Request already approved/denied")
+
+        # Persist the queue decision first. Queue status alone grants no
+        # authority; a rejected or failed append must not create approval.
+        if review_queue.update_status(request_id, "approved", approver=approver, notes=notes) is not True:
+            raise HTTPException(status_code=409, detail="Review decision rejected")
+
         approved = approval_store.approve(
             request_id=request_id,
             context=req.context,
             approver=approver,
             notes=notes
         )
-        
-        if not approved:
-            raise HTTPException(status_code=400, detail="Request already approved/denied")
-        
-        # Update queue status
-        review_queue.update_status(request_id, "approved", approver=approver, notes=notes)
-        
+        if approved is not True:
+            raise HTTPException(status_code=409, detail="Approval record rejected")
+
         return JSONResponse({
             "status": "approved",
             "request_id": request_id,
             "message": f"Request {request_id} approved by {approver}"
         })
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error approving request: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error approving request") from e
 
 
 @app.post("/reviews/{request_id}/deny")
 async def deny_review(request_id: str, notes: str = Form(""), approver: str = Form("human")):
-    """Deny a review request"""
-    # Sanitize inputs
-    approver = approver[:100] if approver else "human"  # Limit length
-    notes = notes[:1000] if notes else ""  # Limit length
-    
-    req = review_queue.get_request(request_id)
-    if not req:
-        raise HTTPException(status_code=404, detail="Review request not found")
-    
+    """Deny a review request."""
+    # Use the same validated provenance for both durable records.
+    if not isinstance(approver, str) or not isinstance(notes, str):
+        raise HTTPException(status_code=400, detail="Invalid decision provenance")
+    approver = approver.strip()[:100].strip()
+    notes = notes[:1000]
+    if not approver:
+        raise HTTPException(status_code=400, detail="Approver cannot be blank")
+
     try:
-        # Deny
+        req = review_queue.get_request(request_id)
+        if not req:
+            raise HTTPException(status_code=404, detail="Review request not found")
+        if req.status != "pending" or approval_store.get_approval(request_id) is not None:
+            raise HTTPException(status_code=400, detail="Request already approved/denied")
+
+        # Do not create an authority record for a rejected queue transition.
+        if review_queue.update_status(request_id, "denied", approver=approver, notes=notes) is not True:
+            raise HTTPException(status_code=409, detail="Review decision rejected")
+
         denied = approval_store.deny(
             request_id=request_id,
             approver=approver,
             notes=notes
         )
-        
-        if not denied:
-            raise HTTPException(status_code=400, detail="Request already approved/denied")
-        
-        # Update queue status
-        review_queue.update_status(request_id, "denied", approver=approver, notes=notes)
-        
+        if denied is not True:
+            raise HTTPException(status_code=409, detail="Denial record rejected")
+
         return JSONResponse({
             "status": "denied",
             "request_id": request_id,
             "message": f"Request {request_id} denied by {approver}"
         })
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error denying request: {str(e)}")
+        raise HTTPException(status_code=500, detail="Error denying request") from e
 
 
 @app.post("/control/task")

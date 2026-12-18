@@ -433,7 +433,7 @@ def run_startup_planner_probe(*, log_tags_on_fail: bool = True) -> Dict[str, Any
 def maybe_refresh_model_install_if_stale() -> None:
     """If we previously had missing/wrong model, periodically re-list tags (light GET)."""
     global _model_installed, _installed_names, _ollama_reachable, _last_tag_recheck_ts
-    global _startup_health_ok
+    global _startup_health_ok, _startup_detail
 
     if _model_installed and _startup_health_ok:
         return
@@ -450,12 +450,21 @@ def maybe_refresh_model_install_if_stale() -> None:
     need_health = False
     with _lock:
         _last_tag_recheck_ts = now
-        _installed_names = list(names)
-        _ollama_reachable = err is None
-        if err is None:
+        if err is not None:
+            _installed_names = []
+            _ollama_reachable = False
+            _model_installed = False
+            _startup_health_ok = False
+            _startup_detail = (err or "ollama_inventory_error")[:300]
+        else:
+            _installed_names = list(names)
+            _ollama_reachable = True
             _model_installed = exact_ollama_tag_installed(canon, names)
-        if _model_installed and not _startup_health_ok:
-            need_health = True
+            if _model_installed:
+                need_health = not _startup_health_ok
+            else:
+                _startup_health_ok = False
+                _startup_detail = "canonical_model_not_in_ollama_tags"
     if need_health:
         logger.info("[PlannerReadiness] Re-verifying Ollama health (model in tags, startup health was not ok)")
         from .ollama_health import verify_ollama_runtime
@@ -463,8 +472,7 @@ def maybe_refresh_model_install_if_stale() -> None:
         h = verify_ollama_runtime(base, canon, timeout=12.0)
         with _lock:
             _startup_health_ok = bool(h.ok)
-            if not h.ok:
-                _startup_detail = (h.detail or "recheck_health_fail")[:300]
+            _startup_detail = (h.detail if h.ok else (h.detail or "recheck_health_fail"))[:300]
 
 
 def snapshot_startup_dict() -> Dict[str, Any]:

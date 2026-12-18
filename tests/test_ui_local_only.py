@@ -17,6 +17,15 @@ except ImportError:
     pytestmark = pytest.mark.skip("FastAPI not available")
 
 
+def _client_for_peer(host):
+    """Set the ASGI transport peer, not an HTTP header (also works on older Starlette)."""
+    async def peer(scope, receive, send):
+        if scope["type"] == "http":
+            scope = dict(scope, client=(host, 50000))
+        await app(scope, receive, send)
+    return TestClient(peer)
+
+
 class TestLoopbackGuard:
     """Test loopback host detection"""
     
@@ -54,10 +63,10 @@ class TestLocalOnlyMiddleware:
     @pytest.fixture
     def client(self):
         """Create FastAPI test client"""
-        return TestClient(app)
+        return _client_for_peer("127.0.0.1")
     
     def test_localhost_request_succeeds(self, client):
-        """Verify localhost requests succeed (TestClient appears as local)"""
+        """Verify explicitly loopback requests succeed"""
         response = client.get("/")
         assert response.status_code == 200
     
@@ -69,20 +78,22 @@ class TestLocalOnlyMiddleware:
         assert "local_only_enforced" in data
         assert data["local_only_enforced"] == True
     
-    def test_middleware_rejects_non_loopback(self):
-        """Test middleware rejects non-loopback hosts"""
-        # Note: TestClient always appears as localhost, so we can't easily
-        # simulate a remote host. Instead, we test the is_loopback function
-        # directly and document that middleware integration testing requires
-        # actual network setup or more complex mocking.
-        
-        # Verify the guard function works correctly
-        assert is_loopback("192.168.1.5") == False
-        assert is_loopback("10.0.0.2") == False
-        
-        # The middleware will use request.client.host, which TestClient
-        # always sets to a loopback address. Full integration testing
-        # would require running a real server or mocking the request object.
+    @pytest.mark.parametrize("host", ["192.0.2.3", "127.0.0.2", "::ffff:127.0.0.1"])
+    def test_middleware_rejects_non_loopback(self, host):
+        """Real middleware rejects non-loopback peers despite spoofed headers."""
+        with _client_for_peer(host) as client:
+            for path in ("/", "/api/status"):
+                response = client.get(path, headers={
+                    "Host": "localhost", "X-Forwarded-For": "127.0.0.1",
+                    "X-Real-IP": "::1", "Forwarded": "for=127.0.0.1",
+                })
+                assert response.status_code == 403
+
+    @pytest.mark.parametrize("host", ["::1", "localhost"])
+    def test_other_explicit_loopback_peers(self, host):
+        with _client_for_peer(host) as client:
+            assert client.get("/").status_code == 200
+            assert client.get("/api/status").status_code == 200
 
 
 class TestBindHostWarning:
@@ -91,7 +102,7 @@ class TestBindHostWarning:
     @pytest.fixture
     def client(self):
         """Create FastAPI test client"""
-        return TestClient(app)
+        return _client_for_peer("127.0.0.1")
     
     def test_dashboard_shows_local_only_banner(self, client):
         """Verify dashboard shows local-only banner"""

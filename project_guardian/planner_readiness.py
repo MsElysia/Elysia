@@ -620,8 +620,8 @@ def recent_planner_latency_summary() -> Dict[str, Any]:
     }
 
 
-def compact_runtime_status() -> Dict[str, Any]:
-    """Single compact dict for dashboards / API (Fix 5)."""
+def compact_runtime_status(*, planner_enabled: bool = True) -> Dict[str, Any]:
+    """Dashboard status; a disabled planner is observed without probing or cached readiness."""
     from .cloud_api_state import (
         any_llm_cloud_key_loaded,
         cloud_credentials_snapshot,
@@ -644,11 +644,25 @@ def compact_runtime_status() -> Dict[str, Any]:
     except Exception:
         pass
 
-    snap = snapshot_startup_dict()
-    lbl = compute_readiness_label()
+    if planner_enabled:
+        lbl = compute_readiness_label()
+        snap = snapshot_startup_dict()
+    else:
+        # Do not report stale module-global readiness from an earlier runtime.
+        lbl = "unavailable"
+        snap = {
+            "canonical_ollama_model": "",
+            "exact_tag_match": False,
+            "model_installed": False,
+            "suggested_close_tags": [],
+            "ollama_reachable": False,
+            "installed_model_tags": [],
+        }
     cc = cloud_credentials_snapshot()
     ucloud = usable_cloud_routing_snapshot()
-    mode = "degraded_autonomy" if lbl == "unavailable" else ("limited_planner" if lbl == "degraded" else "normal")
+    mode = ("disabled" if not planner_enabled else
+            "degraded_autonomy" if lbl == "unavailable" else
+            "limited_planner" if lbl == "degraded" else "normal")
     startup_thin = False
     early_budget = False
     startup_age = None
@@ -676,6 +690,7 @@ def compact_runtime_status() -> Dict[str, Any]:
         "ollama_reachable": snap.get("ollama_reachable"),
         "installed_model_tags_sample": snap.get("installed_model_tags"),
         "planner_readiness": lbl,
+        "planner_enabled": planner_enabled,
         "autonomy_planner_mode": mode,
         "degraded_planner_alternate_cycles": lbl == "degraded",
         "planner_circuit": circuit_breaker_snapshot(),

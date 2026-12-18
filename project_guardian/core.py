@@ -1224,9 +1224,7 @@ class GuardianCore:
             out["dashboard_ready"] = bool(panel.is_ready())
         out["resolved_memory_filepath"] = self.config.get("memory_filepath")
         try:
-            from .planner_readiness import compact_runtime_status
-
-            prs = compact_runtime_status()
+            prs = self.get_planner_runtime_status()
             try:
                 from .ollama_model_config import get_ollama_model_pool
 
@@ -1278,7 +1276,13 @@ class GuardianCore:
         try:
             from .planner_readiness import compact_runtime_status
 
-            return compact_runtime_status()
+            # Contained manual chat has its own explicit loopback model status.
+            # Legacy autonomous planner diagnostics must not activate a probe.
+            planner_enabled = not (
+                self.config.get("contained_startup")
+                and not self._want_mistral_planner_startup_probe()
+            )
+            return compact_runtime_status(planner_enabled=planner_enabled)
         except Exception:
             return {}
 

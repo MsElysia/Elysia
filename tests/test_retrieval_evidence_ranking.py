@@ -13,13 +13,13 @@ import pytest
 from project_guardian.document_ingestion import DocumentLibrary
 from project_guardian.local_memory_chat import (
     ChatBoundaryError, EVIDENCE_BYTE_CAP, EVIDENCE_ITEM_CAP,
-    build_context_from_adapter, canonical,
+    build_context_from_adapter, canonical, verify_selected_fact_evidence,
 )
 
 
 class FakeAdapter:
     def __init__(self, facts):
-        self._facts = list(facts)
+        self.primary_facts = list(facts)
         # The mocked search supplies lexical candidates, not receipt authority.
         # Model the empty, already-loaded receipt store without mocking the
         # production receipt/link verifier or writing to a real memory file.
@@ -28,8 +28,14 @@ class FakeAdapter:
             load_if_needed=lambda: None,
         )
 
-    def current_fact_snapshots(self):
-        return list(self._facts)
+    def current_fact_snapshots(self, *, verify_primary: bool = False):
+        # These synthetic rows represent an already verified primary observation,
+        # not a writer cache. Never let the ranking fixture accept an unverified
+        # read if the production context boundary drops its required keyword.
+        assert verify_primary is True, "retrieval must verify the primary"
+        if self.primary_facts is None:
+            raise OSError("synthetic primary unavailable")
+        return list(self.primary_facts)
 
     def store_identity(self):
         return {"module": "synthetic", "filepath": "unused-synthetic-memory.json"}
@@ -52,6 +58,54 @@ def _context(facts, docs, query):
         "project_guardian.capability_awareness.record_capability_success"
     ):
         return build_context_from_adapter(FakeAdapter(facts), query, {})
+
+
+def test_unavailable_primary_blocks_context_before_document_search():
+    adapter = FakeAdapter([_fact("fact_beacon", "Zircon beacon is at Cedar Pier.")])
+    adapter.primary_facts = None
+    with patch.object(DocumentLibrary, "search") as search, patch(
+        "project_guardian.capability_awareness.record_capability_success"
+    ) as success:
+        with pytest.raises(ChatBoundaryError, match="Durable fact evidence unavailable") as error:
+            build_context_from_adapter(adapter, "Where is the Zircon beacon?", {})
+    assert isinstance(error.value.__cause__, OSError)
+    search.assert_not_called()
+    success.assert_not_called()
+    assert adapter.memory.memory_log == []
+
+
+@pytest.mark.parametrize("primary_state", ["new_revision", "changed_statement", "removed", "unavailable"])
+def test_selected_fact_requires_fresh_verified_primary(primary_state):
+    fact = _fact("fact_beacon", "Zircon beacon is at Cedar Pier.", revision=4)
+    adapter = FakeAdapter([fact])
+    with patch.object(DocumentLibrary, "search", return_value=[]), patch(
+        "project_guardian.capability_awareness.record_capability_success"
+    ):
+        bundle = build_context_from_adapter(adapter, "Where is the Zircon beacon?", {})
+    evidence = bundle["evidence"]
+    assert len(evidence) == 1
+    assert evidence[0]["source_id"] == fact["fact_id"]
+    assert evidence[0]["revision"] == 4
+    assert evidence[0]["source_sha256"] == hashlib.sha256(fact["statement"].encode("utf-8")).hexdigest()
+    verify_selected_fact_evidence(adapter, evidence)
+    # Change the synthetic primary after selection, leaving the original bundle intact.
+    before = canonical(bundle)
+    if primary_state == "new_revision":
+        adapter.primary_facts = [dict(fact, revision=5)]
+    elif primary_state == "changed_statement":
+        adapter.primary_facts = [dict(fact, statement="Zircon beacon is at Basalt Point.")]
+    elif primary_state == "removed":
+        adapter.primary_facts = []
+    else:
+        adapter.primary_facts = None
+    with pytest.raises(ChatBoundaryError, match="Durable fact evidence unavailable") as error:
+        verify_selected_fact_evidence(adapter, evidence)
+    if primary_state == "unavailable":
+        assert isinstance(error.value.__cause__, OSError)
+    else:
+        assert "selected fact changed" in str(error.value)
+    assert canonical(bundle) == before
+    assert adapter.memory.memory_log == []
 
 
 @pytest.mark.parametrize("receipt_state", ["empty", "forged", "valid"])

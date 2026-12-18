@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -41,8 +42,57 @@ class ContainedStartupError(RuntimeError):
     """Raised when contained startup cannot proceed with useful diagnostics."""
 
 
+def _inspect_path(path: Path, *, directory: bool) -> bool:
+    """Inspect without following links; only missing paths are admissible."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ContainedStartupError(f"Cannot inspect contained path: {path}") from exc
+    # Windows junctions and symlinks carry FILE_ATTRIBUTE_REPARSE_POINT.
+    if stat.S_ISLNK(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ContainedStartupError(f"Link/reparse point in contained path: {path}")
+    if directory:
+        if not stat.S_ISDIR(info.st_mode):
+            raise ContainedStartupError(f"Contained path must be a directory: {path}")
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ContainedStartupError(f"Contained path must be a regular, single-link file: {path}")
+    return True
+
+
 def _as_path(root: Path | str) -> Path:
-    return Path(root).expanduser().resolve()
+    try:
+        selected = Path(root).expanduser()
+        _inspect_path(selected, directory=True)
+        return selected.resolve()
+    except (OSError, ValueError, RuntimeError) as exc:
+        if isinstance(exc, ContainedStartupError):
+            raise
+        raise ContainedStartupError("Cannot resolve disposable root") from exc
+
+
+def _admit_path(root: Path, path: Path, *, directory: bool) -> bool:
+    """Validate each existing component before admitting a durable path."""
+    try:
+        relative = path.relative_to(root)
+        _inspect_path(root, directory=True)
+        current = root
+        exists = False
+        for index, part in enumerate(relative.parts):
+            current = current / part
+            exists = _inspect_path(
+                current, directory=directory or index < len(relative.parts) - 1
+            )
+        path.resolve().relative_to(root)
+        return exists if relative.parts else _inspect_path(root, directory=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        if isinstance(exc, ContainedStartupError):
+            raise
+        raise ContainedStartupError(f"Cannot admit contained path: {path}") from exc
+
 
 
 def build_contained_startup_config(
@@ -66,52 +116,44 @@ def build_contained_startup_config(
     tasks_dir = root / "TASKS"
     mutations_dir = root / "MUTATIONS"
     snapshots_dir = root / "memory" / "snapshots"
-    for d in (memory_dir, data_dir, reports_dir, tasks_dir, mutations_dir, snapshots_dir):
-        d.mkdir(parents=True, exist_ok=True)
-
+    directories = (memory_dir, data_dir, reports_dir, tasks_dir, mutations_dir, snapshots_dir)
     memory_filepath = memory_dir / "guardian_memory.json"
-    if not memory_filepath.exists():
-        memory_filepath.write_text("[]", encoding="utf-8")
-
     control_path = root / "CONTROL.md"
-    if not control_path.exists():
-        control_path.write_text(
-            "# Contained acceptance CONTROL\n\nDisposable workspace. Not production.\n",
-            encoding="utf-8",
-        )
 
-    return {
+    # Construct the entire path-bearing config before performing any writes.
+    # Path objects distinguish durable destinations from ordinary strings.
+    config = {
         "contained_startup": True,
-        "disposable_root": str(root),
-        "memory_filepath": str(memory_filepath),
-        "memory_file": str(memory_filepath),
-        "trust_file": str(data_dir / "enhanced_trust.json"),
-        "tasks_file": str(data_dir / "enhanced_tasks.json"),
-        "storage_path": str(root),
-        "control_path": str(control_path),
-        "tasks_dir": str(tasks_dir),
-        "mutations_dir": str(mutations_dir),
-        "review_queue_file": str(reports_dir / "review_queue.jsonl"),
-        "approval_store_file": str(reports_dir / "approval_store.json"),
-        "prompt_evolver_path": str(data_dir / "prompt_evolver.json"),
-        "timeline_db_path": str(data_dir / "elysia_timeline.db"),
-        "trust_policy_path": str(data_dir / "trust_policies.json"),
-        "trust_audit_path": str(data_dir / "trust_audit_log.json"),
-        "trust_escalation_path": str(data_dir / "escalation_queue.json"),
-        "capability_data_dir": str(data_dir),
-        "eai_lineage_registry_path": str(data_dir / "eai_lineage_registry.json"),
-        "eai_audit_log_path": str(data_dir / "eai_assessments.jsonl"),
-        "eai_alert_state_path": str(data_dir / "eai_alert_state.json"),
+        "disposable_root": root,
+        "memory_filepath": memory_filepath,
+        "memory_file": memory_filepath,
+        "trust_file": data_dir / "enhanced_trust.json",
+        "tasks_file": data_dir / "enhanced_tasks.json",
+        "storage_path": root,
+        "control_path": control_path,
+        "tasks_dir": tasks_dir,
+        "mutations_dir": mutations_dir,
+        "review_queue_file": reports_dir / "review_queue.jsonl",
+        "approval_store_file": reports_dir / "approval_store.json",
+        "prompt_evolver_path": data_dir / "prompt_evolver.json",
+        "timeline_db_path": data_dir / "elysia_timeline.db",
+        "trust_policy_path": data_dir / "trust_policies.json",
+        "trust_audit_path": data_dir / "trust_audit_log.json",
+        "trust_escalation_path": data_dir / "escalation_queue.json",
+        "capability_data_dir": data_dir,
+        "eai_lineage_registry_path": data_dir / "eai_lineage_registry.json",
+        "eai_audit_log_path": data_dir / "eai_assessments.jsonl",
+        "eai_alert_state_path": data_dir / "eai_alert_state.json",
         "enable_eai_safety": False,
         "snapshot_config": {
-            "snapshot_dir": str(snapshots_dir),
+            "snapshot_dir": snapshots_dir,
             "backup_shards": 1,
             "retention_days": 1,
         },
         "guardian_layer_config": {
             "enabled": True,
-            "config_path": str(data_dir / "guardian.json"),
-            "rebuild_log_path": str(data_dir / "guardian_rebuild.log"),
+            "config_path": data_dir / "guardian.json",
+            "rebuild_log_path": data_dir / "guardian_rebuild.log",
         },
         "defer_heavy_startup": True,
         "enable_vector_memory": False,
@@ -150,10 +192,46 @@ def build_contained_startup_config(
             "memory_limit": 0.95,
             "cpu_limit": 0.95,
             "disk_limit": 0.95,
-            "disk_path": str(root),
+            "disk_path": root,
         },
         "thumb_drive_available": False,
     }
+
+    # Preflight every configured path (including nested snapshot/layer paths)
+    # and every initialization directory, before even creating the first one.
+    directory_paths = {root, *directories}
+
+    def admit_config(value):
+        if isinstance(value, Path):
+            _admit_path(root, value, directory=value in directory_paths)
+            return str(value)
+        if isinstance(value, dict):
+            return {key: admit_config(item) for key, item in value.items()}
+        return value
+
+    for directory in directories:
+        _admit_path(root, directory, directory=True)
+    admit_config(config)
+
+    # Repeat the relevant check immediately before initialization; exclusive
+    # creation preserves existing files and never truncates a late arrival.
+    # This is admission for a disposable workspace, not a sandbox against
+    # concurrent hostile filesystem changes after validation.
+    try:
+        for directory in directories:
+            _admit_path(root, directory, directory=True)
+            directory.mkdir(parents=True, exist_ok=True)
+        for path, initial in (
+            (memory_filepath, "[]"),
+            (control_path, "# Contained acceptance CONTROL\n\nDisposable workspace. Not production.\n"),
+        ):
+            if not _admit_path(root, path, directory=False):
+                with path.open("x", encoding="utf-8") as stream:
+                    stream.write(initial)
+    except OSError as exc:
+        raise ContainedStartupError("Contained initialization failed") from exc
+
+    return admit_config(config)
 
 
 @contextmanager

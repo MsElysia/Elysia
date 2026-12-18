@@ -1,7 +1,8 @@
-"""Execute the existing review route bodies with real disposable stores.
+"""Exercise the existing review routes with real disposable stores.
 
 The complete UI app has a separate import blocker. Extract only the two exact
-async definitions and remove route decorators; no substitute decision logic.
+async definitions with their decorators in a minimal FastAPI app; no substitute
+decision logic. Direct calls also cover persistence fault injection.
 """
 import ast
 import asyncio
@@ -10,7 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from fastapi import Form, HTTPException
+import httpx
+from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from project_guardian.approval_store import ApprovalStore
@@ -27,9 +29,8 @@ def endpoints(tmp_path):
     declared = [node for node in tree.body
                 if isinstance(node, ast.AsyncFunctionDef) and node.name in names]
     assert {node.name for node in declared} == names
-    for node in declared:
-        node.decorator_list = []
-    scope = dict(Form=Form, HTTPException=HTTPException, JSONResponse=JSONResponse,
+    scope = dict(app=FastAPI(), Request=Request, Form=Form,
+                 HTTPException=HTTPException, JSONResponse=JSONResponse,
                  review_queue=queue, approval_store=store)
     exec(compile(ast.Module(body=declared, type_ignores=[]), str(source), "exec"), scope)
     return queue, store, scope
@@ -177,3 +178,51 @@ def test_authority_write_failure_cannot_report_success_or_infer_approval(endpoin
     with pytest.raises(HTTPException):
         asyncio.run(routes[decision + "_review"](request_id, notes="", approver="reviewer"))
     assert snapshot(queue, store) == after
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+@pytest.mark.parametrize("encoding", ["urlencoded", "multipart"])
+@pytest.mark.parametrize("fields,expected", [
+    ([], "human"),
+    ([("approver", "")], None),
+    ([("approver", "  \t")], None),
+    ([("approver", " reviewer ")], "reviewer"),
+    ([("approver", ""), ("approver", "reviewer")], None),
+    ([("approver", "reviewer"), ("approver", "")], None),
+])
+def test_http_form_provenance(endpoints, decision, encoding, fields, expected):
+    from urllib.parse import urlencode
+
+    queue, store, routes = endpoints
+    context = {"target": "example.com"}
+    request_id = queue.enqueue("WebReader", "network_access", context)
+    before = snapshot(queue, store)
+    fields = [("notes", "reviewed")] + fields
+    if encoding == "urlencoded":
+        payload = dict(content=urlencode(fields),
+                       headers={"Content-Type": "application/x-www-form-urlencoded"})
+    else:
+        payload = dict(files=[(name, (None, value)) for name, value in fields])
+
+    async def post():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=routes["app"]),
+            base_url="http://test",
+        ) as client:
+            return await client.post(f"/reviews/{request_id}/{decision}", **payload)
+
+    response = asyncio.run(post())
+    if expected is None:
+        assert response.status_code == 400
+        assert snapshot(queue, store) == before
+        assert queue.get_request(request_id).status == "pending"
+        assert store.get_approval(request_id) is None
+    else:
+        assert response.status_code == 200
+        final = ReviewQueue(queue.queue_file).get_request(request_id)
+        record = ApprovalStore(store.store_file).get_approval(request_id)
+        assert final.status == ("approved" if decision == "approve" else "denied")
+        assert final.context == context
+        assert final.approver == record.approver == expected
+        assert final.notes == record.notes == "reviewed"
+        assert record.approved is (decision == "approve")

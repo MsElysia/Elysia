@@ -811,8 +811,17 @@ async def review_detail(request: Request, request_id: str):
 
 
 @app.post("/reviews/{request_id}/approve")
-async def approve_review(request_id: str, notes: str = Form(""), approver: str = Form("human")):
+async def approve_review(request_id: str, notes: str = Form(""), approver: str = Form("human"), request: Request = None):
     """Approve a review request."""
+    # FastAPI Form defaults collapse an explicit empty field into omission.
+    # Inspect the cached original form before either write; only omission
+    # may use the existing "human" default. Ambiguous repeated fields fail.
+    if request is not None:
+        supplied = (await request.form()).getlist("approver")
+        if len(supplied) > 1:
+            raise HTTPException(status_code=400, detail="Ambiguous approver")
+        if supplied:
+            approver = supplied[0]
     # Use the same validated provenance for both durable records.
     if not isinstance(approver, str) or not isinstance(notes, str):
         raise HTTPException(status_code=400, detail="Invalid decision provenance")
@@ -854,8 +863,17 @@ async def approve_review(request_id: str, notes: str = Form(""), approver: str =
 
 
 @app.post("/reviews/{request_id}/deny")
-async def deny_review(request_id: str, notes: str = Form(""), approver: str = Form("human")):
+async def deny_review(request_id: str, notes: str = Form(""), approver: str = Form("human"), request: Request = None):
     """Deny a review request."""
+    # FastAPI Form defaults collapse an explicit empty field into omission.
+    # Inspect the cached original form before either write; only omission
+    # may use the existing "human" default. Ambiguous repeated fields fail.
+    if request is not None:
+        supplied = (await request.form()).getlist("approver")
+        if len(supplied) > 1:
+            raise HTTPException(status_code=400, detail="Ambiguous approver")
+        if supplied:
+            approver = supplied[0]
     # Use the same validated provenance for both durable records.
     if not isinstance(approver, str) or not isinstance(notes, str):
         raise HTTPException(status_code=400, detail="Invalid decision provenance")

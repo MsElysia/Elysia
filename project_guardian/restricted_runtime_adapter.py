@@ -483,11 +483,35 @@ class RestrictedRuntimeAdapter:
             statement = _clean_statement(body.get("statement"))
         except ValueError as exc:
             return _error(400, "invalid_request", str(exc))
+        # A reviewed dashboard correction carries the fact revision it was
+        # approved against. Keep legacy authenticated API requests compatible.
+        conditional = "expected_revision" in body
+        expected_revision = body.get("expected_revision")
+        expected_statement = body.get("expected_statement")
+        if (conditional and (type(expected_revision) is not int or expected_revision < 1)
+                or "expected_statement" in body and
+                (not conditional or not isinstance(expected_statement, str)
+                 or len(expected_statement) > _STATEMENT_MAX)):
+            return _error(400, "invalid_request", "invalid correction review identity")
         with self._lock:
-            revisions = self._revisions_for(fact_id)
+            records = None
+            if conditional:
+                records, failure = self._verified_fact_writer_view()
+                if failure is not None:
+                    return failure
+            revisions = self._revisions_for(fact_id, records)
             if not revisions:
                 return _error(404, "not_found", "fact not found")
             current = revisions[-1]
+            if conditional:
+                # A verified view is an observation, not a renewed writer grant.
+                # Append retains the existing interleaved-write digest fence.
+                cached = self._revisions_for(fact_id)
+                if (not cached or current["revision"] != expected_revision
+                        or cached[-1]["revision"] != current["revision"]
+                        or cached[-1]["statement"] != current["statement"]
+                        or ("expected_statement" in body and expected_statement != current["statement"])):
+                    return _error(409, "revision_conflict", "fact changed; retrieve and review the current revision")
             if statement == current["statement"]:
                 return _error(400, "invalid_request", "statement is unchanged")
             prior_revision = int(current["revision"])
@@ -610,6 +634,25 @@ class RestrictedRuntimeAdapter:
         ]
         return bool(rows) and rows[-1].get(SEMANTIC_LINKS_FIELD) == expected
 
+    def _verified_fact_writer_view(self):
+        """Observe the primary without replacing the loaded writer receipt.
+
+        Dashboard retrieval/history are also correction selection surfaces.
+        Do not offer current rows from a detached generation the writer cannot
+        safely update. A stale writer requires an explicit session reopen.
+        """
+        try:
+            entries, digest = self.memory.verified_primary_snapshot()
+            if digest != self.memory._primary_digest:
+                return None, _error(
+                    409, "writer_reopen_required",
+                    "memory changed outside this session; explicitly reopen/restart the contained dashboard, then retrieve and review again")
+            return self._fact_records(entries), None
+        except Exception:
+            return None, _error(
+                503, "persistence_unavailable",
+                "durable fact evidence unavailable; check memory storage and explicitly reopen/restart before retrieving and reviewing again")
+
     def _retrieve_facts(self, body: Mapping[str, Any]) -> AdapterResponse:
         query = body.get("query")
         if not isinstance(query, str) or not query.strip():
@@ -620,7 +663,10 @@ class RestrictedRuntimeAdapter:
         query_set = set(query_tokens)
         matches: List[Dict[str, Any]] = []
         with self._lock:
-            for fact in self._current_facts():
+            records, failure = self._verified_fact_writer_view()
+            if failure is not None:
+                return failure
+            for fact in self._current_facts(records):
                 fact_tokens = _content_tokens(fact["statement"])
                 if not fact_tokens:
                     continue
@@ -648,7 +694,10 @@ class RestrictedRuntimeAdapter:
         if not _FACT_ID_RE.match(fact_id):
             return _error(404, "not_found", "fact not found")
         with self._lock:
-            revisions = self._revisions_for(fact_id)
+            records, failure = self._verified_fact_writer_view()
+            if failure is not None:
+                return failure
+            revisions = self._revisions_for(fact_id, records)
         if not revisions:
             return _error(404, "not_found", "fact not found")
         latest = revisions[-1]["revision"]
@@ -673,8 +722,9 @@ class RestrictedRuntimeAdapter:
                 by_id[record["fact_id"]] = record
         return list(by_id.values())
 
-    def _revisions_for(self, fact_id: str) -> List[Dict[str, Any]]:
-        rows = [record for record in self._fact_records() if record["fact_id"] == fact_id]
+    def _revisions_for(self, fact_id: str, records=None) -> List[Dict[str, Any]]:
+        rows = [record for record in (self._fact_records() if records is None else records)
+                if record["fact_id"] == fact_id]
         rows.sort(key=lambda item: (item["revision"], item["time"]))
         return rows
 

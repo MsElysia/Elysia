@@ -15,20 +15,23 @@ For example, correct a synthetic saved fact from “The depot door finish is oil
 
 Agreement means the same sources were selected. It does not establish real-world truth, resolve contradictions in the underlying data or prove that an answer is complete. The draft reviewer also authored its checklist. It does not independently verify factual claims. Use the existing plan workflow for executable task planning. No performance-based routing, remote communication or change to permissions is introduced.
 
+Fact review has room for up to four distinct matching records. If more qualify or the full text cannot fit, narrow the question, for example by naming the project or a specific item. Ordinary chat still uses the best matches. If matching facts change during review, retry the question to check the new evidence. Elysia does not automatically repeat a review.
+
 ## Host behavior
 
 - The authenticated loopback POST /api/chat accepts use_local_model=true and coordination set to facts or draft. Omit coordination for ordinary chat. Direct review requests with other fields beyond message, conversation_id and disabled tool controls are rejected. Clear calculator and document grants before reviewing.
-- Every generation uses the existing local destination projection, strict Ollama client, prompt byte limit and conversation constraint guard. Model tags must have distinct local digests. Inventory is checked between stages and before return. These observations do not lock the Ollama process against a concurrent model replacement.
-- Fact review refuses missing, ambiguous, partial, document or shortened evidence. The host maps integer selections to the original rows, validates citations and checks primary storage again under the existing assistant-commit guard. Model prose cannot replace the stored statement.
+- Every generation uses the existing local destination projection, strict Ollama client, prompt byte limit and conversation constraint guard. Both configured tags must keep distinct, stable local digests on every observed inventory, including each worker's own lookup. These observations do not lock the Ollama process against a concurrent model replacement.
+- Fact review refuses missing, ambiguous, partial, document or shortened evidence. The host maps integer selections to the original rows and validates citations. It rechecks the matching fact set during review and inside the existing storage guard before saving the answer. This protects against newly matching facts as well as edits to selected sources. Document retrieval takes place only at the initial lookup.
 - The ordinary conversation store retains the user message, accepted answer, message kind and applicable source references. Some refusals retain the user's question. Per-stage roles, model names and prompt byte counts are in the response only. No fact, model preference or permission is written from a model answer.
-- The control resets on dispatch or conversation change. A delayed coordinated reply cannot switch a user back into another conversation. An accepted result can still be saved to the original conversation.
+- Use Start or Resume before sending to another conversation. Navigation clears one-message choices. Delayed chat replies, history loads and checkpoint responses cannot replace the new conversation's view. Requests already sent can still finish and save results to the original conversation.
 
 ## Independent checks
 
-From the repository root with the existing dashboard dependencies, pytest and Node available, run the following command.
+From the repository root with the existing dashboard dependencies, pytest and Node available, run these checks.
 
 ```text
-python -m pytest -q tests/test_intelligence_coordinator.py tests/test_control_panel_restricted_runtime.py tests/test_chat_constraint_propagation.py tests/test_destination_context_contract.py
+python -m pytest -q tests/test_intelligence_coordinator.py tests/test_coordinator_freshness.py tests/test_control_panel_restricted_runtime.py tests/test_chat_constraint_propagation.py tests/test_destination_context_contract.py
+node --test tests/test_chat_navigation_ui.js
 ```
 
 The tests use disposable memory and the actual Flask routes, with simulated Ollama responses and a Node harness for the rendered JavaScript. No live inference or Windows installation is required. For a separate native check, record source SHA, installed model tags and digests, timing, refusals, source revision and reopen behavior using synthetic data. Keep model quality results separate from host checks. See #234 for the acceptance sequence and #266 for the separate comparison experiment.

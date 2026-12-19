@@ -1722,7 +1722,11 @@ class ConversationStore:
             raise ContinuityError("invalid step_id")
         if not isinstance(expected_revision, int) or expected_revision < 0:
             raise ContinuityError("expected_revision must be a non-negative integer")
+        if type(recover_calculator_feedback_only) is not bool:
+            raise ContinuityError("invalid calculator feedback recovery request")
         if recover_calculator_feedback_only:
+            if type(expected_revision) is not int:
+                raise ContinuityError("invalid calculator feedback recovery revision")
             if not authorize_calculator:
                 raise ContinuityError("calculator execution not authorized for this request")
             if execution_id is None:
@@ -1752,8 +1756,7 @@ class ConversationStore:
             if record.get("_idempotent_hit"):
                 clean = {k: v for k, v in record.items() if k != "_idempotent_hit"}
                 receipt = existing.get("last_execution_receipt") if existing else None
-                # Calculator recovery is deliberately limited to the original
-                # authorized same-ID retry at the immediately committed revision.
+                # Preserve the original immediately committed same-ID retry.
                 # Also recognize a calculator step if receipt capability was damaged.
                 calculator_retry = (isinstance(receipt, dict)
                     and receipt.get("capability") == "calculator.labor") or any(
@@ -1787,7 +1790,22 @@ class ConversationStore:
                 }
 
             if recover_calculator_feedback_only:
-                raise ContinuityError("retained calculator receipt no longer current")
+                if authorize_calculator is not True or authorize_record_completion is not True:
+                    raise ContinuityError("calculator execution not authorized for this request")
+                if not isinstance(existing, Mapping):
+                    raise ContinuityError("retained calculator checkpoint required")
+                receipt, step, _ = self._validated_calculator_receipt(
+                    conversation_id, record, existing, step_id, execution_id, current_rev)
+                if step["completed_at_revision"] >= current_rev:
+                    raise ContinuityError("historical calculator receipt required")
+                status = self._reconcile_calculator_feedback_unlocked(
+                    conversation_id, record, existing, step_id, execution_id, current_rev,
+                    recovery_only=True)
+                return {"conversation": record, "checkpoint": existing, "saved": True,
+                        "idempotent": True, "executed": False, "verified": True,
+                        "receipt": receipt, "advanced": False,
+                        "advancement_needs_review": bool(record.get("advancement_needs_review")),
+                        "outcome_feedback_status": status}
             steps = _normalize_task_steps(record.get("task_steps"))
             target = next((s for s in steps if s["step_id"] == step_id), None)
             if target is None:
@@ -1883,6 +1901,17 @@ class ConversationStore:
                     "created_utc": now,
                     "checkpoint_revision": next_rev,
                 }
+                # Preserve original host receipt and only the comparison context
+                # needed by the existing outcome ingest, inside bounded history.
+                proof = {
+                    "receipt": receipt,
+                    "step_description": target["description"],
+                    "context": {"completion_condition": str(record.get("completion_condition") or "")},
+                }
+                proof["sha256"] = hashlib.sha256(_canonical({
+                    "conversation_id": conversation_id, **proof,
+                }).encode("utf-8")).hexdigest()
+                history_entry["calculator_recovery"] = proof
                 persist_failure_prefix = "calculation succeeded but completion was not durably recorded"
             elif capability == "local.documents.search":
                 if not authorize_documents_search:
@@ -3436,10 +3465,9 @@ class ConversationStore:
     def _validated_calculator_receipt(
         self, conversation_id: str, record: Mapping[str, Any],
         checkpoint: Mapping[str, Any], step_id: str, execution_id: str, revision: int,
-    ) -> tuple[Dict[str, Any], Dict[str, Any]]:
-        """Validate the same durable provenance for projection and reconciliation."""
+    ) -> tuple[Dict[str, Any], Dict[str, Any], Mapping[str, Any]]:
+        """Validate current or retained calculator provenance against the current checkpoint."""
         invalid = "invalid durable calculator receipt"
-        receipt = checkpoint.get("last_execution_receipt")
         if (not isinstance(execution_id, str)
                 or not re.fullmatch(r"exec_[a-f0-9]{16}", execution_id)
                 or checkpoint.get("schema") != SCHEMA_CHECKPOINT
@@ -3448,20 +3476,7 @@ class ConversationStore:
                 or type(checkpoint.get("revision")) is not int
                 or checkpoint["revision"] != revision
                 or type(record.get("checkpoint_revision")) is not int
-                or record["checkpoint_revision"] != revision
-                or checkpoint.get("reason") != "operator_verified_execution"
-                or not isinstance(receipt, dict)
-                or set(receipt) - {"execution_id", "step_id", "capability", "verified",
-                                   "result", "currency", "expression", "checkpoint_revision",
-                                   "created_utc", "verification_rule", "outcome"}
-                or receipt.get("execution_id") != execution_id
-                or receipt.get("step_id") != step_id
-                or receipt.get("capability") != "calculator.labor"
-                or receipt.get("verified") is not True
-                or type(receipt.get("checkpoint_revision")) is not int
-                or receipt["checkpoint_revision"] != revision
-                or receipt.get("verification_rule") != "deterministic_recompute"
-                or receipt.get("currency") != "USD"):
+                or record["checkpoint_revision"] != revision):
             raise ContinuityError(invalid)
         hashed = {k: v for k, v in checkpoint.items()
                   if k not in {"created_utc", "revision", "reason", "content_sha256"}}
@@ -3472,6 +3487,53 @@ class ConversationStore:
         if len(steps) != 1 or steps != saved_steps:
             raise ContinuityError(invalid)
         step = steps[0]
+        original_revision = step.get("completed_at_revision")
+        if type(original_revision) is not int or not 0 < original_revision <= revision:
+            raise ContinuityError(invalid)
+        historical = original_revision < revision
+        history = [h for h in step.get("execution_history", []) if h.get("execution_id") == execution_id]
+        if len(history) != 1:
+            raise ContinuityError(invalid)
+        proof = history[0].get("calculator_recovery")
+        receipt = checkpoint.get("last_execution_receipt")
+        context = checkpoint
+        if "calculator_recovery" in history[0]:
+            if (not isinstance(proof, dict) or set(proof) != {"receipt", "step_description", "context", "sha256"}
+                    or proof["step_description"] != step.get("description")
+                    or not isinstance(proof["receipt"], dict)
+                    or not isinstance(proof["context"], dict)
+                    or set(proof["context"]) != {"completion_condition"}
+                    or not isinstance(proof["context"]["completion_condition"], str)
+                    or len(proof["context"]["completion_condition"]) > 800
+                    or proof["sha256"] != hashlib.sha256(_canonical({
+                        "conversation_id": conversation_id, "receipt": proof["receipt"],
+                        "context": proof["context"], "step_description": proof["step_description"],
+                    }).encode("utf-8")).hexdigest()):
+                raise ContinuityError(invalid)
+            if historical:
+                if isinstance(receipt, dict) and receipt.get("execution_id") == execution_id:
+                    raise ContinuityError(invalid)
+                receipt, context = proof["receipt"], proof["context"]
+            elif (proof["receipt"] != receipt or proof["context"]["completion_condition"] !=
+                    str(checkpoint.get("completion_condition") or "")):
+                raise ContinuityError(invalid)
+        elif historical:
+            # Legacy reduced rows cannot supply the original full receipt.
+            raise ContinuityError(invalid)
+        if ((not historical and checkpoint.get("reason") != "operator_verified_execution")
+                or not isinstance(receipt, dict)
+                or set(receipt) - {"execution_id", "step_id", "capability", "verified",
+                                   "result", "currency", "expression", "checkpoint_revision",
+                                   "created_utc", "verification_rule", "outcome"}
+                or receipt.get("execution_id") != execution_id
+                or receipt.get("step_id") != step_id
+                or receipt.get("capability") != "calculator.labor"
+                or receipt.get("verified") is not True
+                or type(receipt.get("checkpoint_revision")) is not int
+                or receipt["checkpoint_revision"] != original_revision
+                or receipt.get("verification_rule") != "deterministic_recompute"
+                or receipt.get("currency") != "USD"):
+            raise ContinuityError(invalid)
         ref = step.get("result_reference") or {}
         completed = checkpoint.get("last_completed_step")
         created = receipt.get("created_utc")
@@ -3483,27 +3545,26 @@ class ConversationStore:
                 or step.get("verification_status") != "verified"
                 or step.get("execution_receipt_id") != execution_id
                 or type(step.get("completed_at_revision")) is not int
-                or step["completed_at_revision"] != revision
+                or step["completed_at_revision"] != original_revision
                 or step.get("verification_rule") != "deterministic_recompute"
                 or step.get("last_failure_category") is not None
                 or not isinstance(created, str) or not created
                 or step.get("completed_utc") != created
-                or not isinstance(completed, dict)
-                or completed.get("step_id") != step_id
-                or completed.get("completion_source") != "operator_verified_execution"
-                or completed.get("completed_utc") != created
+                or (not historical and (not isinstance(completed, dict)
+                    or completed.get("step_id") != step_id
+                    or completed.get("completion_source") != "operator_verified_execution"
+                    or completed.get("completed_utc") != created))
                 or ref != {"execution_id": execution_id, "result": result,
                            "amount_usd": result, "result_type": "labor_amount_usd",
                            "currency": "USD", "stale": False}
                 or ref.get("stale") is not False
                 or not isinstance(result, str)):
             raise ContinuityError(invalid)
-        history = [h for h in step.get("execution_history", []) if h.get("execution_id") == execution_id]
-        if (len(history) != 1 or history[0].get("verified") is not True
+        if (history[0].get("verified") is not True
                 or type(history[0].get("checkpoint_revision")) is not int
-                or history[0] != {"execution_id": execution_id, "result": result,
-                                  "verified": True, "created_utc": created,
-                                  "checkpoint_revision": revision}):
+                or {k: v for k, v in history[0].items() if k != "calculator_recovery"} !=
+                    {"execution_id": execution_id, "result": result,
+                     "verified": True, "created_utc": created, "checkpoint_revision": original_revision}):
             raise ContinuityError(invalid)
         try:
             args = _normalize_labor_arguments(step.get("arguments"))
@@ -3523,7 +3584,7 @@ class ConversationStore:
                 or outcome.get("failure_category") is not None)):
             raise ContinuityError(invalid)
 
-        return receipt, step
+        return receipt, step, context
 
     def _calculator_credit_status(self, conversation_id: str, receipt: Mapping[str, Any],
                                   step: Mapping[str, Any], checkpoint: Mapping[str, Any]) -> str:
@@ -3547,12 +3608,21 @@ class ConversationStore:
             checkpoint = self.get_checkpoint(cid)
             receipt = (checkpoint or {}).get("last_execution_receipt")
             if isinstance(receipt, dict) and receipt.get("execution_id") == execution_id:
-                valid_receipt, step = self._validated_calculator_receipt(
+                valid_receipt, step, context = self._validated_calculator_receipt(
                     cid, record, checkpoint, receipt.get("step_id"), execution_id,
                     record.get("checkpoint_revision"))
                 return self.outcome_store.calculator_credit_matches(
-                    entry, receipt=valid_receipt, step=step, checkpoint=checkpoint,
+                    entry, receipt=valid_receipt, step=step, checkpoint=context,
                     conversation_id=cid)
+            for step in _normalize_task_steps(record.get("task_steps")):
+                if (step.get("capability") == "calculator.labor" and step.get("status") == "completed"
+                        and step.get("execution_receipt_id") == execution_id
+                        and any(h.get("execution_id") == execution_id and "calculator_recovery" in h
+                                for h in step.get("execution_history", []))):
+                    valid_receipt, validated_step, context = self._validated_calculator_receipt(
+                        cid, record, checkpoint, step["step_id"], execution_id, record.get("checkpoint_revision"))
+                    return self.outcome_store.calculator_credit_matches(
+                        entry, receipt=valid_receipt, step=validated_step, checkpoint=context, conversation_id=cid)
             # The latest checkpoint may belong to a later step. Keep structurally
             # valid older observations only when the verified ID remains in the
             # existing bounded execution history; do not invent historical receipts.
@@ -3567,7 +3637,7 @@ class ConversationStore:
 
     def calculator_learning_feedback(self, conversation_id: str, record: Mapping[str, Any],
                                      checkpoint: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-        """Project only recoverable current completed receipts; never write on GET."""
+        """Project recoverable completed receipts; never write on GET."""
         result = {}
         for step in _normalize_task_steps(record.get("task_steps")):
             if step.get("capability") != "calculator.labor" or step.get("status") != "completed":
@@ -3579,12 +3649,13 @@ class ConversationStore:
                 if type(revision) is not int or revision < 1 or not isinstance(checkpoint, Mapping):
                     continue
                 execution_id = step.get("execution_receipt_id")
-                receipt, validated_step = self._validated_calculator_receipt(
+                receipt, validated_step, context = self._validated_calculator_receipt(
                     conversation_id, record, checkpoint, step_id, execution_id, revision)
-                status = self._calculator_credit_status(conversation_id, receipt, validated_step, checkpoint)
+                status = self._calculator_credit_status(conversation_id, receipt, validated_step, context)
                 result[step_id] = {"status": status}
                 if status == "pending":
-                    result[step_id].update(execution_id=execution_id, expected_revision=revision - 1)
+                    expected = revision - 1 if validated_step["completed_at_revision"] == revision else revision
+                    result[step_id].update(execution_id=execution_id, expected_revision=expected)
             except Exception:
                 # Unverified or malformed evidence must never advertise a retry.
                 continue
@@ -3596,9 +3667,9 @@ class ConversationStore:
         *, recovery_only: bool = False,
     ) -> str:
         """Credit a matching durable receipt, never replay execution or mutate its checkpoint."""
-        receipt, step = self._validated_calculator_receipt(
+        receipt, step, context = self._validated_calculator_receipt(
             conversation_id, record, checkpoint, step_id, execution_id, revision)
-        prior = self._calculator_credit_status(conversation_id, receipt, step, checkpoint)
+        prior = self._calculator_credit_status(conversation_id, receipt, step, context)
         if prior == "recorded":
             return prior
         if prior == "unavailable":
@@ -3611,13 +3682,13 @@ class ConversationStore:
             # verification above supplies the same host-success meaning.
             self._record_outcome_feedback(
                 receipt=receipt, step=step, conversation_id=conversation_id,
-                conversation=checkpoint,
+                conversation=context,
                 evaluation={"met": True, "category": "verified_success",
                             "reason": "host-verified execution with durable receipt"},
             )
         except Exception:
             pass
-        status = self._calculator_credit_status(conversation_id, receipt, step, checkpoint)
+        status = self._calculator_credit_status(conversation_id, receipt, step, context)
         if status == "unavailable":
             if recovery_only:
                 raise CalculatorFeedbackUnavailableError("calculator learning feedback unavailable")
@@ -4090,7 +4161,13 @@ class ConversationStore:
             "assumptions": checkpoint.get("assumptions"),
             "completed_work": checkpoint.get("completed_work"),
             "outstanding_steps": checkpoint.get("outstanding_steps"),
-            "task_steps": checkpoint.get("task_steps") or [],
+            "task_steps": [
+                {**step, "execution_history": [
+                    {k: v for k, v in row.items() if k != "calculator_recovery"}
+                    for row in step.get("execution_history", [])
+                ]}
+                for step in _normalize_task_steps(checkpoint.get("task_steps"))
+            ],
             "next_safe_action": checkpoint.get("next_safe_action"),
             "advancement_needs_review": bool(checkpoint.get("advancement_needs_review")),
             "unresolved_questions": checkpoint.get("unresolved_questions"),

@@ -2658,7 +2658,7 @@ CONTROL_PANEL_TEMPLATE = """
                                         html += '<span>' + label + '</span>';
                                         if (feedback.status === 'pending' && /^exec_[a-f0-9]{16}$/.test(feedback.execution_id || '') &&
                                             /^step_[a-f0-9]{12}$/.test(step.step_id || '') &&
-                                            Number.isInteger(feedback.expected_revision) && feedback.expected_revision === rev - 1) {
+                                            Number.isInteger(feedback.expected_revision) && (feedback.expected_revision === rev - 1 || feedback.expected_revision === rev)) {
                                             html += '<button type="button" onclick="recoverCalculatorFeedback(\\'' +
                                                 step.step_id + '\\',' + generation + ')">Retry learning feedback only</button>';
                                         }
@@ -2989,7 +2989,7 @@ CONTROL_PANEL_TEMPLATE = """
             var feedback = (snapshot.calculatorFeedback || {})[stepId];
             if (!feedback || feedback.status !== 'pending' || !/^step_[a-f0-9]{12}$/.test(stepId) ||
                 !/^exec_[a-f0-9]{16}$/.test(feedback.execution_id || '') ||
-                !Number.isInteger(feedback.expected_revision) || feedback.expected_revision !== snapshot.revision - 1) {
+                !Number.isInteger(feedback.expected_revision) || (feedback.expected_revision !== snapshot.revision - 1 && feedback.expected_revision !== snapshot.revision)) {
                 if (saveStatus) saveStatus.textContent = 'No current recoverable calculator feedback.';
                 return;
             }

@@ -236,6 +236,11 @@ class CalculatorRecovery(unittest.TestCase):
         checkpoint=json.loads(path.read_bytes())
         # Prior canonical persisted the receipt before adding outcome metadata.
         checkpoint["last_execution_receipt"].pop("outcome",None)
+        checkpoint["task_steps"][0]["execution_history"][0].pop("calculator_recovery",None)
+        record_path=self.store._conv_path(task[0])
+        record=json.loads(record_path.read_bytes())
+        record["task_steps"][0]["execution_history"][0].pop("calculator_recovery",None)
+        record_path.write_text(json.dumps(record))
         fields={k:v for k,v in checkpoint.items() if k not in {"created_utc","revision","reason","content_sha256"}}
         checkpoint["content_sha256"]=hashlib.sha256(cc._canonical(fields).encode()).hexdigest()
         path.write_text(json.dumps(checkpoint))
@@ -283,6 +288,132 @@ class CalculatorRecovery(unittest.TestCase):
             return self.scope["api_conversation_detail"](cid)
         finally:
             self.request.method="POST"
+
+    def test_historical_recovery_after_unrelated_revisions(self):
+        for path in ("bind", "edit", "rollover", "execute"):
+            with self.subTest(path=path):
+                task=self.seed()
+                cid,step,rev=task
+                eid="exec_"+hashlib.sha256(path.encode()).hexdigest()[:16]
+                with self.fail_outcome_replace():
+                    initial,status=self.execute(task,eid)
+                self.assertEqual(status,200)
+                if path in ("bind","execute"):
+                    other=self.store.get(cid)["task_steps"][1]["step_id"]
+                    self.store.bind_operator_step(cid,step_id=other,expected_revision=rev+1,
+                        capability="calculator.labor",arguments={"hourly_rate_usd":"10","painters":1,"days":1,"hours_per_day":2})
+                    if path=="execute":
+                        _,status=self.execute((cid,other,rev+2),"exec_1111111111111111")
+                        self.assertEqual(status,200)
+                elif path=="edit":
+                    self.store.update_task_fields(cid,{"completion_condition":"New unrelated comparison target"})
+                    self.store.commit_operator_task_state(cid,expected_revision=rev+1,next_safe_action="Review other work")
+                else:
+                    self.store.append_message(cid,role="user",content="Unrelated note")
+                    self.store.write_checkpoint(cid,reason="rollover",force=True)
+                self.reopen()
+                current=self.store.get(cid)["checkpoint_revision"]
+                before=(self.store._conv_path(cid).read_bytes(),self.store._checkpoint_path(cid).read_bytes())
+                prior=self.entries()
+                self.assertNotIn("calculator_recovery",json.dumps(self.store._model_facing_checkpoint(self.store.get_checkpoint(cid))))
+                self.assertEqual(self.detail(cid)["calculator_learning_feedback"][step],
+                    {"status":"pending","execution_id":eid,"expected_revision":current})
+                with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+                    for args in ((task,eid,True,True,True),((cid,step,current-1),eid,True,True,True),
+                                 ((cid,step,current),eid,False,True,True),((cid,step,current),eid,True,False,True),
+                                 ((cid,step,current),"exec_ffffffffffffffff",True,True,True),
+                                 ((cid,step,current),eid,True,True,False)):
+                        _,denied=self.execute(*args)
+                        self.assertGreaterEqual(denied,400)
+                    self.assertEqual(self.entries(),prior)
+                    with self.fail_outcome_replace():
+                        pending,status=self.execute((cid,step,current),eid,recovery=True)
+                    self.assertEqual(status,200)
+                    self.assertEqual(pending["outcome_feedback_status"],"pending")
+                    if shutil.which("node"):
+                        bridge=subprocess.run(["node","tests/test_calculator_learning_recovery_ui.js","--bridge"],
+                            cwd=ROOT,input=json.dumps(self.detail(cid)),text=True,capture_output=True,check=True)
+                        self.body=json.loads(bridge.stdout)["body"]
+                        recovered=self.scope["api_execute_task_step"](cid,step)
+                        status=200 if not isinstance(recovered,tuple) else recovered[1]
+                    else:
+                        recovered,status=self.execute((cid,step,current),eid,recovery=True)
+                    self.assertEqual(status,200)
+                    self.assertFalse(recovered["executed"])
+                    self.assertEqual(recovered["receipt"],initial["receipt"])
+                    self.assertEqual(recovered["outcome_feedback_status"],"recorded")
+                    self.reopen()
+                    self.assertEqual(self.detail(cid)["calculator_learning_feedback"][step],{"status":"recorded"})
+                    _,status=self.execute((cid,step,current),eid,recovery=True)
+                    self.assertEqual(status,200)
+                    entries=self.entries()
+                    self.assertEqual(entries[:-1],prior)
+                    self.assertEqual(entries[-1]["receipt_id"],eid)
+                    self.assertEqual(entries[-1]["strategy_context"]["completion_condition"],"verified labor amount")
+                    self.assertTrue(self.store.recommendation_observation_matches(entries[-1]))
+                self.assertEqual(before,(self.store._conv_path(cid).read_bytes(),self.store._checkpoint_path(cid).read_bytes()))
+
+    def test_already_recorded_historical_credit_is_read_only(self):
+        cid,step,rev=self.seed()
+        _,status=self.execute((cid,step,rev))
+        self.assertEqual(status,200)
+        prior=self.entries()
+        self.store.commit_operator_task_state(cid,expected_revision=rev+1,next_safe_action="Other work")
+        self.reopen()
+        before=(self.store._conv_path(cid).read_bytes(),self.store._checkpoint_path(cid).read_bytes(),
+                self.store.outcome_store.path.read_bytes())
+        with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")), patch.object(
+                self.store.outcome_store,"ingest_receipt",side_effect=AssertionError("duplicate credit")):
+            self.assertEqual(self.detail(cid)["calculator_learning_feedback"][step],{"status":"recorded"})
+            self.assertTrue(self.store.recommendation_observation_matches(prior[0]))
+            result,status=self.execute((cid,step,rev+2),recovery=True)
+            self.assertEqual(status,200)
+            self.assertEqual(result["outcome_feedback_status"],"recorded")
+        self.assertEqual(before,(self.store._conv_path(cid).read_bytes(),self.store._checkpoint_path(cid).read_bytes(),
+                self.store.outcome_store.path.read_bytes()))
+
+    def test_historical_missing_or_damaged_proof_abstains(self):
+        cid,step,rev=self.seed()
+        with self.fail_outcome_replace():
+            self.execute((cid,step,rev))
+        self.store.commit_operator_task_state(cid,expected_revision=rev+1,next_safe_action="Review other work")
+        current=rev+2
+        paths=[self.store._conv_path(cid),self.store._checkpoint_path(cid)]
+        original=[p.read_bytes() for p in paths]
+        for mutation in ("missing","digest","receipt","context","rehashed_result","changed_description","duplicate"):
+            for p,raw in zip(paths,original):
+                obj=json.loads(raw)
+                history=obj["task_steps"][0]["execution_history"][0]
+                proof=history.get("calculator_recovery")
+                if proof is not None:
+                    if mutation=="missing": history.pop("calculator_recovery")
+                    elif mutation=="digest": proof["sha256"]="0"*64
+                    elif mutation=="receipt": proof["receipt"]["result"]="99"
+                    elif mutation=="context": proof["context"]["completion_condition"]="different"
+                    elif mutation=="rehashed_result":
+                        proof["receipt"]["result"]="99"
+                        proof["sha256"]=hashlib.sha256(cc._canonical({
+                            "conversation_id":cid,**{k:v for k,v in proof.items() if k!="sha256"}
+                        }).encode()).hexdigest()
+                    elif mutation=="changed_description":
+                        obj["task_steps"][0]["description"]="Changed table task"
+                    elif mutation=="duplicate":
+                        obj["task_steps"][0]["execution_history"].append(history.copy())
+                if p==paths[1]:
+                    fields={k:v for k,v in obj.items() if k not in {"created_utc","revision","reason","content_sha256"}}
+                    obj["content_sha256"]=hashlib.sha256(cc._canonical(fields).encode()).hexdigest()
+                p.write_text(json.dumps(obj))
+            self.reopen()
+            self.assertEqual(self.detail(cid)["calculator_learning_feedback"][step],{"status":"unavailable"})
+            _,status=self.execute((cid,step,current),recovery=True)
+            self.assertGreaterEqual(status,400)
+            self.assertEqual(self.entries(),[])
+        for p,raw in zip(paths,original): p.write_bytes(raw)
+        self.reopen()
+        self.store.reopen_operator_step(cid,step_id=step,expected_revision=current)
+        _,status=self.execute((cid,step,current+1),recovery=True)
+        self.assertGreaterEqual(status,400)
+        self.assertEqual(self.entries(),[])
 
     def test_dashboard_recovery_projection_and_explicit_retry(self):
         task=self.seed()

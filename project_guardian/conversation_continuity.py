@@ -906,29 +906,53 @@ class ConversationStore:
             ExtractionError, aggregate_record_line_items,
         )
         from project_guardian.local_documents_search import (
-            DocumentSearchError, folder_fingerprint, meets_evidence_criteria, verify_document_matches,
+            DEFAULT_MAX_EXCERPT_CHARS, DEFAULT_MAX_MATCHES, DocumentSearchError, folder_fingerprint,
+            meets_evidence_criteria, verify_document_matches,
         )
 
         by_id = {s["step_id"]: s for s in steps}
         checked = {}
 
-        def current_document(step, args):
+        def current_document(step, args, history):
             if (authorize_documents_search is not True
                     or not isinstance(documents_folder, str) or not documents_folder.strip()):
                 return False
             ref = step.get("result_reference") or {}
-            hits = ref.get("excerpts")
-            if (not isinstance(hits, list) or not 1 <= len(hits) <= 6
-                    or type(ref.get("match_count")) is not int
-                    or len(hits) != ref["match_count"]):
+            excerpts = ref.get("excerpts")
+            tail = history.get("verification_tail", [])
+            count = ref.get("match_count")
+            if (type(count) is not int or not 1 <= count <= DEFAULT_MAX_MATCHES
+                    or not isinstance(excerpts, list) or len(excerpts) != min(6, count)
+                    or not isinstance(tail, list) or len(tail) != max(0, count - 6)):
                 return False
+            # Legacy receipts with fewer retained matches than their reported
+            # count cannot prove current evidence. Reopen and search anew.
             try:
                 identity = folder_fingerprint(documents_folder)
+                if tail:
+                    # The execution row commits to every exact tail excerpt,
+                    # source hash, ordered location and original folder identity.
+                    # Reconstruct the ordinary verifier input without storing
+                    # duplicate per-match keys or digests of the same text.
+                    if any(not isinstance(row, list) or len(row) != 4
+                           or not isinstance(row[2], str)
+                           or len(row[2]) > DEFAULT_MAX_EXCERPT_CHARS + 2 for row in tail):
+                        return False
+                    proof = hashlib.sha256(_canonical([identity, tail]).encode("utf-8")).hexdigest()
+                    if history.get("verification_tail_sha256") != proof:
+                        return False
+                hits = excerpts + [
+                    {"relative_path": row[0], "line": row[1], "excerpt": row[2],
+                     "source_sha256": row[3], "folder_fingerprint": identity,
+                     "excerpt_sha256": hashlib.sha256(row[2].encode("utf-8")).hexdigest()}
+                    for row in tail
+                ]
                 if (identity != ref.get("folder_fingerprint")
                         or any(not isinstance(hit, dict)
                                or hit.get("folder_fingerprint") != identity
                                or not isinstance(hit.get("excerpt"), str)
-                               or not hit["excerpt"].strip() for hit in hits)):
+                               or len(hit["excerpt"]) > DEFAULT_MAX_EXCERPT_CHARS + 2
+                               for hit in hits)):
                     return False
                 result = verify_document_matches(documents_folder, hits, authorize_search=True)
                 return (result.get("ok") is True and result.get("verified_count") == len(hits)
@@ -1012,7 +1036,7 @@ class ConversationStore:
                         history[0].get("amount_usd") == ref.get("amount_usd")
                         == extract_amount_usd_from_required(args.get("required_substring"))
                         and history[0].get("match_count") == ref.get("match_count")
-                        and current_document(step, args))
+                        and current_document(step, args, history[0]))
                 elif all(current(dep) for dep in _dependency_ids(args)):
                     if capability in ("estimate.assemble", "compose.aggregate_usd"):
                         expected = expected_bundle(step, args)
@@ -2383,30 +2407,29 @@ class ConversationStore:
                     }
                     for m in verified.get("matches") or []
                 ][:8]
-                # Bounded verified excerpts for downstream structured extraction
-                # (no absolute paths; truncated bodies only).
+                # Keep the existing six-excerpt extraction window, plus all
+                # remaining bounded matches as verification-only evidence.
+                # Preserve the exact captured text: trimming changes its digest.
                 bounded_excerpts = []
-                for m in matches[:6]:
-                    if not isinstance(m, dict):
-                        continue
-                    excerpt = m.get("excerpt")
-                    if not isinstance(excerpt, str) or not excerpt.strip():
-                        continue
-                    text = excerpt.strip()
-                    if len(text) > 800:
-                        text = text[:800]
-                    bounded_excerpts.append(
-                        {
-                            "relative_path": m.get("relative_path"),
-                            "filename": m.get("filename"),
-                            "line": m.get("line"),
-                            "excerpt": text,
-                            "excerpt_sha256": m.get("excerpt_sha256"),
-                            "source_sha256": m.get("source_sha256"),
-                            "folder_label": verified.get("folder_label"),
-                            "folder_fingerprint": verified.get("folder_fingerprint"),
-                        }
-                    )
+                verification_tail = []
+                for index, m in enumerate(matches):
+                    hit = {
+                        "relative_path": m["relative_path"],
+                        "line": m["line"],
+                        "excerpt": m["excerpt"],
+                        "excerpt_sha256": m["excerpt_sha256"],
+                        "source_sha256": m["source_sha256"],
+                        "folder_fingerprint": verified["folder_fingerprint"],
+                    }
+                    if index < 6:
+                        bounded_excerpts.append({
+                            **hit, "filename": m["filename"],
+                            "folder_label": verified["folder_label"],
+                        })
+                    else:
+                        verification_tail.append([
+                            hit["relative_path"], hit["line"], hit["excerpt"], hit["source_sha256"],
+                        ])
                 receipt = {
                     "execution_id": execution_id,
                     "step_id": step_id,
@@ -2454,6 +2477,12 @@ class ConversationStore:
                     "verified": True,
                     "created_utc": now,
                     "checkpoint_revision": next_rev,
+                    # Store the supplemental proof once, in the execution row.
+                    # Reopening copies the result reference, never this tail.
+                    **({"verification_tail": verification_tail,
+                        "verification_tail_sha256": hashlib.sha256(_canonical([
+                            verified["folder_fingerprint"], verification_tail,
+                        ]).encode("utf-8")).hexdigest()} if verification_tail else {}),
                 }
                 persist_failure_prefix = (
                     "document search verified but completion was not durably recorded"
@@ -2792,6 +2821,9 @@ class ConversationStore:
                                 "extract evidence_step_ids must be local.documents.search"
                             )
                         raw_ex = ev.get("excerpts") or []
+                        if isinstance(raw_ex, list):
+                            raw_ex = [item for item in raw_ex[:6] if isinstance(item, dict)
+                                      and isinstance(item.get("excerpt"), str) and item["excerpt"].strip()]
                         if not isinstance(raw_ex, list) or not raw_ex:
                             raise ContinuityError(
                                 "upstream document step has no durable verified excerpts"
@@ -2937,6 +2969,9 @@ class ConversationStore:
                                 "extract_records evidence must be local.documents.search"
                             )
                         raw_ex = ev.get("excerpts") or []
+                        if isinstance(raw_ex, list):
+                            raw_ex = [item for item in raw_ex[:6] if isinstance(item, dict)
+                                      and isinstance(item.get("excerpt"), str) and item["excerpt"].strip()]
                         if not isinstance(raw_ex, list) or not raw_ex:
                             raise ContinuityError(
                                 "upstream document step has no durable verified excerpts"
@@ -4755,7 +4790,8 @@ class ConversationStore:
             "outstanding_steps": checkpoint.get("outstanding_steps"),
             "task_steps": [
                 {**step, "execution_history": [
-                    {k: v for k, v in row.items() if k != "calculator_recovery"}
+                    {k: v for k, v in row.items()
+                     if k not in {"calculator_recovery", "verification_tail", "verification_tail_sha256"}}
                     for row in step.get("execution_history", [])
                 ]}
                 for step in _normalize_task_steps(checkpoint.get("task_steps"))

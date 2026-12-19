@@ -589,3 +589,95 @@ class GoalFidelity(unittest.TestCase):
                     self.assertTrue(call("api_reopen_task_step", first)["success"])
                     self.assertEqual(self.store.get(cid)["task_steps"][2], unrelated_receipt)
                     self.assertIn(grandchild, self.store.blocked_plan_steps(self.store.get(cid)))
+
+    def test_current_full_search_match_range(self):
+        self.enable_real_admission()
+        request = self.scope["request"]
+        from project_guardian import local_documents_search as docs_module
+        for count, long_body in ((6, False), (7, False), (12, False), (12, True)):
+            with self.subTest(count=count, long_body=long_body):
+                directory = self.root / ("range-" + str(count) + ("-long" if long_body else ""))
+                directory.mkdir()
+                # A requirement and its path occur only in the last match.
+                paths = [directory / f"source-{n:02}.txt" for n in range(count)]
+                for n, path in enumerate(paths):
+                    path.write_text("  lesson " + ("required phrase" if n == count - 1 else "ordinary")
+                                    + (" " + "abcdefghij"*23 if long_body else "") + "  \n",
+                                    encoding="utf-8")
+                (directory / "review.txt").write_text("Review task", encoding="utf-8")
+                goal = "Read all lesson matches then review"
+                cid = self.store.create(objective=goal)["conversation_id"]
+                request.method = "POST"
+                self.body = {"expected_revision": 0, "plan_context": {"objective": goal, "constraints": []},
+                    "validated_steps": [{**STEP, "expected_outcome": "Read lesson matches"},
+                                        {**STEP, "expected_outcome": "Review", "depends_on": [0]}]}
+                initial = self.scope["api_conversation_task_state"](cid)
+                root, child = [s["step_id"] for s in initial["conversation"]["task_steps"]]
+                def call(route, sid, **fields):
+                    request.method = "POST"
+                    self.body = {"expected_revision": self.store.get(cid)["checkpoint_revision"], **fields}
+                    return self.scope[route](cid, sid)
+                self.assertTrue(call("api_bind_task_step", root, capability="local.documents.search",
+                    arguments={"query": "lesson", "min_matches": count, "required_substring": "required phrase",
+                               "expected_relative_path": paths[-1].name})["success"])
+                self.assertTrue(call("api_bind_task_step", child, capability="local.documents.search",
+                    arguments={"query": "Review", "expected_relative_path": "review.txt"})["success"])
+                grants = {"authorize_documents_search": True, "authorize_record_completion": True,
+                          "documents_folder": str(directory)}
+                result = call("api_execute_task_step", root, **grants)
+                self.assertTrue(result["verified"])
+                self.assertEqual(result["receipt"]["match_count"], count)
+                step = result["conversation"]["task_steps"][0]
+                self.assertEqual(len(step["result_reference"]["excerpts"]), 6)
+                self.assertEqual(len(step["execution_history"][-1].get("verification_tail", [])), count - 6)
+                facing = self.store._model_facing_checkpoint(result["checkpoint"])
+                self.assertNotIn("verification_tail", facing["task_steps"][0]["execution_history"][-1])
+                replay = {**grants, "expected_revision": result["checkpoint"]["revision"] - 1,
+                          "execution_id": result["receipt"]["execution_id"]}
+                before = self.snapshot()
+                with patch.object(docs_module, "verify_document_matches", side_effect=AssertionError("ungranted read")), \
+                     patch.object(docs_module, "folder_fingerprint", side_effect=AssertionError("ungranted folder")):
+                    self.body = {"conversation_id": cid, "step_id": root}
+                    self.assertFalse(self.scope["api_composition_evaluate_step"]()["evaluation"]["receipt_verified"])
+                if count > 6:
+                    # Missing tail or altered captured data cannot be accepted
+                    # as a smaller successful receipt.
+                    import copy
+                    for kind in ("missing", "tampered"):
+                        damaged = copy.deepcopy(result["conversation"]["task_steps"])
+                        row = damaged[0]["execution_history"][-1]
+                        if kind == "missing":
+                            row.pop("verification_tail")
+                        else:
+                            row["verification_tail"][-1][2] += " changed"
+                        with patch.object(docs_module, "verify_document_matches", side_effect=AssertionError("invalid proof read")):
+                            check = self.store._current_evidence_checker(damaged, authorize_documents_search=True,
+                                                                        documents_folder=str(directory))
+                            self.assertFalse(check(root))
+                self.body = {"conversation_id": cid, "step_id": root, **grants}
+                current = self.scope["api_composition_evaluate_step"]()["evaluation"]
+                self.assertTrue(current["receipt_verified"])
+                same = call("api_execute_task_step", root, **replay)
+                self.assertTrue(same["verified"])
+                self.assertFalse(same["executed"])
+                self.assertEqual(before, self.snapshot())
+                if long_body:
+                    # Near-maximal excerpt sizes also fit the original budget
+                    # for an initial receipt and an authorized dependent.
+                    self.assertTrue(call("api_execute_task_step", child, **grants)["verified"])
+                    continue
+                # A late match, beyond the presentation excerpt cap, gets edited.
+                if count == 7:
+                    paths[-1].unlink()
+                else:
+                    paths[-1].write_text("lesson required phrase\nchanged bytes", encoding="utf-8")
+                before = self.snapshot()
+                self.assertEqual(call("api_execute_task_step", root, **replay)[1], 400)
+                self.assertEqual(call("api_execute_task_step", child, **grants)[1], 400)
+                self.assertEqual(before, self.snapshot())
+                self.assertTrue(call("api_reopen_task_step", root)["success"])
+                paths[-1].write_text("lesson required phrase\ncorrected", encoding="utf-8")
+                again = call("api_execute_task_step", root, **grants)
+                self.assertIsInstance(again, dict, again)
+                self.assertTrue(again["verified"])
+                self.assertTrue(call("api_execute_task_step", child, **grants)["verified"])

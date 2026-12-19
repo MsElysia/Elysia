@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Read-only, standard-library preflight for offline Elysia test subsets.
+
+No third-party packages or project code are imported; no subprocess or network is used.
+A discoverable dependency is not an import/collection/test success.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import importlib.metadata as metadata
+import importlib.util
+import json
+from pathlib import Path
+import re
+import sys
+
+
+# Distribution name -> top-level import name. These are direct prerequisites,
+# not a lockfile or a guarantee of compatible transitive dependencies.
+DEPENDENCIES = {
+    "pytest": "pytest", "pytest-asyncio": "pytest_asyncio",
+    "Flask": "flask", "flask-cors": "flask_cors",
+    "Flask-SocketIO": "flask_socketio", "httpx": "httpx",
+    "fastapi": "fastapi", "starlette": "starlette", "jinja2": "jinja2",
+    "python-multipart": "multipart", "uvicorn": "uvicorn",
+    "requests": "requests", "openai": "openai", "PyYAML": "yaml",
+    "cryptography": "cryptography", "psutil": "psutil",
+    "beautifulsoup4": "bs4", "lxml": "lxml", "pyttsx3": "pyttsx3",
+    "pypdf": "pypdf", "python-docx": "docx", "reportlab": "reportlab",
+}
+PROFILES = {
+    "startup-stdlib": ((), ("tests/test_contained_startup_prewrite.py",
+                            "project_guardian/contained_startup.py")),
+    "receipt-pytest": (("pytest",), ("tests/test_document_search_receipt_freshness.py",
+                                    "tests/test_composition_outcome_feedback.py",
+                                    "project_guardian/local_documents_search.py")),
+    "review-pytest": (
+        ("pytest", "fastapi", "starlette", "httpx", "jinja2", "python-multipart"),
+        ("tests/test_review_decision_endpoints.py", "tests/test_approval_store_smoke.py",
+         "tests/test_approval_history_integrity.py", "tests/test_approval_history_missing.py",
+         "tests/test_review_queue.py", "tests/test_review_queue_smoke.py",
+         "project_guardian/ui/app.py", "project_guardian/approval_store.py",
+         "project_guardian/review_queue.py")),
+    "review-storage": (
+        ("fastapi", "starlette", "httpx", "jinja2", "python-multipart"),
+        ("tests/test_review_storage_admission.py", "project_guardian/ui/app.py",
+         "project_guardian/contained_startup.py", "project_guardian/review_queue.py",
+         "project_guardian/approval_store.py")),
+    "flask-memory": (
+        ("pytest", "Flask", "Flask-SocketIO", "requests"),
+        ("tests/test_memory_storage_refusal_contract.py", "tests/test_memory_storage_admission.py",
+         "tests/test_control_panel_restricted_runtime.py", "project_guardian/ui_control_panel.py",
+         "project_guardian/memory.py")),
+    "rc-slice": (
+        ("pytest", "pytest-asyncio", "Flask", "flask-cors", "Flask-SocketIO",
+         "cryptography", "PyYAML", "psutil", "httpx", "beautifulsoup4", "lxml",
+         "requests", "openai", "pyttsx3", "pypdf", "python-docx", "reportlab"),
+        ("requirements.txt", "requirements-documents.txt", "pytest.ini",
+         "scripts/run_windows_intel_rc_tests.py")),
+}
+
+
+def normalized(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def dependency_state(distribution: str, module: str) -> dict:
+    """Inspect discovery and metadata independently; never import the package."""
+    try:
+        discoverable = importlib.util.find_spec(module) is not None
+    except (ImportError, AttributeError, ValueError, OSError):
+        discoverable = False
+    try:
+        version = metadata.version(distribution)
+    except (metadata.PackageNotFoundError, ValueError, OSError):
+        version = None
+    # Metadata alone may be stale; import discovery alone may be a stub.
+    status = ("DISCOVERABLE" if discoverable and version else
+              "MISSING" if not discoverable and not version else "INCOMPLETE")
+    return {"module": module, "version": version, "status": status}
+
+
+def wheelhouse_state(directory: Path | None) -> tuple[str, set[str]]:
+    """List only explicitly selected local wheel filenames, never cache contents."""
+    if directory is None:
+        return "NOT_INSPECTED", set()
+    try:
+        if not directory.is_dir():
+            return "UNAVAILABLE", set()
+        candidates = set()
+        for entry in directory.iterdir():
+            # PEP 427 wheel filename: distribution-version(-build)-tags.whl.
+            # File presence does not establish compatible tags, hashes or closure.
+            stem = entry.name[:-4]
+            parts = stem.split("-")
+            if entry.name.endswith(".whl") and len(parts) in (5, 6) and entry.is_file():
+                candidates.add(normalized(parts[0]))
+        return "INSPECTED_FILENAMES_ONLY", candidates
+    except OSError:
+        return "UNAVAILABLE", set()
+
+
+def cache_directory_state(directory: Path | None) -> str:
+    """Report only cache directory presence, not resolver/package availability."""
+    if directory is None:
+        return "NOT_INSPECTED"
+    try:
+        if not directory.exists():
+            return "MISSING"
+        if not directory.is_dir():
+            return "UNAVAILABLE"
+        return "PRESENT_NOT_RESOLVED" if next(iter(directory.iterdir()), None) else "EMPTY"
+    except OSError:
+        return "UNAVAILABLE"
+
+
+def rc_required_files(root: Path) -> tuple[str, ...] | None:
+    """Use the existing RC runner's literal list without importing/executing it."""
+    try:
+        tree = ast.parse((root / "scripts/run_windows_intel_rc_tests.py").read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "RC_REQUIRED" for target in node.targets
+            ):
+                paths = ast.literal_eval(node.value)
+                if isinstance(paths, list) and paths and all(
+                    isinstance(p, str) and p.startswith("tests/") and
+                    ".." not in Path(p).parts for p in paths
+                ):
+                    return tuple(paths)
+    except (OSError, SyntaxError, ValueError, TypeError, UnicodeError):
+        pass
+    return None
+
+
+def inspect(root: Path, selected: tuple[str, ...], wheelhouse: Path | None = None,
+            cache_dir: Path | None = None) -> dict:
+    needed = {name for profile in selected for name in PROFILES[profile][0]}
+    deps = {name: dependency_state(name, DEPENDENCIES[name]) for name in sorted(needed)}
+    wheel_status, wheels = wheelhouse_state(wheelhouse)
+    for name, info in deps.items():
+        info["wheel_filename_present"] = (
+            normalized(name) in wheels if wheel_status == "INSPECTED_FILENAMES_ONLY" else None
+        )
+    profiles = {}
+    for name in selected:
+        packages, files = PROFILES[name]
+        unknown_rc_list = False
+        if name == "rc-slice":
+            rc = rc_required_files(root)
+            unknown_rc_list = rc is None
+            files += rc or ()
+        missing_files = [p for p in files if not (root / p).is_file()]
+        unavailable = [p for p in packages if deps[p]["status"] != "DISCOVERABLE"]
+        status = ("BLOCKED" if missing_files or unavailable or unknown_rc_list else
+                  "PREREQUISITES_DISCOVERABLE")
+        profiles[name] = {"status": status, "unavailable_dependencies": unavailable,
+                          "missing_source_files": missing_files,
+                          "rc_test_list_unreadable": unknown_rc_list}
+    return {
+        "python": ".".join(map(str, sys.version_info[:3])),
+        "isolated_python": bool(sys.flags.isolated),
+        "wheelhouse": wheel_status,
+        "cache_directory": cache_directory_state(cache_dir),
+        "cache_resolution": "NOT_ATTEMPTED",
+        "dependencies": deps,
+        "profiles": profiles,
+        "tests_executed": False,
+        "acceptance": "NOT_RUN",
+    }
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="Explicit disposable source checkout (default: script's checkout)")
+    parser.add_argument("--profile", choices=tuple(PROFILES), action="append",
+                        help="Check named subset(s); default: all profiles")
+    parser.add_argument("--wheelhouse", type=Path, help="Optional existing local wheel directory")
+    parser.add_argument("--cache-dir", type=Path, help="Optional known local package cache directory")
+    args = parser.parse_args(argv)
+    report = inspect(args.root, tuple(args.profile or PROFILES), args.wheelhouse, args.cache_dir)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 2 if any(p["status"] == "BLOCKED" for p in report["profiles"].values()) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

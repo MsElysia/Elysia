@@ -20,7 +20,7 @@ GitHub `main` remains protected. This workflow **does not** auto-merge `main`.
 
 ## Agent workflow (mandatory after each completed local task)
 
-1. Run relevant tests (`scripts/run_windows_intel_rc_tests.py` and/or focused pytest).
+1. Run relevant tests (`scripts/run_windows_intel_rc_tests.py` and/or focused pytest). If an offline runner's dependencies are uncertain, use the [read-only test readiness preflight](OFFLINE_TEST_READINESS.md) first; it is not test acceptance.
 2. Run secrets scan: `python -m tools.windows_sync.secrets_scan` via promote or manual review of changed files.
 3. Commit on `integration/windows-canonical` with a clear message.
 4. Push to `origin integration/windows-canonical`.

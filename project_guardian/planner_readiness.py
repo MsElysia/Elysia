@@ -21,6 +21,7 @@ _installed_names: List[str] = []
 _startup_health_ok: bool = False
 _startup_detail: str = ""
 _last_tag_recheck_ts: float = 0.0
+_model_refresh_generation: int = 0
 # After first run_startup_planner_probe return (success or fail)
 _planner_boot_probe_complete: bool = False
 _OLLAMA_BAD_TAG_SKIP_LOGGED: bool = False
@@ -433,13 +434,17 @@ def run_startup_planner_probe(*, log_tags_on_fail: bool = True) -> Dict[str, Any
 def maybe_refresh_model_install_if_stale() -> None:
     """If we previously had missing/wrong model, periodically re-list tags (light GET)."""
     global _model_installed, _installed_names, _ollama_reachable, _last_tag_recheck_ts
-    global _startup_health_ok, _startup_detail
+    global _startup_health_ok, _startup_detail, _model_refresh_generation
 
-    if _model_installed and _startup_health_ok:
-        return
     now = time.time()
-    if now - _last_tag_recheck_ts < _tag_recheck_sec():
-        return
+    with _lock:
+        if _model_installed and _startup_health_ok:
+            return
+        if now - _last_tag_recheck_ts < _tag_recheck_sec():
+            return
+        _last_tag_recheck_ts = now
+        _model_refresh_generation += 1
+        refresh_generation = _model_refresh_generation
 
     from .ollama_health import list_ollama_installed_model_names, normalize_ollama_base
     from .ollama_model_config import get_canonical_ollama_model
@@ -449,7 +454,8 @@ def maybe_refresh_model_install_if_stale() -> None:
     names, err = list_ollama_installed_model_names(base_url=base)
     need_health = False
     with _lock:
-        _last_tag_recheck_ts = now
+        if refresh_generation != _model_refresh_generation:
+            return
         if err is not None:
             _installed_names = []
             _ollama_reachable = False
@@ -471,6 +477,8 @@ def maybe_refresh_model_install_if_stale() -> None:
 
         h = verify_ollama_runtime(base, canon, timeout=12.0)
         with _lock:
+            if refresh_generation != _model_refresh_generation:
+                return
             _startup_health_ok = bool(h.ok)
             _startup_detail = (h.detail if h.ok else (h.detail or "recheck_health_fail"))[:300]
 

@@ -503,6 +503,19 @@ def _resolve_report_output_dir(requested: Optional[Any] = None) -> str:
     return str(target)
 
 
+def _acceptance_log_inside_reports(acceptance_log: Path) -> Optional[Path]:
+    """Return the resolved log path when it is a regular file inside REPORTS/."""
+    try:
+        reports_dir = (project_root / "REPORTS").resolve()
+        resolved = acceptance_log.resolve()
+        resolved.relative_to(reports_dir)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
 def _assess_eai_dry_run(
     data: Dict[str, Any],
     framework: Optional[EAISafetyFramework] = None,
@@ -1040,21 +1053,22 @@ async def run_acceptance():
                 history_filename = f"{now.strftime('%Y%m%d_%H%M%S')}_{status}_{exit_code}.json"
                 history_file = history_dir / history_filename
                 
-                # Optionally copy log file (if exists and not too large)
+                # Optionally copy log file (if it stays inside REPORTS/ and is not too large)
                 acceptance_log = project_root / "REPORTS" / "acceptance_last.log"
                 log_copied = False
                 log_too_large = False
+                resolved_log = _acceptance_log_inside_reports(acceptance_log)
                 
-                if acceptance_log.exists():
+                if resolved_log is not None:
                     try:
-                        log_size = acceptance_log.stat().st_size
+                        log_size = resolved_log.stat().st_size
                         # Cap at MAX_LOG_BYTES (1MB)
                         if log_size <= MAX_LOG_BYTES:
                             log_history_filename = history_filename.replace('.json', '.log')
                             log_history_file = history_dir / log_history_filename
                             
                             # Read and write log (atomic)
-                            log_content = acceptance_log.read_text(encoding='utf-8', errors='replace')
+                            log_content = resolved_log.read_text(encoding='utf-8', errors='replace')
                             tmp_log = log_history_file.with_suffix('.tmp')
                             tmp_log.write_text(log_content, encoding='utf-8')
                             os.replace(tmp_log, log_history_file)
@@ -1075,7 +1089,6 @@ async def run_acceptance():
                     acceptance_data["log_copied"] = True
                 
                 # Atomic write to history
-                import os
                 tmp_history = history_file.with_suffix('.tmp')
                 with open(tmp_history, 'w', encoding='utf-8') as f:
                     json.dump(acceptance_data, f, indent=2)

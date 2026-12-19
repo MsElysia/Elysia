@@ -779,6 +779,8 @@ def compose_plan_prompt(
     return (
         "Propose a short capability plan for the operator goal below. "
         "Use only listed capabilities. Do not claim authorization or invent results.\n"
+        "Use 1 to 12 steps. For depends_on use an array of up to 8 distinct "
+        "earlier step indices starting at 0. Use [] for no dependencies.\n"
         f"Available capabilities:\n{catalog}\n\n"
         f"Goal: {checked_plan_goal(goal)}\n\n"
         'Return JSON only: {"objective":"...","steps":['
@@ -837,16 +839,17 @@ def validate_proposed_plan(
         outcome = raw.get("expected_outcome")
         if not isinstance(outcome, str) or not outcome.strip():
             raise CompositionError(f"plan step {idx} expected_outcome required")
+        dependencies = raw.get("depends_on", [])
+        if (type(dependencies) is not list or len(dependencies) > 8
+                or any(type(d) is not int or not 0 <= d < idx for d in dependencies)
+                or len(set(dependencies)) != len(dependencies)):
+            raise CompositionError(f"plan step {idx} has invalid dependencies")
         validated.append(
             {
                 "order": idx,
                 "capability": cap,
                 "expected_outcome": outcome.strip()[:400],
-                "depends_on": [
-                    d
-                    for d in (raw.get("depends_on") or [])
-                    if isinstance(d, int) and 0 <= d < idx
-                ][:8],
+                "depends_on": list(dependencies),
                 "notes": str(raw.get("notes") or "")[:200],
             }
         )

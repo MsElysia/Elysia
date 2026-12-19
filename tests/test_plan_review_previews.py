@@ -24,7 +24,7 @@ def proposed(marker=MARKER):
     ]}
 
 
-class Preview(unittest.TestCase):
+class ProposalCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         path = ROOT / "project_guardian/ui_control_panel.py"
@@ -48,8 +48,7 @@ class Preview(unittest.TestCase):
         self.body = {"goal": "Compare offers for " + MARKER + ". Exclude freight.",
                      "preview_review_prompts": True, "task_class": MARKER,
                      "strategy_context": {"private": MARKER}}
-        self.generate = self.enterContext(patch.object(
-            LocalOllama, "generate", return_value=json.dumps(proposed())))
+        self.client = LocalOllama
         self.panel = types.SimpleNamespace(
             _contained_workflow_admission_failure=lambda: None,
             _conversation_store=lambda: types.SimpleNamespace(outcome_store=None))
@@ -57,6 +56,13 @@ class Preview(unittest.TestCase):
                      request=types.SimpleNamespace(get_json=lambda **kw: self.body))
         exec(self.code, scope)
         self.route = scope["api_composition_propose"]
+
+
+class Preview(ProposalCase):
+    def setUp(self):
+        super().setUp()
+        self.generate = self.enterContext(patch.object(
+            self.client, "generate", return_value=json.dumps(proposed())))
 
     def test_two_views_are_local_and_distinct(self):
         result = self.route()
@@ -103,12 +109,16 @@ class Preview(unittest.TestCase):
         self.assertNotIn("review_previews", self.route())
 
     def test_malformed_dependencies_never_appear_normalized(self):
-        for deps in [[True], [False], [0, 0], [-1], [7], "0", None, [MARKER]]:
+        for deps in [[True], [False], [0, 0], [-1], [7], "0", None, [MARKER],
+                     0, True, 1, 2.2, {}, [[]], [0] * 9]:
             sample = proposed()
             sample["steps"][1]["depends_on"] = deps
             self.generate.return_value = json.dumps(sample)
             with self.subTest(deps=deps):
-                self.assertIsNone(self.route()["review_previews"])
+                failure, status = self.route()
+                self.assertEqual(status, 422)
+                self.assertEqual(failure["error"], "plan_validation_failed")
+                self.assertNotIn("review_previews", failure)
 
     def test_only_closed_vocabulary_and_intact_contract(self):
         from project_guardian.prompts.plan_review import plan_review_previews

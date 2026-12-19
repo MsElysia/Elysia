@@ -21,7 +21,21 @@ _OPERATIONS = {
     "estimate.draft": "draft",
 }
 _MAX_BYTES = 4096
-_REVIEW_VERSION = "1.0.0"
+_REVIEW_VERSION = "2.0.0"
+
+# Keep the prompt and the host's accepted choices in sync. Model prose
+# never becomes a recommendation, an instruction or a future prompt.
+REASONS = {
+    "missing_input": "Confirm every required input is available.",
+    "prerequisites": "Check that the prerequisite steps supply the expected outputs.",
+    "duplicate_work": "Check whether an earlier step already does this work.",
+}
+CHECKS = {
+    "source_match": "Compare the result with the original sources.",
+    "completeness": "Check for missing items and any exclusions in the original request.",
+    "duplicate_inputs": "Check whether the same input was counted twice.",
+    "recalculate": "Recalculate independently from the original amounts and units.",
+}
 
 
 def _plan_shape(proposal, validated):
@@ -61,7 +75,9 @@ def _preview(role, task, context, contract):
         "planner", role, task_text=task, context=context,
         extra_rules=["Review structure only. You have no underlying records or user request.",
                      "Give advice only. Do not execute or claim approval.",
-                     "If details are insufficient, defer. Return one JSON object."],
+                     "Return exactly the three named fields as one JSON object. "
+                     "For check, choose one allowed value per field. If details are "
+                     "insufficient, use defer and set both other fields to null."],
         output_schema=contract,
     )
     text = profile["prompt_text"]
@@ -75,24 +91,30 @@ def _preview(role, task, context, contract):
 
 def plan_review_previews(proposal, validated):
     """Build independent, bounded drafts without changing the local plan."""
-    shape = _plan_shape(proposal, validated)
+    return _drafts_for_shape(_plan_shape(proposal, validated))
+
+
+def _drafts_for_shape(shape):
     if not shape:
         return None
     sequencing = _preview(
         "orchestrator",
         "Which step deserves a prerequisite check first? Use only the displayed "
-        "step numbers. Consider missing inputs and duplicated work.",
+        "step numbers. Use prerequisites only for a step with dependencies. "
+        "Use duplicate_work only for a repeated operation.",
         {"steps": shape},
-        {"decision": "check or defer", "step": "one integer or null", "reason": "brief"},
+        {"decision": "check or defer", "step": "one integer or null",
+         "reason": " or ".join(REASONS) + " or null"},
     )
     # The critic needs neither the proposed sequence nor the first reviewer's view.
     verification = _preview(
         "critic",
         "Identify one likely source of error and an independent way to catch it "
-        "before accepting the result. Choose one of the listed operations.",
+        "before accepting the result. Choose one of the listed operations. "
+        "Use recalculate only for a sum or cost calculation.",
         {"operations": sorted({s["operation"] for s in shape})},
         {"decision": "check or defer", "operation": "one listed operation or null",
-         "check": "brief"},
+         "check": " or ".join(CHECKS) + " or null"},
     )
     if not sequencing or not verification:
         return None

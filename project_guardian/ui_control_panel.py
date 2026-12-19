@@ -639,14 +639,26 @@ CONTROL_PANEL_TEMPLATE = """
                                         <button type="button" onclick="rankCapabilitiesForGoal()">Show recommendations</button>
                                         <button type="button" onclick="applyValidatedPlanToTaskState()">Apply validated steps to task state</button>
                                     </div>
+                                    <fieldset style="margin: 0 0 10px; padding: 10px;">
+                                        <legend>Optional local review</legend>
+                                        <p style="margin: 0 0 8px;">Two extra local calls. The planner reviews step order. The checker sees only operation types. Neither can approve or run the plan.</p>
+                                        <label for="plan-review-checker">Checker</label>
+                                        <select id="plan-review-checker">
+                                            <option value="">Use the planner model again</option>
+                                        </select>
+                                        <button type="button" id="plan-review-list" onclick="loadPlanCheckers()">List installed models</button>
+                                        <button type="button" id="plan-review-run" onclick="proposeCapabilityPlan(true)">Propose and review locally</button>
+                                        <div id="plan-review-result" role="status" style="white-space: pre-wrap; margin-top: 6px;"></div>
+                                    </fieldset>
                                     <div id="plan-ranking-view" style="font-size: 12px; margin-bottom: 8px; white-space: pre-wrap;"></div>
                                     <div id="plan-validated-view" style="font-size: 12px; margin-bottom: 8px; max-height: 220px; overflow: auto; white-space: pre-wrap; background: #0f172a; padding: 8px; border-radius: 6px;"></div>
                                     <details id="plan-review-preview" hidden style="margin-bottom: 10px;">
-                                        <summary style="cursor: pointer;">Preview two AI review prompts</summary>
-                                        <p>Local drafts only. Neither prompt has been sent. Your goal and source text stay out of these drafts. Even the pattern of steps can reveal sensitive details.</p>
+                                        <summary style="cursor: pointer;">Inspect both local review prompts</summary>
+                                        <p id="plan-review-mode"></p>
+                                        <p>Your goal and source text stay out of these prompts. Even the pattern of steps can reveal sensitive details.</p>
                                         <label for="plan-order-prompt">Planner · operations and dependencies</label>
                                         <textarea id="plan-order-prompt" readonly rows="7" style="width: 100%;"></textarea>
-                                        <label for="plan-check-prompt">Independent checker · operation types only</label>
+                                        <label for="plan-check-prompt">Checker · operation types only</label>
                                         <textarea id="plan-check-prompt" readonly rows="7" style="width: 100%;"></textarea>
                                     </details>
                                     <p style="font-size: 12px; margin: 6px 0;">Selected step for evaluate/replan: <code id="plan-selected-step">none</code></p>
@@ -2049,6 +2061,10 @@ CONTROL_PANEL_TEMPLATE = """
         window.setDocumentReviewConversation = function(id) {
             if (window._activeConversationId !== id) {
                 window.invalidateDocumentAssociationReviews();
+                var goal = document.getElementById('plan-goal-input');
+                var previousObjective = document.getElementById('task-state-objective');
+                if (goal) goal.value = '';
+                if (previousObjective) previousObjective.textContent = '—';
                 if (window._planGoalChanged) window._planGoalChanged();
             }
             window._activeConversationId = id;
@@ -3270,10 +3286,61 @@ CONTROL_PANEL_TEMPLATE = """
         window._selectedPlanStepId = '';
         window._selectedPlanStepConversationId = '';
         window._recommendationGeneration = 0;
-        window._showPlanReview = function(preview) {
+        window.loadPlanCheckers = function() {
+            var select = document.getElementById('plan-review-checker');
+            var button = document.getElementById('plan-review-list');
+            if (!select || !button || button.disabled) return;
+            button.disabled = true;
+            button.textContent = 'Checking local models…';
+            containedWorkflowFetch('/api/local-model/capabilities')
+                .then(function(r) { return r.json(); })
+                .then(function(data) {
+                    var lm = data.ok && data.local_model;
+                    if (!lm || !Array.isArray(lm.installed_models)) throw new Error();
+                    var previous = select.value;
+                    var names = lm.installed_models.filter(function(name) {
+                        return typeof name === 'string' && name !== lm.model;
+                    });
+                    select.options.length = 1;
+                    names.forEach(function(name) { select.add(new Option(name, name)); });
+                    if (previous && names.indexOf(previous) < 0) {
+                        select.add(new Option(previous + ' (no longer listed)', previous));
+                    }
+                    select.value = previous;
+                    button.textContent = names.length ? 'Refresh models' : 'No other models · retry';
+                })
+                .catch(function() { button.textContent = 'List unavailable · retry'; })
+                .finally(function() { button.disabled = false; });
+        };
+
+        window._reviewSummary = function(review) {
+            if (!review) return '';
+            if (review.status === 'unsupported') return 'Plan shape unsupported. No review calls made.';
+            var lines = [review.same_model_name ?
+                'Both roles use the same model. Treat these as related suggestions.' :
+                'Different local model names selected. Check suggestions against your sources.'];
+            function describe(label, result) {
+                var status = {deferred: 'Deferred. More evidence needed.',
+                    unavailable: 'Local model unavailable. No substitute used.',
+                    invalid: 'Reply rejected. Check this part manually.'};
+                var name = result.model ? ' (' + result.model + ')' : '';
+                lines.push(label + name + ' — ' +
+                    (result.status === 'check' ? result.advice : status[result.status]));
+            }
+            describe('Order', review.sequencing);
+            describe('Checker', review.verification);
+            return lines.join('\\n');
+        };
+
+        window._showPlanReview = function(preview, review) {
             var panel = document.getElementById('plan-review-preview');
             var order = document.getElementById('plan-order-prompt');
             var check = document.getElementById('plan-check-prompt');
+            var result = document.getElementById('plan-review-result');
+            var mode = document.getElementById('plan-review-mode');
+            if (result) result.textContent = window._reviewSummary(review);
+            if (mode) mode.textContent = !preview ? '' : review ?
+                'Review requested locally using these prompts.' : 'Preview only. No review calls made.';
             if (!panel || !order || !check) return;
             var a = preview && preview.sequencing && preview.sequencing.text;
             var b = preview && preview.verification && preview.verification.text;
@@ -3285,6 +3352,7 @@ CONTROL_PANEL_TEMPLATE = """
         window._planGoalChanged = function() {
             window._planValidated = null;
             window._planOwner = null;
+            window._planStatus('');
             window._invalidateRecommendation();
             var result = document.getElementById('plan-validated-view');
             if (result) result.textContent = '';
@@ -3316,7 +3384,11 @@ CONTROL_PANEL_TEMPLATE = """
             window._planStatus('Selected step ' + (window._selectedPlanStepId || 'none') + ' for evaluate/replan.');
         };
 
-        window.proposeCapabilityPlan = function() {
+        window.proposeCapabilityPlan = function(withReview) {
+            var run = withReview === true;
+            var button = document.getElementById('plan-review-run');
+            var select = document.getElementById('plan-review-checker');
+            if (run && button && button.disabled) return;
             var goalEl = document.getElementById('plan-goal-input');
             var objEl = document.getElementById('task-state-objective');
             var goal = ((goalEl && goalEl.value) || (objEl && objEl.textContent) || '').trim();
@@ -3337,12 +3409,20 @@ CONTROL_PANEL_TEMPLATE = """
                     goal === ((goalEl && goalEl.value) || (objEl && objEl.textContent) || '').trim();
             };
             window._planValidated = null;
-            window._planStatus('Proposing plan via local model (not an execution grant)...');
+            window._planOwner = null;
+            var payload = {goal: goal, preview_review_prompts: true};
+            if (run) {
+                payload.run_local_reviews = true;
+                if (select && select.value) payload.checker_model = select.value;
+                if (button) button.disabled = true;
+                if (select) select.disabled = true;
+            }
+            window._planStatus(run ? 'Proposing and reviewing locally…' : 'Proposing plan via local model (not an execution grant)...');
             if (view) view.textContent = 'Working...';
             containedWorkflowFetch('/api/composition/propose', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ goal: goal, preview_review_prompts: true })
+                body: JSON.stringify(payload)
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
@@ -3356,7 +3436,7 @@ CONTROL_PANEL_TEMPLATE = """
                     }
                     window._planValidated = data.validated || null;
                     window._planOwner = {id: previewConversation, goal: goal};
-                    window._showPlanReview(data.review_previews);
+                    window._showPlanReview(data.review_previews, data.local_review);
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
                     lines.push('Executable: ' + String((data.validated || {}).executable === true));
@@ -3395,7 +3475,14 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Plan validated. Apply to task state, then authorize each step separately.');
                 })
                 .catch(function(err) {
-                    if (currentPlan()) window._planStatus('Propose failed: ' + err);
+                    if (currentPlan()) {
+                        if (view) view.textContent = '';
+                        window._planStatus('Propose failed: ' + err);
+                    }
+                })
+                .finally(function() {
+                    if (run && button) button.disabled = false;
+                    if (run && select) select.disabled = false;
                 });
         };
 
@@ -5727,6 +5814,8 @@ class UIControlPanel:
             if denial is not None:
                 return denial
             data = request.get_json(silent=True) or {}
+            if not isinstance(data, dict):
+                return jsonify({"success": False, "error": "object required"}), 400
             goal = str(data.get("goal") or "").strip()
             if not goal:
                 return jsonify({"success": False, "error": "goal required"}), 400
@@ -5739,6 +5828,7 @@ class UIControlPanel:
                 validate_proposed_plan,
             )
             from project_guardian.local_memory_chat import (
+                ChatBoundaryError,
                 LocalOllama,
                 configured_local_model_name,
             )
@@ -5754,6 +5844,15 @@ class UIControlPanel:
                     "success": False,
                     "error": "local_model_not_configured",
                 }), 503
+            run_reviews = data.get("run_local_reviews") is True
+            if run_reviews:
+                checker = data.get("checker_model", model_name)
+                try:
+                    LocalOllama(checker)  # Validate the name without contacting a model.
+                    if "://" in checker:
+                        raise ChatBoundaryError("model name required")
+                except ChatBoundaryError:
+                    return jsonify({"success": False, "error": "invalid_checker_model"}), 400
             outcome_store = None
             task_class = (
                 str(data["task_class"]).strip()[:80]
@@ -5829,10 +5928,12 @@ class UIControlPanel:
                     "proposed": proposed,
                     "note": "Model proposals are not trusted until validated.",
                 }), 422
-            # Build on this host only. No adapter, transport, tool or second
-            # model call. Older clients keep the same response shape.
+            # Caller-supplied drafts, routing hints and replies are never used.
             preview = {}
-            if data.get("preview_review_prompts") is True:
+            if run_reviews:
+                from project_guardian.local_plan_review import review_local_plan
+                preview = review_local_plan(proposed, validated, model_name, checker)
+            elif data.get("preview_review_prompts") is True:
                 from project_guardian.prompts.plan_review import plan_review_previews
                 preview["review_previews"] = plan_review_previews(proposed, validated)
             return jsonify({

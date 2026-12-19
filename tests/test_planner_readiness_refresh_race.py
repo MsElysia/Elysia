@@ -24,12 +24,22 @@ class PlannerReadinessRefreshRaceTests(unittest.TestCase):
             step = self.inventory_steps.pop(0)
             return step() if callable(step) else step
 
-        def verify(base_url: str, model: str, *, timeout: float):
+        def verify(
+            base_url: str,
+            model: str,
+            *,
+            timeout: float,
+            admission_check=None,
+            require_tags_success: bool = False,
+        ):
             self.health_calls += 1
             self.assertEqual(
                 (base_url, model, timeout),
                 ("http://local.invalid", "mistral:7b", 12.0),
             )
+            self.assertTrue(require_tags_success)
+            self.assertIsNotNone(admission_check)
+            self.assertTrue(admission_check())
             step = self.health_steps.pop(0)
             return step() if callable(step) else step
 
@@ -195,6 +205,59 @@ class PlannerReadinessRefreshRaceTests(unittest.TestCase):
         self.assertFalse(snapshot["startup_health_ok"])
         self.assertEqual(snapshot["startup_detail"], "new_health_failure")
         self.assertEqual((self.inventory_calls, self.health_calls), (2, 2))
+
+    def test_newer_inventory_error_prevents_obsolete_probe_admission(self) -> None:
+        self.inventory_steps = [
+            (["mistral:7b"], None),
+            ([], "tags_http_503"),
+        ]
+        self.health_steps = [self.health(True, "obsolete_health_success")]
+        interleaved = False
+
+        def interleave_on_log(message, *args):
+            nonlocal interleaved
+            if not interleaved and "Re-verifying Ollama health" in str(message):
+                interleaved = True
+                self.now += 121.0
+                readiness.maybe_refresh_model_install_if_stale()
+
+        with mock.patch.object(readiness.logger, "info", side_effect=interleave_on_log):
+            readiness.maybe_refresh_model_install_if_stale()
+
+        snapshot = self.snapshot()
+        self.assertFalse(snapshot["ollama_reachable"])
+        self.assertFalse(snapshot["model_installed"])
+        self.assertFalse(snapshot["startup_health_ok"])
+        self.assertEqual(snapshot["startup_detail"], "tags_http_503")
+        self.assertEqual((self.inventory_calls, self.health_calls), (2, 0))
+
+    def test_newer_exact_success_is_only_probe_admitted_after_log_pause(self) -> None:
+        self.inventory_steps = [
+            (["mistral:7b"], None),
+            (["mistral:7b"], None),
+        ]
+        self.health_steps = [
+            self.health(True, "new_health_success"),
+            self.health(False, "obsolete_health_failure"),
+        ]
+        interleaved = False
+
+        def interleave_on_log(message, *args):
+            nonlocal interleaved
+            if not interleaved and "Re-verifying Ollama health" in str(message):
+                interleaved = True
+                self.now += 121.0
+                readiness.maybe_refresh_model_install_if_stale()
+
+        with mock.patch.object(readiness.logger, "info", side_effect=interleave_on_log):
+            readiness.maybe_refresh_model_install_if_stale()
+
+        snapshot = self.snapshot()
+        self.assertTrue(snapshot["ollama_reachable"])
+        self.assertTrue(snapshot["model_installed"])
+        self.assertTrue(snapshot["startup_health_ok"])
+        self.assertEqual(snapshot["startup_detail"], "new_health_success")
+        self.assertEqual((self.inventory_calls, self.health_calls), (2, 1))
 
 
 if __name__ == "__main__":

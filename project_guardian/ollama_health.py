@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,9 @@ def verify_ollama_runtime(
     base_url: Optional[str] = None,
     model: Optional[str] = None,
     timeout: float = 12.0,
+    *,
+    admission_check: Optional[Callable[[], bool]] = None,
+    require_tags_success: bool = False,
 ) -> OllamaHealthResult:
     """
     Probe Ollama: GET /api/tags, then POST /api/chat, then POST /api/generate if chat returns 404.
@@ -113,6 +116,15 @@ def verify_ollama_runtime(
     base = normalize_ollama_base(base_url)
     chat_url = f"{base}/api/chat"
     gen_url = f"{base}/api/generate"
+
+    def probe_admitted() -> bool:
+        if admission_check is None:
+            return True
+        try:
+            return bool(admission_check())
+        except Exception as e:
+            logger.warning("[Ollama] probe admission check failed closed: %s", e)
+            return False
     try:
         from .planner_readiness import should_short_circuit_verify_ollama_for_bad_tag
 
@@ -152,6 +164,27 @@ def verify_ollama_runtime(
             tags_st,
             base,
         )
+        if require_tags_success:
+            return OllamaHealthResult(
+                ok=False,
+                base_url=base,
+                chat_url=chat_url,
+                generate_url=gen_url,
+                prefer_generate=False,
+                detail=f"tags_http_{tags_st}",
+                tags_status=tags_st,
+            )
+
+    if not probe_admitted():
+        return OllamaHealthResult(
+            ok=False,
+            base_url=base,
+            chat_url=chat_url,
+            generate_url=gen_url,
+            prefer_generate=False,
+            detail="probe_superseded",
+            tags_status=tags_st,
+        )
 
     # Try /api/chat
     chat_ok = False
@@ -187,6 +220,17 @@ def verify_ollama_runtime(
         )
 
     # Try /api/generate (older layouts, proxies, some custom servers)
+    if not probe_admitted():
+        return OllamaHealthResult(
+            ok=False,
+            base_url=base,
+            chat_url=chat_url,
+            generate_url=gen_url,
+            prefer_generate=False,
+            detail="probe_superseded",
+            tags_status=tags_st,
+        )
+
     gen_ok = False
     try:
         gr = requests.post(

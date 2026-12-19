@@ -23,9 +23,19 @@ class PlannerReadinessRefreshTests(unittest.TestCase):
             self.assertEqual(base_url, "http://local.invalid")
             return self.inventory
 
-        def verify(base_url: str, model: str, *, timeout: float):
+        def verify(
+            base_url: str,
+            model: str,
+            *,
+            timeout: float,
+            admission_check=None,
+            require_tags_success: bool = False,
+        ):
             self.health_calls += 1
             self.assertEqual((base_url, model, timeout), ("http://local.invalid", "mistral:7b", 12.0))
+            self.assertTrue(require_tags_success)
+            self.assertIsNotNone(admission_check)
+            self.assertTrue(admission_check())
             return self.health_result
 
         health_module.list_ollama_installed_model_names = list_names

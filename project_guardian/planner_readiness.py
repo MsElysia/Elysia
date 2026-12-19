@@ -475,7 +475,24 @@ def maybe_refresh_model_install_if_stale() -> None:
         logger.info("[PlannerReadiness] Re-verifying Ollama health (model in tags, startup health was not ok)")
         from .ollama_health import verify_ollama_runtime
 
-        h = verify_ollama_runtime(base, canon, timeout=12.0)
+        def refresh_probe_admitted() -> bool:
+            with _lock:
+                return bool(
+                    refresh_generation == _model_refresh_generation
+                    and _ollama_reachable
+                    and _model_installed
+                    and exact_ollama_tag_installed(canon, _installed_names)
+                )
+
+        if not refresh_probe_admitted():
+            return
+        h = verify_ollama_runtime(
+            base,
+            canon,
+            timeout=12.0,
+            admission_check=refresh_probe_admitted,
+            require_tags_success=True,
+        )
         with _lock:
             if refresh_generation != _model_refresh_generation:
                 return

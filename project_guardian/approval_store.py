@@ -7,8 +7,11 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, TYPE_CHECKING
 from dataclasses import dataclass, asdict
+
+if TYPE_CHECKING:
+    from .review_queue import ReviewQueue
 
 
 class ApprovalHistoryUnavailable(RuntimeError):
@@ -250,19 +253,37 @@ class ApprovalStore:
         
         return True
     
-    def get_approval(self, request_id: str) -> Optional[ApprovalRecord]:
+    def get_approval(self, request_id: str, *, review_queue: Optional["ReviewQueue"] = None) -> Optional[ApprovalRecord]:
         """
         Get approval record for a request.
         
         Args:
             request_id: Request ID to look up
+            review_queue: Optional durable review evidence at the decision boundary.
+                Require complete history for existing terminal reviews.
             
         Returns:
             ApprovalRecord or None if not found; raises ApprovalHistoryUnavailable
             if authoritative history cannot be read
         """
         store = self._load_store()
-        
+
+        if review_queue is not None:
+            # A missing file or valid but incomplete map cannot be treated as
+            # a fresh store when the durable queue records earlier decisions.
+            # The strict fold also prevents damaged queue data from falsely
+            # proving first use. Never synthesize records from the queue.
+            try:
+                reviews = review_queue.list_requests()
+            except (OSError, ValueError, RecursionError) as exc:
+                raise ApprovalHistoryUnavailable("Review history unavailable") from exc
+            for review in reviews:
+                if review.status == "pending":
+                    continue
+                record = store.get(review.request_id)
+                if record is None or record["approved"] is not (review.status == "approved"):
+                    raise ApprovalHistoryUnavailable("Approval history requires reconciliation")
+
         if request_id not in store:
             return None
         

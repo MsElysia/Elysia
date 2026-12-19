@@ -756,7 +756,7 @@ async def review_detail(request: Request, request_id: str):
     # Check if already approved/denied
     approval = None
     try:
-        approval = approval_store.get_approval(request_id)
+        approval = approval_store.get_approval(request_id, review_queue=review_queue)
     except ApprovalHistoryUnavailable as exc:
         raise HTTPException(status_code=503, detail="Approval history unavailable; restore verified history before retrying") from exc
     except Exception:
@@ -798,7 +798,7 @@ async def approve_review(request_id: str, notes: str = Form(""), approver: str =
         req = review_queue.get_request(request_id)
         if not req:
             raise HTTPException(status_code=404, detail="Review request not found")
-        if req.status != "pending" or approval_store.get_approval(request_id) is not None:
+        if req.status != "pending" or approval_store.get_approval(request_id, review_queue=review_queue) is not None:
             raise HTTPException(status_code=400, detail="Request already approved/denied")
 
         # Persist the queue decision first. Queue status alone grants no
@@ -852,7 +852,7 @@ async def deny_review(request_id: str, notes: str = Form(""), approver: str = Fo
         req = review_queue.get_request(request_id)
         if not req:
             raise HTTPException(status_code=404, detail="Review request not found")
-        if req.status != "pending" or approval_store.get_approval(request_id) is not None:
+        if req.status != "pending" or approval_store.get_approval(request_id, review_queue=review_queue) is not None:
             raise HTTPException(status_code=400, detail="Request already approved/denied")
 
         # Do not create an authority record for a rejected queue transition.

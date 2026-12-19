@@ -59,7 +59,9 @@ def test_review_list_latest_projection_and_filters(listing):
     pending, approved, denied = [queue.enqueue("WebReader", "network_access",
                                     {"target": f"target-{i}"}) for i in range(3)]
     assert queue.update_status(approved, "approved", "reviewer-a", "reviewed")
-    assert store.approve(approved, queue.get_request(approved).context, "reviewer-a", "reviewed")
+    assert store.approve(approved, approver="reviewer-a", notes="reviewed",
+                         context=queue.get_request(approved).context)
+    assert store.is_approved(approved, context=queue.get_request(approved).context)
     assert queue.update_status(denied, "denied", "reviewer-b", "reviewed")
     assert store.deny(denied, "reviewer-b", "reviewed")
     before = snapshot(queue, store)
@@ -90,7 +92,8 @@ def test_queue_state_is_not_authority(listing):
     terminal = queue.enqueue("WebReader", "network_access", {"target": "one"})
     pending = queue.enqueue("WebReader", "network_access", {"target": "two"})
     assert queue.update_status(terminal, "approved", "reviewer")
-    assert store.approve(pending, queue.get_request(pending).context, "reviewer")
+    assert store.approve(pending, approver="reviewer", context=queue.get_request(pending).context)
+    assert store.is_approved(pending, context=queue.get_request(pending).context)
     before = snapshot(queue, store)
     approved = get(app, "approved")
     assert approved.status_code == 200 and terminal in approved.text and pending not in approved.text

@@ -1347,7 +1347,8 @@ def _review_memory_answer(question, answer, citations, bundle, current_facts):
     refs = _structured_answer_refs(citations, bundle.get("evidence") or [], current_facts)
     needs_source = _MEMORY_LOOKUP.search(question) or _MEMORY_CLAIM.search(answer)
     if (bundle.get("project_ambiguity") or {}).get("requires_clarification") and (needs_source or refs):
-        return "Which project do you mean? I need that to check the right saved information.", None
+        return ("Which project do you mean? Please repeat your original question and include "
+                '"project [name]" so I can check the right saved information.'), None
     if (refs is None or (refs and bundle.get("no_memory_support"))
             or (needs_source and not refs) or (refs and _unsupported_numbers(answer, refs))):
         return ("I couldn't verify that answer against the current memory evidence. "

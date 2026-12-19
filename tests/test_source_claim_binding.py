@@ -1,0 +1,131 @@
+"""Real verified document -> synthesis -> persisted outcome, with synthetic model replies."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if "project_guardian" not in sys.modules:
+    package = types.ModuleType("project_guardian")
+    package.__path__ = [str(ROOT / "project_guardian")]
+    sys.modules["project_guardian"] = package
+
+from project_guardian.conversation_continuity import ConversationStore, ContinuityError
+from project_guardian.local_documents_search import folder_fingerprint
+from project_guardian.capability_composition import DEFAULT_DRAFT_BANNER
+
+
+class Model:
+    def __init__(self, drafts):
+        self.drafts = drafts
+        self.calls = 0
+
+    def generate(self, messages, **kwargs):
+        self.calls += 1
+        return json.dumps({"draft": self.drafts[min(self.calls - 1, len(self.drafts) - 1)]})
+
+
+class SourceClaimBinding(unittest.TestCase):
+    def exercise(self, rows, correct, wrong, *, correct_retry=False):
+        with tempfile.TemporaryDirectory() as td, patch("socket.socket.connect", side_effect=AssertionError("offline only")):
+            root = Path(td)
+            docs = root / "docs"
+            docs.mkdir()
+            for filename, content, _, _ in rows:
+                (docs / filename).write_text(content, encoding="utf-8")
+            store = ConversationStore(root / "conversations")
+            cid = store.create(objective="Summarize verified sources")["conversation_id"]
+            state = store.commit_operator_task_state(
+                cid, expected_revision=0, outstanding_steps=["Search A", "Search B", "Summary"],
+                next_safe_action="Search A")["conversation"]
+            ids = [s["step_id"] for s in state["task_steps"]]
+            for sid, (filename, _, query, phrase) in zip(ids, rows):
+                bound = store.bind_operator_step(
+                    cid, expected_revision=state["checkpoint_revision"], step_id=sid,
+                    capability="local.documents.search", arguments={
+                        "query": query, "required_substring": phrase, "expected_relative_path": filename,
+                        "folder_label": docs.name, "folder_fingerprint": folder_fingerprint(str(docs)),
+                        "min_matches": 1})
+                state = store.execute_verified_bound_step(
+                    cid, step_id=sid, expected_revision=bound["conversation"]["checkpoint_revision"],
+                    authorize_documents_search=True, authorize_record_completion=True,
+                    documents_folder=str(docs))["conversation"]
+            state = store.bind_operator_step(
+                cid, step_id=ids[-1], expected_revision=state["checkpoint_revision"],
+                capability="compose.synthesize", arguments={"evidence_step_ids": ids[:2],
+                    "required_phrases": [row[0] for row in rows]})["conversation"]
+            model = Model([wrong, correct] if correct_retry else [wrong])
+            opts = dict(step_id=ids[-1], expected_revision=state["checkpoint_revision"],
+                        authorize_compose_synthesize=True, authorize_record_completion=True)
+            if correct_retry:
+                result = store.execute_verified_bound_step(cid, draft_model=model, **opts)
+                self.assertEqual(result["conversation"]["estimate_draft"]["text"], correct)
+                self.assertEqual(model.calls, 2)
+            else:
+                with self.assertRaises(ContinuityError):
+                    store.execute_verified_bound_step(cid, draft_model=model, **opts)
+                self.assertEqual(model.calls, 2)
+                store = ConversationStore(root / "conversations")
+                retained = store.get(cid)
+                self.assertEqual(retained["checkpoint_revision"], state["checkpoint_revision"])
+                self.assertFalse(retained.get("estimate_draft"))
+                self.assertEqual(retained["task_steps"][-1]["status"], "pending")
+                self.assertEqual(retained["task_steps"][:2], state["task_steps"][:2])
+                entries = json.loads(store.outcome_store.path.read_text())["entries"]
+                self.assertFalse(any(e["capability"] == "compose.synthesize" and e.get("success") is True for e in entries))
+                good = Model([correct])
+                result = store.execute_verified_bound_step(cid, draft_model=good, **opts)
+                self.assertEqual(good.calls, 1)
+            self.assertTrue(result["verified"])
+            self.assertFalse(result["conversation"]["estimate_draft"]["approved"])
+            reopened = ConversationStore(root / "conversations")
+            self.assertEqual(reopened.get(cid)["estimate_draft"]["text"], correct)
+            entries = [e for e in json.loads(reopened.outcome_store.path.read_text())["entries"] if e["capability"] == "compose.synthesize"]
+            self.assertEqual(len([e for e in entries if e.get("success") is True]), 1)
+
+    def test_event_amounts(self):
+        rows = [("venue.md", "Venue rental USD 850.00", "venue rental", "850.00"),
+                ("catering.md", "Catering quote USD 1200.00", "catering quote", "1200.00")]
+        self.exercise(rows, DEFAULT_DRAFT_BANNER + "\nvenue.md: USD 850.00; catering.md: USD 1200.00.",
+                      DEFAULT_DRAFT_BANNER + "\nvenue.md: USD 1200.00; catering.md: USD 850.00.")
+
+    def test_research_findings(self):
+        rows = [("alpha.md", "Blue jays prefer oak nesting sites.", "oak nesting", "oak nesting sites"),
+                ("beta.md", "Blue jays prefer pine nesting sites.", "pine nesting", "pine nesting sites")]
+        self.exercise(rows, DEFAULT_DRAFT_BANNER + "\nalpha.md reports oak nesting sites; beta.md reports pine nesting sites.",
+                      DEFAULT_DRAFT_BANNER + "\nalpha.md reports pine nesting sites; beta.md reports oak nesting sites.")
+
+    def test_pair_contract_rejects_unsupported_clauses_and_split_hits(self):
+        from project_guardian.capability_composition import (
+            CompositionError, bound_source_claims, verify_bound_source_claims)
+        pairs = [{"source": "a.md", "claim": "oak", "amount_usd": None, "labels": []},
+                 {"source": "b.md", "claim": "pine", "amount_usd": None, "labels": []}]
+        verify_bound_source_claims("a.md reports oak; b.md: pine.", pairs)
+        for text in ("a.md: pine; b.md: oak", "a.md: oak; b.md: pine; a.md: pine",
+                     "a.md does not report oak; b.md: pine", "a.md: oak and b.md: pine",
+                     "a.md: oak; pine", "a.md: oakland; b.md: pine",
+                     "oak; pine; a.md; b.md"):
+            with self.subTest(text=text), self.assertRaises(CompositionError):
+                verify_bound_source_claims(text, pairs)
+        step = {"step_id": "a", "arguments": {"expected_relative_path": "a.md",
+                "required_substring": "8.00"}}
+        evidence = {"step_id": "a", "capability": "local.documents.search", "amount_usd": "8.00",
+                    "excerpts": [{"relative_path": "a.md", "excerpt": "USD 18.00"},
+                                 {"relative_path": "b.md", "excerpt": "USD 8.00"}]}
+        with self.assertRaises(CompositionError):
+            bound_source_claims([step], [evidence])
+        evidence["excerpts"][0]["excerpt"] = "USD 8.00"
+        self.assertEqual(bound_source_claims([step], [evidence])[0]["source"], "a.md")
+
+    def test_inventory_correct_retry(self):
+        rows = [("case.md", "Case unit cost USD 14.00", "case cost", "14.00"),
+                ("crate.md", "Crate unit cost USD 28.00", "crate cost", "28.00")]
+        self.exercise(rows, DEFAULT_DRAFT_BANNER + "\ncase.md: 14.00; crate.md: 28.00.",
+                      DEFAULT_DRAFT_BANNER + "\ncase.md: 28.00; crate.md: 14.00.", correct_retry=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

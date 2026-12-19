@@ -17,7 +17,8 @@ const fixture={success:true,conversation:{conversation_id:cid,checkpoint_revisio
     outstanding_steps:[],task_steps:[{step_id:step,status:'completed',capability:'calculator.labor'},
         {step_id:other,status:'pending',capability:'local.documents.search'}]}};
 const bridge=process.argv.includes('--bridge');
-const payload=bridge?JSON.parse(fs.readFileSync(0,'utf8')):{detail:fixture,step};
+const planBridge=process.argv.includes('--plan-bridge');
+const payload=(bridge||planBridge)?JSON.parse(fs.readFileSync(0,'utf8')):{detail:fixture,step};
 const detail=payload.detail, id=detail.conversation.conversation_id;
 const window={_activeConversationId:id,_escapeHtml:s=>String(s),refreshConversations:()=>{}};
 const CONTAINED_DASHBOARD=true, RESTRICTED_IDENTITY='dashboard-operator', RESTRICTED_TOKEN='synthetic-credential';
@@ -28,6 +29,7 @@ const fetch=(url,opts)=>new Promise((resolve,reject)=>{
 });
 eval(embedded('        function restrictedHeaders()', '        function setRestrictedStatus('));
 eval(embedded('        window._taskStateSnapshot = null;','        window.bindLaborStep = function('));
+eval(embedded('        window.saveTaskState = function(', '        window._planValidated = null;'));
 eval(embedded('        window._planValidated = null;','        window.evaluateSelectedPlanStep ='));
 const reply=(req,data,status=200)=>req.resolve({ok:status<400,status,json:async()=>data});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
@@ -40,7 +42,18 @@ function show(){
     const req=requests.shift();assert(req);return req;
 }
 (async()=>{
-    await load();if(payload.step)window.selectPlanStep(payload.step);
+    await load();
+    if(planBridge){
+        window.setDocumentReviewConversation=cid=>{window._activeConversationId=cid;};
+        window.proposeCapabilityPlan();
+        const proposal=requests.shift();assert.equal(proposal.url,'/api/composition/propose');
+        reply(proposal,payload.proposal);await tick();
+        window.applyValidatedPlanToTaskState();
+        const apply=requests.shift();assert(apply);
+        console.log(JSON.stringify({proposal:JSON.parse(proposal.opts.body),url:apply.url,body:JSON.parse(apply.opts.body)}));
+        return;
+    }
+    if(payload.step)window.selectPlanStep(payload.step);
     let req=show();
     if(bridge){
         if(payload.response){
@@ -81,7 +94,22 @@ function show(){
     const plan={objective:'Calculate amount',constraints:['Do not purchase','Exclude freight'],
         steps:[{capability:'calculator.labor',expected_outcome:'Calculate amount'}]};
     reply(req,{success:true,validated:plan});await tick();
-    let saves=0;window.setDocumentReviewConversation=()=>{};window.saveTaskState=()=>{saves++;};
+    window.setDocumentReviewConversation=()=>{};
+    const formBefore=el('task-state-outstanding').value;
+    window.applyValidatedPlanToTaskState();
+    req=requests.shift();assert(req);
+    assert.deepStrictEqual(JSON.parse(req.opts.body).plan_context,{
+        objective:plan.objective,constraints:plan.constraints
+    });
+    assert.equal(JSON.parse(req.opts.body).expected_revision,3);
+    reply(req,{success:false,error:'Plan objective or constraints changed'},409);await tick();
+    assert.equal(el('task-state-outstanding').value,formBefore);
+    assert.match(el('task-state-save-status').textContent,/changed/);
+    // Explicit manual edits are still ordinary revision-scoped requests.
+    el('task-state-next-action').value='Manual next action';window.saveTaskState();
+    req=requests.shift();assert(!('plan_context' in JSON.parse(req.opts.body)));
+    reply(req,{success:false,error:'fixture'},409);await tick();
+    let saves=0;window.saveTaskState=()=>{saves++;};
     window.applyValidatedPlanToTaskState();assert.equal(saves,1);
     window._taskStateSnapshot.constraints.push('Exclude taxes');
     window.applyValidatedPlanToTaskState();assert.equal(saves,1);

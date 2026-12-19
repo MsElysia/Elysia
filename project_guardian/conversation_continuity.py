@@ -16,6 +16,7 @@ import os
 import re
 import threading
 import uuid
+from weakref import WeakValueDictionary
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -694,21 +695,32 @@ def _safe_title(text: str) -> str:
     return cleaned[:80]
 
 
+# The dashboard creates a fresh store for each request. Share the same
+# in-process lock for each resolved store root, including index initialization.
+_STORE_LOCKS = WeakValueDictionary()
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
 @dataclass
 class ConversationStore:
     root: Path
     outcome_store: Any = None
 
     def __post_init__(self) -> None:
-        self.root = Path(self.root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        index = self.root / "index.json"
-        if not index.exists():
-            _atomic_write_json(
-                index,
-                {"schema": "elysia.conversation-index.v1", "conversations": []},
-            )
+        self.root = Path(self.root).resolve()
+        with _STORE_LOCKS_GUARD:
+            self._lock = _STORE_LOCKS.get(self.root)
+            if self._lock is None:
+                self._lock = threading.Lock()
+                _STORE_LOCKS[self.root] = self._lock
+        with self._lock:
+            self.root.mkdir(parents=True, exist_ok=True)
+            index = self.root / "index.json"
+            if not index.exists():
+                _atomic_write_json(
+                    index,
+                    {"schema": "elysia.conversation-index.v1", "conversations": []},
+                )
         # Optional durable composition outcome feedback (not personal memory).
         if self.outcome_store is None:
             try:
@@ -1091,6 +1103,7 @@ class ConversationStore:
         expected_revision: int,
         outstanding_steps: Optional[Sequence[str]] = None,
         next_safe_action: Optional[str] = None,
+        plan_context: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Authoritative operator edit of outstanding steps / next action.
 
@@ -1102,6 +1115,21 @@ class ConversationStore:
             raise ContinuityError("expected_revision must be a non-negative integer")
         if outstanding_steps is None and next_safe_action is None:
             raise ContinuityError("nothing to save")
+
+        # Manual edits remain revision-scoped. Plan application additionally
+        # carries the original objective and all constraints as a precondition,
+        # not as fields to write or as an authority grant.
+        expected_goal = None
+        expected_constraints = None
+        if plan_context is not None:
+            if (not isinstance(plan_context, Mapping)
+                    or set(plan_context) != {"objective", "constraints"}
+                    or not isinstance(plan_context["objective"], str)
+                    or not plan_context["objective"].strip()
+                    or not isinstance(plan_context["constraints"], list)):
+                raise ContinuityError("plan_context requires an objective and constraints list")
+            expected_goal = checked_objective(plan_context["objective"])
+            expected_constraints = checked_constraints(plan_context["constraints"])
 
         cleaned_steps: Optional[List[str]] = None
         if outstanding_steps is not None:
@@ -1136,6 +1164,14 @@ class ConversationStore:
                 except (OSError, json.JSONDecodeError):
                     existing = None
 
+            # Check the live record under the shared lock, even for a retry.
+            # PATCH can change either field without advancing the checkpoint.
+            if expected_goal is not None and (
+                record.get("objective") != expected_goal
+                or record.get("constraints", []) != expected_constraints
+            ):
+                raise StaleTaskEditError("Plan objective or constraints changed; propose a new plan.")
+
             # Idempotent retry after a successful commit whose response was lost:
             # current is already expected_revision+1 with matching operator content.
             if current_rev == expected_revision + 1 and isinstance(existing, dict):
@@ -1152,7 +1188,11 @@ class ConversationStore:
                         cleaned_next is None
                         or (existing.get("next_safe_action") or "") == cleaned_next
                     )
-                    if same_steps and same_next:
+                    same_context = expected_goal is None or (
+                        existing.get("objective") == expected_goal
+                        and existing.get("constraints") == expected_constraints
+                    )
+                    if same_steps and same_next and same_context:
                         return {
                             "conversation": record,
                             "checkpoint": existing,

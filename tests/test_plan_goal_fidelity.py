@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -29,8 +32,11 @@ class GoalFidelity(unittest.TestCase):
     def setUpClass(cls):
         # Exercise the actual route functions without importing or starting Flask.
         path = ROOT / "project_guardian/ui_control_panel.py"
-        names = {PROPOSE, REPLAN, "api_conversation_detail", "_contained_local_model_chat", "_is_loopback_addr",
-                 "_normalize_loopback_addr"}
+        names = {PROPOSE, REPLAN, "api_conversation_detail", "api_conversation_task_state", "_contained_local_model_chat", "_is_loopback_addr",
+                 "_normalize_loopback_addr", "_contained_workflow_admission_failure",
+                 "_contained_data_admission_failure", "_dashboard_operator_auth_failure",
+                 "_dashboard_operator_token_matches", "_restricted_routes_enabled",
+                 "_contained_startup_active"}
         methods = [n for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
                    if isinstance(n, ast.FunctionDef) and n.name in names]
         for method in methods:
@@ -257,3 +263,122 @@ class GoalFidelity(unittest.TestCase):
         self.assertEqual(result["conversation"]["constraints"], ["Exclude freight"])
         self.assertEqual(result["checkpoint"]["constraints"], ["Exclude freight"])
         self.assertFalse(result["authorization_granted"])
+
+    def test_dashboard_stale_plan_round_trip(self):
+        # Real admission chain with a synthetic dashboard principal. Each
+        # route opens its own store, as the real panel does.
+        class Response(dict):
+            def get_json(self):
+                return dict(self)
+        self.scope["jsonify"] = Response
+        self.scope["_DASHBOARD_OPERATOR_IDENTITY"] = "dashboard-operator"
+        self.panel.host = "127.0.0.1"
+        self.panel.orchestrator = SimpleNamespace(config={"contained_startup": True})
+        self.panel._dashboard_operator_token = lambda: "synthetic-credential"
+        for name in ("_contained_workflow_admission_failure", "_contained_data_admission_failure",
+                     "_dashboard_operator_auth_failure", "_dashboard_operator_token_matches",
+                     "_restricted_routes_enabled", "_contained_startup_active"):
+            setattr(self.panel, name, MethodType(self.scope[name], self.panel))
+        self.panel._conversation_store = lambda: self.continuity.ConversationStore(self.store.root)
+        self.scope["request"].headers = {"X-Elysia-Identity": "dashboard-operator",
+                                          "X-Elysia-Token": "synthetic-credential"}
+
+        def dashboard_apply(cid, detail, proposal):
+            proc = subprocess.run(["node", "tests/test_strategy_recommendation_ui.js", "--plan-bridge"],
+                cwd=ROOT, input=json.dumps({"detail": detail, "proposal": proposal}),
+                text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            sent = json.loads(proc.stdout)
+            self.assertEqual(sent["url"], f"/api/conversations/{cid}/task-state")
+            return sent
+
+        original = "Compare synthetic supplier quotes"
+        for changed in ({"constraints": ["Exclude freight"]}, {"objective": "Compare local pickup only"}):
+            with self.subTest(changed=changed):
+                cid = self.store.create(objective=original, constraints=["Include freight"])["conversation_id"]
+                request = self.scope["request"]
+                request.method = "GET"
+                detail = self.scope["api_conversation_detail"](cid)
+                self.body = {"goal": original, "conversation_id": cid, "constraints": ["Include freight"]}
+                self.generate.return_value = json.dumps({"objective": original, "steps": [
+                    {**STEP, "expected_outcome": "Find quotes including freight"}]})
+                proposal = self.scope[PROPOSE]()
+                self.assertTrue(proposal["success"])
+                request.method = "PATCH"
+                self.body = changed.copy()
+                edited = self.scope["api_conversation_detail"](cid)
+                self.assertTrue(edited["success"])
+                self.assertEqual(self.store.get(cid)["checkpoint_revision"], 0)
+                before = self.snapshot()
+                sent = dashboard_apply(cid, detail, proposal)
+                self.assertEqual(sent["proposal"]["goal"], original)
+                request.method = "POST"
+                self.body = sent["body"]
+                result = self.scope["api_conversation_task_state"](cid)
+                self.assertIsInstance(result, tuple, "Stale dashboard plan was persisted")
+                self.assertEqual(result[1], 409)
+                self.assertEqual(before, self.snapshot())
+                reopened = self.continuity.ConversationStore(self.store.root)
+                self.assertEqual(reopened.get(cid)["outstanding_steps"], [])
+                self.assertEqual(reopened.get(cid)["checkpoint_revision"], 0)
+                # Missing credential denies before store writes.
+                headers = request.headers
+                request.headers = {}
+                self.assertEqual(self.scope["api_conversation_task_state"](cid)[1], 401)
+                self.assertEqual(before, self.snapshot())
+                request.headers = headers
+                # Fresh proposal and actual dashboard save now succeed.
+                request.method = "GET"
+                detail = self.scope["api_conversation_detail"](cid)
+                current = detail["conversation"]
+                self.body = {"goal": current["objective"], "conversation_id": cid,
+                             "constraints": current["constraints"]}
+                self.generate.return_value = json.dumps({"objective": current["objective"], "steps": [
+                    {**STEP, "expected_outcome": "Find quotes respecting current requirements"}]})
+                proposal = self.scope[PROPOSE]()
+                sent = dashboard_apply(cid, detail, proposal)
+                self.assertEqual(sent["body"]["plan_context"], {
+                    "objective": current["objective"], "constraints": current["constraints"]})
+                request.method = "POST"
+                self.body = sent["body"]
+                result = self.scope["api_conversation_task_state"](cid)
+                self.assertTrue(result["saved"])
+                self.assertFalse(result["authorization_inherited"])
+                self.assertEqual(result["checkpoint"]["constraints"], current["constraints"])
+                self.assertEqual(result["checkpoint"]["objective"], current["objective"])
+                self.assertEqual(reopened.get(cid)["outstanding_steps"],
+                    ["local.documents.search: Find quotes respecting current requirements"])
+                self.assertTrue(self.scope["api_conversation_task_state"](cid)["idempotent"])
+
+    def test_shared_store_lock_and_stale_retry(self):
+        other = self.continuity.ConversationStore(self.store.root)
+        self.assertIs(self.store._lock, other._lock)
+        cid = self.store.create(objective="Compare quotes", constraints=["Include freight"])["conversation_id"]
+        args = dict(expected_revision=0, outstanding_steps=["Find quotes"],
+                    next_safe_action="Find quotes",
+                    plan_context={"objective": "Compare quotes", "constraints": ["Include freight"]})
+        saved = other.commit_operator_task_state(cid, **args)
+        self.assertTrue(saved["saved"])
+        self.assertTrue(self.store.commit_operator_task_state(cid, **args)["idempotent"])
+        other.update_task_fields(cid, {"constraints": ["Exclude freight"]})
+        before = self.snapshot()
+        with self.assertRaisesRegex(self.continuity.StaleTaskEditError, "changed"):
+            self.store.commit_operator_task_state(cid, **args)
+        self.assertEqual(before, self.snapshot())
+        # Manual edit does not need proposal context.
+        self.assertTrue(other.commit_operator_task_state(cid, expected_revision=1,
+            outstanding_steps=["Find freight-free quotes"], next_safe_action="Find freight-free quotes")["saved"])
+
+    def test_malformed_plan_context_rejected_without_writes(self):
+        cid = self.store.create(objective="Compare quotes")["conversation_id"]
+        self.scope["request"].method = "POST"
+        before = self.snapshot()
+        for context in (None, [], {}, {"objective": "Compare quotes"},
+                        {"objective": "Compare quotes", "constraints": None},
+                        {"objective": "Compare quotes", "constraints": [], "authorization": True}):
+            self.body = {"expected_revision": 0, "outstanding_steps": ["Find quotes"],
+                         "next_safe_action": "Find quotes", "plan_context": context}
+            data, status = self.scope["api_conversation_task_state"](cid)
+            self.assertEqual(status, 400)
+            self.assertFalse(data["saved"])
+            self.assertEqual(before, self.snapshot())

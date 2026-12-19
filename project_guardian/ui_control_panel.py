@@ -3258,7 +3258,7 @@ CONTROL_PANEL_TEMPLATE = """
             if (saveStatus) saveStatus.textContent = 'Edits cancelled; form restored.';
         };
 
-        window.saveTaskState = function() {
+        window.saveTaskState = function(planApplication) {
             var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
             var saveStatus = document.getElementById('task-state-save-status');
             var view = document.getElementById('conversation-checkpoint-view');
@@ -3270,19 +3270,30 @@ CONTROL_PANEL_TEMPLATE = """
             var nextRaw = ((document.getElementById('task-state-next-action') || {}).value || '').trim();
             var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
             var steps = outRaw.split(/\\r?\\n/).map(function(s) { return s.trim(); }).filter(Boolean);
+            if (planApplication) {
+                if (planApplication.conversationId !== id) {
+                    if (saveStatus) saveStatus.textContent = 'Plan conversation changed; propose again.';
+                    return;
+                }
+                expected = planApplication.revision;
+                steps = planApplication.steps;
+                nextRaw = steps[0] || '';
+            }
             if (!nextRaw) {
                 if (saveStatus) saveStatus.textContent = 'Save rejected: next action is required.';
                 return;
             }
             if (saveStatus) saveStatus.textContent = 'Saving task state...';
+            var body = {
+                expected_revision: expected,
+                outstanding_steps: steps,
+                next_safe_action: nextRaw
+            };
+            if (planApplication) body.plan_context = planApplication.context;
             containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-state', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    expected_revision: expected,
-                    outstanding_steps: steps,
-                    next_safe_action: nextRaw
-                })
+                body: JSON.stringify(body)
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
@@ -3352,6 +3363,7 @@ CONTROL_PANEL_TEMPLATE = """
             var previewConversation = window._currentTaskConversation();
             window._planValidated = null;
             window._planConversation = null;
+            window._planRevision = null;
             var snapshot = window._taskStateSnapshot;
             if (previewConversation && (!snapshot || snapshot.conversationId !== previewConversation)) {
                 window._planStatus('Load the active conversation task state before proposing.');
@@ -3383,6 +3395,7 @@ CONTROL_PANEL_TEMPLATE = """
                     }
                     window._planValidated = data.validated || null;
                     window._planConversation = previewConversation;
+                    window._planRevision = previewConversation ? snapshot.revision : null;
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
                     lines.push('Executable: ' + String((data.validated || {}).executable === true));
@@ -3512,8 +3525,6 @@ CONTROL_PANEL_TEMPLATE = """
         window.applyValidatedPlanToTaskState = function() {
             var validated = window._planValidated;
             var saveStatus = document.getElementById('task-state-save-status');
-            var outEl = document.getElementById('task-state-outstanding');
-            var nextEl = document.getElementById('task-state-next-action');
             var goalEl = document.getElementById('plan-goal-input');
             if (!validated || !(validated.steps || []).length) {
                 window._planStatus('Propose and validate a plan first.');
@@ -3526,28 +3537,30 @@ CONTROL_PANEL_TEMPLATE = """
             if (!goal || (typedGoal && typedGoal !== goal) ||
                 (id || '') !== (window._planConversation || '') ||
                 (id && (!snapshot || snapshot.conversationId !== id ||
-                    snapshot.objective !== goal ||
+                    snapshot.objective !== goal || snapshot.revision !== window._planRevision ||
                     JSON.stringify(snapshot.constraints || []) !== JSON.stringify(validated.constraints || [])))) {
                 window._planStatus('Goal or constraints changed; propose a new plan before applying.');
                 return;
             }
-            var createThen = function(conversationId) {
+            var createThen = function(conversationId, revision) {
                 var steps = (validated.steps || []).map(function(s) {
                     return (s.capability || 'step') + ': ' + (s.expected_outcome || s.purpose || 'complete');
                 });
-                if (outEl) outEl.value = steps.join('\\n');
-                if (nextEl) nextEl.value = steps[0] || 'Review validated plan';
-                window._planStatus('Validated steps copied into task state fields. Saving...');
-                if (!conversationId) {
-                    window._planStatus('Start or resume a conversation, then save task state.');
-                    return;
-                }
+                // Do not copy a proposed plan into the editable form before
+                // the host accepts its context. A rejected stale proposal must
+                // not become a manual save by accident.
+                window._planStatus('Saving validated steps with current goal and constraints...');
                 window.setDocumentReviewConversation(conversationId);
-                if (typeof window.saveTaskState === 'function') window.saveTaskState();
+                if (typeof window.saveTaskState === 'function') window.saveTaskState({
+                    conversationId: conversationId,
+                    revision: revision,
+                    steps: steps,
+                    context: {objective: goal, constraints: validated.constraints || []}
+                });
                 else if (saveStatus) saveStatus.textContent = 'Task state helper unavailable.';
             };
             if (id) {
-                createThen(id);
+                createThen(id, window._planRevision);
                 return;
             }
             containedWorkflowFetch('/api/conversations', {
@@ -3577,7 +3590,7 @@ CONTROL_PANEL_TEMPLATE = """
                         sel.appendChild(opt);
                         sel.value = cid;
                     }
-                    createThen(cid);
+                    createThen(cid, (data.conversation || {}).checkpoint_revision || 0);
                     if (typeof window.refreshConversations === 'function') window.refreshConversations();
                 })
                 .catch(function(err) {
@@ -6527,11 +6540,15 @@ class UIControlPanel:
                         "error": "expected_revision is required",
                         "saved": False,
                     }), 400
+                plan_context = data.get("plan_context")
+                if "plan_context" in data and not isinstance(plan_context, dict):
+                    raise ContinuityError("plan_context must be an object")
                 result = store.commit_operator_task_state(
                     conversation_id,
                     expected_revision=expected_revision,
                     outstanding_steps=data.get("outstanding_steps"),
                     next_safe_action=data.get("next_safe_action"),
+                    plan_context=plan_context,
                 )
                 return jsonify({
                     "success": True,

@@ -348,7 +348,9 @@ class OutcomeFeedbackStore:
             ),
         )
         self._lock = threading.Lock()
-        if not self.path.exists():
+        # A surviving backup means this is not a fresh store. Do not silently
+        # replace missing primary evidence with an apparently clean empty store.
+        if not self.path.exists() and not self.path.with_suffix(self.path.suffix + ".bak").exists():
             self._write_store(self._empty_store())
 
     def _empty_store(self) -> Dict[str, Any]:
@@ -374,6 +376,9 @@ class OutcomeFeedbackStore:
                 try:
                     raw = json.loads(backup.read_text(encoding="utf-8"))
                     if isinstance(raw, dict) and raw.get("schema") == SCHEMA:
+                        # A backup may omit the last committed receipt. Keep
+                        # existing recovery behavior, but mark the identity gap.
+                        raw["recovery_note"] = "recovered from backup; newer receipt identities may be unavailable"
                         _atomic_write_json(self.path, raw)
                         return raw
                 except (OSError, json.JSONDecodeError, OutcomeFeedbackError):
@@ -405,14 +410,34 @@ class OutcomeFeedbackStore:
         _atomic_write_json(self.path, payload)
 
     def read_receipt_entries(self, execution_id: str, *,
-                             expected_entry_id: Optional[str] = None) -> list[Dict[str, Any]]:
-        """Read matching credit without invoking the mutating corruption recovery."""
+                             expected_entry_id: Optional[str] = None,
+                             require_identity_integrity: bool = False) -> list[Dict[str, Any]]:
+        """Read matching credit without invoking the mutating corruption recovery.
+
+        A new execution's absence check must not mistake a damaged receipt ID
+        for an unused ID. Validate identity fields only, not ranking eligibility.
+        Ordinary recovery reads keep their existing matching behavior.
+        """
         with self._lock:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if (not isinstance(raw, dict) or raw.get("schema") != SCHEMA
                     or not isinstance(raw.get("entries"), list)
                     or any(not isinstance(entry, dict) for entry in raw["entries"])):
                 raise OutcomeFeedbackError("unavailable outcome evidence")
+            if require_identity_integrity:
+                if "recovery_note" in raw or len(raw["entries"]) > MAX_ENTRIES:
+                    raise OutcomeFeedbackError("unavailable outcome identity evidence")
+                for entry in raw["entries"]:
+                    rid, cap, tc = (entry.get(key) for key in
+                                    ("receipt_id", "capability", "task_class"))
+                    success = entry.get("success")
+                    ck = entry.get("comparison_key", "")
+                    if (not isinstance(rid, str) or not _EXEC_ID_RE.fullmatch(rid)
+                            or not isinstance(cap, str) or not _CAP_RE.fullmatch(cap)
+                            or not isinstance(tc, str) or not tc
+                            or type(success) is not bool or not isinstance(ck, str)
+                            or entry.get("entry_id") != _entry_id(rid, cap, tc, success, comparison_key=ck)):
+                        raise OutcomeFeedbackError("unavailable outcome identity evidence")
             return [entry for entry in raw["entries"]
                     if entry.get("receipt_id") == execution_id
                     or (expected_entry_id is not None and entry.get("entry_id") == expected_entry_id)]

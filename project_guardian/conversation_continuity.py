@@ -2955,6 +2955,23 @@ class ConversationStore:
                        or any(h.get("execution_id") == execution_id for h in s.get("execution_history", []))
                        for s in steps):
                     raise ContinuityError("execution_id already used; use a new execution_id")
+                # The existing outcome store outlives the 12-row step history.
+                # Check the globally retained ID before any draft model call.
+                # Never use its mutating load/recovery path or infer newness
+                # from unavailable/ambiguous identity evidence.
+                try:
+                    if self.outcome_store is None:
+                        raise ContinuityError("outcome identity evidence unavailable")
+                    retained = self.outcome_store.read_receipt_entries(
+                        execution_id, require_identity_integrity=True)
+                except Exception as exc:
+                    raise ContinuityError(
+                        "synthesis execution_id cannot be checked: outcome identity evidence unavailable"
+                    ) from exc
+                if retained:
+                    raise ContinuityError(
+                        "execution_id already used in retained outcome evidence; use a new execution_id"
+                    )
                 if draft_model is None:
                     raise ContinuityError(
                         "local draft model is required for compose.synthesize"

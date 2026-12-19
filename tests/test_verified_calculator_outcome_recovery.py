@@ -428,6 +428,120 @@ class CalculatorRecovery(unittest.TestCase):
         result=self.scope["api_execute_task_step"](cid,step)
         return result if isinstance(result,tuple) else (result,200)
 
+    def _prepare_synthesis_id_guard(self, *, strict=False):
+        cid,calc,rev=self.seed()
+        result,status=self.execute((cid,calc,rev),eid="exec_"+hashlib.sha256(cid.encode()).hexdigest()[:16])
+        self.assertEqual(status,200,result)
+        synth=self.store.get(cid)["task_steps"][1]["step_id"]
+        args={"evidence_step_ids":[calc],"banner":"WORKING DRAFT"}
+        if strict: args["required_phrases"]=["inspection: complete"]
+        bound=self.store.bind_operator_step(cid,step_id=synth,expected_revision=rev+1,
+            capability="compose.synthesize",arguments=args)
+        return cid,synth,bound["checkpoint"]["revision"],result["receipt"]["execution_id"]
+
+    def test_evicted_same_revision_synthesis_failure_id_cannot_reexecute(self):
+        cid,step,rev,_=self._prepare_synthesis_id_guard(strict=True)
+        eids=["exec_%016x"%n for n in range(1000,1013)]
+        model=types.SimpleNamespace(generate=lambda *args,**kwargs: '{"draft":"bad"}')
+        with patch.object(chat,"configured_local_model_name",return_value="synthetic-model"),patch.object(
+                chat,"LocalOllama",return_value=model),patch.object(model,"generate",wraps=model.generate) as generate:
+            for eid in eids:
+                failed,status=self._synthesis_request(cid,step,rev,eid)
+                self.assertEqual(status,400,failed)
+                self.assertTrue(failed.get("failure_recorded"),failed)
+                self.assertTrue(failed.get("checkpoint_saved"),failed)
+                self.assertEqual(self.store.get(cid)["checkpoint_revision"],rev)
+            self.assertEqual(generate.call_count,26)
+            self.reopen()
+            history=self.store.get(cid)["task_steps"][1]["execution_history"]
+            self.assertEqual([row["execution_id"] for row in history],eids[1:])
+            old=self.entries()
+            self.assertEqual(len([e for e in old if e["receipt_id"]==eids[0] and not e["success"]]),1)
+            paths=(self.store._conv_path(cid),self.store._checkpoint_path(cid),self.store.outcome_store.path)
+            before=tuple(p.read_bytes() for p in paths)
+            generate.side_effect=None
+            generate.return_value=json.dumps({"draft":"WORKING DRAFT\nVerified amount USD 1680. inspection: complete"})
+            for eid in (eids[1],eids[0]):
+                denied,status=self._synthesis_request(cid,step,rev,eid)
+                self.assertGreaterEqual(status,400,denied)
+                self.assertFalse(denied.get("executed"))
+            self.assertEqual(generate.call_count,26)
+            self.assertEqual(before,tuple(p.read_bytes() for p in paths))
+            self.assertEqual(self.entries(),old)
+            self.assertEqual(self.store.get(cid)["task_steps"][1]["status"],"pending")
+
+    def test_synthesis_new_execution_checks_retained_outcome_identity_read_only(self):
+        first,firststep,firstrev,calc_eid=self._prepare_synthesis_id_guard()
+        good=types.SimpleNamespace(generate=lambda *args,**kwargs:
+            json.dumps({"draft":"WORKING DRAFT\nVerified amount USD 1680."}))
+        success_eid="exec_0000000000000191"
+        with patch.object(chat,"configured_local_model_name",return_value="synthetic"),patch.object(
+                chat,"LocalOllama",return_value=good),patch.object(good,"generate",wraps=good.generate) as generate:
+            done,status=self._synthesis_request(first,firststep,firstrev,success_eid)
+            self.assertEqual(status,200,done)
+            self.assertEqual(generate.call_count,1)
+            cid,step,rev,_=self._prepare_synthesis_id_guard()
+            self.reopen()
+            path=self.store.outcome_store.path
+            paths=(self.store._conv_path(cid),self.store._checkpoint_path(cid))
+            before=tuple(p.read_bytes() for p in paths)
+            original=path.read_bytes()
+            backup=path.with_suffix(path.suffix+".bak")
+            backup_before=backup.read_bytes()
+            for eid in (calc_eid,success_eid):
+                denied,status=self._synthesis_request(cid,step,rev,eid)
+                self.assertGreaterEqual(status,400,denied)
+                self.assertFalse(denied.get("executed"))
+                self.assertEqual(path.read_bytes(),original)
+                self.assertEqual(backup.read_bytes(),backup_before)
+            fresh="exec_0000000000000192"
+            for damage in ("bad_json","missing_id","changed_id","bad_entry_id","missing_file","missing_file_reopen","recovery_note","missing_store"):
+                with self.subTest(damage=damage):
+                    if damage=="bad_json":path.write_text("broken")
+                    elif damage in ("missing_file","missing_file_reopen"):path.unlink()
+                    elif damage=="missing_store":pass
+                    else:
+                        raw=json.loads(original)
+                        row=raw["entries"][0]
+                        if damage=="missing_id":row.pop("receipt_id")
+                        elif damage=="changed_id":row["receipt_id"]="exec_ffffffffffffffff"
+                        elif damage=="bad_entry_id":row["entry_id"]="out_00000000000000000000"
+                        elif damage=="recovery_note":raw["recovery_note"]="recovered from backup"
+                        path.write_text(json.dumps(raw))
+                    damaged=path.read_bytes() if path.exists() else None
+                    if damage=="missing_file_reopen":
+                        self.assertTrue(path.with_suffix(path.suffix+".bak").exists())
+                        self.reopen()
+                        self.assertFalse(path.exists())
+                    store=self.store.outcome_store
+                    if damage=="missing_store":self.store.outcome_store=None
+                    try:
+                        denied,status=self._synthesis_request(cid,step,rev,fresh)
+                        self.assertGreaterEqual(status,400,denied)
+                        self.assertFalse(denied.get("executed"))
+                        self.assertEqual(path.read_bytes() if path.exists() else None,damaged)
+                        self.assertEqual(backup.read_bytes(),backup_before)
+                        self.assertEqual(before,tuple(p.read_bytes() for p in paths))
+                    finally:
+                        self.store.outcome_store=store
+                        path.write_bytes(original)
+            # Existing general-reader recovery may restore a backup, but it
+            # cannot certify that newer receipt IDs were not lost.
+            path.write_text("broken")
+            self.store.outcome_store.export_store()
+            recovered_bytes=path.read_bytes()
+            self.assertIn("recovery_note",json.loads(recovered_bytes))
+            denied,status=self._synthesis_request(cid,step,rev,fresh)
+            self.assertGreaterEqual(status,400,denied)
+            self.assertEqual(path.read_bytes(),recovered_bytes)
+            path.write_bytes(original)
+            self.assertEqual(generate.call_count,1)
+            done,status=self._synthesis_request(cid,step,rev,fresh)
+            self.assertEqual(status,200,done)
+            self.assertTrue(done["executed"])
+            self.assertEqual(generate.call_count,2)
+            self.assertEqual(len([e for e in self.entries() if e["receipt_id"]==fresh]),1)
+
     def test_synthesis_replay_route_fresh_grants_and_no_calculator_crossover(self):
         cid,calc,rev=self.seed()
         with self.fail_outcome_replace():

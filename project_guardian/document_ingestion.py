@@ -369,9 +369,27 @@ class DocumentLibrary:
                 f'maximum is {MAX_WORKER_OUTPUT_BYTES:,} bytes. '
                 'Split the document; content was not truncated into memory.'
             )
-        payload = json.loads(output.read_text(encoding='utf-8'))
-        if payload.get('error'):
-            raise ImportFailure(payload['error'])
+        malformed = 'Extraction produced malformed output; retry is safe'
+        try:
+            payload = json.loads(output.read_text(encoding='utf-8'))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ImportFailure(malformed) from exc
+        if not isinstance(payload, dict):
+            raise ImportFailure(malformed)
+        error = payload.get('error')
+        if error is not None:
+            if not isinstance(error, str) or not error:
+                raise ImportFailure(malformed)
+            raise ImportFailure(error)
+        rows = payload.get('chunks')
+        if (not isinstance(rows, list) or not rows
+                or any(not isinstance(row, dict)
+                       or not isinstance(row.get('t'), str)
+                       or not isinstance(row.get('m'), dict)
+                       or not isinstance(row['m'].get('chunk_id'), str)
+                       or not row['m']['chunk_id']
+                       for row in rows)):
+            raise ImportFailure(malformed)
         return payload
 
     def preview_bytes(self, filename, raw):

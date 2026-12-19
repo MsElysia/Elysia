@@ -1148,6 +1148,8 @@ class DocumentLibrary:
 
     def _search(self, query, limit, *, context_distinct):
         search_deadline = time.monotonic() + SEARCH_VERIFY_BUDGET_SEC
+        from .context_vocabulary import expansion_terms, related_match
+        expansion = expansion_terms(query) if context_distinct else None
         terms = _context_search_terms if context_distinct else (
             lambda text: set(re.findall(r'\w{3,}', text.casefold())))
         tokens = terms(query) - {'the', 'what', 'which', 'does', 'and', 'from', 'with'}
@@ -1186,7 +1188,9 @@ class DocumentLibrary:
                 row.pop('recall_reasons', None)
             reasons = (_document_recall_reasons(completed[meta['source_id']], row, query)
                        if context_distinct and chunk_counts.get(row['chunk_id']) == 1 else [])
-            if overlap or reasons:
+            # Place inferred-only candidates after literal and approved hits.
+            # They still go through the same bounded original/receipt verifier.
+            if overlap or reasons or related_match(expansion, text):
                 row['score'] = len(overlap) / max(len(tokens), 1)
                 if reasons:
                     row['score'] = max(row['score'], 0.85)

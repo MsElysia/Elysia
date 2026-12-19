@@ -681,7 +681,12 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         if len(queried_projects) == 1 and not unsupported_project_hints
         else None
     )
+    from .context_vocabulary import competing_subjects, expansion_terms, related_match
+    expansion = None if explicit_project or unsupported_project_hints else expansion_terms(question)
+    excluded = competing_subjects(question, (f["statement"] for f, _, links in fact_rows if not links))
     for fact, rev_n, approved in fact_rows:
+        if not approved and fact["statement"] in excluded:
+            continue
         statement, fact_id = fact["statement"], fact["fact_id"]
         fact_tokens = set(_context_tokens(statement))
         if explicit_project:
@@ -715,7 +720,8 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
                     "method": link["method"],
                     "rule_version": link["rule_version"],
                 })
-        if not overlap and not reasons:
+        related = related_match(expansion, statement) if not reasons and len(overlap) < 2 else ()
+        if not overlap and not reasons and not related:
             continue
         item = {
             "source_id": fact_id,
@@ -745,6 +751,8 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
                 item["project_id"] = relevant_projects[0]
         if reasons:
             item["recall_reasons"] = reasons
+        if related:
+            item["related_terms"] = list(related)
         candidates.append(("fact", fact_tokens, item))
 
     from project_guardian.document_ingestion import (
@@ -769,7 +777,10 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
             doc_tokens = set(_context_tokens(content))
             overlap = query_set & doc_tokens
             reasons = library.approved_recall_reasons(row, question)
-            if not overlap and not reasons:
+            # A failed association hint must not be rescued by query expansion.
+            related = (related_match(expansion, content)
+                       if not reasons and "recall_reasons" not in row and len(overlap) < 2 else ())
+            if not overlap and not reasons and not related:
                 continue
             try:
                 item = {
@@ -790,6 +801,8 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
                 continue
             if reasons:
                 item["recall_reasons"] = reasons
+            if related:
+                item["related_terms"] = list(related)
             candidates.append(("document", doc_tokens, item))
 
     # Exact-text duplicates must not multiply evidence or term-frequency votes.
@@ -827,8 +840,11 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         # Require more than a generic single-word hit unless the long term
         # itself is sufficiently distinctive. Preserve the existing threshold.
         verified_tag_hit = bool(item.get("recall_reasons"))
+        if item.get("related_terms"):
+            # Inference is neither a literal match nor an approved tag.
+            score = max(score, 0.22)
         if (len(overlap) < 2 and not any(len(t) >= 6 for t in overlap)
-                and not verified_tag_hit):
+                and not verified_tag_hit and not item.get("related_terms")):
             continue
         if score < 0.22 and len(overlap) < 2 and not verified_tag_hit:
             continue

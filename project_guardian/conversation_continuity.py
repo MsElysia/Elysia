@@ -59,6 +59,7 @@ class StaleTaskEditError(ContinuityError):
 
 
 NO_OUTSTANDING_STEPS = "No outstanding steps"
+BLOCKED_PREREQUISITES = "Review blocked task prerequisites"
 
 
 def checked_objective(value: str) -> str:
@@ -576,8 +577,84 @@ def _normalize_task_steps(raw: Any) -> List[Dict[str, Any]]:
                 h for h in (item.get("execution_history") or []) if isinstance(h, dict)
             ][:12],
         }
+        if "planned_capability" in item or "prerequisite_step_ids" in item:
+            planned = item.get("planned_capability")
+            deps = item.get("prerequisite_step_ids")
+            if (not isinstance(planned, str) or planned not in SUPPORTED_STEP_CAPABILITIES
+                    or capability not in (None, planned)
+                    or not isinstance(deps, list) or len(deps) > 8
+                    or any(not isinstance(dep, str) or not re.fullmatch(r"step_[a-f0-9]{12}", dep)
+                           for dep in deps) or len(set(deps)) != len(deps)):
+                raise ContinuityError("invalid saved plan prerequisites")
+            step.update(planned_capability=planned, prerequisite_step_ids=list(deps))
         steps.append(step)
+    if any("planned_capability" in step for step in steps):
+        from project_guardian.capability_composition import CompositionError, dependency_index
+        try:
+            dependency_index(steps)
+        except CompositionError as exc:
+            raise ContinuityError(str(exc)) from exc
     return steps
+
+
+def _require_prerequisites(steps, target):
+    from project_guardian.capability_composition import plan_prerequisites_ready
+    if not plan_prerequisites_ready(target, {s["step_id"]: s for s in steps}):
+        raise ContinuityError("verify the plan prerequisites before completing this step")
+
+
+def _plan_rows(raw, *, include_notes=True):
+    """Accept only plan intent, never model bindings, grants, status or receipt fields."""
+    from project_guardian.capability_composition import (
+        CompositionError, map_validated_plan_to_outstanding_steps, plan_indices,
+    )
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 12:
+        raise ContinuityError("apply requires 1..12 plan steps")
+    clean, edges = [], []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ContinuityError("invalid plan step")
+        cap, outcome = item.get("capability"), item.get("expected_outcome")
+        if (not isinstance(cap, str) or cap not in SUPPORTED_STEP_CAPABILITIES
+                or not isinstance(outcome, str) or not outcome.strip() or len(outcome) > 400
+                or type(item.get("order", i)) is not int or item.get("order", i) != i):
+            raise ContinuityError("invalid plan capability, order or expected outcome")
+        clean.append({"capability": cap, "expected_outcome": outcome,
+                      "notes": item.get("notes") if include_notes else ""})
+        try:
+            edges.append(plan_indices(item, i))
+        except CompositionError as exc:
+            raise ContinuityError(str(exc)) from exc
+    try:
+        labels = map_validated_plan_to_outstanding_steps({"steps": clean})
+    except CompositionError as exc:
+        raise ContinuityError(str(exc)) from exc
+    if any("\n" in label or "\r" in label for label in labels):
+        raise ContinuityError("plan steps must fit one line each")
+    return [(label, item["capability"], deps) for label, item, deps in zip(labels, clean, edges)]
+
+
+def _install_plan(existing, rows):
+    # Apply is an explicit replacement. A matching label is no proof that the
+    # new plan intended the old binding, folder, receipt or dependencies.
+    done = [s for s in existing if s["status"] == "completed"]
+    pending = _rebuild_pending_steps([], [row[0] for row in rows])
+    if len(done) + len(pending) > 40:
+        raise ContinuityError("insufficient space for all plan steps")
+    for step, (_, cap, deps) in zip(pending, rows):
+        step.update(planned_capability=cap,
+                    prerequisite_step_ids=[pending[n]["step_id"] for n in deps])
+    return done + pending
+
+
+def _same_plan(checkpoint, rows):
+    pending = [s for s in _normalize_task_steps(checkpoint.get("task_steps"))
+               if s["status"] == "pending"]
+    return len(pending) == len(rows) and all(
+        step["description"] == label and step.get("planned_capability") == cap
+        and step.get("prerequisite_step_ids") == [pending[n]["step_id"] for n in deps]
+        for step, (label, cap, deps) in zip(pending, rows))
+
 
 
 def _sync_lists_from_task_steps(record: Dict[str, Any]) -> None:
@@ -915,6 +992,8 @@ class ConversationStore:
             step = by_id.get(step_id)
             if not step or step["status"] != "completed":
                 return False
+            if not all(current(dep) for dep in step.get("prerequisite_step_ids", ())):
+                return False
             ref = step.get("result_reference") or {}
             receipt = step.get("execution_receipt_id")
             if (ref.get("stale") or step.get("verification_status") != "verified"
@@ -1096,6 +1175,14 @@ class ConversationStore:
             self._upsert_index(record)
             return record
 
+    @staticmethod
+    def blocked_plan_steps(record: Mapping[str, Any]) -> List[str]:
+        from project_guardian.capability_composition import plan_prerequisites_ready
+        steps = _normalize_task_steps(record.get("task_steps"))
+        by_id = {s["step_id"]: s for s in steps}
+        return [s["step_id"] for s in steps if s["status"] == "pending"
+                and not plan_prerequisites_ready(s, by_id)]
+
     def commit_operator_task_state(
         self,
         conversation_id: str,
@@ -1104,6 +1191,7 @@ class ConversationStore:
         outstanding_steps: Optional[Sequence[str]] = None,
         next_safe_action: Optional[str] = None,
         plan_context: Optional[Mapping[str, Any]] = None,
+        validated_steps: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Authoritative operator edit of outstanding steps / next action.
 
@@ -1113,6 +1201,15 @@ class ConversationStore:
         """
         if not isinstance(expected_revision, int) or expected_revision < 0:
             raise ContinuityError("expected_revision must be a non-negative integer")
+        rows = _plan_rows(validated_steps) if validated_steps is not None else None
+        if rows:
+            if type(expected_revision) is not int:
+                raise ContinuityError("plan revision must be an integer")
+            labels = [row[0] for row in rows]
+            if outstanding_steps is not None and outstanding_steps != labels:
+                raise ContinuityError("plan does not match outstanding steps")
+            outstanding_steps = labels
+            next_safe_action = labels[0]
         if outstanding_steps is None and next_safe_action is None:
             raise ContinuityError("nothing to save")
 
@@ -1192,7 +1289,9 @@ class ConversationStore:
                         existing.get("objective") == expected_goal
                         and existing.get("constraints") == expected_constraints
                     )
-                    if same_steps and same_next and same_context:
+                    if same_steps and same_next and same_context and (
+                        _same_plan(existing, rows) if rows else not existing.get("plan_applied")
+                    ):
                         return {
                             "conversation": record,
                             "checkpoint": existing,
@@ -1210,7 +1309,15 @@ class ConversationStore:
             # Mutate in memory only until the checkpoint write succeeds.
             if cleaned_steps is not None:
                 existing_steps = _normalize_task_steps(record.get("task_steps"))
-                record["task_steps"] = _rebuild_pending_steps(existing_steps, cleaned_steps)
+                if rows:
+                    record["task_steps"] = _install_plan(existing_steps, rows)
+                else:
+                    rebuilt = _rebuild_pending_steps(existing_steps, cleaned_steps)
+                    kept = {t["step_id"] for t in rebuilt}
+                    if cleaned_steps and any("planned_capability" in s and s["step_id"] not in kept
+                                             for s in existing_steps):
+                        raise ContinuityError("apply a revised plan or explicitly clear pending steps first")
+                    record["task_steps"] = rebuilt
                 _sync_lists_from_task_steps(record)
             if cleaned_next is not None:
                 record["next_safe_action"] = cleaned_next
@@ -1239,6 +1346,7 @@ class ConversationStore:
                 previous=existing if isinstance(existing, dict) else None,
                 reason="operator_task_edit",
                 require_outstanding=cleaned_steps,
+                extra_checkpoint_fields={"plan_applied": True} if rows else None,
             )
 
     def evaluate_bound_step(
@@ -1274,6 +1382,23 @@ class ConversationStore:
             expected_outcome=expected,
             available_capabilities=list_composable_capabilities(),
         )
+        if "planned_capability" in target:
+            from project_guardian.capability_composition import plan_prerequisites_ready
+            by_id = {s["step_id"]: s for s in steps}
+            ready = plan_prerequisites_ready(target, by_id)
+            receipt_verified = (evaluation.get("met") is True and
+                plan_prerequisites_ready({"prerequisite_step_ids": [step_id]}, by_id))
+            evaluation["receipt_verified"] = receipt_verified
+            evaluation["goal_completion_verified"] = False
+            evaluation["prerequisites_ready"] = ready
+            if evaluation.get("met") is True or not ready:
+                evaluation.update(
+                    met=False,
+                    category=("receipt_verified_review_required" if receipt_verified else
+                              "plan_prerequisites_blocked" if not ready else "receipt_review_required"),
+                    reason=("Receipt verification does not establish the requested outcome or goal; review requirements."
+                            if receipt_verified else "Verify plan prerequisites and receipt before evaluating this step."),
+                    replanning_recommended=False)
         return {
             "conversation_id": conversation_id,
             "step_id": step_id,
@@ -1297,10 +1422,8 @@ class ConversationStore:
         Preserves completed verified steps and archives failed pending attempts.
         """
         from project_guardian.capability_composition import (
-            CompositionError,
             MAX_REPLAN_ATTEMPTS,
             collect_verified_links,
-            map_validated_plan_to_outstanding_steps,
             sanitize_prompt_injection_claims,
         )
 
@@ -1315,10 +1438,8 @@ class ConversationStore:
         if not isinstance(evaluation, Mapping) or evaluation.get("met") is True:
             raise ContinuityError("replan requires unmet step evaluation")
 
-        try:
-            outstanding = map_validated_plan_to_outstanding_steps(validated_plan)
-        except CompositionError as exc:
-            raise ContinuityError(str(exc)) from exc
+        rows = _plan_rows(validated_plan.get("steps"), include_notes=True)
+        outstanding = [row[0] for row in rows]
 
         with self._lock:
             record = self._load_unlocked(conversation_id)
@@ -1345,7 +1466,11 @@ class ConversationStore:
                     and existing.get("reason") == "adaptive_replan"
                 ):
                     same_steps = list(existing.get("outstanding_steps") or []) == outstanding
-                    if same_steps:
+                    history = (record.get("adaptive_replan") or {}).get("history") or []
+                    if (same_steps and _same_plan(existing, rows) and history
+                            and history[-1].get("failed_step_id") == failed_step_id
+                            and str(validated_plan.get("objective") or "").strip()
+                            == str(record.get("objective") or "").strip()):
                         return {
                             "conversation": record,
                             "checkpoint": existing,
@@ -1394,6 +1519,9 @@ class ConversationStore:
                         "step_id": s.get("step_id"),
                         "description": s.get("description"),
                         "capability": s.get("capability"),
+                        **({"planned_capability": s["planned_capability"],
+                            "prerequisite_step_ids": s["prerequisite_step_ids"]}
+                           if "planned_capability" in s else {}),
                         "execution_status": s.get("execution_status"),
                         "verification_status": s.get("verification_status"),
                         "last_failure_category": s.get("last_failure_category"),
@@ -1409,7 +1537,7 @@ class ConversationStore:
                 checkpoint_revision=current_rev,
             )
 
-            record["task_steps"] = _rebuild_pending_steps(steps, outstanding)
+            record["task_steps"] = _install_plan(steps, rows)
             _sync_lists_from_task_steps(record)
             next_action = outstanding[0]
             record["next_safe_action"] = next_action
@@ -1557,6 +1685,7 @@ class ConversationStore:
 
             now = _utc_now()
             next_rev = current_rev + 1
+            _require_prerequisites(steps, target)
             target["status"] = "completed"
             target["completed_utc"] = now
             target["completion_source"] = "operator"
@@ -1574,7 +1703,7 @@ class ConversationStore:
             linked = (
                 not current_next
                 or current_next == completed_desc
-                or current_next == NO_OUTSTANDING_STEPS
+                or current_next in (NO_OUTSTANDING_STEPS, BLOCKED_PREREQUISITES)
             )
             advanced = False
             needs_review = False
@@ -1587,7 +1716,7 @@ class ConversationStore:
                     record["next_safe_action"] = NO_OUTSTANDING_STEPS
                     advanced = True
                 else:
-                    record["next_safe_action"] = "Review blocked task prerequisites"
+                    record["next_safe_action"] = BLOCKED_PREREQUISITES
                     needs_review = True
             else:
                 # Preserve unrelated operator next action.
@@ -1697,6 +1826,8 @@ class ConversationStore:
                 raise ContinuityError("step not found")
             if target.get("status") != "pending":
                 raise ContinuityError("only pending steps can be bound")
+            if target.get("planned_capability", capability) != capability:
+                raise ContinuityError("bind the planned capability or apply a revised plan")
             target["capability"] = capability
             target["arguments"] = cleaned_args
             target["expected_result_type"] = expected_result_type
@@ -1837,6 +1968,25 @@ class ConversationStore:
                 clean = {k: v for k, v in record.items() if k != "_idempotent_hit"}
                 receipt = existing.get("last_execution_receipt") if existing else None
                 retained_steps = _normalize_task_steps(clean.get("task_steps"))
+                planned_target = next((s for s in retained_steps if s["step_id"] == step_id), None)
+                receipt_target = next((s for s in retained_steps
+                    if isinstance(receipt, dict) and s["step_id"] == receipt.get("step_id")), None)
+                if any(s and "planned_capability" in s for s in (planned_target, receipt_target)):
+                    if not planned_target or not isinstance(receipt, dict) or receipt.get("step_id") != step_id:
+                        raise ContinuityError("receipt does not belong to this planned step")
+                    grants = {
+                        "calculator.labor": authorize_calculator,
+                        "local.documents.search": authorize_documents_search,
+                        CAPABILITY_ASSEMBLE: authorize_estimate_assemble,
+                        CAPABILITY_DRAFT: authorize_estimate_draft,
+                        CAPABILITY_AGGREGATE: authorize_compose_aggregate,
+                        CAPABILITY_SYNTHESIZE: authorize_compose_synthesize,
+                        CAPABILITY_EXTRACT: authorize_compose_extract,
+                        CAPABILITY_EXTRACT_RECORDS: authorize_compose_extract_records,
+                    }
+                    if grants.get(planned_target.get("capability")) is not True:
+                        raise ContinuityError("planned receipt replay not authorized for this request")
+                    _require_prerequisites(retained_steps, planned_target)
                 synthesis_replay = (isinstance(receipt, dict)
                     and receipt.get("capability") == CAPABILITY_SYNTHESIZE) or any(
                     s.get("capability") == CAPABILITY_SYNTHESIZE
@@ -1904,6 +2054,7 @@ class ConversationStore:
                 raise ContinuityError("step not found")
             if target.get("status") != "pending":
                 raise ContinuityError("step is not pending")
+            _require_prerequisites(steps, target)
             capability = target.get("capability")
             if capability not in SUPPORTED_STEP_CAPABILITIES:
                 raise ContinuityError("step has no supported capability binding")
@@ -3319,7 +3470,7 @@ class ConversationStore:
             linked = (
                 not current_next
                 or current_next == completed_desc
-                or current_next == NO_OUTSTANDING_STEPS
+                or current_next in (NO_OUTSTANDING_STEPS, BLOCKED_PREREQUISITES)
             )
             advanced = False
             needs_review = False
@@ -3332,7 +3483,7 @@ class ConversationStore:
                     record["next_safe_action"] = NO_OUTSTANDING_STEPS
                     advanced = True
                 else:
-                    record["next_safe_action"] = "Review blocked task prerequisites"
+                    record["next_safe_action"] = BLOCKED_PREREQUISITES
                     needs_review = True
             else:
                 needs_review = True
@@ -3540,7 +3691,7 @@ class ConversationStore:
             # Safe recalculation only when next was tracking the list head / no-outstanding.
             linked = (
                 not current_next
-                or current_next == NO_OUTSTANDING_STEPS
+                or current_next in (NO_OUTSTANDING_STEPS, BLOCKED_PREREQUISITES)
                 or current_next
                 in {
                     s["description"]
@@ -3555,7 +3706,7 @@ class ConversationStore:
                 if ready is not None:
                     record["next_safe_action"] = ready["description"]
                 else:
-                    record["next_safe_action"] = "Review blocked task prerequisites"
+                    record["next_safe_action"] = BLOCKED_PREREQUISITES
                     needs_review = True
             elif linked and not pending:
                 record["next_safe_action"] = NO_OUTSTANDING_STEPS
@@ -4384,7 +4535,9 @@ class ConversationStore:
                 if s.get("status") == "completed"
             ],
             "pending_steps": [
-                {"step_id": s["step_id"], "description": s["description"]}
+                {"step_id": s["step_id"], "description": s["description"],
+                 **({"prerequisite_step_ids": s["prerequisite_step_ids"]}
+                    if s.get("prerequisite_step_ids") else {})}
                 for s in task_steps
                 if s.get("status") == "pending"
             ],

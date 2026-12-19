@@ -2554,6 +2554,7 @@ CONTROL_PANEL_TEMPLATE = """
                         generation: generation,
                         calculatorFeedback: data.calculator_learning_feedback || {},
                         stepIds: taskSteps.map(function(step) { return step.step_id; }),
+                    blockedPlanSteps: data.blocked_plan_steps || [],
                         outstanding: steps.slice(),
                         objective: conv.objective || '',
                         constraints: (conv.constraints || []).slice(),
@@ -2603,6 +2604,7 @@ CONTROL_PANEL_TEMPLATE = """
                             var html = '<div style="margin-bottom: 4px;"><strong>Steps</strong></div>';
                             taskSteps.forEach(function(step) {
                                 var done = step.status === 'completed';
+                                var blocked = (data.blocked_plan_steps || []).indexOf(step.step_id) >= 0;
                                 var boundLabor = step.capability === 'calculator.labor';
                                 var boundDocs = step.capability === 'local.documents.search';
                                 var boundAssemble = step.capability === 'estimate.assemble';
@@ -2626,7 +2628,7 @@ CONTROL_PANEL_TEMPLATE = """
                                     window._escapeHtml(step.description || '') +
                                     (done ? ' <span style="color: var(--text-secondary);">(completed)</span>' : '') +
                                     (capLabel ? ' <span style="color: var(--text-secondary);">' + capLabel + '</span>' : '') +
-                                    '</span>';
+                                    (blocked ? ' <span>Waiting for verified prerequisites</span>' : '') + '</span>';
                                 if (draftFailed(step)) {
                                     html += '<span>Draft failed. Review this step before retrying or replanning.</span>';
                                 } else if (boundComposeSyn && done && step.verification_status === 'verified') {
@@ -2641,7 +2643,7 @@ CONTROL_PANEL_TEMPLATE = """
                                     window._escapeHtml(step.step_id || '') +
                                     '\\')">Select</button>';
                                 if (!done) {
-                                    html += '<button type="button" onclick="completeTaskStep(\\'' +
+                                    if (!blocked) html += '<button type="button" onclick="completeTaskStep(\\'' +
                                         window._escapeHtml(step.step_id || '') +
                                         '\\')">Mark complete</button>';
                                     if (!bound) {
@@ -2663,7 +2665,7 @@ CONTROL_PANEL_TEMPLATE = """
                                         html += '<button type="button" onclick="bindComposeSynthesizeStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Bind compose synthesize</button>';
-                                    } else {
+                                    } else if (!blocked) {
                                         html += '<button type="button" onclick="executeBoundStep(\\'' +
                                             window._escapeHtml(step.step_id || '') +
                                             '\\')">Execute verified</button>';
@@ -3289,7 +3291,10 @@ CONTROL_PANEL_TEMPLATE = """
                 outstanding_steps: steps,
                 next_safe_action: nextRaw
             };
-            if (planApplication) body.plan_context = planApplication.context;
+            if (planApplication) {
+                body.plan_context = planApplication.context;
+                body.validated_steps = planApplication.validatedSteps;
+            }
             containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-state', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -3407,7 +3412,8 @@ CONTROL_PANEL_TEMPLATE = """
                     ((data.validated || {}).steps || []).forEach(function(step, idx) {
                         lines.push(
                             (idx + 1) + '. [' + (step.status || 'proposed') + '] ' +
-                            (step.capability || '?') + ' — ' + (step.expected_outcome || step.purpose || '')
+                            (step.capability || '?') + ' — ' + (step.expected_outcome || step.purpose || '') +
+                            ((step.depends_on || []).length ? ' (after steps ' + step.depends_on.map(function(n) { return n + 1; }).join(', ') + ')' : '')
                         );
                         if (step.authorization_required) {
                             lines.push('   Requires: ' + step.authorization_required);
@@ -3461,7 +3467,9 @@ CONTROL_PANEL_TEMPLATE = """
                     id === window._currentTaskConversation() && stepId === window._selectedPlanStepId;
             };
             var validated = window._planValidated || {};
-            var candidates = (validated.steps || []).map(function(s) {
+            var candidates = (validated.steps || []).filter(function(s) {
+                return !(s.depends_on || []).length;
+            }).map(function(s) {
                 return { capability: s.capability, expected_outcome: s.expected_outcome || '' };
             }).filter(function(c) { return !!c.capability; });
             if (!candidates.length) {
@@ -3544,7 +3552,8 @@ CONTROL_PANEL_TEMPLATE = """
             }
             var createThen = function(conversationId, revision) {
                 var steps = (validated.steps || []).map(function(s) {
-                    return (s.capability || 'step') + ': ' + (s.expected_outcome || s.purpose || 'complete');
+                    return s.capability + ': ' + s.expected_outcome.trim() +
+                        (s.notes && s.notes.trim() ? ' (' + s.notes.trim() + ')' : '');
                 });
                 // Do not copy a proposed plan into the editable form before
                 // the host accepts its context. A rejected stale proposal must
@@ -3555,6 +3564,7 @@ CONTROL_PANEL_TEMPLATE = """
                     conversationId: conversationId,
                     revision: revision,
                     steps: steps,
+                    validatedSteps: validated.steps,
                     context: {objective: goal, constraints: validated.constraints || []}
                 });
                 else if (saveStatus) saveStatus.textContent = 'Task state helper unavailable.';
@@ -5892,7 +5902,7 @@ class UIControlPanel:
                 "goal": goal,
                 "proposed": proposed,
                 "validated": validated,
-                "capability_ranking": ranking_preview,
+                "capability_ranking": validated["ranked_alternatives"],
                 "recommended_capability": validated.get("selected_next_capability"),
                 "selection_rationale": validated.get("selection_rationale"),
                 "recommendation_basis": validated.get("recommendation_basis"),
@@ -6036,6 +6046,8 @@ class UIControlPanel:
                     if len(matches) != 1:
                         return jsonify({"success": False, "error": "selected step unavailable"}), 404
                     step = matches[0]
+                    if step_id in store.blocked_plan_steps(record):
+                        return jsonify({"success": False, "error": "selected plan step has unverified prerequisites"}), 409
                     capability = step.get("capability")
                     if isinstance(capability, str) and any(c["capability"] == capability for c in caps):
                         strategy_context = build_strategy_context(capability, step=step, conversation=record)
@@ -6383,6 +6395,7 @@ class UIControlPanel:
                         "success": True,
                         "conversation": record,
                         "checkpoint": checkpoint,
+                        "blocked_plan_steps": store.blocked_plan_steps(record),
                         "calculator_learning_feedback": store.calculator_learning_feedback(conversation_id, record, checkpoint),
                         "authorization_inherited": False,
                     })
@@ -6541,14 +6554,19 @@ class UIControlPanel:
                         "saved": False,
                     }), 400
                 plan_context = data.get("plan_context")
-                if "plan_context" in data and not isinstance(plan_context, dict):
-                    raise ContinuityError("plan_context must be an object")
+                validated_steps = data.get("validated_steps")
+                if "plan_context" in data or "validated_steps" in data:
+                    if not isinstance(plan_context, dict) or not isinstance(validated_steps, list):
+                        raise ContinuityError("plan application requires plan_context and validated_steps")
+                    if type(expected) is not int:
+                        raise ContinuityError("plan revision must be an integer")
                 result = store.commit_operator_task_state(
                     conversation_id,
                     expected_revision=expected_revision,
                     outstanding_steps=data.get("outstanding_steps"),
                     next_safe_action=data.get("next_safe_action"),
                     plan_context=plan_context,
+                    validated_steps=validated_steps,
                 )
                 return jsonify({
                     "success": True,

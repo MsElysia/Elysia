@@ -32,7 +32,7 @@ class GoalFidelity(unittest.TestCase):
     def setUpClass(cls):
         # Exercise the actual route functions without importing or starting Flask.
         path = ROOT / "project_guardian/ui_control_panel.py"
-        names = {PROPOSE, REPLAN, "api_conversation_detail", "api_conversation_task_state", "_contained_local_model_chat", "_is_loopback_addr",
+        names = {PROPOSE, REPLAN, "api_conversation_detail", "api_conversation_task_state", "api_bind_task_step", "api_execute_task_step", "api_composition_evaluate_step", "api_reopen_task_step", "_contained_local_model_chat", "_is_loopback_addr",
                  "_normalize_loopback_addr", "_contained_workflow_admission_failure",
                  "_contained_data_admission_failure", "_dashboard_operator_auth_failure",
                  "_dashboard_operator_token_matches", "_restricted_routes_enabled",
@@ -382,3 +382,82 @@ class GoalFidelity(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertFalse(data["saved"])
             self.assertEqual(before, self.snapshot())
+
+    def test_dashboard_plan_dependency_sequence_and_receipt_scope(self):
+        objective = "Find a synthetic lesson outline; exclude answer key."
+        constraints = ["Exclude answer key"]
+        cid = self.store.create(objective=objective, constraints=constraints)["conversation_id"]
+        request = self.scope["request"]
+        request.method = "GET"
+        detail = self.scope["api_conversation_detail"](cid)
+        request.method = "POST"
+        self.body = {"goal": objective, "conversation_id": cid, "constraints": constraints}
+        self.generate.return_value = json.dumps({"objective": objective, "steps": [
+            {**STEP, "expected_outcome": "Find lesson outline"},
+            {**STEP, "expected_outcome": "Check outline", "depends_on": [0]},
+        ]})
+        proposal = self.scope[PROPOSE]()
+        self.assertTrue(proposal["success"])
+        proc = subprocess.run(["node", "tests/test_strategy_recommendation_ui.js", "--plan-bridge"],
+            cwd=ROOT, input=json.dumps({"detail": detail, "proposal": proposal}),
+            text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.body = json.loads(proc.stdout)["body"]
+        result = self.scope["api_conversation_task_state"](cid)
+        self.assertTrue(result["saved"])
+        steps = result["conversation"]["task_steps"]
+        first, child = [s["step_id"] for s in steps]
+        self.assertEqual(steps[1]["prerequisite_step_ids"], [first])
+        self.assertEqual(result["checkpoint"]["task_steps"], steps)
+        self.assertIsNone(steps[1]["capability"])
+        self.assertFalse(result["authorization_inherited"])
+        self.panel._conversation_store = lambda: self.continuity.ConversationStore(self.store.root)
+        docs = self.root / "fixture-docs"
+        docs.mkdir()
+        (docs / "lesson.txt").write_text("Lesson outline: synthetic sample", encoding="utf-8")
+        def call(route, sid, **body):
+            request.method = "POST"
+            self.body = {"expected_revision": self.store.get(cid)["checkpoint_revision"], **body}
+            return self.scope[route](cid, sid)
+        for sid in (first, child):
+            self.assertTrue(call("api_bind_task_step", sid, capability="local.documents.search",
+                arguments={"query": "Lesson outline", "expected_relative_path": "lesson.txt"})["success"])
+        grants = {"authorize_documents_search": True, "authorize_record_completion": True,
+                  "documents_folder": str(docs)}
+        before = self.snapshot()
+        response, status = call("api_execute_task_step", child, **grants)
+        self.assertEqual(status, 400)
+        self.assertIn("prerequisites", response["error"])
+        self.assertEqual(before, self.snapshot())
+        self.assertTrue(call("api_execute_task_step", first, **grants)["verified"])
+        before = self.snapshot()
+        self.assertEqual(call("api_execute_task_step", child, authorize_record_completion=True)[1], 403)
+        self.assertEqual(before, self.snapshot())
+        last = call("api_execute_task_step", child, **grants)
+        self.assertTrue(last["verified"])
+        request.method = "POST"
+        self.body = {"expected_revision": last["checkpoint"]["revision"] - 1,
+                     "execution_id": last["receipt"]["execution_id"], "authorize_record_completion": True}
+        before = self.snapshot()
+        self.assertEqual(self.scope["api_execute_task_step"](cid, child)[1], 403)
+        self.assertEqual(before, self.snapshot())
+        self.body = {"conversation_id": cid, "step_id": child, "expected_outcome": "Send an email"}
+        evaluation = self.scope["api_composition_evaluate_step"]()["evaluation"]
+        self.assertFalse(evaluation["met"])
+        self.assertTrue(evaluation["receipt_verified"])
+        self.assertFalse(evaluation["goal_completion_verified"])
+        self.assertTrue(call("api_reopen_task_step", first)["success"])
+        record = self.store.get(cid)
+        self.assertEqual(record["task_steps"][1]["prerequisite_step_ids"], [first])
+        self.assertEqual(record["task_steps"][1]["status"], "pending")
+        self.assertTrue(record["task_steps"][1]["result_reference"]["stale"])
+        self.assertEqual(self.store.blocked_plan_steps(record), [child])
+
+    def test_plan_text_overflow_refuses_instead_of_clipping(self):
+        original = "Compare quotes"
+        self.prepare(original)
+        self.generate.return_value = json.dumps({"objective": original, "steps": [
+            {**STEP, "expected_outcome": "X" * 410 + " Exclude freight."}]})
+        before = self.snapshot()
+        self.assertEqual(self.scope[PROPOSE]()[1], 422)
+        self.assertEqual(before, self.snapshot())

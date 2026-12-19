@@ -3577,3 +3577,40 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## 2026-12-19 acceptance log copy scope
+
+**Status:** COMPLETE on this branch. Not on `main`. No PR.
+
+**Implementation commit:** `c8a81a9d1ad4b62607746cceca569998781e6cb5`
+
+**Base:** `722d8e4fe85d7e42ac34066c2d651849d15e734c` (`origin/main`). Not based on the 2026-12-18 acceptance log scope branch.
+
+**Files:**
+- `project_guardian/ui/app.py`
+- `tests/test_ui_run_acceptance_log_copy.py`
+- `CHANGELOG.md`
+- `REPORTS/AGENT_REPORT.md`
+
+**Behavior:** `POST /control/run-acceptance` copies `REPORTS/acceptance_last.log` into `REPORTS/acceptance_history/` only when that path resolves to a regular file inside `REPORTS/`. A symlink to a file outside `REPORTS/`, a directory, a dangling symlink, a chain, a loop, or a file elsewhere in the repository is skipped before that file is read. The skip does not turn a completed script into an error. A missing log still writes the history JSON. A regular file inside `REPORTS/`, and a symlink to another regular file inside `REPORTS/`, is still copied and marked `log_copied: true`. The nested `import os` in this handler was removed so the existing module import can finish the history write.
+
+**Before:** At `/tmp/elysia-before-acceptcopy-hGkYu7`, TestClient `POST /control/run-acceptance` returned HTTP 500 `cannot access local variable 'os' where it is not associated with a value` when `REPORTS/acceptance_last.log` was a symlink to a readable outside file. The outside text `FICTIONAL_OUTSIDE_SECRET_do_not_copy` was written to `REPORTS/acceptance_history/20261219_190516_pass_0.tmp`. A regular in-directory log also returned HTTP 500 and left the log text in a `.tmp` history file.
+
+**Evidence:** `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_run_acceptance_log_copy.py -v --tb=short` — 2 passed. TestClient and live uvicorn on loopback. After probe at `/tmp/elysia-after-acceptcopy-Kt4cKF` on port 35443 returned HTTP 200 `{"status":"completed","exit_code":0,"stdout":"","stderr":"","success":true}` for the outside symlink. History contained only `20261219_190608_pass_0.json`. The secret was absent and the outside file was unchanged. A regular in-directory log then returned HTTP 200 and copied `fictional-inside-acceptance-log` to `20261219_190608_pass_0.log`. No `.tmp` files remained. Fictional names only. PowerShell was stubbed. No external service.
+
+**Limitations:**
+- `GET /api/acceptance-log` and `GET /acceptance-log` on this branch still follow a symlink outside `REPORTS/`. That fix stays on `origin/cursor/product-workflow-engineering-tasks-0813` (`4faba87`, handoff `9f1ac0b`). Do not copy it.
+- `GET /` and other HTML routes still raise `TypeError: unhashable type: 'dict'` on Starlette 1.7.0. That page-render fix stays on `origin/cursor/bc-850d1c57-d0bb-4bf5-a069-27fe76b4a85e-5a80` (`1357277`, handoff `a936c71`). Do not copy it.
+- A non-zero acceptance script on this branch still returns HTTP 200 `status: completed` with `success: false`. That status mapping stays on `origin/cursor/bc-9c121cde-3f8d-40d7-8035-a833882e4114-ea60` (`63f105c`, handoff `a48a4db`). Do not copy it.
+- `POST /control/run-acceptance` still opens `REPORTS/acceptance_last.json` with `exists()` and `json.load` and can follow a symlink outside `REPORTS/`.
+- `GET /acceptance-log?history=` still returns `acceptance_last.log`.
+- Did not edit `project_guardian/ui_control_panel.py`. Open draft PR #235 (`fix/task039-ea02-canonical-reconcile`) still owns `project_guardian/ui_control_panel.py` and `tests/test_document_ingestion_workflow.py`. Open draft PR #253 (`fix/ea06b-r2-caller-boundary`) is the caller-boundary regression and was not edited.
+- `project_guardian/__init__.py` still imports missing `project_guardian.module_activity`. Do not add that module here. `python -m uvicorn project_guardian.ui.app:app` still exits 1. The tests load `project_guardian.ui.app` without that package init.
+- Functional runtime safety today is `bc-7007655b` on `origin/cursor/runtime-reliability-and-safety-ad99` (`5232cb3`): `elysia/runtime.py` and `tests/test_elysia_runtime_status_fifo_count.py` only. It was idle and was not edited. No memory-workflow lane was running.
+- ASTRA checkpoint 61 on draft PR #260 is dashboard/task-continuity work on `integration/windows-canonical`, not this `main` checkout.
+
+**Queue:** `CURRENT_TASK: NONE` on `main` and on `origin/codex/issue95-readonly-brain-bridge` (`bf6c72c`). `TASK-0053` remains OPEN review-only. Do not merge `elysia-local-reconciliation-20260909-1657`. Campaign 41 tip remains `3223ebb` on `origin/codex/limited-live-activation-wrapper`. Do not implement live memory or vector writes.
+
+**Next action:** Skip reading `REPORTS/acceptance_last.json` in `POST /control/run-acceptance` when that file resolves outside `REPORTS/`, before it is opened, without failing a completed script only because the history copy was skipped. Do not copy the Starlette page-render fix, the GET acceptance-log check, or this log-copy skip. Re-check PR #235 and PR #253 before editing `project_guardian/ui_control_panel.py`. A branch commit is not integrated product readiness.

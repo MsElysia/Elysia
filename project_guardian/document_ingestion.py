@@ -551,7 +551,16 @@ class DocumentLibrary:
 
     def search(self, query, limit=6, *, context_distinct=False):
         """Default search keeps source matches; chat can request distinct text."""
-        tokens = set(re.findall(r'\w{3,}', query.casefold())) - {'the', 'what', 'which', 'does', 'and', 'from', 'with'}
+        if context_distinct:
+            # Candidate admission must use the same whole-word, stopword and
+            # two-character rules as the chat scorer that consumes these rows.
+            # Keep the public/default document search contract unchanged.
+            from project_guardian.local_memory_chat import _context_tokens
+            tokenize = _context_tokens
+            tokens = set(tokenize(query))
+        else:
+            tokenize = lambda text: re.findall(r'\w{3,}', text.casefold())
+            tokens = set(tokenize(query)) - {'the', 'what', 'which', 'does', 'and', 'from', 'with'}
         if not tokens:
             return []
         completed = {r['source_id'] for r in self.receipts() if r['status'] == 'completed'}
@@ -568,7 +577,7 @@ class DocumentLibrary:
             text = entry.get('thought') if context_distinct else entry['thought']
             if context_distinct and not is_context_document(dict(meta, text=text)):
                 continue
-            overlap = tokens & set(re.findall(r'\w{3,}', text.casefold()))
+            overlap = tokens & set(tokenize(text))
             if overlap:
                 found.append(dict(meta, text=text, score=len(overlap) / len(tokens)))
         if context_distinct:

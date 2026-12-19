@@ -25,12 +25,18 @@ Fact review has room for up to four distinct matching records. If more qualify o
 - The ordinary conversation store retains the user message, accepted answer, message kind and applicable source references. Some refusals retain the user's question. Per-stage roles, model names and prompt byte counts are in the response only. No fact, model preference or permission is written from a model answer.
 - Use Start or Resume before sending to another conversation. Navigation clears one-message choices. Delayed chat replies, history loads and checkpoint responses cannot replace the new conversation's view. Requests already sent can still finish and save results to the original conversation.
 
+## Rephrasing an approved alias
+
+If you approved `boathouse door color`, chat can match “What is the color of the boathouse door?” The two groups of words on either side of “of” must form one complete approved alias when reversed. Word order within each group stays fixed. Literal matches take priority within each link. This English pattern handles simple questions and an optional matching “for project paloma” suffix on scoped facts. It does not infer synonyms or save new associations.
+
+For this match the evidence retains the original `matched_alias` and adds `match_form=attribute_of_subject`. Corrections invalidate the previous revision’s approval. A document still requires a verified managed copy and an approved receipt. Ordinary document search stays literal. The pattern is a retrieval hint only. A phrase with multiple possible meanings still needs source review.
+
 ## Independent checks
 
 From the repository root with the existing dashboard dependencies, pytest and Node available, run these checks.
 
 ```text
-python -m pytest -q tests/test_intelligence_coordinator.py tests/test_coordinator_freshness.py tests/test_control_panel_restricted_runtime.py tests/test_chat_constraint_propagation.py tests/test_destination_context_contract.py
+python -m pytest -q tests/test_intelligence_coordinator.py tests/test_coordinator_freshness.py tests/test_approved_phrase_variants.py tests/test_control_panel_restricted_runtime.py tests/test_chat_constraint_propagation.py tests/test_destination_context_contract.py
 node --test tests/test_chat_navigation_ui.js
 ```
 

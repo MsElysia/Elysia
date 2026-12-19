@@ -480,15 +480,15 @@ def _document_recall_reasons(receipt, row, question):
         return []
     if association != expected:
         return []
-    from project_guardian.local_memory_chat import _semantic_phrase_present
+    from project_guardian.local_memory_chat import _approved_phrase_match
     reasons = []
     for link in expected['links']:
-        matched = next((phrase for phrase in [link['concept'].replace('_', ' ')] + link['aliases']
-                        if _semantic_phrase_present(question, phrase)), None)
+        matched, form = _approved_phrase_match(question, link)
         if matched is not None:
             reasons.append({
                 'type': 'approved_semantic_tag', 'concept': link['concept'],
                 'matched_alias': matched, 'project_id': None,
+                **({'match_form': form} if form else {}),
                 'method': expected['method'], 'rule_version': expected['rule_version'],
             })
     return reasons

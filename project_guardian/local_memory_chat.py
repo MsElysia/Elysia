@@ -471,10 +471,34 @@ def _fit_evidence_item(
 
 
 
-def _semantic_phrase_present(question: str, phrase: str) -> bool:
-    """Exact locally approved alias phrase, not a model-invented synonym."""
+def _approved_phrase_match(question, link):
+    """Prefer literal matches. Only rotate a complete, approved alias in chat."""
     query = " ".join(re.findall(r"[a-z0-9]+", question.casefold()))
-    return (" " + phrase + " ") in (" " + query + " ")
+    for phrase in [link["concept"].replace("_", " ")] + link["aliases"]:
+        if f" {phrase} " in f" {query} ":
+            return phrase, None
+
+    # Keep punctuation, qualifiers and project cues from silently disappearing.
+    # One 'of' separates two contiguous spans. Preserve order within each.
+    text = question.strip().lower().removesuffix("?").strip()
+    if not re.fullmatch(r"[a-z0-9 ]+", text):
+        return None, None
+    text = " ".join(text.split())
+    project = link.get("project_id")
+    if project:
+        text = text.removesuffix(" for project " + project.replace("_", " "))
+    for prefix in ("what is ", "what are ", "tell me ", "which "):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    attribute, sep, subject = text.partition(" of ")
+    attribute = attribute.removeprefix("the ")
+    subject = subject.removeprefix("the ")
+    alias = f"{subject} {attribute}"
+    if (sep and attribute and subject and alias in link["aliases"]
+            and not {"of", "or", "and", "not", "no", "for", "project"} & set(alias.split())):
+        return alias, "attribute_of_subject"
+    return None, None
 
 
 def _verified_fact_rows(adapter: Any) -> list:
@@ -706,16 +730,13 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
             project = link["project_id"]
             if explicit_project and project not in (None, explicit_project):
                 continue
-            matched = next(
-                (phrase for phrase in [link["concept"].replace("_", " ")] + link["aliases"]
-                 if _semantic_phrase_present(question, phrase)),
-                None,
-            )
+            matched, form = _approved_phrase_match(question, link)
             if matched is not None:
                 reasons.append({
                     "type": "approved_semantic_tag",
                     "concept": link["concept"],
                     "matched_alias": matched,
+                    **({"match_form": form} if form else {}),
                     "project_id": project,
                     "method": link["method"],
                     "rule_version": link["rule_version"],

@@ -143,15 +143,13 @@ async def adapt_route_from_telemetry(
         if repeated or (uncertainty == "high"):
             out.pipeline_id = parallel_id
             fan = list(base.fanout_models or [])
-            if len(fan) < 2:
-                fan = [ollama_provider_ref(), "openai:gpt-4.1-mini"]
-            if not openai_ok:
-                _pl = base.planner_model or ollama_provider_ref()
-                fan = [_pl, _pl]
-                while len(fan) < 2:
-                    fan.append(ollama_provider_ref())
+            # Poor local results can justify a comparison, never a new
+            # disclosure destination. Only preserve explicit selections.
+            if len(fan) < 2 or not openai_ok:
+                local = ollama_provider_ref()
+                fan = [local, local]
             out.fanout_models = fan[:2]
-            out.judge_model = "openai:gpt-4.1-mini" if openai_ok else None
+            out.judge_model = base.judge_model if openai_ok else None
             tel_reason = "escalated_parallel_due_to_repeated_local_failures"
             out.reason = _join_reason(base.reason, tel_reason)
             return out

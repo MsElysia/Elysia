@@ -244,8 +244,9 @@ class RulesRouter:
                     reasons.append("governance_hint_no_openai_key")
 
         if pipeline == "parallel_compare_and_judge" and len(fanout) < 2:
-            fanout = [_ollama_default, "openai:gpt-4.1-mini"]
-            reasons.append("fanout_defaulted")
+            # Availability does not select a destination for a missing pair.
+            fanout = [_ollama_default, _ollama_default]
+            reasons.append("fanout_defaulted_local")
 
         if not _openai_available():
             executor = _fallback_local(executor, planner)
@@ -253,7 +254,7 @@ class RulesRouter:
             fanout = [_fallback_local(m, planner) for m in fanout]
             fanout = list(dict.fromkeys(fanout))
             while len(fanout) < 2:
-                fanout.append(planner)
+                fanout.append(_ollama_default)
             reasons.append("openai_unavailable_local_fallback")
 
         reviewer = _resolve_reviewer(executor, reviewer, planner)

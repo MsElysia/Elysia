@@ -65,13 +65,18 @@ class ResumedModelPayloadTests(unittest.TestCase):
                                     "ELYSIA_CONTEXT_BUDGET_TOKENS": "8192"}), patch.object(
                 LocalOllama, "generate", return_value=json.dumps({"answer": "Recheck evidence"})) as gen:
             response = Panel().chat("What is the current event total?", allow_calculator=False,
+                                    operator_headers={"X-Elysia-Identity": "dashboard-operator",
+                                                      "X-Elysia-Token": "offline"},
                                     allow_documents_search=grant,
                                     documents_folder=str(f.folder) if grant else None,
                                     conversation_id=f.cid)
             self.assertIsInstance(response, dict)
             self.assertTrue(response["success"], response)
             self.assertTrue(gen.call_count)
-            return [json.loads(call.args[0][1]["content"]) for call in gen.call_args_list][0]
+            payloads = [json.loads(call.args[0][1]["content"]) for call in gen.call_args_list]
+            for payload in payloads:
+                self.assertNotIn("memory_store", payload["context_bundle"])
+            return payloads[0]
 
     def test_history_independent_of_latest_bundle(self):
         f = self.fixture

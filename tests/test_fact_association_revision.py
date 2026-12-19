@@ -225,8 +225,13 @@ with patch("socket.socket.connect", side_effect=AssertionError("offline only")):
             self.assertEqual(response.status, 200, response.body)
             return evidence
         with patch.object(self.adapter.memory, "verified_primary_snapshot", side_effect=interpose):
-            with self.assertRaises(RuntimeError):
-                self.submit(fact, body)
+            refused = self.submit(fact, body)
+        # A late generation fence remains a refusal, now expressed through
+        # the same safe storage-unavailable API contract rather than escaping.
+        self.assertEqual(refused.status, 503, refused.body)
+        self.assertFalse(refused.body["ok"])
+        self.assertEqual(refused.body["error"], "persistence_unavailable")
+        self.assertTrue(self.adapter.memory.persistence_blocked)
         self.adapter = self.other()
         history = self.history(fact)
         self.assertEqual([(x["revision"], x["statement"]) for x in history],

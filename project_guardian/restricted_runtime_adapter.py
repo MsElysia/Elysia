@@ -457,15 +457,21 @@ class RestrictedRuntimeAdapter:
             ) if SEMANTIC_LINKS_FIELD in body else None)
         except ValueError as exc:
             return _error(400, "invalid_request", str(exc))
-        record = self._append_event(
-            fact_id=fact_id,
-            revision=1,
-            statement=statement,
-            operation="save",
-            actor=principal.identity,
-            previous_statement=None,
-            approved_semantic_links=links,
-        )
+        try:
+            record = self._append_event(
+                fact_id=fact_id,
+                revision=1,
+                statement=statement,
+                operation="save",
+                actor=principal.identity,
+                previous_statement=None,
+                approved_semantic_links=links,
+            )
+        except RuntimeError:
+            if not self.memory.persistence_blocked:
+                raise
+            _record_memory_write_failure("memory.teach", "persistence_unavailable")
+            return _fact_storage_unavailable()
         # Authoritative readback: HTTP/API success alone is not operational proof.
         verified, fail_category = self._verify_teach_persisted(
             fact_id=fact_id, revision=1, statement=statement
@@ -519,6 +525,8 @@ class RestrictedRuntimeAdapter:
                 if failure is not None:
                     return failure
             revisions = self._revisions_for(fact_id, records)
+            if self.memory.persistence_blocked:
+                return _fact_storage_unavailable()
             if not revisions:
                 return _error(404, "not_found", "fact not found")
             current = revisions[-1]
@@ -557,16 +565,22 @@ class RestrictedRuntimeAdapter:
                 if not previous_approvals < new_approvals:
                     return _error(400, "invalid_request",
                                   "same-statement correction requires additional approved associations without removals")
-            record = self._append_event(
-                fact_id=fact_id,
-                revision=new_revision,
-                statement=statement,
-                operation="correct",
-                actor=principal.identity,
-                previous_statement=prior_statement,
-                approved_semantic_links=links,
-                hold_lock=True,
-            )
+            try:
+                record = self._append_event(
+                    fact_id=fact_id,
+                    revision=new_revision,
+                    statement=statement,
+                    operation="correct",
+                    actor=principal.identity,
+                    previous_statement=prior_statement,
+                    approved_semantic_links=links,
+                    hold_lock=True,
+                )
+            except RuntimeError:
+                if not self.memory.persistence_blocked:
+                    raise
+                _record_memory_write_failure("memory.correct", "persistence_unavailable")
+                return _fact_storage_unavailable()
             if association_only:
                 verified, fail_category = self._verify_association_revision_persisted(
                     fact_id=fact_id, prior=current, new_revision=new_revision,
@@ -730,9 +744,7 @@ class RestrictedRuntimeAdapter:
                     "memory changed outside this session; explicitly reopen/restart the contained dashboard, then retrieve and review again")
             return self._fact_records(entries), None
         except Exception:
-            return None, _error(
-                503, "persistence_unavailable",
-                "durable fact evidence unavailable; check memory storage and explicitly reopen/restart before retrieving and reviewing again")
+            return None, _fact_storage_unavailable()
 
     def _retrieve_facts(self, body: Mapping[str, Any]) -> AdapterResponse:
         query = body.get("query")
@@ -899,17 +911,26 @@ class RestrictedRuntimeAdapter:
                 # remember() can drop a write under startup filters. Keep the
                 # same MemoryCore file rather than opening another store.
                 self.memory.load_if_needed()
-                if len(self.memory.memory_log) == before:
-                    self.memory.memory_log.append(
-                        {
-                            "time": _now_iso(),
-                            "thought": thought,
-                            "category": FACT_CATEGORY,
-                            "priority": FACT_PRIORITY,
-                            "metadata": metadata,
-                        }
-                    )
-                    self.memory._save()
+                with self.memory._save_file_lock:
+                    if len(self.memory.memory_log) == before and not _log_has_revision(
+                        self.memory, fact_id, revision
+                    ):
+                        previous = list(self.memory.memory_log)
+                        self.memory.memory_log.append(
+                            {
+                                "time": _now_iso(),
+                                "thought": thought,
+                                "category": FACT_CATEGORY,
+                                "priority": FACT_PRIORITY,
+                                "metadata": metadata,
+                            }
+                        )
+                        try:
+                            if self.memory._save() is not True:
+                                raise RuntimeError("MemoryCore fallback save not confirmed")
+                        except Exception:
+                            self.memory.memory_log[:] = previous
+                            raise
 
         if hold_lock:
             write()
@@ -982,3 +1003,11 @@ def _public_fact(record: Mapping[str, Any], *, current: bool) -> Dict[str, Any]:
 
 def _error(status: int, code: str, detail: str) -> AdapterResponse:
     return AdapterResponse(status, {"ok": False, "error": code, "detail": detail})
+
+
+def _fact_storage_unavailable() -> AdapterResponse:
+    """Use one safe response; internal path and exception details stay local."""
+    return _error(
+        503, "persistence_unavailable",
+        "durable fact evidence unavailable; check memory storage and explicitly reopen/restart before retrieving and reviewing again",
+    )

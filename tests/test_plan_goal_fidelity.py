@@ -32,7 +32,7 @@ class GoalFidelity(unittest.TestCase):
     def setUpClass(cls):
         # Exercise the actual route functions without importing or starting Flask.
         path = ROOT / "project_guardian/ui_control_panel.py"
-        names = {PROPOSE, REPLAN, "api_conversation_detail", "api_conversation_task_state", "api_bind_task_step", "api_execute_task_step", "api_composition_evaluate_step", "api_reopen_task_step", "_contained_local_model_chat", "_is_loopback_addr",
+        names = {PROPOSE, REPLAN, "api_conversation_detail", "api_conversation_task_state", "api_bind_task_step", "api_execute_task_step", "api_composition_evaluate_step", "api_composition_rank_capabilities", "api_reopen_task_step", "_contained_local_model_chat", "_is_loopback_addr",
                  "_normalize_loopback_addr", "_contained_workflow_admission_failure",
                  "_contained_data_admission_failure", "_dashboard_operator_auth_failure",
                  "_dashboard_operator_token_matches", "_restricted_routes_enabled",
@@ -264,7 +264,7 @@ class GoalFidelity(unittest.TestCase):
         self.assertEqual(result["checkpoint"]["constraints"], ["Exclude freight"])
         self.assertFalse(result["authorization_granted"])
 
-    def test_dashboard_stale_plan_round_trip(self):
+    def enable_real_admission(self):
         # Real admission chain with a synthetic dashboard principal. Each
         # route opens its own store, as the real panel does.
         class Response(dict):
@@ -282,6 +282,9 @@ class GoalFidelity(unittest.TestCase):
         self.panel._conversation_store = lambda: self.continuity.ConversationStore(self.store.root)
         self.scope["request"].headers = {"X-Elysia-Identity": "dashboard-operator",
                                           "X-Elysia-Token": "synthetic-credential"}
+
+    def test_dashboard_stale_plan_round_trip(self):
+        self.enable_real_admission()
 
         def dashboard_apply(cid, detail, proposal):
             proc = subprocess.run(["node", "tests/test_strategy_recommendation_ui.js", "--plan-bridge"],
@@ -444,8 +447,13 @@ class GoalFidelity(unittest.TestCase):
         self.body = {"conversation_id": cid, "step_id": child, "expected_outcome": "Send an email"}
         evaluation = self.scope["api_composition_evaluate_step"]()["evaluation"]
         self.assertFalse(evaluation["met"])
-        self.assertTrue(evaluation["receipt_verified"])
-        self.assertFalse(evaluation["goal_completion_verified"])
+        self.assertTrue(evaluation["historical_receipt_verified"])
+        self.assertFalse(evaluation["receipt_verified"])
+        self.assertEqual(evaluation["current_evidence_status"], "unknown")
+        self.body.update(authorize_documents_search=True, documents_folder=str(docs))
+        current = self.scope["api_composition_evaluate_step"]()["evaluation"]
+        self.assertTrue(current["receipt_verified"])
+        self.assertFalse(current["goal_completion_verified"])
         self.assertTrue(call("api_reopen_task_step", first)["success"])
         record = self.store.get(cid)
         self.assertEqual(record["task_steps"][1]["prerequisite_step_ids"], [first])
@@ -461,3 +469,123 @@ class GoalFidelity(unittest.TestCase):
         before = self.snapshot()
         self.assertEqual(self.scope[PROPOSE]()[1], 422)
         self.assertEqual(before, self.snapshot())
+
+    def test_current_source_plan_execution_and_replay(self):
+        self.enable_real_admission()
+        from project_guardian import local_documents_search as docs_module
+        request = self.scope["request"]
+        for change in ("modified", "deleted", "hash_only"):
+            with self.subTest(change=change):
+                objective = "Read synthetic lesson outline; exclude answer key"
+                constraints = ["Exclude answer key"]
+                cid = self.store.create(objective=objective, constraints=constraints)["conversation_id"]
+                directory = self.root / change
+                directory.mkdir()
+                root_file = directory / "root.txt"
+                root_file.write_text("Outline: 45 minutes", encoding="utf-8")
+                (directory / "child.txt").write_text("Review outline", encoding="utf-8")
+                (directory / "unrelated.txt").write_text("Other task", encoding="utf-8")
+                self.body = {"expected_revision": 0, "plan_context": {"objective": objective, "constraints": constraints},
+                    "validated_steps": [
+                        {**STEP, "expected_outcome": "Read outline"},
+                        {**STEP, "expected_outcome": "Review outline", "depends_on": [0]},
+                        {**STEP, "expected_outcome": "Read unrelated task"},
+                        *([{**STEP, "expected_outcome": "Confirm outline", "depends_on": [1]}]
+                          if change == "modified" else []),
+                    ]}
+                request.method = "POST"
+                result = self.scope["api_conversation_task_state"](cid)
+                steps = result["conversation"]["task_steps"]
+                first, child, unrelated = [s["step_id"] for s in steps[:3]]
+                grandchild = steps[3]["step_id"] if len(steps) > 3 else None
+                def call(route, sid, **body):
+                    request.method = "POST"
+                    self.body = {"expected_revision": self.store.get(cid)["checkpoint_revision"], **body}
+                    return self.scope[route](cid, sid)
+                for sid, query, filename in ((first, "Outline", "root.txt"),
+                                             (child, "Review", "child.txt"), (unrelated, "Other task", "unrelated.txt")):
+                    self.assertTrue(call("api_bind_task_step", sid, capability="local.documents.search",
+                        arguments={"query": query, "expected_relative_path": filename})["success"])
+                if grandchild:
+                    self.assertTrue(call("api_bind_task_step", grandchild, capability="local.documents.search",
+                        arguments={"query": "Review", "expected_relative_path": "child.txt"})["success"])
+                grants = {"authorize_documents_search": True, "authorize_record_completion": True,
+                          "documents_folder": str(directory)}
+                self.assertTrue(call("api_execute_task_step", unrelated, **grants)["verified"])
+                unrelated_receipt = self.store.get(cid)["task_steps"][2].copy()
+                receipt = call("api_execute_task_step", first, **grants)
+                self.assertTrue(receipt["verified"])
+                replay = {"expected_revision": receipt["checkpoint"]["revision"] - 1,
+                          "execution_id": receipt["receipt"]["execution_id"], **grants}
+                before = self.snapshot()
+                current_replay = call("api_execute_task_step", first, **replay)
+                with self.subTest(current_retry=True):
+                    self.assertTrue(current_replay["idempotent"])
+                    self.assertFalse(current_replay["executed"])
+                    self.assertFalse(current_replay["advanced"])
+                    self.assertEqual(before, self.snapshot())
+                if change == "deleted":
+                    root_file.unlink()
+                elif change == "hash_only":
+                    root_file.write_text("Outline: 45 minutes\nUnrelated edit", encoding="utf-8")
+                else:
+                    root_file.write_text("Outline: 30 minutes", encoding="utf-8")
+                before = self.snapshot()
+                # No read scope on detail/ranking/evaluation: no folder I/O.
+                with patch.object(docs_module, "verify_document_matches", side_effect=AssertionError("ungranted read")), \
+                     patch.object(docs_module, "folder_fingerprint", side_effect=AssertionError("ungranted folder")):
+                    request.method = "GET"
+                    detail = self.scope["api_conversation_detail"](cid)
+                    self.assertIn(child, detail["blocked_plan_steps"])
+                    self.assertIn(child, detail["plan_evidence_recheck_steps"])
+                    self.assertNotIn(child, detail["historically_blocked_plan_steps"])
+                    request.method = "POST"
+                    self.body = {"conversation_id": cid, "step_id": child,
+                                 "expected_revision": self.store.get(cid)["checkpoint_revision"]}
+                    self.assertEqual(self.scope["api_composition_rank_capabilities"]()[1], 409)
+                    self.body = {"conversation_id": cid, "step_id": first}
+                    ev = self.scope["api_composition_evaluate_step"]()["evaluation"]
+                    self.assertTrue(ev["historical_receipt_verified"])
+                    self.assertFalse(ev["receipt_verified"])
+                    self.assertEqual(ev["current_evidence_status"], "unknown")
+                    self.assertEqual(call("api_execute_task_step", child,
+                                          authorize_record_completion=True)[1], 403)
+                self.assertEqual(before, self.snapshot())
+                # Explicit grant, wrong root: refuse before reading any matches.
+                wrong = self.root / "wrong-folder"
+                wrong.mkdir(exist_ok=True)
+                with patch.object(docs_module, "verify_document_matches", side_effect=AssertionError("wrong-root read")):
+                    self.assertEqual(call("api_execute_task_step", child,
+                        **{**grants, "documents_folder": str(wrong)})[1], 400)
+                self.assertEqual(call("api_execute_task_step", first, **replay)[1], 400)
+                self.assertEqual(call("api_execute_task_step", child, **grants)[1], 400)
+                self.body = {"conversation_id": cid, "step_id": first, **grants}
+                ev = self.scope["api_composition_evaluate_step"]()["evaluation"]
+                self.assertFalse(ev["receipt_verified"])
+                self.assertTrue(ev["historical_receipt_verified"])
+                self.assertEqual(ev["current_evidence_status"], "unverified")
+                self.assertEqual(before, self.snapshot())
+                projection = self.store.chat_summaries(cid, authorize_documents_search=True, documents_folder=str(directory))
+                self.assertIn(first, projection["stale_step_ids"])
+                self.assertNotIn(unrelated, projection["stale_step_ids"])
+                self.assertEqual(self.store.get(cid)["task_steps"][2], unrelated_receipt)
+                self.assertTrue(call("api_reopen_task_step", first)["success"])
+                self.assertIn(child, self.store.blocked_plan_steps(self.store.get(cid)))
+                # Explicit repair/reopen followed by a new verified receipt restores the circuit.
+                root_file.write_text("Outline: 45 minutes (corrected)", encoding="utf-8")
+                self.assertTrue(call("api_execute_task_step", first, **grants)["verified"])
+                self.assertTrue(call("api_execute_task_step", child, **grants)["verified"])
+                self.assertEqual(self.store.get(cid)["task_steps"][2], unrelated_receipt)
+                if grandchild:
+                    root_file.write_text("Outline: 20 minutes", encoding="utf-8")
+                    before = self.snapshot()
+                    self.assertEqual(call("api_execute_task_step", grandchild, **grants)[1], 400)
+                    self.body = {"conversation_id": cid, "step_id": child, **grants}
+                    ev = self.scope["api_composition_evaluate_step"]()["evaluation"]
+                    self.assertTrue(ev["historical_receipt_verified"])
+                    self.assertFalse(ev["receipt_verified"])
+                    self.assertFalse(ev["prerequisites_ready"])
+                    self.assertEqual(before, self.snapshot())
+                    self.assertTrue(call("api_reopen_task_step", first)["success"])
+                    self.assertEqual(self.store.get(cid)["task_steps"][2], unrelated_receipt)
+                    self.assertIn(grandchild, self.store.blocked_plan_steps(self.store.get(cid)))

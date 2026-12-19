@@ -2554,7 +2554,8 @@ CONTROL_PANEL_TEMPLATE = """
                         generation: generation,
                         calculatorFeedback: data.calculator_learning_feedback || {},
                         stepIds: taskSteps.map(function(step) { return step.step_id; }),
-                    blockedPlanSteps: data.blocked_plan_steps || [],
+                        blockedPlanSteps: data.blocked_plan_steps || [],
+                        planEvidenceRecheckSteps: data.plan_evidence_recheck_steps || [],
                         outstanding: steps.slice(),
                         objective: conv.objective || '',
                         constraints: (conv.constraints || []).slice(),
@@ -2604,7 +2605,8 @@ CONTROL_PANEL_TEMPLATE = """
                             var html = '<div style="margin-bottom: 4px;"><strong>Steps</strong></div>';
                             taskSteps.forEach(function(step) {
                                 var done = step.status === 'completed';
-                                var blocked = (data.blocked_plan_steps || []).indexOf(step.step_id) >= 0;
+                                var blocked = (data.historically_blocked_plan_steps || data.blocked_plan_steps || []).indexOf(step.step_id) >= 0;
+                                var needsRecheck = (data.plan_evidence_recheck_steps || []).indexOf(step.step_id) >= 0;
                                 var boundLabor = step.capability === 'calculator.labor';
                                 var boundDocs = step.capability === 'local.documents.search';
                                 var boundAssemble = step.capability === 'estimate.assemble';
@@ -2628,7 +2630,8 @@ CONTROL_PANEL_TEMPLATE = """
                                     window._escapeHtml(step.description || '') +
                                     (done ? ' <span style="color: var(--text-secondary);">(completed)</span>' : '') +
                                     (capLabel ? ' <span style="color: var(--text-secondary);">' + capLabel + '</span>' : '') +
-                                    (blocked ? ' <span>Waiting for verified prerequisites</span>' : '') + '</span>';
+                                    (blocked ? ' <span>Waiting for verified prerequisites</span>' : '') +
+                                    (needsRecheck ? ' <span>Current source unknown; authorize document search and select its folder to recheck before execution.</span>' : '') + '</span>';
                                 if (draftFailed(step)) {
                                     html += '<span>Draft failed. Review this step before retrying or replanning.</span>';
                                 } else if (boundComposeSyn && done && step.verification_status === 'verified') {
@@ -2643,7 +2646,7 @@ CONTROL_PANEL_TEMPLATE = """
                                     window._escapeHtml(step.step_id || '') +
                                     '\\')">Select</button>';
                                 if (!done) {
-                                    if (!blocked) html += '<button type="button" onclick="completeTaskStep(\\'' +
+                                    if (!blocked && !needsRecheck) html += '<button type="button" onclick="completeTaskStep(\\'' +
                                         window._escapeHtml(step.step_id || '') +
                                         '\\')">Mark complete</button>';
                                     if (!bound) {
@@ -3616,11 +3619,20 @@ CONTROL_PANEL_TEMPLATE = """
                 window._planStatus('Select a conversation step first.');
                 return;
             }
+            var docGrant = document.getElementById('authorize-step-documents');
+            var authDocs = !!(docGrant && docGrant.checked);
+            var folder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
+            if (authDocs && !folder) {
+                window._planStatus('Select a source folder before authorizing evidence recheck.');
+                return;
+            }
+            if (docGrant) docGrant.checked = false;
             window._planStatus('Evaluating selected step (host verification)...');
             containedWorkflowFetch('/api/composition/evaluate-step', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ conversation_id: id, step_id: stepId })
+                body: JSON.stringify({ conversation_id: id, step_id: stepId,
+                    authorize_documents_search: authDocs, documents_folder: authDocs ? folder : null })
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
@@ -3632,6 +3644,8 @@ CONTROL_PANEL_TEMPLATE = """
                             'met: ' + String(ev.met),
                             'category: ' + (ev.category || '—'),
                             'reason: ' + (ev.reason || '—'),
+                            'historical receipt verified: ' + String(ev.historical_receipt_verified === true),
+                            'current evidence: ' + (ev.current_evidence_status || 'not assessed'),
                             'replanning_recommended: ' + String(ev.replanning_recommended),
                             'authorization_granted: false'
                         ].join('\\n');
@@ -5943,6 +5957,9 @@ class UIControlPanel:
                         if isinstance(data.get("expected_outcome"), str)
                         else None
                     ),
+                    authorize_documents_search=data.get("authorize_documents_search") is True,
+                    documents_folder=(data.get("documents_folder")
+                                      if data.get("authorize_documents_search") is True else None),
                 )
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
@@ -6046,7 +6063,11 @@ class UIControlPanel:
                     if len(matches) != 1:
                         return jsonify({"success": False, "error": "selected step unavailable"}), 404
                     step = matches[0]
-                    if step_id in store.blocked_plan_steps(record):
+                    readiness = store.plan_readiness(record)
+                    if step_id in readiness["plan_evidence_recheck_steps"]:
+                        return jsonify({"success": False, "error": "current plan source evidence unknown; recheck with an authorized execution request",
+                                        "current_evidence_status": "unknown"}), 409
+                    if step_id in readiness["historically_blocked_plan_steps"]:
                         return jsonify({"success": False, "error": "selected plan step has unverified prerequisites"}), 409
                     capability = step.get("capability")
                     if isinstance(capability, str) and any(c["capability"] == capability for c in caps):
@@ -6395,7 +6416,7 @@ class UIControlPanel:
                         "success": True,
                         "conversation": record,
                         "checkpoint": checkpoint,
-                        "blocked_plan_steps": store.blocked_plan_steps(record),
+                        **store.plan_readiness(record),
                         "calculator_learning_feedback": store.calculator_learning_feedback(conversation_id, record, checkpoint),
                         "authorization_inherited": False,
                     })

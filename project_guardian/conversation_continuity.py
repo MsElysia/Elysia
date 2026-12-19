@@ -891,11 +891,12 @@ class ConversationStore:
                 raise ContinuityError("conversation identity mismatch")
             return data
 
-    def chat_summaries(
-        self, conversation_id: str, *, authorize_documents_search: bool = False,
+    @staticmethod
+    def _current_evidence_checker(
+        steps: Sequence[Mapping[str, Any]], *, authorize_documents_search: bool = False,
         documents_folder: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Project saved computations for this request without changing task history."""
+    ):
+        """Request-local verifier over the supplied record snapshot; no writes."""
         from project_guardian.capability_composition import (
             _dependency_ids, CompositionError, DOMAIN_TEMPLATES,
             aggregate_usd_amounts, assemble_estimate_subtotal,
@@ -908,8 +909,6 @@ class ConversationStore:
             DocumentSearchError, folder_fingerprint, meets_evidence_criteria, verify_document_matches,
         )
 
-        record = self.get(conversation_id)
-        steps = _normalize_task_steps(record.get("task_steps"))
         by_id = {s["step_id"]: s for s in steps}
         checked = {}
 
@@ -1039,6 +1038,22 @@ class ConversationStore:
             except (ContinuityError, CompositionError, ExtractionError, KeyError, TypeError, ValueError, ArithmeticError):
                 return False
             return checked[step_id]
+
+        return current
+
+    def chat_summaries(
+        self, conversation_id: str, *, authorize_documents_search: bool = False,
+        documents_folder: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Project saved computations for this request without changing task history."""
+        from project_guardian.capability_composition import DOMAIN_TEMPLATES
+
+        record = self.get(conversation_id)
+        steps = _normalize_task_steps(record.get("task_steps"))
+        by_id = {s["step_id"]: s for s in steps}
+        current = self._current_evidence_checker(
+            steps, authorize_documents_search=authorize_documents_search,
+            documents_folder=documents_folder)
 
         def matches_summary(key, value, owner):
             ref = owner["result_reference"]
@@ -1176,12 +1191,74 @@ class ConversationStore:
             return record
 
     @staticmethod
-    def blocked_plan_steps(record: Mapping[str, Any]) -> List[str]:
+    def _plan_document_sources(steps, target, *, include_target=False):
+        """Collect document receipts in the plan and bound-input ancestry."""
+        from project_guardian.capability_composition import _dependency_ids
+
+        by_id = {s["step_id"]: s for s in steps}
+        documents = set()
+        seen = set()
+        def visit(step):
+            sid = step["step_id"]
+            if sid in seen:
+                return
+            seen.add(sid)
+            if step.get("capability") == "local.documents.search":
+                documents.add(sid)
+            for dep in (set(step.get("prerequisite_step_ids", ()))
+                        | _dependency_ids(step.get("arguments") or {})):
+                if dep in by_id:
+                    visit(by_id[dep])
+
+        if include_target:
+            visit(target)
+        else:
+            for dep in (set(target.get("prerequisite_step_ids", ()))
+                        | _dependency_ids(target.get("arguments") or {})):
+                if dep in by_id:
+                    visit(by_id[dep])
+        return documents
+
+    @classmethod
+    def plan_readiness(cls, record: Mapping[str, Any]) -> Dict[str, List[str]]:
+        """No source I/O: historical receipt and current-readiness are distinct."""
         from project_guardian.capability_composition import plan_prerequisites_ready
         steps = _normalize_task_steps(record.get("task_steps"))
         by_id = {s["step_id"]: s for s in steps}
-        return [s["step_id"] for s in steps if s["status"] == "pending"
-                and not plan_prerequisites_ready(s, by_id)]
+        blocked, recheck = [], []
+        for step in steps:
+            if step["status"] != "pending":
+                continue
+            if not plan_prerequisites_ready(step, by_id):
+                blocked.append(step["step_id"])
+            elif "planned_capability" in step and cls._plan_document_sources(steps, step):
+                recheck.append(step["step_id"])
+        return {"blocked_plan_steps": blocked + recheck,
+                "historically_blocked_plan_steps": blocked,
+                "plan_evidence_recheck_steps": recheck}
+
+    @classmethod
+    def blocked_plan_steps(cls, record: Mapping[str, Any]) -> List[str]:
+        return cls.plan_readiness(record)["blocked_plan_steps"]
+
+    def _require_current_plan_evidence(self, steps, target, *, include_target=False,
+                                       authorize_documents_search=False, documents_folder=None):
+        if "planned_capability" not in target:
+            return
+        source_ids = self._plan_document_sources(steps, target, include_target=include_target)
+        if not source_ids:
+            return
+        if authorize_documents_search is not True:
+            raise ContinuityError("current plan prerequisite evidence not authorized for this request")
+        if not isinstance(documents_folder, str) or not documents_folder.strip():
+            raise ContinuityError("select the authorized source folder to recheck plan evidence")
+        current = self._current_evidence_checker(steps, authorize_documents_search=True,
+                                                 documents_folder=documents_folder)
+        if not all(current(sid) for sid in sorted(source_ids)):
+            # Preserve history: a wrong folder or absent current grant is not
+            # proof that the saved source was changed. Explicit reopening uses
+            # the existing transitive invalidation machinery.
+            raise ContinuityError("plan source evidence is not current or unverifiable; recheck the folder or reopen the prerequisite")
 
     def commit_operator_task_state(
         self,
@@ -1355,6 +1432,8 @@ class ConversationStore:
         *,
         step_id: str,
         expected_outcome: Optional[str] = None,
+        authorize_documents_search: bool = False,
+        documents_folder: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Read-only host evaluation of whether a step met its objective."""
         from project_guardian.capability_composition import (
@@ -1385,19 +1464,31 @@ class ConversationStore:
         if "planned_capability" in target:
             from project_guardian.capability_composition import plan_prerequisites_ready
             by_id = {s["step_id"]: s for s in steps}
-            ready = plan_prerequisites_ready(target, by_id)
-            receipt_verified = (evaluation.get("met") is True and
+            historical_ready = plan_prerequisites_ready(target, by_id)
+            historical_receipt = (evaluation.get("met") is True and
                 plan_prerequisites_ready({"prerequisite_step_ids": [step_id]}, by_id))
-            evaluation["receipt_verified"] = receipt_verified
-            evaluation["goal_completion_verified"] = False
-            evaluation["prerequisites_ready"] = ready
+            sources = self._plan_document_sources(steps, target)
+            receipt_sources = self._plan_document_sources(steps, target, include_target=True)
+            current = self._current_evidence_checker(steps,
+                authorize_documents_search=authorize_documents_search, documents_folder=documents_folder)
+            has_scope = (authorize_documents_search is True and isinstance(documents_folder, str)
+                         and bool(documents_folder.strip()))
+            ready = historical_ready and (not sources or (has_scope and all(current(sid) for sid in sorted(sources))))
+            receipt_verified = historical_receipt and (not receipt_sources or (has_scope and current(step_id)))
+            evidence_status = ("not_applicable" if not receipt_sources else "unknown" if not has_scope
+                               else "verified" if receipt_verified else "unverified")
+            evaluation.update(historical_receipt_verified=historical_receipt,
+                              historical_prerequisites_ready=historical_ready,
+                              receipt_verified=receipt_verified, current_evidence_status=evidence_status,
+                              goal_completion_verified=False, prerequisites_ready=ready)
             if evaluation.get("met") is True or not ready:
                 evaluation.update(
                     met=False,
                     category=("receipt_verified_review_required" if receipt_verified else
                               "plan_prerequisites_blocked" if not ready else "receipt_review_required"),
                     reason=("Receipt verification does not establish the requested outcome or goal; review requirements."
-                            if receipt_verified else "Verify plan prerequisites and receipt before evaluating this step."),
+                            if receipt_verified else "Recheck current source evidence with a fresh authorized folder, or reopen the prerequisite."
+                            if receipt_sources else "Verify plan prerequisites and receipt before evaluating this step."),
                     replanning_recommended=False)
         return {
             "conversation_id": conversation_id,
@@ -1686,6 +1777,7 @@ class ConversationStore:
             now = _utc_now()
             next_rev = current_rev + 1
             _require_prerequisites(steps, target)
+            self._require_current_plan_evidence(steps, target)
             target["status"] = "completed"
             target["completed_utc"] = now
             target["completion_source"] = "operator"
@@ -1987,6 +2079,13 @@ class ConversationStore:
                     if grants.get(planned_target.get("capability")) is not True:
                         raise ContinuityError("planned receipt replay not authorized for this request")
                     _require_prerequisites(retained_steps, planned_target)
+                    # Feedback-only recovery reconciles a historical calculator
+                    # receipt, not current plan execution or source verification.
+                    if not recover_calculator_feedback_only:
+                        self._require_current_plan_evidence(
+                            retained_steps, planned_target, include_target=True,
+                            authorize_documents_search=authorize_documents_search,
+                            documents_folder=documents_folder)
                 synthesis_replay = (isinstance(receipt, dict)
                     and receipt.get("capability") == CAPABILITY_SYNTHESIZE) or any(
                     s.get("capability") == CAPABILITY_SYNTHESIZE
@@ -2021,10 +2120,12 @@ class ConversationStore:
                     "checkpoint": existing,
                     "idempotent": True,
                     "saved": True,
-                    "executed": not (recover_calculator_feedback_only or synthesis_replay),
+                    "executed": not (recover_calculator_feedback_only or synthesis_replay
+                                     or (planned_target and "planned_capability" in planned_target)),
                     "verified": True,
                     "receipt": receipt,
-                    "advanced": not synthesis_replay and bool((existing or {}).get("advanced_next_action")),
+                    "advanced": not synthesis_replay and not (planned_target and "planned_capability" in planned_target)
+                        and bool((existing or {}).get("advanced_next_action")),
                     "advancement_needs_review": bool(
                         (existing or {}).get("advancement_needs_review")
                     ),
@@ -2058,6 +2159,22 @@ class ConversationStore:
             capability = target.get("capability")
             if capability not in SUPPORTED_STEP_CAPABILITIES:
                 raise ContinuityError("step has no supported capability binding")
+            if "planned_capability" in target:
+                grants = {
+                    "calculator.labor": authorize_calculator,
+                    "local.documents.search": authorize_documents_search,
+                    CAPABILITY_ASSEMBLE: authorize_estimate_assemble,
+                    CAPABILITY_DRAFT: authorize_estimate_draft,
+                    CAPABILITY_AGGREGATE: authorize_compose_aggregate,
+                    CAPABILITY_SYNTHESIZE: authorize_compose_synthesize,
+                    CAPABILITY_EXTRACT: authorize_compose_extract,
+                    CAPABILITY_EXTRACT_RECORDS: authorize_compose_extract_records,
+                }
+                if grants.get(capability) is not True:
+                    raise ContinuityError("planned execution not authorized for this request")
+                self._require_current_plan_evidence(
+                    steps, target, authorize_documents_search=authorize_documents_search,
+                    documents_folder=documents_folder)
 
             if capability == "calculator.labor":
                 if authorize_calculator is not True or authorize_record_completion is not True:

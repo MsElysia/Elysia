@@ -8535,6 +8535,19 @@ class UIControlPanel:
             store = self._conversation_store()
             if conversation_id:
                 record = store.get(conversation_id)
+                if task_update and "constraints" in task_update:
+                    # A chat snapshot is not a durable constraint edit. A
+                    # changed/cleared list must be explicitly saved first.
+                    if checked_constraints(task_update["constraints"]) != checked_constraints(record.get("constraints")):
+                        return jsonify({
+                            "success": False,
+                            "error": "Chat constraints differ from current saved constraints. Refresh or save the constraint edit before sending.",
+                            "reply": None,
+                            "provider": "local-ollama",
+                            "memory_written": False,
+                            "tools_executed": [],
+                            "authorization_inherited": False,
+                        }), 409
                 resulting_objective = (
                     task_update["objective"].strip()
                     if task_update and isinstance(task_update.get("objective"), str)
@@ -8560,7 +8573,12 @@ class UIControlPanel:
                         "scopes",
                     }
                 }
-                store.update_task_fields(active_conversation_id, safe_update)
+                if conversation_id:
+                    # Do not write an echoed list back over a concurrent
+                    # explicit correction after the snapshot check.
+                    safe_update.pop("constraints", None)
+                if safe_update:
+                    store.update_task_fields(active_conversation_id, safe_update)
         except ContinuityError as exc:
             return jsonify({
                 "success": False,
@@ -8642,6 +8660,7 @@ class UIControlPanel:
                 continuity_payload = {
                     "note": assembled.get("continuity_note"),
                     "objective": assembled.get("objective"),
+                    "constraints": assembled["constraints"],
                     "next_safe_action": assembled.get("next_safe_action"),
                     "outstanding_steps": assembled.get("outstanding_steps"),
                     "operator_task_state": slim_ops,
@@ -8663,6 +8682,17 @@ class UIControlPanel:
             # Observe the authoritative primary again after inference, against
             # the final fitted evidence, before publishing/persisting the reply.
             verify_selected_fact_evidence(adapter, result.get("evidence_supplied") or [])
+        except ContinuityError as exc:
+            return jsonify({
+                "success": False,
+                "error": str(exc),
+                "reply": None,
+                "provider": "local-ollama",
+                "memory_written": False,
+                "tools_executed": [],
+                "conversation_id": active_conversation_id,
+                "authorization_inherited": False,
+            }), 400
         except ChatBoundaryError as exc:
             detail = str(exc)
             from project_guardian.runtime_activity import record as record_event

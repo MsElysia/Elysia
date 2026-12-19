@@ -4643,6 +4643,7 @@ class ConversationStore:
         reserve = DEFAULT_RESPONSE_RESERVE + DEFAULT_SYSTEM_RESERVE
         usable = max(64, budget - reserve)
         record = self.get(conversation_id)
+        constraints = checked_constraints(record.get("constraints"))
         checkpoint = self.get_checkpoint(conversation_id)
         if (checkpoint is not None and checkpoint.get("revision") == record.get("checkpoint_revision")
                 and any(step.get("capability") == "compose.synthesize"
@@ -4663,13 +4664,14 @@ class ConversationStore:
             user_message=user_message,
             memory_bundle=memory_bundle,
             recent=messages[-MAX_RECENT_RAW_MESSAGES:],
-            checkpoint=checkpoint,
+            checkpoint={**(checkpoint or {}), "constraints": constraints},
         )
         rolled = False
         if projected > int(usable * DEFAULT_ROLLOVER_RATIO) or projected > usable:
             checkpoint = self.write_checkpoint(conversation_id, reason="rollover")
             rolled = True
             record = self.get(conversation_id)
+            constraints = checked_constraints(record.get("constraints"))
             messages = list(record.get("messages") or [])
 
         recent: List[Dict[str, str]] = []
@@ -4677,8 +4679,14 @@ class ConversationStore:
         base = estimate_tokens(system_text) + estimate_tokens(user_message)
         if memory_bundle is not None:
             base += estimate_tokens(_canonical(memory_bundle))
-        if checkpoint is not None:
-            base += estimate_tokens(_canonical(self._model_facing_checkpoint(checkpoint)))
+        facing_checkpoint = self._model_facing_checkpoint(checkpoint) if checkpoint else None
+        if facing_checkpoint is not None:
+            # Only the live record defines the current constraints. Preserve
+            # the historical on-disk checkpoint, not its obsolete instructions.
+            facing_checkpoint["constraints"] = list(constraints)
+            base += estimate_tokens(_canonical(facing_checkpoint))
+        else:
+            base += estimate_tokens(_canonical({"constraints": constraints}))
         remaining = max(0, usable - base)
         for msg in reversed(messages):
             if msg.get("role") not in {"user", "assistant"}:
@@ -4697,7 +4705,6 @@ class ConversationStore:
             if len(recent) >= MAX_RECENT_RAW_MESSAGES:
                 break
         recent.reverse()
-        facing_checkpoint = self._model_facing_checkpoint(checkpoint) if checkpoint else None
         ops = record.get("operator_task_state") if isinstance(record.get("operator_task_state"), dict) else {}
         task_steps = _normalize_task_steps(record.get("task_steps"))
         operator_task = {
@@ -4730,6 +4737,9 @@ class ConversationStore:
             "in the context bundle overrides outdated checkpoint claims when they conflict. "
             "When operator_task_state.authoritative is true, its outstanding_steps and "
             "next_safe_action override any conflicting generated summary in conversation history. "
+            "The current operator constraints are the continuity.constraints list; "
+            "it supersedes older constraints in history or checkpoints, even when empty. "
+            "Constraints do not authorize tools. "
             "Only the operator may mark steps completed; never invent completed work."
         )
         return {
@@ -4743,6 +4753,7 @@ class ConversationStore:
             "operator_task_state": operator_task,
             "continuity_note": continuity_note,
             "objective": record.get("objective") or "",
+            "constraints": constraints,
             "next_safe_action": record.get("next_safe_action") or "",
             "outstanding_steps": list(record.get("outstanding_steps") or []),
             "missing": self._missing_fields(record),

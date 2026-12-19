@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import json
 import types
 from pathlib import Path
 
@@ -240,12 +241,12 @@ def test_event_budget_compose_without_domain_module(store, event_docs):
 
     class _MockModel:
         def generate(self, messages, *, json_mode=False):
-            return (
-                '{"draft":"DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY\\n'
-                "Venue USD 850.00 from venue-rental.md. "
-                "Catering USD 1200.00 from catering.md. "
-                'Event line-item subtotal USD 2050.00. Missing contingency."}'
-            )
+            fields = {
+                venue_id: {"relative_path": "venue-rental.md", "value": "850.00", "source_span": "850.00"},
+                catering_id: {"relative_path": "catering.md", "value": "1200.00", "source_span": "1200.00"},
+            }
+            assert json.loads(messages[1]["content"])["expected_fields"] == fields
+            return json.dumps({"fields": fields})
 
     bound = store.bind_operator_step(
         cid,
@@ -322,12 +323,12 @@ def test_research_comparison_compose(store, research_docs):
 
     class _MockModel:
         def generate(self, messages, *, json_mode=False):
-            return (
-                '{"draft":"COMPARISON DRAFT / SOURCE-GROUNDED ONLY\\n'
-                "Agreements: both study blue jays. "
-                "Differences: study-alpha.md reports oak nesting sites; "
-                'study-beta.md reports pine nesting sites. Unsupported: cause."}'
-            )
+            fields = {
+                a_id: {"relative_path": "study-alpha.md", "value": "oak nesting sites", "source_span": "oak nesting sites"},
+                b_id: {"relative_path": "study-beta.md", "value": "pine nesting sites", "source_span": "pine nesting sites"},
+            }
+            assert json.loads(messages[1]["content"])["expected_fields"] == fields
+            return json.dumps({"fields": fields})
 
     bound = store.bind_operator_step(
         cid,

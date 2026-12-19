@@ -548,6 +548,15 @@ CONTROL_PANEL_TEMPLATE = """
                         <button type="button" onclick="showTab('documents', document.querySelectorAll('.tab')[1]); refreshDocumentLibrary();" title="Save files into durable memory (separate from chat)">Add to Memory</button>
                     </div>
                     <div id="local-model-chat-controls" style="display: none; margin-top: 8px;">
+                        <div id="local-coordination" hidden style="margin-bottom: 10px;">
+                            <label for="local-coordination-mode">For this message</label>
+                            <select id="local-coordination-mode">
+                                <option value="">Ordinary chat</option>
+                                <option value="facts">Cross-check saved facts</option>
+                                <option value="draft">Write and review a draft</option>
+                            </select>
+                            <div id="local-coordination-detail" style="font-size: 12px; margin-top: 4px;"></div>
+                        </div>
                         <label style="display: flex; align-items: center; gap: 8px; font-size: 13px;">
                             <input type="checkbox" id="allow-labor-calculator">
                             Allow the labor calculator for this question
@@ -1260,6 +1269,13 @@ CONTROL_PANEL_TEMPLATE = """
                                 else if (!data.connected) home.textContent = 'Local model configured (' + (data.model || '?') + ') but the backend is unreachable: ' + (data.error || 'connection failed');
                                 else if (!data.available) home.textContent = 'Local model configured (' + (data.model || '?') + ') but not installed/available: ' + (data.error || 'unavailable');
                                 else home.textContent = 'Local model ready: ' + data.model + ' via ' + (data.endpoint || 'Ollama');
+                            }
+                            var group = document.getElementById('local-coordination');
+                            var detail = document.getElementById('local-coordination-detail');
+                            if (group && detail && data.available && data.review_model) {
+                                detail.textContent = data.model + ' and ' + data.review_model +
+                                    ' use this request and saved constraints. Fact checks also share matching facts. No tools or chat history in either review mode.';
+                                group.hidden = false;
                             }
                             var hint = document.getElementById('local-model-chat-hint');
                             if (!hint) return;
@@ -2039,6 +2055,11 @@ CONTROL_PANEL_TEMPLATE = """
             });
         };
         window.setDocumentReviewConversation = function(id) {
+            if (window._activeConversationId !== id) {
+                var selection = document.getElementById('local-coordination-mode');
+                if (selection) selection.value = '';
+                window._coordinationEpoch = (window._coordinationEpoch || 0) + 1;
+            }
             if (window._activeConversationId !== id) window.invalidateDocumentAssociationReviews();
             window._activeConversationId = id;
         };
@@ -3761,6 +3782,8 @@ CONTROL_PANEL_TEMPLATE = """
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a search query first.'; return; }
             window._chatPending = true;
             try {
+                const selection = document.getElementById('local-coordination-mode');
+                if (selection) selection.value = '';
                 const calculatorGrant = document.getElementById('allow-labor-calculator');
                 const documentsGrant = document.getElementById('allow-documents-search');
                 if (calculatorGrant) calculatorGrant.checked = false;
@@ -3797,6 +3820,14 @@ CONTROL_PANEL_TEMPLATE = """
             if (!restrictedReady()) { if (el) el.textContent = 'Chat unavailable: operator authentication required.'; return; }
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a message first.'; return; }
             window._chatPending = true;
+            const selection = document.getElementById('local-coordination-mode');
+            const coordination = (selection && selection.value) || '';
+            const epoch = window._coordinationEpoch;
+            if (coordination && ((calculatorGrant && calculatorGrant.checked) || (documentsGrant && documentsGrant.checked))) {
+                window._chatPending = false;
+                if (el) el.textContent = 'Clear tool permissions or choose ordinary chat.';
+                return;
+            }
             if (el) el.textContent = 'Asking local model...';
             var body = {
                 message: msg,
@@ -3805,6 +3836,12 @@ CONTROL_PANEL_TEMPLATE = """
                 allow_documents_search: !!(documentsGrant && documentsGrant.checked),
                 documents_folder: docsFolder || null
             };
+            if (coordination) {
+                body.coordination = coordination;
+                body.documents_folder = null;
+                selection.value = '';
+                if (el) el.textContent = 'Waiting for the local models…';
+            }
             var convId = window._activeConversationId || (sel && sel.value) || '';
             if (convId) body.conversation_id = convId;
             if (calculatorGrant) calculatorGrant.checked = false;
@@ -3816,6 +3853,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (coordination && epoch !== window._coordinationEpoch) return;
                     var data = res.data || {};
                     if (data.conversation_id) {
                         var changedConversation = data.conversation_id !== window._activeConversationId;
@@ -3824,6 +3862,11 @@ CONTROL_PANEL_TEMPLATE = """
                         if (changedConversation) window.loadTaskStatePanel(data.conversation_id);
                     }
                     var text = data.reply || data.error || JSON.stringify(data);
+                    if (data.coordination) {
+                        text += '\\n\\nLocal review · ' + data.coordination.calls.map(function(call) {
+                            return call.role + ' (' + call.model + ')';
+                        }).join(' → ');
+                    }
                     if (data.rolled_over) text += '\\n\\n[context rollover used continuity checkpoint]';
                     if (data.tools_executed && data.tools_executed.length) {
                         text += '\\n\\ntools_executed: ' + JSON.stringify(data.tools_executed, null, 2);
@@ -3848,7 +3891,11 @@ CONTROL_PANEL_TEMPLATE = """
                     if (data.conversation_id) { window.loadChatHistory(data.conversation_id); window.refreshConversations(); }
                     addLog(failed ? ('Local model chat failed: ' + (data.error || text)) : 'Local model reply received', failed ? 'error' : 'info');
                 })
-                .catch(function(err) { if (el) el.textContent = 'Error: ' + err; addLog('Local model chat error: ' + err, 'error'); })
+                .catch(function(err) {
+                    if (coordination && epoch !== window._coordinationEpoch) return;
+                    if (el) el.textContent = 'Error: ' + err;
+                    addLog('Local model chat error: ' + err, 'error');
+                })
                 .finally(function() { window._chatPending = false; });
         };
 
@@ -3862,6 +3909,8 @@ CONTROL_PANEL_TEMPLATE = """
             if (!documentsGrant || !documentsGrant.checked) { if (el) el.textContent = 'Authorize local.documents.search for this request.'; return; }
             if (el) el.textContent = 'Searching authorized folder...';
             documentsGrant.checked = false;
+            const selection = document.getElementById('local-coordination-mode');
+            if (selection) selection.value = '';
             fetch('/api/local-documents/search', {
                 method: 'POST',
                 headers: restrictedHeaders(),
@@ -5525,6 +5574,12 @@ class UIControlPanel:
                         error = "Selected local model is not installed: " + model
                 except ChatBoundaryError as exc:
                     error = str(exc)
+            reviewer = None
+            if available and self._contained_startup_active():
+                from project_guardian.intelligence_coordinator import configured_peer
+                candidate = configured_peer(model)
+                if candidate in installed:
+                    reviewer = candidate
             model_state = (connected, available, model)
             if model_state != getattr(self, '_last_model_state', None):
                 from project_guardian.runtime_activity import record
@@ -5532,6 +5587,7 @@ class UIControlPanel:
                 self._last_model_state = model_state
             return jsonify({
                 "ok": True,
+                **({"review_model": reviewer} if reviewer else {}),
                 "connected": connected,
                 "available": available,
                 "error": error,
@@ -7048,6 +7104,19 @@ class UIControlPanel:
                     return jsonify({"error": "message is required"}), 400
                 use_local_model = data.get("use_local_model") is True
                 saved_facts_only = data.get("saved_facts_only") is True
+                coordination = data.get("coordination")
+                if "coordination" in data:
+                    from project_guardian.intelligence_coordinator import MODES
+                    if (not contained or not use_local_model or saved_facts_only
+                            or coordination not in MODES
+                            or data.get("allow_calculator", False) is not False
+                            or data.get("allow_documents_search", False) is not False
+                            or data.get("documents_folder") is not None
+                            or set(data) - {"message", "use_local_model", "coordination",
+                                            "conversation_id", "allow_calculator",
+                                            "allow_documents_search", "documents_folder"}):
+                        return jsonify({"success": False, "reply": None,
+                                        "error": "Local review requires contained chat without tools or task edits."}), 400
                 if saved_facts_only:
                     if use_local_model or not contained:
                         return jsonify({"success": False, "error": "saved-fact lookup requires contained startup without a model", "reply": None, "provider": "none"}), 400
@@ -7075,6 +7144,7 @@ class UIControlPanel:
                             allow_documents_search=allow_documents_search,
                             documents_folder=documents_folder,
                             conversation_id=conversation_id or None,
+                            **({"coordination": coordination} if coordination else {}),
                             task_update=task_update,
                         )
                     try:
@@ -8430,6 +8500,7 @@ class UIControlPanel:
         allow_documents_search: bool = False,
         documents_folder: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        coordination: Optional[str] = None,
         task_update: Optional[Dict[str, Any]] = None,
     ):
         """Memory-bounded local Ollama chat; tools only with host checkbox authorization."""
@@ -8520,6 +8591,8 @@ class UIControlPanel:
         headers = operator_headers
         # Authorization is request-scoped only — never loaded from conversation state.
         scopes = {"local.chat", "memory.read"}
+        if coordination:
+            scopes.add("local.review")
         if allow_calculator:
             scopes.add("calculator.execute")
         if allow_documents_search:
@@ -8628,9 +8701,26 @@ class UIControlPanel:
 
         try:
             model = LocalOllama(model_name)
-            bundle = build_context_from_adapter(adapter, message, headers)
-            current_facts = lambda: adapter.current_fact_snapshots(verify_primary=True)
-            if store is not None and active_conversation_id:
+            if coordination:
+                from contextlib import contextmanager, ExitStack
+                from project_guardian.intelligence_coordinator import coordinate
+
+                expected_constraints = tuple(checked_constraints(record.get("constraints")))
+                history_fact_refs = {}
+
+                @contextmanager
+                def review_guard():
+                    with store.chat_constraint_guard(active_conversation_id, expected_constraints):
+                        yield
+
+                model.generation_guard = review_guard
+                result = coordinate(
+                    mode=coordination, question=message, constraints=expected_constraints,
+                    primary=model, authorization=authorization, adapter=adapter, headers=headers,
+                )
+            else:
+                bundle = build_context_from_adapter(adapter, message, headers)
+                current_facts = lambda: adapter.current_fact_snapshots(verify_primary=True)
                 assembled = store.assemble_model_context(
                     active_conversation_id,
                     message,
@@ -8719,16 +8809,16 @@ class UIControlPanel:
                     "estimate_draft": draft_summary,
                     "authorization_state": "none",
                 }
-            result = converse_bundle(
-                bundle,
-                message,
-                authorization,
-                model,
-                recent=recent,
-                continuity_context=continuity_payload,
-                current_facts=current_facts,
-                document_folder=documents_folder if allow_documents_search else None,
-            )
+                result = converse_bundle(
+                    bundle,
+                    message,
+                    authorization,
+                    model,
+                    recent=recent,
+                    continuity_context=continuity_payload,
+                    current_facts=current_facts,
+                    document_folder=documents_folder if allow_documents_search else None,
+                )
             # Observe the authoritative primary again after inference, against
             # the final fitted evidence, before publishing/persisting the reply.
             verify_selected_fact_evidence(adapter, result.get("evidence_supplied") or [])
@@ -8810,6 +8900,7 @@ class UIControlPanel:
                     store.append_message(
                         active_conversation_id,
                         role="assistant",
+                        kind=result["kind"] if coordination else "chat",
                         content=str(result.get("answer")),
                         source_references=result.get("answer_sources") or [],
                         expected_constraints=expected_constraints,
@@ -8841,6 +8932,7 @@ class UIControlPanel:
             "error": None,
             "provider": "local-ollama",
             "model": result.get("model"),
+            **({"coordination": result["coordination"]} if coordination else {}),
             "kind": result.get("kind"),
             "evidence_supplied": result.get("evidence_supplied") or [],
             "answer_sources": result.get("answer_sources") or [],

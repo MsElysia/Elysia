@@ -1,0 +1,306 @@
+{
+  "version": 1,
+  "roadmap": 232,
+  "milestone": 234,
+  "authority": 11,
+  "lanes": {
+    "manual": {
+      "relay": 212,
+      "branch": "integration/windows-canonical"
+    },
+    "auto": {
+      "relay": 233,
+      "branch": "auto/staging"
+    }
+  },
+  "roles": {
+    "1": "FIX",
+    "2": "TEST",
+    "3": "INTEGRATE",
+    "4": "VERIFY",
+    "5": "ORCHESTRATOR"
+  },
+  "scope": "Navigation only. Check the live relay for ownership, current SHA, next role and authorization. Related PRs are review leads. Check current behavior before porting.",
+  "capabilities": {
+    "recovery": {
+      "issues": [
+        242,
+        245,
+        248,
+        250,
+        252
+      ],
+      "prs": [
+        257,
+        174,
+        193,
+        198,
+        205
+      ],
+      "source": [
+        "project_guardian/memory_snapshot.py",
+        "project_guardian/memory.py"
+      ],
+      "tests": [],
+      "requires": [],
+      "acceptance": "Recover from a conflicting record count without replacing a newer healthy store. Restart and check source identity.",
+      "review": "At 95c83d5b the #257 count guard behavior passed 25 isolated cases. Verify actual shard recovery and suite enrollment separately. Do not import the entire draft on that evidence.",
+      "lane_tests": {
+        "manual": [
+          "tests/test_memory_snapshot_count_guard.py"
+        ]
+      },
+      "gap": "On staging locate equivalent coverage or supply a synthetic regression before claiming a pass."
+    },
+    "intake": {
+      "issues": [
+        232,
+        139
+      ],
+      "prs": [
+        235,
+        207,
+        208
+      ],
+      "source": [
+        "project_guardian/ui_control_panel.py",
+        "project_guardian/document_ingestion.py"
+      ],
+      "tests": [
+        "tests/test_document_ingestion_workflow.py"
+      ],
+      "requires": [],
+      "acceptance": "Select B after previewing A. Save only B. Retry failed files without duplicating completed imports. Verify receipts after restart.",
+      "review": "EA-02/03 rehearsed together. Preserve canonical UI, append only the two staging tests to the canonical ingestion suite and include the JS regression. See ASTRA 39 in docs/ASTRA.md for exact inputs and remaining checks.",
+      "lane_tests": {
+        "auto": [
+          "tests/test_document_save_queue.js"
+        ]
+      },
+      "staging_observation": {
+        "ref": "3e1804e978ad662a248bc0906ad590d76fda154a",
+        "canonical": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
+        "paths": [
+          "project_guardian/ui_control_panel.py",
+          "tests/test_document_ingestion_workflow.py",
+          "tests/test_document_save_queue.js"
+        ],
+        "test": "tools/astra_queue_probe.py in PR #260. Simulated DOM and transport with actual TXT importer and fresh backend processes. Canonical UI passed 3/7 and combined UI passed 7/7. Real HTTP, page reload and Windows still need verification."
+      },
+      "restart": {
+        "probe": "tools/astra_restart_probe.py in #260",
+        "canonical": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
+        "finding": "A completed receipt survived missing, repeated and altered passages. Altered text reached chat evidence even with the correct number of passages.",
+        "next": "Run --integrity and --freshness on canonical. Compare original, current receipt and both loaded and persisted passages before reuse. See ASTRA 41–42."
+      }
+    },
+    "recall": {
+      "issues": [
+        234,
+        95,
+        189,
+        201,
+        202
+      ],
+      "prs": [
+        188,
+        190,
+        200,
+        203,
+        204,
+        209
+      ],
+      "source": [
+        "project_guardian/document_ingestion.py",
+        "project_guardian/local_memory_chat.py",
+        "project_guardian/restricted_runtime_adapter.py"
+      ],
+      "tests": [
+        "tests/test_retrieval_evidence_ranking.py",
+        "tests/test_conversation_memory_precedence.py"
+      ],
+      "requires": [
+        "intake"
+      ],
+      "acceptance": "Retrieve an authorized source in a new chat. Preserve opposing evidence, resolve explicit corrections and abstain when unsupported.",
+      "review": "Compare the shared ranking path once. Keep separate tests for repeated terms and diagnostic labels. Check the final citation under byte limits. Reuse intake integrity evidence before including any document excerpt (ASTRA 41)."
+    },
+    "resume": {
+      "issues": [
+        226,
+        150,
+        232
+      ],
+      "prs": [
+        227,
+        228,
+        260
+      ],
+      "source": [
+        "project_guardian/conversation_continuity.py",
+        "project_guardian/capability_composition.py",
+        "project_guardian/local_documents_search.py",
+        "project_guardian/ui_control_panel.py"
+      ],
+      "tests": [
+        "tests/test_conversation_continuity.py",
+        "tests/test_operator_task_state.py",
+        "tests/test_document_task_execution.py",
+        "tests/test_stale_model_context.py",
+        "tests/test_stale_estimate_display.js"
+      ],
+      "requires": [
+        "intake"
+      ],
+      "acceptance": "After a correction and restart, invalidate dependent work through the final draft. Preserve unrelated results and return the first unmet prerequisite.",
+      "review": "Retain the correction scheduler and stale display filters. Verify upstream file matches with current permission before reuse. Trace through subtotal, draft and chat. See ASTRA 42. #227 and #228 concern persistence boundaries.",
+      "canonical_observation": {
+        "ref": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
+        "regression": "tests/test_correction_resume_canonical.py",
+        "result": "Two offline tests passed. Seven of eleven synthetic chat checkpoints still included a stale draft preview."
+      },
+      "freshness": {
+        "ref": "296894f6db0929b2a05d65953f9ab568443934ce",
+        "probe": "tools/astra_restart_probe.py --freshness in #260",
+        "result": "Seven marked stale previews now suppressed in the offline replay. A silent edit still left the previous preview visible. The existing file verifier detected a same-length edit when explicitly invoked."
+      }
+    },
+    "chat": {
+      "issues": [
+        234,
+        232,
+        139
+      ],
+      "prs": [
+        253,
+        155,
+        156,
+        163,
+        164
+      ],
+      "source": [
+        "project_guardian/ui_control_panel.py",
+        "project_guardian/local_memory_chat.py",
+        "project_guardian/restricted_runtime_adapter.py"
+      ],
+      "tests": [
+        "tests/test_control_panel_restricted_runtime.py",
+        "tests/test_restricted_runtime_adapter.py"
+      ],
+      "requires": [
+        "recall",
+        "resume"
+      ],
+      "acceptance": "Switch conversations during a delayed reply. Keep each task and source in its own conversation. Check absent-provider fallback with no external calls.",
+      "review": "Heads of #155 and #156 are ancestors of 95c83d5b. Recheck the current entry point before scheduling new work. Check #253 as a regression lead and verify each request with a fake adapter."
+    },
+    "verification": {
+      "issues": [
+        112,
+        171,
+        180,
+        258
+      ],
+      "prs": [
+        169,
+        170,
+        172,
+        173
+      ],
+      "source": [
+        "project_guardian/capability_composition.py",
+        "project_guardian/conversation_continuity.py"
+      ],
+      "tests": [
+        "tests/test_authorized_step_execution.py",
+        "tests/test_capability_composition.py"
+      ],
+      "requires": [],
+      "acceptance": "Reject unrelated or stale evidence. Bind completion to the actual execution and report a failed run independently of earlier successes.",
+      "review": "Verify provenance at the actual caller. Check the scope of the historical host verification PRs before reuse."
+    },
+    "feedback": {
+      "issues": [
+        88,
+        152,
+        191,
+        234
+      ],
+      "prs": [
+        93,
+        94,
+        102
+      ],
+      "source": [
+        "project_guardian/composition_outcome_feedback.py",
+        "project_guardian/conversation_continuity.py"
+      ],
+      "tests": [
+        "tests/test_composition_outcome_feedback.py"
+      ],
+      "requires": [
+        "verification",
+        "chat"
+      ],
+      "acceptance": "Preserve distinct acknowledged observations across two writers and restart. Credit the same verified outcome once. Keep abstention separate from a tool error.",
+      "review": "Compare method quality and execution success separately. Keep prior rankings advisory until independently evaluated."
+    }
+  },
+  "history_review": {
+    "canonical": "95c83d5bdd9b0385a3a2b0b8d065b46dadf7ea58",
+    "excluded_handoff": 260,
+    "other_open_prs": 161,
+    "ancestor_prs": [
+      155,
+      156,
+      157,
+      158,
+      159,
+      178,
+      179
+    ],
+    "shared_head_pairs": [
+      [
+        50,
+        51
+      ],
+      [
+        55,
+        56
+      ],
+      [
+        57,
+        58
+      ],
+      [
+        59,
+        60
+      ],
+      [
+        61,
+        62
+      ],
+      [
+        70,
+        71
+      ],
+      [
+        72,
+        73
+      ],
+      [
+        74,
+        75
+      ],
+      [
+        77,
+        79
+      ],
+      [
+        80,
+        81
+      ]
+    ],
+    "rule": "At this snapshot only. Check the current heads. Ancestry does not prove behavior. Review each shared head once for code and each base separately for integration."
+  }
+}

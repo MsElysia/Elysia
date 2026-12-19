@@ -118,7 +118,21 @@ def resolve_outcome_feedback_root(disposable_root: Path | str) -> Path:
     return root / "data" / "composition_outcome_feedback"
 
 
+def _admit_outcome_destination(path: Path) -> Path:
+    from project_guardian.contained_startup import (
+        ContainedStartupError, admit_runtime_storage_path,
+    )
+    try:
+        path = admit_runtime_storage_path(path, directory=False)
+        for suffix in (".bak", ".tmp"):
+            admit_runtime_storage_path(path.with_suffix(path.suffix + suffix), directory=False)
+        return path
+    except ContainedStartupError as exc:
+        raise OutcomeFeedbackError("Unsafe or unavailable outcome storage path") from exc
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path = _admit_outcome_destination(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = path.with_suffix(path.suffix + ".bak")
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -342,9 +356,9 @@ class OutcomeFeedbackStore:
         min_task_instances: Optional[int] = None,
         max_observations_per_instance: Optional[int] = None,
     ) -> None:
-        self.root = Path(root)
+        self.path = _admit_outcome_destination(Path(root) / "store.json")
+        self.root = self.path.parent
         self.root.mkdir(parents=True, exist_ok=True)
-        self.path = self.root / "store.json"
         self.min_attempts = max(
             1,
             int(
@@ -391,6 +405,7 @@ class OutcomeFeedbackStore:
         }
 
     def _load(self) -> Dict[str, Any]:
+        _admit_outcome_destination(self.path)
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -450,6 +465,7 @@ class OutcomeFeedbackStore:
         Ordinary recovery reads keep their existing matching behavior.
         """
         with self._lock:
+            _admit_outcome_destination(self.path)
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if (not isinstance(raw, dict) or raw.get("schema") != SCHEMA
                     or not isinstance(raw.get("entries"), list)
@@ -830,6 +846,7 @@ class OutcomeFeedbackStore:
         """Read the primary outcome file without invoking mutating store recovery."""
         with self._lock:
             try:
+                _admit_outcome_destination(self.path)
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict) or raw.get("schema") != SCHEMA or not isinstance(raw.get("entries"), list):
                     return [], False

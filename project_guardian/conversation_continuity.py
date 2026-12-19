@@ -771,7 +771,24 @@ def configured_context_budget_tokens() -> int:
     return max(256, min(value, 8192))
 
 
+def _admit_storage_path(path: Path | str, *, directory: bool = False) -> Path:
+    from project_guardian.contained_startup import (
+        ContainedStartupError, admit_runtime_storage_path,
+    )
+    try:
+        return admit_runtime_storage_path(path, directory=directory)
+    except ContainedStartupError as exc:
+        raise ContinuityError("Unsafe or unavailable conversation storage path") from exc
+
+
+def _admit_json_destination(path: Path) -> Path:
+    path = _admit_storage_path(path)
+    _admit_storage_path(path.with_suffix(path.suffix + ".tmp"))
+    return path
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path = _admit_json_destination(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     data = json.dumps(payload, indent=2, ensure_ascii=True) + "\n"
@@ -803,15 +820,25 @@ class ConversationStore:
     outcome_store: Any = None
 
     def __post_init__(self) -> None:
-        self.root = Path(self.root).resolve()
+        # Keep the admitted lexical root. Resolving a redirected child first
+        # would lose the disposable parent's identity and redirect feedback too.
+        self.root = _admit_storage_path(self.root, directory=True)
         with _STORE_LOCKS_GUARD:
             self._lock = _STORE_LOCKS.get(self.root)
             if self._lock is None:
                 self._lock = threading.Lock()
                 _STORE_LOCKS[self.root] = self._lock
+        from project_guardian.composition_outcome_feedback import resolve_outcome_feedback_root
+
+        disposable = self.root.parent if self.root.name == "conversations" else self.root
+        outcome_root = resolve_outcome_feedback_root(disposable)
+        self._outcome_root = outcome_root if self.outcome_store is None else None
         with self._lock:
+            # Preflight every shared destination and existing conversation
+            # before creating even the index or the derived outcome store.
+            self._admit_layout()
             self.root.mkdir(parents=True, exist_ok=True)
-            index = self.root / "index.json"
+            index = self._index_path()
             if not index.exists():
                 _atomic_write_json(
                     index,
@@ -822,21 +849,54 @@ class ConversationStore:
             try:
                 from project_guardian.composition_outcome_feedback import (
                     OutcomeFeedbackStore,
-                    resolve_outcome_feedback_root,
                 )
 
-                # conversations root lives under disposable_root/conversations
-                disposable = self.root.parent if self.root.name == "conversations" else self.root
-                self.outcome_store = OutcomeFeedbackStore(
-                    resolve_outcome_feedback_root(disposable)
-                )
+                self.outcome_store = OutcomeFeedbackStore(outcome_root)
             except Exception:
                 self.outcome_store = None
 
+    def _index_path(self) -> Path:
+        return _admit_json_destination(self.root / "index.json")
+
+    def _admit_shared_paths(self) -> None:
+        _admit_storage_path(self.root, directory=True)
+        self._index_path()
+        if self._outcome_root is not None:
+            _admit_storage_path(self._outcome_root, directory=True)
+            for name in ("store.json", "store.json.bak", "store.json.tmp"):
+                _admit_storage_path(self._outcome_root / name)
+
+    def _admit_layout(self) -> None:
+        self._admit_shared_paths()
+        try:
+            if self.root.is_dir():
+                for child in self.root.iterdir():
+                    if re.fullmatch(r"conv_[a-f0-9]{16}", child.name):
+                        self._admit_conv_directory(child.name)
+        except OSError as exc:
+            raise ContinuityError("Cannot inspect conversation storage layout") from exc
+
     def _conv_dir(self, conversation_id: str) -> Path:
+        self._admit_shared_paths()
+        return self._admit_conv_directory(conversation_id)
+
+    def _admit_conv_directory(self, conversation_id: str) -> Path:
         if not re.fullmatch(r"conv_[a-f0-9]{16}", conversation_id or ""):
             raise ContinuityError("invalid conversation id")
-        return self.root / conversation_id
+        directory = _admit_storage_path(self.root / conversation_id, directory=True)
+        # Check the complete known per-conversation footprint before any
+        # record/checkpoint/archive operation, including recoverable journals.
+        for name in ("conversation.json", "conversation.json.tmp", "checkpoint.json",
+                     "checkpoint.json.tmp", "messages_archive.jsonl"):
+            _admit_storage_path(directory / name)
+        try:
+            if directory.is_dir():
+                for child in directory.iterdir():
+                    if child.name.endswith((".pending.json", ".pending.json.tmp")):
+                        _admit_storage_path(child)
+        except OSError as exc:
+            raise ContinuityError("Cannot inspect conversation storage layout") from exc
+        return directory
 
     def _conv_path(self, conversation_id: str) -> Path:
         return self._conv_dir(conversation_id) / "conversation.json"
@@ -846,7 +906,7 @@ class ConversationStore:
 
     def list_conversations(self) -> List[Dict[str, Any]]:
         with self._lock:
-            index = json.loads((self.root / "index.json").read_text(encoding="utf-8"))
+            index = json.loads(self._index_path().read_text(encoding="utf-8"))
             rows = index.get("conversations") or []
             return [r for r in rows if isinstance(r, dict)]
 
@@ -4943,7 +5003,7 @@ class ConversationStore:
         return data
 
     def _upsert_index(self, record: Mapping[str, Any]) -> None:
-        index_path = self.root / "index.json"
+        index_path = self._index_path()
         index = json.loads(index_path.read_text(encoding="utf-8"))
         rows = [r for r in (index.get("conversations") or []) if isinstance(r, dict)]
         rows = [r for r in rows if r.get("conversation_id") != record.get("conversation_id")]
@@ -4966,6 +5026,7 @@ class ConversationStore:
 
 
 def resolve_conversation_root(disposable_root: Path | str) -> Path:
-    root = Path(disposable_root) / "conversations"
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    # Side-effect-free: constructor admits index, feedback and existing
+    # conversation files together before any lazy initialization writes.
+    disposable = _admit_storage_path(disposable_root, directory=True)
+    return _admit_storage_path(disposable / "conversations", directory=True)

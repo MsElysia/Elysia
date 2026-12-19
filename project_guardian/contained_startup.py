@@ -95,6 +95,25 @@ def _admit_path(root: Path, path: Path, *, directory: bool) -> bool:
 
 
 
+def admit_runtime_storage_path(path: Path | str, *, directory: bool) -> Path:
+    """Admit an absolute lexical destination without following redirected parents.
+
+    Reuses startup's lstat/reparse/type/link checks. Call before lazy storage
+    initialization and writes; this is not a race-proof filesystem sandbox.
+    """
+    try:
+        selected = Path(path).expanduser()
+        if ".." in selected.parts:
+            raise ContainedStartupError("Parent traversal in runtime storage path")
+        candidate = Path(os.path.abspath(selected))
+        _admit_path(Path(candidate.anchor), candidate, directory=directory)
+        return candidate
+    except (OSError, ValueError, RuntimeError) as exc:
+        if isinstance(exc, ContainedStartupError):
+            raise
+        raise ContainedStartupError("Cannot admit runtime storage path") from exc
+
+
 def build_contained_startup_config(
     disposable_root: Path | str,
     *,

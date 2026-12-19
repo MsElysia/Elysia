@@ -470,6 +470,140 @@ class CalculatorRecovery(unittest.TestCase):
             self.assertEqual(self.entries(),old)
             self.assertEqual(self.store.get(cid)["task_steps"][1]["status"],"pending")
 
+    def _ordinary_document_feedback(self,name):
+        from project_guardian.local_documents_search import folder_fingerprint
+        folder=self.root/name
+        folder.mkdir()
+        (folder/"notes.md").write_text("Workshop checklist: inspect surface.",encoding="utf-8")
+        cid=self.store.create(objective="Find workshop checklist")["conversation_id"]
+        state=self.store.commit_operator_task_state(cid,expected_revision=0,
+            outstanding_steps=["Find checklist"],next_safe_action="Find checklist")["conversation"]
+        step=state["task_steps"][0]["step_id"]
+        bound=self.store.bind_operator_step(cid,step_id=step,expected_revision=state["checkpoint_revision"],
+            capability="local.documents.search",arguments={"query":"workshop","min_matches":1,
+                "required_substring":"inspect surface","expected_relative_path":"notes.md",
+                "folder_label":folder.name,"folder_fingerprint":folder_fingerprint(str(folder))})
+        self.body={"expected_revision":bound["checkpoint"]["revision"],"authorize_documents_search":True,
+            "authorize_record_completion":True,"documents_folder":str(folder)}
+        result=self.scope["api_execute_task_step"](cid,step)
+        result,status=result if isinstance(result,tuple) else (result,200)
+        self.assertEqual(status,200,result.get("error"))
+        self.assertTrue(result["verified"])
+        return result["receipt"]["execution_id"]
+
+    def test_damage_marker_survives_ordinary_feedback_write_and_restart(self):
+        root=self.root
+        for damage in ("nonlist","missing","nondict"):
+            with self.subTest(damage=damage):
+                self.root=root/damage
+                self.reopen()
+                cid,step,rev,_=self._prepare_synthesis_id_guard(strict=True)
+                eids=["exec_%016x"%n for n in range(1000,1013)]
+                model=types.SimpleNamespace(generate=lambda *args,**kwargs: '{"draft":"bad"}')
+                with patch.object(chat,"configured_local_model_name",return_value="synthetic-model"),patch.object(
+                        chat,"LocalOllama",return_value=model),patch.object(model,"generate",wraps=model.generate) as generate:
+                    for eid in eids:
+                        failed,status=self._synthesis_request(cid,step,rev,eid)
+                        self.assertEqual(status,400)
+                        self.assertTrue(failed.get("failure_recorded"))
+                    self.assertEqual(generate.call_count,26)
+                    self.assertNotIn(eids[0],[h["execution_id"] for h in self.store.get(cid)["task_steps"][1]["execution_history"]])
+                    path=self.store.outcome_store.path
+                    raw=json.loads(path.read_bytes())
+                    self.assertTrue(any(row["receipt_id"]==eids[0] and row["success"] is False for row in raw["entries"]))
+                    if damage=="nonlist":raw["entries"]={"damaged":"entries"}
+                    elif damage=="missing":raw.pop("entries")
+                    else:
+                        idx=next(i for i,row in enumerate(raw["entries"]) if row["receipt_id"]==eids[0])
+                        raw["entries"][idx]="damaged row"
+                    path.write_text(json.dumps(raw))
+                    damaged_bytes=path.read_bytes()
+                    paths=(self.store._conv_path(cid),self.store._checkpoint_path(cid))
+                    original=tuple(p.read_bytes() for p in paths)
+                    _,status=self._synthesis_request(cid,step,rev,eids[0])
+                    self.assertGreaterEqual(status,400)
+                    self.assertEqual(path.read_bytes(),damaged_bytes)
+                    self.assertEqual(generate.call_count,26)
+                    doc_id=self._ordinary_document_feedback("first-document")
+                    self.reopen()
+                    persisted=json.loads(path.read_bytes())
+                    self.assertTrue(any(row.get("receipt_id")==doc_id for row in persisted["entries"]))
+                    generate.return_value=json.dumps({"draft":"WORKING DRAFT\nVerified amount USD 1680. inspection: complete"})
+                    before=path.read_bytes()
+                    denied,status=self._synthesis_request(cid,step,rev,eids[0])
+                    self.assertGreaterEqual(status,400, f"{damage}: executed={denied.get('executed')}")
+                    self.assertEqual(generate.call_count,26)
+                    self.assertEqual(path.read_bytes(),before)
+                    self.assertEqual(original,tuple(p.read_bytes() for p in paths))
+                    self.assertIn("recovery_note",persisted)
+                    self.assertEqual(self.store.get(cid)["task_steps"][1]["status"],"pending")
+                    # A second normal write and reopen cannot clear the marker.
+                    second=self._ordinary_document_feedback("second-document")
+                    self.reopen()
+                    current=json.loads(path.read_bytes())
+                    self.assertEqual(current["recovery_note"],persisted["recovery_note"])
+                    self.assertTrue(any(row.get("receipt_id")==second for row in current["entries"]))
+                    _,status=self._synthesis_request(cid,step,rev,eids[0])
+                    self.assertGreaterEqual(status,400)
+                    self.assertEqual(generate.call_count,26)
+                    self.assertEqual(original,tuple(p.read_bytes() for p in paths))
+        self.root=root
+
+    def test_identity_damage_marker_outlasts_bounded_row_eviction(self):
+        from project_guardian import composition_outcome_feedback as feedback
+        cid,step,rev,_=self._prepare_synthesis_id_guard(strict=True)
+        old="exec_0000000000000181"
+        model=types.SimpleNamespace(generate=lambda *args,**kwargs: '{"draft":"bad"}')
+        with patch.object(chat,"configured_local_model_name",return_value="synthetic-model"),patch.object(
+                chat,"LocalOllama",return_value=model),patch.object(model,"generate",wraps=model.generate) as generate:
+            failed,status=self._synthesis_request(cid,step,rev,old)
+            self.assertEqual(status,400)
+            self.assertTrue(failed.get("failure_recorded"))
+            path=self.store.outcome_store.path
+            raw=json.loads(path.read_bytes())
+            self.assertEqual(len(raw["entries"]),2)
+            failed_entry=next(row for row in raw["entries"] if row["receipt_id"]==old)
+            failed_entry["receipt_id"]="exec_ffffffffffffffff"  # valid shape, mismatched identity digest
+            path.write_text(json.dumps(raw))
+            # Shrink only the test's cap to exercise normal bounded eviction
+            # without manufacturing thousands of feedback receipts.
+            with patch.object(feedback,"MAX_ENTRIES",2):
+                self._ordinary_document_feedback("eviction-first")
+                first=json.loads(path.read_bytes())
+                self.assertIn("recovery_note",first)
+                self._ordinary_document_feedback("eviction-second")
+                self.reopen()
+                last=json.loads(path.read_bytes())
+                self.assertEqual(len(last["entries"]),2)
+                self.assertFalse(any(row["receipt_id"]=="exec_ffffffffffffffff" for row in last["entries"]))
+                self.assertTrue(all(feedback._retained_outcome_identities_intact([row]) for row in last["entries"]))
+                self.assertEqual(first["recovery_note"],last["recovery_note"])
+                fresh="exec_0000000000000182"
+                before=path.read_bytes()
+                denied,status=self._synthesis_request(cid,step,rev,fresh)
+                self.assertGreaterEqual(status,400,denied.get("error"))
+                self.assertFalse(denied.get("executed"))
+                self.assertEqual(generate.call_count,2)
+                self.assertEqual(path.read_bytes(),before)
+
+    def test_healthy_bounded_feedback_eviction_does_not_mark_damage(self):
+        from project_guardian import composition_outcome_feedback as feedback
+        cid,step,rev,_=self._prepare_synthesis_id_guard()
+        path=self.store.outcome_store.path
+        with patch.object(feedback,"MAX_ENTRIES",1):
+            self._ordinary_document_feedback("healthy-eviction")
+            self.reopen()
+            raw=json.loads(path.read_bytes())
+            self.assertEqual(len(raw["entries"]),1)
+            self.assertNotIn("recovery_note",raw)
+            model=types.SimpleNamespace(generate=lambda *args,**kwargs:
+                json.dumps({"draft":"WORKING DRAFT\nVerified amount USD 1680."}))
+            with patch.object(chat,"configured_local_model_name",return_value="synthetic-model"),patch.object(
+                    chat,"LocalOllama",return_value=model):
+                verified,status=self._synthesis_request(cid,step,rev,"exec_0000000000000183")
+            self.assertEqual(status,200,verified.get("error"))
+            self.assertNotIn("recovery_note",json.loads(path.read_bytes()))
+
     def test_synthesis_new_execution_checks_retained_outcome_identity_read_only(self):
         first,firststep,firstrev,calc_eid=self._prepare_synthesis_id_guard()
         good=types.SimpleNamespace(generate=lambda *args,**kwargs:

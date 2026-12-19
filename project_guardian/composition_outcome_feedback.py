@@ -189,6 +189,30 @@ def _entry_id(
     return "out_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
+def _retained_outcome_identities_intact(entries: Any) -> bool:
+    """Check only the evidence needed to establish absence of a receipt ID."""
+    if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        rid, cap, tc = (entry.get(key) for key in
+                        ("receipt_id", "capability", "task_class"))
+        success = entry.get("success")
+        ck = entry.get("comparison_key", "")
+        if (not isinstance(rid, str) or not _EXEC_ID_RE.fullmatch(rid)
+                or not isinstance(cap, str) or not _CAP_RE.fullmatch(cap)
+                or not isinstance(tc, str) or not tc
+                or type(success) is not bool or not isinstance(ck, str)):
+            return False
+        try:
+            if entry.get("entry_id") != _entry_id(rid, cap, tc, success, comparison_key=ck):
+                return False
+        except UnicodeError:
+            return False
+    return True
+
+
 def _threshold_from_env(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or not str(raw).strip():
@@ -399,6 +423,13 @@ class OutcomeFeedbackStore:
                 pass
             return empty
         entries = raw.get("entries")
+        # Check the original evidence before permissive normalization or the
+        # ingest path's row filtering / bounded truncation can hide damage.
+        # Preserve the existing recovery marker on every subsequent write.
+        # Normal feedback still proceeds; only new synthesis absence claims
+        # are fail-closed until the missing identity evidence is resolved.
+        if not _retained_outcome_identities_intact(entries):
+            raw.setdefault("recovery_note", "outcome identity evidence damaged; history may be incomplete")
         if not isinstance(entries, list):
             raw["entries"] = []
         return raw
@@ -424,20 +455,9 @@ class OutcomeFeedbackStore:
                     or not isinstance(raw.get("entries"), list)
                     or any(not isinstance(entry, dict) for entry in raw["entries"])):
                 raise OutcomeFeedbackError("unavailable outcome evidence")
-            if require_identity_integrity:
-                if "recovery_note" in raw or len(raw["entries"]) > MAX_ENTRIES:
-                    raise OutcomeFeedbackError("unavailable outcome identity evidence")
-                for entry in raw["entries"]:
-                    rid, cap, tc = (entry.get(key) for key in
-                                    ("receipt_id", "capability", "task_class"))
-                    success = entry.get("success")
-                    ck = entry.get("comparison_key", "")
-                    if (not isinstance(rid, str) or not _EXEC_ID_RE.fullmatch(rid)
-                            or not isinstance(cap, str) or not _CAP_RE.fullmatch(cap)
-                            or not isinstance(tc, str) or not tc
-                            or type(success) is not bool or not isinstance(ck, str)
-                            or entry.get("entry_id") != _entry_id(rid, cap, tc, success, comparison_key=ck)):
-                        raise OutcomeFeedbackError("unavailable outcome identity evidence")
+            if require_identity_integrity and (
+                    "recovery_note" in raw or not _retained_outcome_identities_intact(raw["entries"])):
+                raise OutcomeFeedbackError("unavailable outcome identity evidence")
             return [entry for entry in raw["entries"]
                     if entry.get("receipt_id") == execution_id
                     or (expected_entry_id is not None and entry.get("entry_id") == expected_entry_id)]

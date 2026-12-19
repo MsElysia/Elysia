@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
 import io
 import json
 from pathlib import Path
+import re
 import secrets
 import sys
 from tempfile import TemporaryDirectory
@@ -24,6 +25,40 @@ ARMS.update({"repeat-0": (0, 0), "repeat-1": (1, 1),
              "pair-01": (0, 1), "pair-10": (1, 0)})
 FORMAT = ('Return only JSON with integer value, string unit, string source_id '
           'and integer revision. Copy the source identity exactly. No other keys.')
+
+
+class InventoryError(chat.ChatBoundaryError):
+    """No comparison is valid across two different or unidentifiable rosters."""
+
+
+class ModelPair:
+    """One identity snapshot for the entire calibration and evaluation."""
+
+    def __init__(self):
+        self.digests = None
+
+    def observe(self, catalog):
+        digests = {}
+        for name in MODELS:
+            found = [m for m in catalog if type(m) is dict and m.get("name") == name]
+            if (len(found) != 1 or found[0].get("remote_host")
+                    or found[0].get("remote_model")):
+                raise InventoryError("Two installed local models are required.")
+            digest = found[0].get("digest")
+            if type(digest) is not str or not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", digest):
+                raise InventoryError("Local model identity unavailable.")
+            digests[name] = digest.removeprefix("sha256:")
+        if len(set(digests.values())) != len(MODELS):
+            raise InventoryError("Both names refer to the same model.")
+        if self.digests is not None and digests != self.digests:
+            raise InventoryError("Model identity changed during comparison.")
+        self.digests = digests
+
+    def verify(self):
+        probe = chat.LocalOllama(MODELS[0])
+        probe.catalog_guard = self.observe
+        if not set(MODELS).issubset(probe.installed_models()) or not self.digests:
+            raise InventoryError("Two installed local models are required.")
 
 
 @dataclass(frozen=True)
@@ -98,7 +133,7 @@ def evidence(reopen, case, source):
     adapter = reopen()
     bundle = chat.build_context_from_adapter(adapter, case.request, {})
     rows = bundle["evidence"]
-    if (len(rows) != 1 or bundle.get("project_ambiguity")
+    if (len(rows) != 1 or bundle.get("project_ambiguity") or bundle.get("evidence_budget")
             or rows[0]["source_id"] != source or rows[0]["revision"] != 2
             or [h["text"] for h in rows[0]["highlights"]] != [case.statement]):
         raise chat.ChatBoundaryError("unexpected or stale evidence")
@@ -134,33 +169,49 @@ def parse(text, case, source):
     return result["value"]
 
 
-def trial(case, reopen, source, arm):
+def trial(case, reopen, source, arm, *, pair=None):
     started = monotonic()
     order = ARMS[arm]
     limit = 512 // len(order)
+    roster = pair if pair is not None else ModelPair()
+
+    @contextmanager
+    def current_evidence():
+        # A new matching fact invalidates the one-record arithmetic fixture
+        # even when its original source ID and revision have not changed.
+        evidence(reopen, case, source)
+        yield
+
     measurements, values = [], []
     outcome = "unavailable"
     for index, model_id in enumerate(order):
         try:
-            rows, record = evidence(reopen, case, source)
+            _, record = evidence(reopen, case, source)
             role = "check" if index else arm.split("-")[0]
             messages = prompt(case, record, role)
             model = chat.LocalOllama(MODELS[model_id], output_limit=limit)
+            model.catalog_guard = roster.observe
+            model.generation_guard = current_evidence
             # Only the operator-invoked, fixed synthetic experiment uses this
             # per-attempt decision. No dashboard session, tools or live memory.
             grant = chat.ManualAuthorization(secrets.token_hex(12), True, True,
                                               frozenset({"local.chat", "memory.read"}))
-            measurement = {"model": model.model, "limit": limit,
-                           "bytes": len(chat.canonical(messages).encode()),
-                           "input_tokens": None, "output_tokens": None}
-            measurements.append(measurement)
-            text = chat.invoke_context_adapter("local-ollama", grant, messages, model)
-            inp, out = model.last_token_counts
-            measurement.update(input_tokens=inp, output_tokens=out)
+            try:
+                text = chat.invoke_context_adapter("local-ollama", grant, messages, model)
+            finally:
+                inp, out = model.last_token_counts
+                if model.last_generation_attempted:
+                    measurements.append({"model": model.model, "limit": limit,
+                                         "bytes": len(chat.canonical(messages).encode()),
+                                         "input_tokens": inp, "output_tokens": out})
             if out is not None and out > limit:
                 outcome = "over_budget"
                 break
-            chat.verify_selected_fact_evidence(reopen(), rows)
+            if pair is None and index + 1 == len(order):
+                roster.verify()
+            evidence(reopen, case, source)
+        except InventoryError:
+            raise
         except (chat.ChatBoundaryError, OSError):
             break
         try:
@@ -174,8 +225,14 @@ def trial(case, reopen, source, arm):
             outcome = "disagree"
         else:
             outcome = "correct" if values[0] == case.expected else "wrong"
+    budget_verified = (len(measurements) == len(order)
+                       and all(m["output_tokens"] is not None
+                               and 0 < m["output_tokens"] <= m["limit"] for m in measurements))
     return {"domain": case.domain, "arm": arm, "status": outcome,
             "seconds": round(monotonic() - started, 3), "calls": measurements,
+            "output_budget_verified": budget_verified,
+            "passes": ["invalid" if v is None else "correct" if v == case.expected else "wrong"
+                       for v in values],
             "first_correct": bool(values and values[0] == case.expected),
             "source_id": source if outcome == "correct" else None,
             "revision": 2 if outcome == "correct" else None,
@@ -184,14 +241,61 @@ def trial(case, reopen, source, arm):
 
 def recommendation(records):
     """Calibration-only suggestion. Never change production routing."""
+    records = [r for r in records if r.get("phase") == "calibration"]
+    domains = Counter(c.domain for c in cases(False))
     totals = Counter(row["arm"] for row in records if row["status"] == "correct")
-    eligible = [arm for arm in ARMS if totals[arm] and
-                all(row["status"] not in ("unavailable", "over_budget")
-                    for row in records if row["arm"] == arm)]
+    eligible = []
+    for arm in ARMS:
+        rows = [r for r in records if r["arm"] == arm]
+        if (totals[arm] and Counter(r["domain"] for r in rows) == domains
+                and all(comparable(r) for r in rows)):
+            eligible.append(arm)
     return min(eligible, key=lambda a: (-totals[a], len(ARMS[a]), a), default=None)
 
 
+def comparable(row):
+    return row["output_budget_verified"] and row["status"] not in ("unavailable", "over_budget")
+
+
+def review_effect(row):
+    """The second pass can veto an answer. It never replaces one."""
+    if row["status"] == "disagree":
+        if row["passes"][0] == "correct":
+            return "correct_rejected"
+        if row["passes"][1] == "correct":
+            return "error_caught"
+        return "different_errors"
+    return {"correct": "correct_kept", "wrong": "same_error"}.get(row["status"], row["status"])
+
+
+def matched_results(rows):
+    """Join by held-out case, never by rotating execution order."""
+    lookup = {(r["domain"], r["arm"]): r for r in rows}
+    results = []
+    for candidate, controls in (
+        ("prepared-0", ("raw-0",)), ("prepared-1", ("raw-1",)),
+        ("pair-01", ("repeat-0", "prepared-0", "prepared-1")),
+        ("pair-10", ("repeat-1", "prepared-0", "prepared-1")),
+    ):
+        for control in controls:
+            counts = Counter()
+            for case in cases(True):
+                left, right = (lookup[case.domain, name] for name in (candidate, control))
+                if not comparable(left) or not comparable(right):
+                    counts["unverified"] += 1
+                    continue
+                a, b = left["status"] == "correct", right["status"] == "correct"
+                if a == b:
+                    counts["both_correct" if a else "neither_correct"] += 1
+                else:
+                    counts["candidate_only" if a else "control_only"] += 1
+            results.append({"candidate": candidate, "control": control, **counts})
+    return results
+
+
 def compare(*, progress=False):
+    pair = ModelPair()
+    pair.verify()
     report = {"models": MODELS, "max_output_tokens_per_arm": 512, "rows": []}
     arms = list(ARMS)
     for phase, held_out in (("calibration", False), ("evaluation", True)):
@@ -202,13 +306,20 @@ def compare(*, progress=False):
                 if progress:
                     print(f"{phase}: {case.domain}", file=sys.stderr, flush=True)
                 for arm in arms[offset:] + arms[:offset]:
-                    row = trial(case, reopen, source, arm)
+                    row = trial(case, reopen, source, arm, pair=pair)
                     report["rows"].append(dict(row, phase=phase))
+        pair.verify()
         if not held_out:
             report["suggestion"] = recommendation(report["rows"])
+    report["model_digests"] = pair.digests
     evaluated = [r for r in report["rows"] if r["phase"] == "evaluation"]
     report["scores"] = {a: dict(Counter(r["status"] for r in evaluated if r["arm"] == a))
                         for a in arms}
+    report["all_trials_comparable"] = all(comparable(r) for r in report["rows"])
+    report["matched_results"] = matched_results(evaluated)
+    report["review_effects"] = {
+        a: dict(Counter(review_effect(r) for r in evaluated if r["arm"] == a))
+        for a in arms if len(ARMS[a]) == 2}
     report["costs"] = {}
     for arm in arms:
         rows = [r for r in evaluated if r["arm"] == arm]
@@ -219,7 +330,9 @@ def compare(*, progress=False):
             cost[field] = (sum(c[field] for c in calls)
                            if calls and all(c[field] is not None for c in calls) else None)
         report["costs"][arm] = cost
-    report["suggested_score"] = report["scores"].get(report["suggestion"])
+    chosen = report["suggestion"]
+    report["suggested_score"] = (report["scores"].get(chosen) if all(
+        comparable(r) for r in evaluated if r["arm"] == chosen) else None)
     return report
 
 
@@ -229,10 +342,10 @@ def main():
     args = parser.parse_args()
     with redirect_stdout(io.StringIO()):
         if args.run_installed_local_models:
-            for name in MODELS:
-                if name not in chat.LocalOllama(name).installed_models():
-                    raise SystemExit("Both installed local models are required.")
-            report = compare(progress=True)
+            try:
+                report = compare(progress=True)
+            except InventoryError as exc:
+                raise SystemExit(f"Comparison stopped. {exc}") from None
         else:
             for case in cases(False) + cases(True):
                 with TemporaryDirectory() as directory:

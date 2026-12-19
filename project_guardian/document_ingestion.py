@@ -382,14 +382,37 @@ class DocumentLibrary:
                 raise ImportFailure(malformed)
             raise ImportFailure(error)
         rows = payload.get('chunks')
-        if (not isinstance(rows, list) or not rows
-                or any(not isinstance(row, dict)
-                       or not isinstance(row.get('t'), str)
-                       or not isinstance(row.get('m'), dict)
-                       or not isinstance(row['m'].get('chunk_id'), str)
-                       or not row['m']['chunk_id']
-                       for row in rows)):
+        def actual_int(value):
+            return isinstance(value, int) and not isinstance(value, bool)
+        page_count = payload.get('page_count')
+        char_count = payload.get('char_count')
+        if (not actual_int(page_count) or not 1 <= page_count <= 300
+                or not actual_int(char_count) or not 1 <= char_count <= MAX_EXTRACTED_CHARS
+                or not isinstance(rows, list) or not 1 <= len(rows) <= MAX_CHUNK_COUNT):
             raise ImportFailure(malformed)
+        try:
+            expected_source = 'doc_' + digest(original.read_bytes())
+            for number, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    raise ImportFailure(malformed)
+                text, meta = row.get('t'), row.get('m')
+                if not isinstance(text, str) or not text.strip() or not isinstance(meta, dict):
+                    raise ImportFailure(malformed)
+                page, start, end = meta.get('page'), meta.get('start'), meta.get('end')
+                if (meta.get('source_id') != expected_source
+                        or not actual_int(meta.get('chunk_number'))
+                        or meta['chunk_number'] != number
+                        or meta.get('chunk_id') != f'{expected_source}:{VERSION}:{number}'
+                        or not actual_int(page) or not 1 <= page <= page_count
+                        or not actual_int(start) or not actual_int(end)
+                        or start < 0 or end <= start or end - start != len(text)
+                        or end > char_count + 2 * (page_count - 1)
+                        or meta.get('processing_version') != VERSION
+                        or meta.get('content_sha256') != digest(text.encode('utf-8'))
+                        or meta.get('trust') != 'untrusted_document'):
+                    raise ImportFailure(malformed)
+        except (OSError, UnicodeError) as exc:
+            raise ImportFailure(malformed) from exc
         return payload
 
     def preview_bytes(self, filename, raw):

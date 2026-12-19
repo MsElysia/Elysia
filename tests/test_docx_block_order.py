@@ -5,14 +5,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
+from zipfile import ZipFile
 
 from docx import Document
+from lxml import etree
 
 from project_guardian import document_ingestion as ingestion
 from project_guardian.memory import MemoryCore
 
 
 class DocxBlockOrderTests(unittest.TestCase):
+    WORD_NAMESPACE = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    MARKUP_COMPATIBILITY_NAMESPACE = (
+        "http://schemas.openxmlformats.org/markup-compatibility/2006"
+    )
+    FOREIGN_NAMESPACE = "urn:elysia:synthetic-extension"
+
     def save_document(self, build) -> Path:
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -28,6 +36,68 @@ class DocxBlockOrderTests(unittest.TestCase):
         for row, values in zip(table.rows, rows):
             for cell, value in zip(row.cells, values):
                 cell.text = value
+
+    def save_document_with_foreign_block(self, local_name, text=None) -> Path:
+        path = self.save_document(
+            lambda document: (
+                document.add_paragraph("alpha"),
+                document.add_paragraph("omega"),
+            )
+        )
+        with ZipFile(path) as archive:
+            members = [(entry, archive.read(entry.filename)) for entry in archive.infolist()]
+
+        rewritten = []
+        for entry, content in members:
+            if entry.filename == "word/document.xml":
+                root = etree.fromstring(content)
+                replacement = etree.Element(
+                    root.tag,
+                    nsmap={**root.nsmap, "ex": self.FOREIGN_NAMESPACE},
+                )
+                replacement.attrib.update(root.attrib)
+                replacement.text = root.text
+                replacement.tail = root.tail
+                for child in list(root):
+                    replacement.append(child)
+                root = replacement
+                ignorable_name = (
+                    f"{{{self.MARKUP_COMPATIBILITY_NAMESPACE}}}Ignorable"
+                )
+                ignorable = root.get(ignorable_name, "").split()
+                root.set(ignorable_name, " ".join([*ignorable, "ex"]))
+                body = root.find(f"{{{self.WORD_NAMESPACE}}}body")
+                foreign = etree.Element(f"{{{self.FOREIGN_NAMESPACE}}}{local_name}")
+                foreign.text = text
+                body.insert(1, foreign)
+                content = etree.tostring(
+                    root,
+                    encoding="UTF-8",
+                    xml_declaration=True,
+                    standalone=True,
+                )
+            rewritten.append((entry, content))
+
+        with ZipFile(path, "w") as archive:
+            for entry, content in rewritten:
+                archive.writestr(entry, content)
+        return path
+
+    def assert_foreign_block_is_ignored(self, local_name, text=None) -> None:
+        path = self.save_document_with_foreign_block(local_name, text)
+        parsed = Document(path)
+        self.assertEqual([paragraph.text for paragraph in parsed.paragraphs], ["alpha", "omega"])
+        self.assertEqual(parsed.tables, [])
+        expected = "alpha\nomega"
+        self.assertEqual(ingestion.extract(path, ".docx"), [expected])
+        result = ingestion.extract_chunks(path, ".docx", "doc_foreign")
+        self.assertEqual(result["chunks"][0][0], expected)
+
+    def test_foreign_namespace_paragraph_is_ignored_in_both_paths(self) -> None:
+        self.assert_foreign_block_is_ignored("p", "FOREIGN_NOT_WORD_TEXT")
+
+    def test_foreign_namespace_table_is_ignored_in_both_paths(self) -> None:
+        self.assert_foreign_block_is_ignored("tbl")
 
     def test_paragraph_table_paragraph_order_in_both_paths(self) -> None:
         def build(document):
@@ -64,7 +134,7 @@ class DocxBlockOrderTests(unittest.TestCase):
         self.assertEqual(result["chunks"][0][0], expected)
 
     def test_ordered_text_drives_chunk_offsets_ids_and_hashes(self) -> None:
-        intro = "A" * 995
+        intro = "A" * 993 + "é🙂"
         middle = "M" * 1190
 
         def build(document):
@@ -125,6 +195,45 @@ class DocxBlockOrderTests(unittest.TestCase):
                 self.assertEqual(ingestion.extract(path, ".docx"), [expected])
                 result = ingestion.extract_chunks(path, ".docx", "doc_shape")
                 self.assertEqual(result["chunks"][0][0], expected)
+
+    def test_table_first_last_merged_multiline_and_nested_semantics(self) -> None:
+        def build(document):
+            first = document.add_table(rows=1, cols=2)
+            merged = first.cell(0, 0).merge(first.cell(0, 1))
+            merged.text = "MERGED\nLINES"
+            nested = merged.add_table(rows=1, cols=1)
+            nested.cell(0, 0).text = "NESTED_SHOULD_NOT_EXPAND"
+            document.add_paragraph("CENTER")
+            self.add_table(document, [("LAST_A", "LAST_B")])
+
+        path = self.save_document(build)
+        expected = (
+            "MERGED\nLINES\n | MERGED\nLINES\n\n"
+            "CENTER\n"
+            "LAST_A | LAST_B"
+        )
+        self.assertEqual(ingestion.extract(path, ".docx"), [expected])
+        result = ingestion.extract_chunks(path, ".docx", "doc_complex")
+        self.assertEqual(result["chunks"][0][0], expected)
+        self.assertNotIn("NESTED_SHOULD_NOT_EXPAND", expected)
+
+    def test_empty_and_corrupt_docx_are_rejected_in_both_paths(self) -> None:
+        empty = self.save_document(lambda document: None)
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        corrupt = Path(temporary.name) / "corrupt.docx"
+        corrupt.write_bytes(b"not a ZIP-backed DOCX")
+
+        for label, path, message in (
+            ("empty", empty, "No readable text"),
+            ("corrupt", corrupt, "not DOCX"),
+        ):
+            with self.subTest(label=label, path="extract"):
+                with self.assertRaisesRegex(ingestion.ImportFailure, message):
+                    ingestion.extract(path, ".docx")
+            with self.subTest(label=label, path="extract_chunks"):
+                with self.assertRaisesRegex(ingestion.ImportFailure, message):
+                    ingestion.extract_chunks(path, ".docx", "doc_invalid")
 
     def test_ordered_docx_still_obeys_extracted_character_limit(self) -> None:
         def build(document):

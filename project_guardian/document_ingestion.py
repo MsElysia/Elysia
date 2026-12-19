@@ -107,15 +107,15 @@ def _append_chunks(rows, text, source, page, absolute_start, number_start):
 
 def _ordered_docx_text(document):
     """Flatten supported top-level DOCX blocks without reordering them."""
+    from docx.oxml.ns import qn
     from docx.table import Table
     from docx.text.paragraph import Paragraph
 
     blocks = []
     for element in document.element.body.iterchildren():
-        element_type = element.tag.rsplit('}', 1)[-1]
-        if element_type == 'p':
+        if element.tag == qn('w:p'):
             blocks.append(Paragraph(element, document).text)
-        elif element_type == 'tbl':
+        elif element.tag == qn('w:tbl'):
             table = Table(element, document)
             blocks.extend(' | '.join(cell.text for cell in row.cells) for row in table.rows)
     return '\n'.join(blocks).replace('\r\n', '\n').replace('\r', '\n').strip()

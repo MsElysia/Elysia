@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 from project_guardian import document_ingestion as ingestion
 
@@ -96,6 +97,70 @@ class DocumentPreviewOverlapTests(unittest.TestCase):
         preview = ingestion._assemble_preview_text(rows)
 
         self.assertEqual(preview, "Z" * 2200)
+
+    def test_public_preview_requires_positive_integer_page_identity_for_dedup(self) -> None:
+        invalid_page_pairs = [
+            ({}, {}),
+            ({"page": None}, {"page": None}),
+            ({"page": False}, {"page": 0}),
+            ({"page": 0}, {"page": 0}),
+            ({"page": -1}, {"page": -1}),
+            ({"page": "1"}, {"page": "1"}),
+        ]
+        for first_page, second_page in invalid_page_pairs:
+            with self.subTest(first_page=first_page, second_page=second_page):
+                with TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    memory = _EmptyMemory(root)
+                    library = ingestion.DocumentLibrary(memory)
+                    payload = {
+                        "chunks": [
+                            {"t": "ABC", "m": dict(first_page, start=0, end=3)},
+                            {"t": "XYZ", "m": dict(second_page, start=1, end=4)},
+                        ],
+                        "page_count": 2,
+                        "char_count": 6,
+                    }
+                    with mock.patch.object(
+                        library, "_run_extract_worker", return_value=payload
+                    ):
+                        result = library.preview_bytes("sample.txt", b"fixture")
+
+                    self.assertEqual(result["preview_text"], "ABC\n\nXYZ")
+                    self.assertEqual(memory.writes, 0)
+                    self.assertEqual(list((root / "documents").iterdir()), [])
+
+    def test_untrusted_metadata_transitions_keep_text_and_separation(self) -> None:
+        malformed_offsets = [
+            {},
+            {"page": 1, "start": -1, "end": 2},
+            {"page": 1, "start": False, "end": 3},
+            {"page": 1, "start": "0", "end": 3},
+            {"page": 1, "start": 0, "end": 99},
+        ]
+        valid = {"page": 1, "start": 0, "end": 3}
+        for malformed in malformed_offsets:
+            with self.subTest(malformed=malformed):
+                self.assertEqual(
+                    ingestion._assemble_preview_text(
+                        [("ABC", malformed), ("XYZ", valid)]
+                    ),
+                    "ABC\n\nXYZ",
+                )
+                self.assertEqual(
+                    ingestion._assemble_preview_text(
+                        [("ABC", valid), ("XYZ", malformed)]
+                    ),
+                    "ABC\n\nXYZ",
+                )
+
+    def test_untrusted_transition_respects_preview_cap(self) -> None:
+        rows = [
+            ("ABC", {}),
+            ("XYZ", {"page": 1, "start": 0, "end": 3}),
+        ]
+
+        self.assertEqual(ingestion._assemble_preview_text(rows, limit=5), "ABC\n\n")
 
 
 if __name__ == "__main__":

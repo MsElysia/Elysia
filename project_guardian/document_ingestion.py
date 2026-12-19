@@ -286,6 +286,7 @@ def _assemble_preview_text(rows, limit=4000):
     size = 0
     last_page = None
     covered_end = None
+    trusted_coverage = False
 
     for text, meta in rows:
         if size >= limit:
@@ -297,7 +298,8 @@ def _assemble_preview_text(rows, limit=4000):
         start = meta.get('start')
         end = meta.get('end')
         valid_position = (
-            isinstance(start, int) and not isinstance(start, bool)
+            isinstance(page, int) and not isinstance(page, bool) and page > 0
+            and isinstance(start, int) and not isinstance(start, bool)
             and isinstance(end, int) and not isinstance(end, bool)
             and start >= 0 and end == start + len(text)
         )
@@ -307,8 +309,9 @@ def _assemble_preview_text(rows, limit=4000):
         if not valid_position:
             separator = '\n\n' if parts else ''
             covered_end = None
+            trusted_coverage = False
         elif covered_end is None:
-            if start > 0:
+            if (parts and not trusted_coverage) or start > 0:
                 separator = '\n\n'
         elif page != last_page:
             separator = '\n\n'
@@ -335,6 +338,7 @@ def _assemble_preview_text(rows, limit=4000):
             else:
                 covered_end = max(covered_end, end)
             last_page = page
+            trusted_coverage = True
         else:
             last_page = None
 

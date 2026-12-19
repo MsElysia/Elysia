@@ -76,6 +76,30 @@ class CompositionError(ValueError):
     pass
 
 
+def checked_plan_goal(goal: str) -> str:
+    """Honor the existing objective budget without dropping instructions."""
+    cleaned = goal.strip()
+    if len(cleaned) > 800:
+        raise CompositionError("Shorten the goal to 800 characters or fewer.")
+    return cleaned
+
+
+def checked_plan_constraints(constraints: Optional[Sequence[str]]) -> List[str]:
+    """Use the existing durable constraint budget; never silently omit a row."""
+    if constraints is None:
+        return []
+    if not isinstance(constraints, (list, tuple)) or len(constraints) > 12:
+        raise CompositionError("Provide at most 12 operator constraints as a list.")
+    result = []
+    for constraint in constraints:
+        if not isinstance(constraint, str) or not constraint.strip():
+            raise CompositionError("Operator constraints must be non-empty strings.")
+        if len(constraint.strip()) > 400:
+            raise CompositionError("Shorten each operator constraint to 400 characters or fewer.")
+        result.append(constraint.strip())
+    return result
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -762,7 +786,10 @@ def _capability_name_set(available_capabilities: Sequence[Any]) -> set:
 def compose_plan_prompt(
     goal: str,
     available_capabilities: Sequence[Any],
+    *,
+    constraints: Optional[Sequence[str]] = None,
 ) -> str:
+    constraint_lines = checked_plan_constraints(constraints)
     caps = list_composable_capabilities()
     if available_capabilities:
         allowed = _capability_name_set(available_capabilities)
@@ -772,7 +799,11 @@ def compose_plan_prompt(
         "Propose a short capability plan for the operator goal below. "
         "Use only listed capabilities. Do not claim authorization or invent results.\n"
         f"Available capabilities:\n{catalog}\n\n"
-        f"Goal: {goal.strip()[:800]}\n\n"
+        f"Goal: {checked_plan_goal(goal)}\n"
+        "Return the objective exactly as supplied; respect every operator constraint.\n"
+        "Operator constraints:\n"
+        + ("\n".join(f"- {c}" for c in constraint_lines) or "- (none)")
+        + "\n\n"
         'Return JSON only: {"objective":"...","steps":['
         '{"capability":"...","expected_outcome":"...","depends_on":[],"notes":""}]}'
     )
@@ -803,6 +834,8 @@ def validate_proposed_plan(
     outcome_store: Any = None,
     task_class: Optional[str] = None,
     strategy_context: Optional[Mapping[str, Any]] = None,
+    original_objective: Optional[str] = None,
+    constraints: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Validate a model-proposed plan against the capability registry (no execution)."""
     if not isinstance(proposal, Mapping):
@@ -810,6 +843,10 @@ def validate_proposed_plan(
     objective = proposal.get("objective")
     if not isinstance(objective, str) or not objective.strip():
         raise CompositionError("plan objective is required")
+    objective = checked_plan_goal(objective)
+    if original_objective is not None and objective != checked_plan_goal(original_objective):
+        raise CompositionError("Plan objective must match the complete operator goal.")
+    operator_constraints = checked_plan_constraints(constraints)
     steps = proposal.get("steps")
     if not isinstance(steps, list) or not steps or len(steps) > 12:
         raise CompositionError("plan requires 1..12 steps")
@@ -851,7 +888,8 @@ def validate_proposed_plan(
     selected = ranked[0] if ranked else None
     return {
         "ok": True,
-        "objective": objective.strip()[:800],
+        "objective": objective,
+        "constraints": operator_constraints,
         "steps": validated,
         "ranked_alternatives": ranked,
         "selected_next_capability": (selected or {}).get("capability"),
@@ -1217,9 +1255,7 @@ def compose_replan_prompt(
         for p in (prior_attempt_summaries or [])
         if isinstance(p, str) and p.strip()
     ][:MAX_REPLAN_ATTEMPTS]
-    constraint_lines = [
-        str(c)[:200] for c in (constraints or []) if str(c).strip()
-    ][:8]
+    constraint_lines = checked_plan_constraints(constraints)
     return (
         "The operator goal is unchanged. A prior authorized step did not satisfy the "
         "objective. Propose a bounded alternative plan using only listed capabilities. "
@@ -1227,7 +1263,7 @@ def compose_replan_prompt(
         "completion. Prefer deterministic local capabilities when they can fully "
         "satisfy the need. Do not repeat the identical failing approach.\n"
         f"Available capabilities:\n{catalog}\n\n"
-        f"Goal (immutable): {goal.strip()[:800]}\n"
+        f"Goal (immutable): {checked_plan_goal(goal)}\n"
         f"Failure category: {evaluation.get('category')}\n"
         f"Failure reason: {str(evaluation.get('reason') or '')[:400]}\n"
         f"Failed capability: {failed.get('capability')}\n"
@@ -1255,6 +1291,7 @@ def validate_replan_proposal(
     outcome_store: Any = None,
     task_class: Optional[str] = None,
     strategy_context: Optional[Mapping[str, Any]] = None,
+    constraints: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Validate a model replan; preserve objective; grant no authority."""
     if prior_attempt_count >= MAX_REPLAN_ATTEMPTS:
@@ -1268,7 +1305,7 @@ def validate_replan_proposal(
 
     # Objective must remain the original operator goal (model cannot redefine it).
     forced = dict(proposal) if isinstance(proposal, Mapping) else {}
-    forced["objective"] = (original_objective or "").strip()[:800]
+    forced["objective"] = checked_plan_goal(original_objective or "")
     if not forced["objective"]:
         raise CompositionError("original objective required for replan")
 
@@ -1278,6 +1315,7 @@ def validate_replan_proposal(
         outcome_store=outcome_store,
         task_class=task_class,
         strategy_context=strategy_context,
+        constraints=constraints,
     )
     steps = list(validated["steps"])
     if len(steps) > MAX_REPLAN_ALTERNATIVES + 2:
@@ -1313,6 +1351,7 @@ def validate_replan_proposal(
     return {
         "ok": True,
         "objective": validated["objective"],
+        "constraints": validated["constraints"],
         "steps": validated["steps"],
         "revision_reason": revision_reason,
         "failure_category": evaluation.get("category"),

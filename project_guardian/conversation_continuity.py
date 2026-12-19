@@ -60,6 +60,24 @@ class StaleTaskEditError(ContinuityError):
 NO_OUTSTANDING_STEPS = "No outstanding steps"
 
 
+def checked_objective(value: str) -> str:
+    from project_guardian.capability_composition import CompositionError, checked_plan_goal
+
+    try:
+        return checked_plan_goal(value)
+    except CompositionError as exc:
+        raise ContinuityError(str(exc)) from exc
+
+
+def checked_constraints(value: Optional[Sequence[str]]) -> List[str]:
+    from project_guardian.capability_composition import CompositionError, checked_plan_constraints
+
+    try:
+        return checked_plan_constraints(value)
+    except CompositionError as exc:
+        raise ContinuityError(str(exc)) from exc
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -738,9 +756,9 @@ class ConversationStore:
             "schema": SCHEMA_CONVERSATION,
             "conversation_id": conversation_id,
             "title": _safe_title(title or objective or "Conversation"),
-            "objective": (objective or "").strip()[:800],
+            "objective": checked_objective(objective or ""),
             "completion_condition": (completion_condition or "").strip()[:400],
-            "constraints": [str(c).strip()[:200] for c in (constraints or []) if str(c).strip()][:12],
+            "constraints": checked_constraints(constraints),
             "confirmed_facts": [],
             "assumptions": [],
             "memory_refs": [],
@@ -1024,9 +1042,13 @@ class ConversationStore:
                     if key == "next_safe_action" and ops.get("next_safe_action"):
                         # Explicit operator correction wins over model/host summaries.
                         continue
-                    record[key] = updates[key].strip()[:800]
+                    record[key] = (
+                        checked_objective(updates[key]) if key == "objective"
+                        else updates[key].strip()[:800]
+                    )
+            if "constraints" in updates:
+                record["constraints"] = checked_constraints(updates["constraints"])
             for key in (
-                "constraints",
                 "confirmed_facts",
                 "assumptions",
                 "completed_work",
@@ -1269,6 +1291,14 @@ class ConversationStore:
                 except (OSError, json.JSONDecodeError):
                     existing = None
 
+            original_objective = checked_objective(record.get("objective") or "")
+            plan_objective = checked_objective(str(validated_plan.get("objective") or ""))
+            stored_constraints = checked_constraints(record.get("constraints"))
+            if "constraints" in validated_plan and checked_constraints(validated_plan["constraints"]) != stored_constraints:
+                raise ContinuityError("replan cannot change the operator constraints")
+            if original_objective and plan_objective and plan_objective != original_objective:
+                raise ContinuityError("replan cannot change the original objective")
+
             if current_rev == expected_revision + 1 and isinstance(existing, dict):
                 if (
                     int(existing.get("revision") or 0) == expected_revision + 1
@@ -1291,12 +1321,8 @@ class ConversationStore:
                     f"stale task edit: expected revision {expected_revision}, current is {current_rev}"
                 )
 
-            original_objective = (record.get("objective") or "").strip()
-            plan_objective = str(validated_plan.get("objective") or "").strip()
-            if original_objective and plan_objective and plan_objective != original_objective:
-                raise ContinuityError("replan cannot change the original objective")
             if not original_objective and plan_objective:
-                record["objective"] = plan_objective[:800]
+                record["objective"] = plan_objective
                 original_objective = plan_objective
 
             prior_adaptive = (
@@ -4150,6 +4176,11 @@ class ConversationStore:
             raise ContinuityError("invalid message content")
         with self._lock:
             record = self._load_unlocked(conversation_id)
+            if role == "user" and not record.get("objective"):
+                # Validate before writing any overflow archive or conversation bytes.
+                record["objective"] = checked_objective(text)
+                if record.get("title") in ("", "Untitled conversation", "Conversation"):
+                    record["title"] = _safe_title(text)
             messages = list(record.get("messages") or [])
             msg = {
                 "message_id": "msg_" + uuid.uuid4().hex[:12],
@@ -4175,10 +4206,6 @@ class ConversationStore:
                         fh.write(json.dumps(row, ensure_ascii=True) + "\n")
                 messages = messages[-MAX_MESSAGES_RETAINED:]
             record["messages"] = messages
-            if role == "user" and not record.get("objective"):
-                record["objective"] = text[:800]
-                if record.get("title") in ("", "Untitled conversation", "Conversation"):
-                    record["title"] = _safe_title(text)
             record["updated_utc"] = _utc_now()
             _atomic_write_json(self._conv_path(conversation_id), record)
             self._upsert_index(record)
@@ -4378,7 +4405,7 @@ class ConversationStore:
             "title": record.get("title"),
             "objective": record.get("objective") or "",
             "completion_condition": record.get("completion_condition") or "",
-            "constraints": list(record.get("constraints") or [])[:12],
+            "constraints": list(record.get("constraints") or []),
             "confirmed_facts": list(record.get("confirmed_facts") or [])[:20],
             "assumptions": list(record.get("assumptions") or [])[:12],
             "completed_work": list(record.get("completed_work") or [])[:20],

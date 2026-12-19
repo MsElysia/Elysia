@@ -2555,6 +2555,8 @@ CONTROL_PANEL_TEMPLATE = """
                         calculatorFeedback: data.calculator_learning_feedback || {},
                         stepIds: taskSteps.map(function(step) { return step.step_id; }),
                         outstanding: steps.slice(),
+                        objective: conv.objective || '',
+                        constraints: (conv.constraints || []).slice(),
                         next: nextAction,
                         revision: rev
                     };
@@ -3308,6 +3310,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window._planValidated = null;
+        window._planConversation = null;
         window._planReplan = null;
         window._planEvaluation = null;
         window._selectedPlanStepId = '';
@@ -3347,15 +3350,30 @@ CONTROL_PANEL_TEMPLATE = """
             var previewGeneration = window._recommendationGeneration;
             var previewTaskGeneration = window._taskStateLoadGeneration;
             var previewConversation = window._currentTaskConversation();
+            window._planValidated = null;
+            window._planConversation = null;
+            var snapshot = window._taskStateSnapshot;
+            if (previewConversation && (!snapshot || snapshot.conversationId !== previewConversation)) {
+                window._planStatus('Load the active conversation task state before proposing.');
+                return;
+            }
+            var body = {goal: goal};
+            if (previewConversation) {
+                body.conversation_id = previewConversation;
+                body.constraints = snapshot.constraints || [];
+            }
             window._planStatus('Proposing plan via local model (not an execution grant)...');
             if (view) view.textContent = 'Working...';
             containedWorkflowFetch('/api/composition/propose', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ goal: goal })
+                body: JSON.stringify(body)
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (previewGeneration !== window._recommendationGeneration ||
+                        previewTaskGeneration !== window._taskStateLoadGeneration ||
+                        previewConversation !== window._currentTaskConversation()) return;
                     var data = res.data || {};
                     if (!data.success) {
                         window._planValidated = null;
@@ -3364,6 +3382,7 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     window._planValidated = data.validated || null;
+                    window._planConversation = previewConversation;
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
                     lines.push('Executable: ' + String((data.validated || {}).executable === true));
@@ -3501,7 +3520,17 @@ CONTROL_PANEL_TEMPLATE = """
                 return;
             }
             var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
-            var goal = ((goalEl && goalEl.value) || '').trim();
+            var goal = validated.objective;
+            var typedGoal = ((goalEl && goalEl.value) || '').trim();
+            var snapshot = window._taskStateSnapshot;
+            if (!goal || (typedGoal && typedGoal !== goal) ||
+                (id || '') !== (window._planConversation || '') ||
+                (id && (!snapshot || snapshot.conversationId !== id ||
+                    snapshot.objective !== goal ||
+                    JSON.stringify(snapshot.constraints || []) !== JSON.stringify(validated.constraints || [])))) {
+                window._planStatus('Goal or constraints changed; propose a new plan before applying.');
+                return;
+            }
             var createThen = function(conversationId) {
                 var steps = (validated.steps || []).map(function(s) {
                     return (s.capability || 'step') + ': ' + (s.expected_outcome || s.purpose || 'complete');
@@ -3526,7 +3555,8 @@ CONTROL_PANEL_TEMPLATE = """
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     title: 'Plan: ' + (goal || 'operator goal').slice(0, 80),
-                    objective: goal || 'Operator-supplied goal',
+                    objective: goal,
+                    constraints: validated.constraints || [],
                     completion_condition: 'Verified step receipts for the validated plan'
                 })
             })
@@ -5731,6 +5761,8 @@ class UIControlPanel:
                 return jsonify({"success": False, "error": "goal required"}), 400
             from project_guardian.capability_composition import (
                 CompositionError,
+                checked_plan_goal,
+                checked_plan_constraints,
                 compose_plan_prompt,
                 list_composable_capabilities,
                 parse_model_plan_json,
@@ -5741,6 +5773,23 @@ class UIControlPanel:
                 configured_local_model_name,
             )
 
+            try:
+                goal = checked_plan_goal(goal)
+                constraints = checked_plan_constraints(data.get("constraints"))
+                if data.get("conversation_id"):
+                    from project_guardian.conversation_continuity import ContinuityError
+                    try:
+                        record = self._conversation_store().get(str(data["conversation_id"]))
+                    except ContinuityError as exc:
+                        return jsonify({"success": False, "error": str(exc)}), 400
+                    if (record.get("objective") or "").strip() != goal:
+                        raise CompositionError("Goal must match the active conversation objective; start a new conversation for a different goal.")
+                    stored_constraints = checked_plan_constraints(record.get("constraints"))
+                    if "constraints" in data and constraints != stored_constraints:
+                        raise CompositionError("Constraints must match the active conversation.")
+                    constraints = stored_constraints
+            except CompositionError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
             capabilities = list_composable_capabilities()
             model_name = configured_local_model_name()
             if not model_name:
@@ -5774,7 +5823,7 @@ class UIControlPanel:
                     task_class=task_class,
                     strategy_context=strategy_context,
                 )[:8]
-            prompt = compose_plan_prompt(goal, capabilities)
+            prompt = compose_plan_prompt(goal, capabilities, constraints=constraints)
             if ranking_preview:
                 lines = []
                 for item in ranking_preview[:6]:
@@ -5814,6 +5863,8 @@ class UIControlPanel:
                     outcome_store=outcome_store,
                     task_class=task_class,
                     strategy_context=strategy_context,
+                    original_objective=goal,
+                    constraints=constraints,
                 )
             except CompositionError as exc:
                 return jsonify({
@@ -6028,7 +6079,6 @@ class UIControlPanel:
                 compose_replan_prompt,
                 list_composable_capabilities,
                 parse_model_plan_json,
-                sanitize_prompt_injection_claims,
                 validate_replan_proposal,
             )
             from project_guardian.conversation_continuity import ContinuityError
@@ -6116,18 +6166,24 @@ class UIControlPanel:
                 for h in (adaptive.get("history") or [])
                 if isinstance(h, dict)
             ]
-            prompt = compose_replan_prompt(
-                str(record.get("objective") or evaluated.get("objective") or ""),
-                evaluation=evaluation,
-                verified_progress=verified,
-                failed_attempt=failed if isinstance(failed, dict) else None,
-                available_capabilities=capabilities,
-                constraints=record.get("constraints") or [],
-                prior_attempt_summaries=prior_summaries,
-            )
-            # Reject prompt-injection attempts that try to self-authorize via goal text.
+            try:
+                prompt = compose_replan_prompt(
+                    str(record.get("objective") or evaluated.get("objective") or ""),
+                    evaluation=evaluation,
+                    verified_progress=verified,
+                    failed_attempt=failed if isinstance(failed, dict) else None,
+                    available_capabilities=capabilities,
+                    constraints=record.get("constraints"),
+                    prior_attempt_summaries=prior_summaries,
+                )
+            except CompositionError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
+            # A length-limited log sanitizer must never rewrite the model prompt.
             if "authorization granted" in prompt.lower() or "enable cloud" in prompt.lower():
-                prompt = sanitize_prompt_injection_claims(prompt)
+                return jsonify({
+                    "success": False,
+                    "error": "Replan contains a blocked permission phrase. Review the task inputs.",
+                }), 400
             try:
                 raw = LocalOllama(model_name).generate(
                     [{"role": "user", "content": prompt}],
@@ -6175,6 +6231,7 @@ class UIControlPanel:
                     ),
                     outcome_store=outcome_store,
                     task_class=task_class,
+                    constraints=record.get("constraints"),
                 )
             except CompositionError as exc:
                 return jsonify({
@@ -6287,7 +6344,7 @@ class UIControlPanel:
                     title=str(data.get("title") or ""),
                     objective=str(data.get("objective") or ""),
                     completion_condition=str(data.get("completion_condition") or ""),
-                    constraints=data.get("constraints") if isinstance(data.get("constraints"), list) else None,
+                    constraints=data.get("constraints"),
                 )
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
@@ -6318,6 +6375,14 @@ class UIControlPanel:
                     })
                 data = request.get_json(silent=True) or {}
                 # Never accept authorization or credential fields into durable state.
+                from project_guardian.conversation_continuity import checked_objective, checked_constraints
+                try:
+                    if isinstance(data.get("objective"), str):
+                        checked_objective(data["objective"])
+                    if "constraints" in data:
+                        checked_constraints(data["constraints"])
+                except ContinuityError as exc:
+                    return jsonify({"success": False, "error": str(exc)}), 400
                 for banned in (
                     "authorization",
                     "allow_calculator",
@@ -8399,13 +8464,30 @@ class UIControlPanel:
         active_conversation_id = None
         store = None
         try:
+            from project_guardian.conversation_continuity import checked_objective, checked_constraints
+
+            # Preflight all task fields before any conversation creation or update.
+            if task_update:
+                if isinstance(task_update.get("objective"), str):
+                    checked_objective(task_update["objective"])
+                if "constraints" in task_update:
+                    checked_constraints(task_update["constraints"])
+            if not conversation_id:
+                checked_objective(message)
             # Every homepage send needs a durable conversation, including the
             # initial send before the operator has clicked Start new.
             store = self._conversation_store()
             if conversation_id:
                 record = store.get(conversation_id)
+                resulting_objective = (
+                    task_update["objective"].strip()
+                    if task_update and isinstance(task_update.get("objective"), str)
+                    else record.get("objective")
+                )
+                if not resulting_objective:
+                    checked_objective(message)
             else:
-                record = store.create(title=message[:80], objective=message[:800])
+                record = store.create(title=message[:80], objective=message)
             active_conversation_id = record["conversation_id"]
             if task_update:
                 safe_update = {

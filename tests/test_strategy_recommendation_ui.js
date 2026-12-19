@@ -13,7 +13,7 @@ const document={getElementById(id){
 }};
 const el=id=>document.getElementById(id);
 const step='step_aaaaaaaaaaaa', other='step_bbbbbbbbbbbb', cid='conv_aaaaaaaaaaaaaaaa';
-const fixture={success:true,conversation:{conversation_id:cid,checkpoint_revision:3,objective:'Calculate amount',
+const fixture={success:true,conversation:{conversation_id:cid,checkpoint_revision:3,objective:'Calculate amount',constraints:['Do not purchase','Exclude freight'],
     outstanding_steps:[],task_steps:[{step_id:step,status:'completed',capability:'calculator.labor'},
         {step_id:other,status:'pending',capability:'local.documents.search'}]}};
 const bridge=process.argv.includes('--bridge');
@@ -28,7 +28,7 @@ const fetch=(url,opts)=>new Promise((resolve,reject)=>{
 });
 eval(embedded('        function restrictedHeaders()', '        function setRestrictedStatus('));
 eval(embedded('        window._taskStateSnapshot = null;','        window.bindLaborStep = function('));
-eval(embedded('        window._planValidated = null;','        window.applyValidatedPlanToTaskState ='));
+eval(embedded('        window._planValidated = null;','        window.evaluateSelectedPlanStep ='));
 const reply=(req,data,status=200)=>req.resolve({ok:status<400,status,json:async()=>data});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 async function load(data=detail){
@@ -72,5 +72,30 @@ function show(){
     el('plan-ranking-view').textContent='new conversation';
     req.reject(new Error('old failure'));await tick();
     assert.equal(el('plan-ranking-view').textContent,'new conversation');
+    window._activeConversationId=id;await load();
+    window.proposeCapabilityPlan();
+    req=requests.shift();assert.equal(req.url,'/api/composition/propose');
+    assert.deepStrictEqual(JSON.parse(req.opts.body),{
+        goal:'Calculate amount',conversation_id:id,constraints:['Do not purchase','Exclude freight']
+    });
+    const plan={objective:'Calculate amount',constraints:['Do not purchase','Exclude freight'],
+        steps:[{capability:'calculator.labor',expected_outcome:'Calculate amount'}]};
+    reply(req,{success:true,validated:plan});await tick();
+    let saves=0;window.setDocumentReviewConversation=()=>{};window.saveTaskState=()=>{saves++;};
+    window.applyValidatedPlanToTaskState();assert.equal(saves,1);
+    window._taskStateSnapshot.constraints.push('Exclude taxes');
+    window.applyValidatedPlanToTaskState();assert.equal(saves,1);
+    assert.match(el('plan-progress-status').textContent,/changed/);
+    window._activeConversationId='';el('plan-goal-input').value='New goal; exclude freight';
+    window.proposeCapabilityPlan();req=requests.shift();
+    const newPlan={...plan,objective:'New goal; exclude freight',constraints:[]};
+    reply(req,{success:true,validated:newPlan});await tick();
+    el('plan-goal-input').value='New goal';
+    window.applyValidatedPlanToTaskState();assert.equal(requests.length,0);
+    el('plan-goal-input').value=newPlan.objective;
+    window.applyValidatedPlanToTaskState();req=requests.shift();
+    assert.equal(req.url,'/api/conversations');
+    assert.equal(JSON.parse(req.opts.body).objective,newPlan.objective);
+    assert.deepStrictEqual(JSON.parse(req.opts.body).constraints,[]);
     console.log('PASS actual ranking request, selection/revision/conversation and delayed-response fences');
 })().catch(e=>{console.error(e);process.exitCode=1;});

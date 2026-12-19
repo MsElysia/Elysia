@@ -1697,6 +1697,7 @@ class ConversationStore:
             assemble_estimate_subtotal,
             build_draft_user_payload,
             build_synthesize_payload,
+            bound_source_claims,
             draft_system_prompt,
             extract_amount_usd_from_required,
             host_grounded_summary_draft,
@@ -2944,6 +2945,10 @@ class ConversationStore:
                 for ev in evidence:
                     if ev.get("amount_usd"):
                         required_amounts.append(str(ev["amount_usd"]))
+                try:
+                    source_claims = bound_source_claims(steps, evidence, aggregated)
+                except CompositionError as exc:
+                    raise ContinuityError(f"compose.synthesize rejected: {exc}") from exc
                 payload = build_synthesize_payload(
                     objective=str(record.get("objective") or ""),
                     evidence=evidence,
@@ -2952,6 +2957,12 @@ class ConversationStore:
                     banner=banner,
                     scope_notes=str(args.get("scope_notes") or ""),
                 )
+                if source_claims:
+                    payload["verified_source_claims"] = source_claims
+                    payload["instructions"] += (
+                        ' State each verified source and its exact literal claim in a separate '
+                        'clause as "source: claim". Do not combine sources in one clause.'
+                    )
                 try:
                     from project_guardian.local_memory_chat import canonical
 
@@ -2977,6 +2988,7 @@ class ConversationStore:
                             banner=banner,
                             required_amounts=required_amounts,
                             required_phrases=phrases,
+                            source_claims=source_claims,
                         )
                     except Exception:
                         try:
@@ -3013,10 +3025,15 @@ class ConversationStore:
                                 banner=banner,
                                 required_amounts=required_amounts,
                                 required_phrases=phrases,
+                                source_claims=source_claims,
                             )
                         except Exception:
                             draft_text = None
                             draft_check = None
+                    if draft_check is None and source_claims:
+                        # The legacy token-only fallback cannot earn credit for
+                        # an unverified source-specific model claim.
+                        raise ContinuityError("compose.synthesize rejected: source claim verification failed")
                     if draft_check is None:
                         # Host-grounded fallback: verified evidence only, no invented totals.
                         draft_text = host_grounded_summary_draft(

@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
+import unicodedata
+from urllib.parse import unquote
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
@@ -407,6 +409,127 @@ def _amount_present(text: str, amount: str) -> bool:
     return False
 
 
+def bound_source_claims(steps, evidence, aggregated=None):
+    """Derive literal pairs from the selected, verified search receipts.
+
+    A path and a substring independently found in different hits do not
+    constitute a pair. Only a retained excerpt from that exact path qualifies.
+    """
+    pairs = []
+    for ev in evidence:
+        if ev.get("capability") != "local.documents.search":
+            continue
+        step = next((s for s in steps if s.get("step_id") == ev.get("step_id")), {})
+        args = step.get("arguments") or {}
+        path = args.get("expected_relative_path")
+        phrase = args.get("required_substring")
+        if not isinstance(path, str) or not path.strip() or not isinstance(phrase, str) or not phrase.strip():
+            raise CompositionError("source claim needs a bound path and literal evidence phrase")
+        path = path.replace("\\", "/")
+        phrase = phrase.strip()
+        # Literal whole-token matching avoids treating 8.00 as evidence for
+        # 18.00 or a partial word as the selected claim.
+        boundary = r"(?<![\w.])" + re.escape(phrase) + r"(?!\w|\.[0-9])"
+        if not any(isinstance(row, Mapping)
+                   and str(row.get("relative_path") or "").replace("\\", "/") == path
+                   and isinstance(row.get("excerpt"), str)
+                   and re.search(boundary, row["excerpt"], re.I)
+                   for row in ev.get("excerpts") or []):
+            raise CompositionError("source claim phrase not retained in the selected source")
+        labels = [str(label) for label, link in ((aggregated or {}).get("inputs") or {}).items()
+                  if isinstance(link, Mapping) and link.get("step_id") == ev.get("step_id")]
+        pair = {"source": path, "claim": phrase, "amount_usd": ev.get("amount_usd"),
+                "labels": labels}
+        if pair not in pairs:
+            pairs.append(pair)
+    return pairs
+
+
+def _split_source_claim_clauses(text, pairs):
+    """Split on punctuation outside exact selected source/claim literals.
+
+    Mark spans only for tokenization; the untouched clauses still undergo
+    the complete canonical-source and exact-claim checks below. In particular
+    preserving a path substring inside an alias does not authorize that alias.
+    """
+    protected = bytearray(len(text))
+    literals = {p[key] for p in pairs for key in ("source", "claim") if p.get(key)}
+    for literal in literals:
+        for match in re.finditer(re.escape(literal), text, re.I):
+            start, end = match.span()
+            protected[start:end] = bytes([1]) * (end - start)
+    clauses = []
+    start = 0
+    # Treat each semicolon/newline separately so a literal delimiter next
+    # to a real delimiter does not hide the latter.
+    for match in re.finditer(r"[;\n]|(?<=\.)[^\S\n]+", text):
+        left, right = match.span()
+        if all(protected[left:right]):
+            continue
+        clauses.append(text[start:left])
+        start = right
+    clauses.append(text[start:])
+    return [c.strip().rstrip(".").strip() for c in clauses if c.strip()]
+
+
+def verify_bound_source_claims(text, pairs):
+    """Check explicit literal attribution clauses, not general semantic entailment.
+
+    Require each pair in its own source-bearing clause. Unsupported formatting
+    is rejected instead of treating independent token presence as verification.
+    """
+    if not pairs:
+        return
+    clauses = _split_source_claim_clauses(text, pairs)
+    seen = set()
+    source_patterns = {p["source"]: re.compile(r"(?<![\w./-])" + re.escape(p["source"])
+                                               + r"(?![\w/-]|\.[\w])", re.I)
+                       for p in pairs}
+    for clause in clauses:
+        sources = [path for path, pattern in source_patterns.items() if pattern.search(clause)]
+        if not sources:
+            # A missing allowlisted match does NOT make a clause harmless.
+            # Alternate relative spellings, other files, and explicit source
+            # claims still need verification. Normalize only for detection,
+            # never to authorize an alias or change the displayed draft.
+            probe = unicodedata.normalize("NFKC", unquote(clause))
+            probe = "".join(ch for ch in probe if unicodedata.category(ch) != "Cf")
+            if (re.search(r"\.[^\W\d_]", probe)
+                    or re.search(r"\b(?:according\s+to|reports?|cites?|reported\s+by|"
+                                 r"attributed\s+to|as\s+stated\s+in|"
+                                 r"(?:source|file|document)\s*[:=]|"
+                                 r"from\s+(?:source|file|document)\b)", probe, re.I)
+                    or re.search(r"(?:\bUSD\s+|\$\s*)[0-9][0-9.,]*\s+from\b", probe, re.I)):
+                raise CompositionError("draft contains an unsupported explicit source attribution")
+            continue
+        if len(sources) != 1:
+            raise CompositionError("source claim clause must name exactly one selected source")
+        source = sources[0]
+        # Existing comparison draft headings and list bullets are formatting only.
+        clause = re.sub(r"^(?:[-*]\s+|Differences:\s+)", "", clause, flags=re.I)
+        matches = []
+        for idx, p in enumerate(pairs):
+            if p["source"] != source:
+                continue
+            src = re.escape(source)
+            value = re.escape(p["claim"].rstrip("."))
+            if p.get("amount_usd") is not None:
+                amount = money_str(_dec(p["amount_usd"]))
+                value = re.escape(amount) + (r"|" + re.escape(amount[:-3]) if amount.endswith(".00") else "")
+                value = rf"(?:USD\s+|\$\s*)?(?:{value})"
+            patterns = [rf"{src}\s*(?::|\s+reports\s+)\s*{value}"]
+            for label in p["labels"]:
+                if p.get("amount_usd") is not None:
+                    patterns.append(rf"{re.escape(label)}\s+{value}\s+from\s+{src}")
+            if any(re.fullmatch(pattern, clause, re.I) for pattern in patterns):
+                matches.append(idx)
+        if not matches:
+            raise CompositionError("draft source claim does not match its verified evidence pair")
+        seen.update(matches)
+    if seen != set(range(len(pairs))):
+        raise CompositionError("draft omitted a verified source claim pair")
+
+
 def verify_synthesize_output(
     draft: str,
     *,
@@ -414,10 +537,12 @@ def verify_synthesize_output(
     required_amounts: Optional[Sequence[str]] = None,
     required_phrases: Optional[Sequence[str]] = None,
     allow_large_invented: bool = False,
+    source_claims: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     if not isinstance(draft, str) or not draft.strip():
         raise CompositionError("draft is empty")
     text = draft.strip()
+    verify_bound_source_claims(text, source_claims or [])
     if banner not in text:
         raise CompositionError("draft missing required banner")
     needed_amounts = [money_str(_dec(a)) for a in (required_amounts or [])]

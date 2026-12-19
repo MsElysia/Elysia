@@ -1,7 +1,9 @@
 """Contained local-context destination boundary, entirely synthetic/offline."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -190,6 +192,80 @@ class ActualContainedContract(unittest.TestCase):
     store=fixtures.StructuredMemoryAnswerChat.store
     save=fixtures.StructuredMemoryAnswerChat.save
     ask_wire=fixtures.StructuredMemoryAnswerChat.ask_wire
+    other=fixtures.StructuredMemoryAnswerChat.other
+
+    def test_memory_location_stays_on_host_before_digest(self):
+        source = self.save(125)
+        identity = self.adapter.store_identity()
+        self.assertEqual(identity["filepath"], str(Path(self.adapter.memory.filepath).resolve()))
+        with patch.object(self.adapter, "store_identity", return_value={
+                "module": "private-module", "filepath": PRIVATE[7]}) as lookup:
+            bundle = chat.build_context_from_adapter(self.adapter, fixtures.LOOKUP, HEADERS)
+            lookup.assert_not_called()
+        self.assertEqual(self.adapter.store_identity(), identity)
+        self.assertNotIn("memory_store", bundle)
+        self.assertEqual(bundle["evidence"][0]["source_id"], source)
+        self.assertEqual(bundle, chat.build_context_from_adapter(self.adapter, fixtures.LOOKUP, HEADERS))
+        digest = bundle.pop("bundle_sha256")
+        self.assertEqual(digest, hashlib.sha256(chat.canonical(bundle).encode()).hexdigest())
+
+    def test_fresh_model_switch_rebuilds_prompt_from_current_evidence(self):
+        """Two synthetic model names, one local adapter. No provider or network."""
+        source = self.save(125)
+        turns = []
+
+        def ask(name, amount, revision):
+            prior_calls = len(turns)
+            self.cid = self.store().create()["conversation_id"]
+            self.adapter = self.other()  # reopen the same durable store
+            before = Path(self.adapter.memory.filepath).read_bytes()
+
+            def offline(method, path, payload=None):
+                if (method, path) == ("GET", "/api/tags"):
+                    return {"models": [{"name": name}]}
+                if (method, path) == ("POST", "/api/show"):
+                    return {"model_info": {"general.architecture": "fixture"}}
+                if (method, path) != ("POST", "/api/chat"):
+                    raise AssertionError(path)
+                turns.append((payload["model"], chat.canonical(payload["messages"])))
+                proposal = {"answer": f"The saved price was ${amount}.",
+                            "citations": [{"source_id": source, "revision": revision}]}
+                return {"done": True, "model": name,
+                        "message": {"content": json.dumps(proposal)}}
+
+            with patch.dict(os.environ, {chat.LOCAL_MODEL_ENV: name}), patch.object(
+                    self.model, "_request", side_effect=offline):
+                response = self.scope["_contained_local_model_chat"](
+                    self.panel, fixtures.LOOKUP, operator_headers=HEADERS,
+                    allow_calculator=False, conversation_id=self.cid)
+            self.assertEqual(len(turns), prior_calls + 1)
+            self.assertTrue(response["success"])
+            self.assertEqual(response["reply"], f"The saved price was ${amount}.")
+            self.assertEqual([(r["source_id"], r["revision"]) for r in response["answer_sources"]],
+                             [(source, revision)])
+            self.assertEqual(Path(self.adapter.memory.filepath).read_bytes(), before)
+            wire = turns[-1][1]
+            self.assertLessEqual(len(wire.encode("utf-8")), chat.PROMPT_BYTE_CAP)
+            users = [m["content"] for m in json.loads(wire) if m["role"] == "user"]
+            self.assertEqual(len(users), 1)
+            payload = json.loads(users[0])
+            self.assertNotIn("memory_store", payload["context_bundle"])
+            self.assertNotIn(Path(self.adapter.memory.filepath).parent.name, wire)
+            self.assertEqual(payload["question"], fixtures.LOOKUP)
+            self.assertEqual(payload["recent_conversation"], [])
+            evidence = payload["context_bundle"]["evidence"]
+            self.assertEqual([(row["source_id"], row["revision"]) for row in evidence],
+                             [(source, revision)])
+            self.assertIn(f"${amount}", chat.canonical(evidence))
+            if revision == 2:
+                self.assertNotIn("$125", wire)
+            return evidence
+
+        ask("fixture-a", 125, 1)
+        self.save(275, source)
+        after_switch = ask("fixture-b", 275, 2)
+        self.assertEqual(ask("fixture-a", 275, 2), after_switch)
+        self.assertEqual([name for name, _ in turns], ["fixture-a", "fixture-b", "fixture-a"])
 
     def test_actual_local_context_projection_and_stale_evidence(self):
         source=self.save(125)
@@ -229,6 +305,9 @@ class ActualContainedContract(unittest.TestCase):
         folder=root/"docs";folder.mkdir()
         (folder/"atlas.txt").write_text("Atlas synthetic workshop price was 125.",encoding="utf-8")
         bundle=chat.build_context_from_adapter(self.adapter,"Search the Atlas file",HEADERS)
+        # A legacy bundle also needs a fresh digest over the minimized view.
+        expected_digest = bundle["bundle_sha256"]
+        bundle = dict(bundle, memory_store={"filepath": PRIVATE[7]}, bundle_sha256="old")
         model=self.model("fixture")
         original=chat.project_context_for_destination
         projected=[];wire=[]
@@ -255,7 +334,15 @@ class ActualContainedContract(unittest.TestCase):
         self.assertEqual(len(projected),3)
         self.assertEqual(projected,wire)
         self.assertTrue(result["document_search_verified"])
+        self.assertEqual(bundle["memory_store"]["filepath"], PRIVATE[7])
+        self.assertEqual(bundle["bundle_sha256"], "old")
+        self.assertEqual(result["bundle_sha256"], expected_digest)
+        self.assertIn(expected_digest, wire[0])
+        self.assertIn(expected_digest, wire[1])
+        self.assertNotIn("context_bundle", wire[2])  # document-only final answer
         for rows in wire:
+            self.assertNotIn(PRIVATE[7], rows)
+            self.assertNotIn("memory_store", rows)
             self.assertLessEqual(len(rows.encode()),chat.PROMPT_BYTE_CAP)
             for dest in ("openai","openrouter"):
                 with self.assertRaises(chat.ChatBoundaryError):
@@ -269,7 +356,8 @@ class ActualContainedContract(unittest.TestCase):
         with patch.object(chat,"project_context_for_destination",wraps=original) as gate,patch.object(
                 self.model,"_request",side_effect=chat.ChatBoundaryError("local model unavailable")) as wire:
             response=self.scope["_contained_local_model_chat"](
-                self.panel,fixtures.LOOKUP,allow_calculator=False,conversation_id=self.cid)
+                self.panel, fixtures.LOOKUP, operator_headers=HEADERS,
+                allow_calculator=False, conversation_id=self.cid)
         self.assertEqual(response[1],503)
         self.assertFalse(response[0]["success"])
         self.assertEqual([call.args[0] for call in gate.call_args_list],["local-ollama"])

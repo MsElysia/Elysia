@@ -8418,6 +8418,7 @@ class UIControlPanel:
             ManualAuthorization,
             build_context_from_adapter,
             verify_selected_fact_evidence,
+            verify_selected_fact_rows,
             verify_history_fact_refs,
             configured_local_model_name,
             converse_bundle,
@@ -8613,7 +8614,7 @@ class UIControlPanel:
                 )
                 expected_constraints = tuple(assembled["constraints"])
                 history_fact_refs = assembled["history_fact_refs"]
-                from contextlib import contextmanager
+                from contextlib import contextmanager, ExitStack
 
                 @contextmanager
                 def generation_guard():
@@ -8757,23 +8758,51 @@ class UIControlPanel:
             }), 500
 
         if store is not None and active_conversation_id:
+            selected = result.get("evidence_supplied") or []
+            requires_fact_commit = bool(history_fact_refs or any(
+                str(row.get("source_id", "")).startswith("fact_") for row in selected))
             try:
                 store.append_message(active_conversation_id, role="user", content=message,
                                      expected_constraints=expected_constraints)
                 if result.get("answer"):
+                    @contextmanager
+                    def fact_commit_guard():
+                        # Called *inside* ConversationStore's constraint-checked
+                        # append lock. Reuse the existing MemoryCore sidecar and
+                        # detached primary view until the assistant is committed.
+                        # Do not acquire this lock over inference or user append.
+                        with ExitStack() as stack:
+                            try:
+                                rows = stack.enter_context(adapter.verified_fact_snapshot_guard())
+                            except Exception as exc:
+                                raise ChatBoundaryError(
+                                    "Durable fact history unavailable at reply commit; retry with current memory."
+                                ) from exc
+                            verify_history_fact_refs(lambda: rows, history_fact_refs)
+                            verify_selected_fact_rows(rows, selected)
+                            yield
+
                     store.append_message(
                         active_conversation_id,
                         role="assistant",
                         content=str(result.get("answer")),
                         source_references=result.get("answer_sources") or [],
                         expected_constraints=expected_constraints,
+                        commit_guard=fact_commit_guard if requires_fact_commit else None,
                     )
             except ConstraintConflict as exc:
                 return constraint_conflict(exc)
+            except ChatBoundaryError as exc:
+                return jsonify({
+                    "success": False, "reply": None, "error": str(exc),
+                    "provider": "local-ollama", "memory_written": False,
+                    "tools_executed": [], "conversation_id": active_conversation_id,
+                    "authorization_inherited": False,
+                }), 503
             except Exception:
                 logger.error("Could not persist conversation turn")
                 return jsonify({
-                    'success': False, 'reply': result.get('answer'),
+                    'success': False, 'reply': None if requires_fact_commit else result.get('answer'),
                     'error': 'Local reply received, but conversation history could not be saved. Retry after checking local storage.',
                     'conversation_id': active_conversation_id,
                     'conversation_saved': False, 'provider': 'local-ollama',

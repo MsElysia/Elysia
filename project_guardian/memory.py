@@ -8,7 +8,7 @@ import os
 import logging
 import threading
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from typing import List, Dict, Any, Optional
 
 try:
@@ -705,34 +705,40 @@ class MemoryCore:
             raise ValueError("memory history must be a JSON list of records")
         return decoded, hashlib.sha256(raw).digest()
 
-    def verified_primary_snapshot(self):
-        """Detached authoritative observation, not a reload or a writer grant.
+    @contextmanager
+    def verified_primary_guard(self):
+        """Hold the existing primary coordination while consuming a snapshot.
 
-        Never change the loaded cache or its write-generation receipt. The
-        sidecar is held only while reading; cooperating writers may commit
-        again after this observation. Initially absent or a verified local
-        clear is empty; unexplained missing/unreadable or blocked is unavailable.
+        Read-only, never refreshes a writer receipt. A short cooperating
+        consumer commit may execute under this guard; never hold it over
+        inference, network calls or a nested primary read/write.
         """
         self.load_if_needed()
-        with self._save_file_lock:
+        with self._save_file_lock, ExitStack() as stack:
             if (self.persistence_blocked
                     or self._loaded_filepath != os.path.abspath(self.filepath)):
                 raise RuntimeError("MemoryCore primary unavailable; explicit reload required")
             try:
-                with self._primary_process_lock():
-                    try:
-                        records, digest = self._read_decoded_primary()
-                    except FileNotFoundError:
-                        if (self._primary_digest is not None or self._observed_primary_present
-                                or self.memory_log):
-                            raise RuntimeError("Previously observed primary missing")
-                        return [], None
+                stack.enter_context(self._primary_process_lock())
+                try:
+                    records, digest = self._read_decoded_primary()
+                except FileNotFoundError:
+                    if (self._primary_digest is not None or self._observed_primary_present
+                            or self.memory_log):
+                        raise RuntimeError("Previously observed primary missing")
+                    records, digest = [], None
+                else:
                     self._observed_primary_present = True
-                    return records, digest
             except Exception as exc:
-                # Do not auto-reload or replace the primary; preserve the loaded
-                # write receipt. The writer's existing digest fence still applies.
+                # Preserve the loaded write receipt. The existing digest fence applies.
                 raise RuntimeError("MemoryCore primary unavailable for verified read") from exc
+            # Consumer exceptions propagate unchanged, but all locks are released.
+            yield records, digest
+
+    def verified_primary_snapshot(self):
+        """Detached authoritative observation, not a reload or writer grant."""
+        with self.verified_primary_guard() as observation:
+            return observation
 
     def _assert_primary_unchanged(self) -> None:
         """Fence a loaded writer if another process changed its primary store.

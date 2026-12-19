@@ -12,6 +12,7 @@ import re
 import threading
 import uuid
 from dataclasses import dataclass
+from contextlib import contextmanager
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from project_guardian.memory import MemoryCore
@@ -358,20 +359,29 @@ class RestrictedRuntimeAdapter:
             if verify_primary:
                 entries, _digest = self.memory.verified_primary_snapshot()
                 records = self._fact_records(entries)
-            return [
-                {
-                    "fact_id": fact["fact_id"],
-                    "revision": fact["revision"],
-                    "statement": fact["statement"],
-                    "operation": fact["operation"],
-                    "actor": fact["actor"],
-                    "previous_statement": fact["previous_statement"],
-                    "current": True,
-                    **({SEMANTIC_LINKS_FIELD: fact[SEMANTIC_LINKS_FIELD]}
-                       if fact.get(SEMANTIC_LINKS_FIELD) else {}),
-                }
-                for fact in self._current_facts(records)
-            ]
+            return self._snapshot_fact_rows(records)
+
+    @contextmanager
+    def verified_fact_snapshot_guard(self):
+        """Read current fact rows while preventing cooperating primary commits."""
+        with self._lock, self.memory.verified_primary_guard() as (entries, _digest):
+            yield self._snapshot_fact_rows(self._fact_records(entries))
+
+    def _snapshot_fact_rows(self, records):
+        return [
+            {
+                "fact_id": fact["fact_id"],
+                "revision": fact["revision"],
+                "statement": fact["statement"],
+                "operation": fact["operation"],
+                "actor": fact["actor"],
+                "previous_statement": fact["previous_statement"],
+                "current": True,
+                **({SEMANTIC_LINKS_FIELD: fact[SEMANTIC_LINKS_FIELD]}
+                   if fact.get(SEMANTIC_LINKS_FIELD) else {}),
+            }
+            for fact in self._current_facts(records)
+        ]
 
     def handle(
         self,

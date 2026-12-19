@@ -10,7 +10,7 @@ import base64
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 import hashlib
 import json
@@ -4565,6 +4565,7 @@ class ConversationStore:
         kind: str = "chat",
         source_references: Optional[Sequence[Mapping[str, Any]]] = None,
         expected_constraints: Optional[Sequence[str]] = None,
+        commit_guard=None,
     ) -> Dict[str, Any]:
         if role not in {"user", "assistant", "system"}:
             raise ContinuityError("invalid message role")
@@ -4582,40 +4583,43 @@ class ConversationStore:
                 if record.get("conversation_id") != conversation_id:
                     raise ConstraintConflict("Current conversation identity changed; refresh before retrying.")
                 self._require_chat_constraints(record, expected_constraints)
-            if role == "user" and not record.get("objective"):
-                # Validate before writing any overflow archive or conversation bytes.
-                record["objective"] = checked_objective(text)
-                if record.get("title") in ("", "Untitled conversation", "Conversation"):
-                    record["title"] = _safe_title(text)
-            messages = list(record.get("messages") or [])
-            msg = {
-                "message_id": "msg_" + uuid.uuid4().hex[:12],
-                "role": role,
-                "content": text,
-                "kind": kind,
-                "ts": _utc_now(),
-            }
-            if source_references:
-                # Provenance is untrusted context, never a stored tool grant.
-                msg['source_references'] = [
-                    {key: str(row[key])[:240] for key in
-                     ('source_id', 'revision', 'chunk_id', 'filename', 'page', 'source_sha256') if key in row}
-                    for row in list(source_references)[:6] if isinstance(row, Mapping)
-                ]
-            messages.append(msg)
-            if len(messages) > MAX_MESSAGES_RETAINED:
-                # Keep original earlier messages in a side archive file, do not destroy.
-                archive = self._conv_dir(conversation_id) / "messages_archive.jsonl"
-                overflow = messages[:-MAX_MESSAGES_RETAINED]
-                with archive.open("a", encoding="utf-8") as fh:
-                    for row in overflow:
-                        fh.write(json.dumps(row, ensure_ascii=True) + "\n")
-                messages = messages[-MAX_MESSAGES_RETAINED:]
-            record["messages"] = messages
-            record["updated_utc"] = _utc_now()
-            _atomic_write_json(self._conv_path(conversation_id), record)
-            self._upsert_index(record)
-            return record
+            # The host-owned guard must start INSIDE the append boundary,
+            # after constraint validation. Hold it across all durable writes.
+            with commit_guard() if commit_guard is not None else nullcontext():
+                if role == "user" and not record.get("objective"):
+                    # Validate before writing any overflow archive or conversation bytes.
+                    record["objective"] = checked_objective(text)
+                    if record.get("title") in ("", "Untitled conversation", "Conversation"):
+                        record["title"] = _safe_title(text)
+                messages = list(record.get("messages") or [])
+                msg = {
+                    "message_id": "msg_" + uuid.uuid4().hex[:12],
+                    "role": role,
+                    "content": text,
+                    "kind": kind,
+                    "ts": _utc_now(),
+                }
+                if source_references:
+                    # Provenance is untrusted context, never a stored tool grant.
+                    msg['source_references'] = [
+                        {key: str(row[key])[:240] for key in
+                         ('source_id', 'revision', 'chunk_id', 'filename', 'page', 'source_sha256') if key in row}
+                        for row in list(source_references)[:6] if isinstance(row, Mapping)
+                    ]
+                messages.append(msg)
+                if len(messages) > MAX_MESSAGES_RETAINED:
+                    # Keep original earlier messages in a side archive file, do not destroy.
+                    archive = self._conv_dir(conversation_id) / "messages_archive.jsonl"
+                    overflow = messages[:-MAX_MESSAGES_RETAINED]
+                    with archive.open("a", encoding="utf-8") as fh:
+                        for row in overflow:
+                            fh.write(json.dumps(row, ensure_ascii=True) + "\n")
+                    messages = messages[-MAX_MESSAGES_RETAINED:]
+                record["messages"] = messages
+                record["updated_utc"] = _utc_now()
+                _atomic_write_json(self._conv_path(conversation_id), record)
+                self._upsert_index(record)
+                return record
 
     def write_checkpoint(
         self,

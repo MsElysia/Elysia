@@ -491,7 +491,11 @@ def verify_selected_fact_evidence(adapter: Any, evidence: Sequence[Mapping[str, 
     digest so unrelated writes do not invalidate a supported answer. This is
     an observation immediately before publication, not cross-file atomicity.
     """
-    rows = _verified_fact_rows(adapter)
+    verify_selected_fact_rows(_verified_fact_rows(adapter), evidence)
+
+
+def verify_selected_fact_rows(rows, evidence):
+    """Check selected identities against an already coordinated primary view."""
     current = {row["fact_id"]: row for row in rows}
     for item in evidence:
         # Imported document chunks have a separate integrity contract.

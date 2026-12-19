@@ -273,6 +273,74 @@ def chunks(pages, source):
     return rows
 
 
+def _assemble_preview_text(rows, limit=4000):
+    """Rebuild a bounded preview from positional chunks without duplicating overlap.
+
+    Chunk text is deliberately overlapping. Only metadata-proven overlap on the
+    same page is removed; gaps and page transitions receive a visible neutral
+    separator so the preview does not pretend omitted text was contiguous.
+    """
+    if limit <= 0:
+        return ''
+    parts = []
+    size = 0
+    last_page = None
+    covered_end = None
+
+    for text, meta in rows:
+        if size >= limit:
+            break
+        if not isinstance(text, str) or not text:
+            continue
+        meta = meta if isinstance(meta, dict) else {}
+        page = meta.get('page')
+        start = meta.get('start')
+        end = meta.get('end')
+        valid_position = (
+            isinstance(start, int) and not isinstance(start, bool)
+            and isinstance(end, int) and not isinstance(end, bool)
+            and start >= 0 and end == start + len(text)
+        )
+
+        separator = ''
+        skip = 0
+        if not valid_position:
+            separator = '\n\n' if parts else ''
+            covered_end = None
+        elif covered_end is None:
+            if start > 0:
+                separator = '\n\n'
+        elif page != last_page:
+            separator = '\n\n'
+        elif start > covered_end:
+            separator = '\n\n'
+        elif end <= covered_end:
+            skip = len(text)
+        elif start < covered_end:
+            skip = covered_end - start
+
+        content = text[skip:]
+        if content and separator:
+            take = separator[:limit - size]
+            parts.append(take)
+            size += len(take)
+        if content and size < limit:
+            take = content[:limit - size]
+            parts.append(take)
+            size += len(take)
+
+        if valid_position:
+            if covered_end is None or page != last_page:
+                covered_end = end
+            else:
+                covered_end = max(covered_end, end)
+            last_page = page
+        else:
+            last_page = None
+
+    return ''.join(parts)
+
+
 def worker_memory_limit():
     """Hard OS commit/address-space cap, independent of compressed input size."""
     if os.name != 'nt':
@@ -403,16 +471,9 @@ class DocumentLibrary:
             output = Path(directory) / 'output.json'
             payload = self._run_extract_worker(staging, extension, output, len(raw))
         rows = [(c['t'], c['m']) for c in payload['chunks']]
-        # Preview only: first ~4000 chars from early chunks (not a truncation of the import).
-        preview_parts = []
-        size = 0
-        for text, _meta in rows:
-            if size >= 4000:
-                break
-            take = text[: max(0, 4000 - size)]
-            preview_parts.append(take)
-            size += len(take)
-        preview = ''.join(preview_parts)
+        # Preview only: reconstruct early source positions without repeating the
+        # deliberate chunk overlap (not a truncation of the import).
+        preview = _assemble_preview_text(rows)
         return {
             'filename': filename,
             'source_id': source,

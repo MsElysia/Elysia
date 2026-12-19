@@ -8894,7 +8894,11 @@ class UIControlPanel:
                                     "Durable fact history unavailable at reply commit; retry with current memory."
                                 ) from exc
                             verify_history_fact_refs(lambda: rows, history_fact_refs)
-                            verify_selected_fact_rows(rows, selected)
+                            if coordination == "facts":
+                                from project_guardian.local_memory_chat import verify_review_fact_rows
+                                verify_review_fact_rows(rows, message, selected)
+                            else:
+                                verify_selected_fact_rows(rows, selected)
                             yield
 
                     store.append_message(

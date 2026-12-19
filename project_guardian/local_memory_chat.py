@@ -510,7 +510,9 @@ def verify_selected_fact_rows(rows, evidence):
             )
 
 
-def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str, str]) -> Dict[str, Any]:
+def build_context_from_adapter(
+    adapter: Any, question: str, headers: Mapping[str, str], *, require_complete: bool = False,
+) -> Dict[str, Any]:
     """Bounded read-only context from the pilot's RestrictedRuntimeAdapter / MemoryCore.
 
     Uses the same durable store as restricted facts. Ranking is paraphrase-tolerant
@@ -524,6 +526,19 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
     query_tokens = _context_tokens(question)
     if not query_tokens:
         raise ChatBoundaryError("query has no content words")
+    bundle = _rank_context(question, query_tokens, _verified_fact_rows(adapter),
+                           adapter=adapter, require_complete=require_complete)
+    if bundle["evidence"]:
+        from project_guardian.capability_awareness import record_capability_success
+
+        record_capability_success(
+            "memory.retrieve", verification_method="restricted_fact_context_bundle"
+        )
+    return bundle
+
+
+def _rank_context(question, query_tokens, facts, *, adapter=None, require_complete=False):
+    """Rank a detached fact snapshot. Only the initial retrieval can search documents."""
     query_set = set(query_tokens)
     # Current fact revisions and completed document chunks compete for the same
     # four evidence slots. A generic fact must not hide a specific document.
@@ -535,7 +550,7 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         SEMANTIC_LINKS_FIELD, validated_approved_semantic_links,
     )
     fact_rows = []
-    for fact in _verified_fact_rows(adapter):
+    for fact in facts:
         if not isinstance(fact, dict):
             continue
         statement, fact_id = fact.get("statement"), fact.get("fact_id")
@@ -880,6 +895,10 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             budget_omitted += 1
         else:
             break
+    # Count distinct eligible candidates, including any beyond the item cap.
+    # The regular chat path still requests best matches, not a complete set.
+    if require_complete:
+        budget_omitted = len(ranked) - len(selected)
     # Store identity is for host diagnostics. A model needs the evidence
     # revisions, never the user's absolute storage path or module name.
     bundle = {
@@ -905,14 +924,27 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             ambiguity["unknown_project_hints"] = unsupported_project_hints
         bundle["project_ambiguity"] = ambiguity
     bundle["bundle_sha256"] = hashlib.sha256(canonical(bundle).encode("utf-8")).hexdigest()
-    # Empty/malformed retrieval does not establish operational memory recall.
-    if selected:
-        from project_guardian.capability_awareness import record_capability_success
-
-        record_capability_success(
-            "memory.retrieve", verification_method="restricted_fact_context_bundle"
-        )
     return bundle
+
+
+def verify_review_fact_rows(facts, question, evidence):
+    """Check for new matches and changed project scope, even at assistant commit.
+
+    The caller supplies the current rows. Never reopen storage or emit telemetry
+    from inside the commit guard. A change in ranking alone is immaterial.
+    """
+    verify_selected_fact_rows(facts, evidence)
+    current = _rank_context(question, _context_tokens(question), facts, require_complete=True)
+
+    def by_source(items):
+        return {row["source_id"]: {k: v for k, v in row.items() if k != "score"}
+                for row in items}
+
+    if (current.get("project_ambiguity") or current.get("evidence_budget")
+            or by_source(current["evidence"]) != by_source(evidence)):
+        raise ChatBoundaryError(
+            "Fact review unavailable because matching facts changed. Retry with current memory."
+        )
 
 
 class LocalOllama:
@@ -944,6 +976,7 @@ class LocalOllama:
         self.model, self.port = model, port
         # A host-owned request guard, never supplied by a model or UI payload.
         self.generation_guard = nullcontext
+        self.catalog_guard = None
 
     def _request(self, method: str, path: str, payload: Any = None) -> Dict[str, Any]:
         connection = None
@@ -1003,6 +1036,8 @@ class LocalOllama:
         models = tags.get("models")
         if type(models) is not list:
             raise ChatBoundaryError("malformed model catalog")
+        if self.catalog_guard is not None:
+            self.catalog_guard(models)
         return [
             m["name"]
             for m in models

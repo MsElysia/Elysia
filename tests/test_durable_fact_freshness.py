@@ -111,7 +111,9 @@ class DurableFactFreshnessChat(unittest.TestCase):
             raise AssertionError((method,path))
         with patch.object(self.model,"_request",side_effect=offline):
             result=self.scope["_contained_local_model_chat"](
-                self.panel,question,allow_calculator=False,conversation_id=self.cid)
+                self.panel, question, operator_headers={"X-Elysia-Identity": "dashboard-operator",
+                                                       "X-Elysia-Token": "offline"},
+                allow_calculator=False, conversation_id=self.cid)
         payload=result[0] if isinstance(result,tuple) else result
         saved=self.store().get(self.cid)["messages"][previous:]
         self.assertEqual(primary.read_bytes() if primary.exists() else None,observed[-1] if observed else before)
@@ -264,9 +266,10 @@ class DurableFactFreshnessChat(unittest.TestCase):
         primary=Path(self.adapter.memory.filepath)
         before=primary.read_bytes()
         self.check_healthy(275,2)
-        with self.assertRaisesRegex(RuntimeError, "stale writer blocked"):
-            self.adapter.handle("POST",self.facts,{"X-Elysia-Identity":"dashboard-operator","X-Elysia-Token":"offline"},
+        response = self.adapter.handle("POST",self.facts,{"X-Elysia-Identity":"dashboard-operator","X-Elysia-Token":"offline"},
                                 {"statement":"Stale write must not commit."})
+        self.assertEqual(response.status, 503)
+        self.assertEqual(response.body["error"], "persistence_unavailable")
         self.assertTrue(self.adapter.memory.persistence_blocked)
         self.assertEqual(primary.read_bytes(),before)
         self.assertEqual(self.other().current_fact_snapshots()[0]["revision"],2)
@@ -402,10 +405,11 @@ class DurableFactFreshnessChat(unittest.TestCase):
         self.check_healthy(125, 1)
         self.assertIsNone(self.adapter.memory._primary_digest)
         primary.unlink()
-        with self.assertRaisesRegex(RuntimeError,"stale writer blocked"):
-            self.adapter.handle("POST", self.facts,
+        response = self.adapter.handle("POST", self.facts,
                                 {"X-Elysia-Identity":"dashboard-operator","X-Elysia-Token":"offline"},
                                 {"statement":"Must not recreate missing primary."})
+        self.assertEqual(response.status, 503)
+        self.assertEqual(response.body["error"], "persistence_unavailable")
         self.assertFalse(primary.exists())
         self.assertTrue(self.adapter.memory.persistence_blocked)
         self.assertEqual(self.check_unavailable(), [])

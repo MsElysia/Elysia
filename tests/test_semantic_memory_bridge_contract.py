@@ -1,7 +1,6 @@
 """EA-11A-A: synthetic real-store acceptance contract, outside required RC.
 
-Run normally for baseline controls and strict known gaps; use --runxfail
-to expose the missing behavior. No network or operational memory.
+Includes lexical controls and bounded related-term recall. No network or operational memory.
 """
 from __future__ import annotations
 
@@ -116,8 +115,6 @@ def assert_source(row, text, revision):
     assert row["source_sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-@pytest.mark.xfail(strict=True, raises=MissingAssociativeEvidence,
-                   reason="EA-11A-A observed zero lexically disjoint recall")
 @pytest.mark.parametrize("kind", ["fact", "document"])
 def test_t01_meaning_only_fresh_retrieval(store, kind):
     _, headers, open_adapter = store
@@ -191,8 +188,6 @@ def test_t03_current_revision_and_fresh_local_model_payload(store, monkeypatch):
     assert path.read_bytes() == before
 
 
-@pytest.mark.xfail(strict=True, raises=MissingAssociativeEvidence,
-                   reason="EA-11A-A observed unrelated project's evidence in explicit query")
 def test_t04_explicit_project_excludes_other_project(store):
     _, headers, open_adapter = store
     adapter = open_adapter()

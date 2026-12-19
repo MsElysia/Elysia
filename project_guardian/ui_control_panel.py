@@ -3357,12 +3357,27 @@ CONTROL_PANEL_TEMPLATE = """
             var result = document.getElementById('plan-validated-view');
             if (result) result.textContent = '';
         };
+        // A refresh advances the generation before the new revision reaches the form.
+        // Check both so a proposal cannot inherit a newer task at Apply or Save.
+        window._planTaskCurrent = function(owner) {
+            var expected = document.getElementById('task-state-expected-revision');
+            if (owner.id !== window._currentTaskConversation() ||
+                owner.generation !== window._taskStateLoadGeneration ||
+                !expected || expected.value !== owner.revision) return false;
+            if (!owner.id) return true;
+            var snapshot = window._taskStateSnapshot;
+            return snapshot && snapshot.conversationId === owner.id &&
+                snapshot.generation === owner.generation &&
+                Number.isSafeInteger(snapshot.revision) && snapshot.revision >= 0 &&
+                String(snapshot.revision) === owner.revision;
+        };
         window._invalidateRecommendation = function() {
             ++window._recommendationGeneration;
             window._showPlanReview(null);
-            if (window._planOwner && window._planOwner.id !== window._currentTaskConversation()) {
+            if (window._planOwner && !window._planTaskCurrent(window._planOwner)) {
                 window._planValidated = null;
                 window._planOwner = null;
+                window._planStatus('Task changed. Propose a fresh plan after loading the task.');
                 var plan = document.getElementById('plan-validated-view');
                 if (plan) plan.textContent = '';
             }
@@ -3400,12 +3415,18 @@ CONTROL_PANEL_TEMPLATE = """
             }
             window._invalidateRecommendation();
             var previewGeneration = window._recommendationGeneration;
-            var previewTaskGeneration = window._taskStateLoadGeneration;
-            var previewConversation = window._currentTaskConversation();
+            var owner = {
+                id: window._currentTaskConversation(), goal: goal,
+                generation: window._taskStateLoadGeneration,
+                revision: (document.getElementById('task-state-expected-revision') || {}).value
+            };
+            if (!window._planTaskCurrent(owner)) {
+                window._planStatus('Load the current task before proposing a plan.');
+                return;
+            }
             var currentPlan = function() {
                 return previewGeneration === window._recommendationGeneration &&
-                    previewTaskGeneration === window._taskStateLoadGeneration &&
-                    previewConversation === window._currentTaskConversation() &&
+                    window._planTaskCurrent(owner) &&
                     goal === ((goalEl && goalEl.value) || (objEl && objEl.textContent) || '').trim();
             };
             window._planValidated = null;
@@ -3435,7 +3456,7 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     window._planValidated = data.validated || null;
-                    window._planOwner = {id: previewConversation, goal: goal};
+                    window._planOwner = owner;
                     window._showPlanReview(data.review_previews, data.local_review);
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
@@ -3457,10 +3478,7 @@ CONTROL_PANEL_TEMPLATE = """
                     lines.push('');
                     lines.push(data.authorization_note || 'Validated plan is not an execution grant.');
                     if (view) view.textContent = lines.join('\\n');
-                    if (rankView && data.capability_ranking &&
-                        previewGeneration === window._recommendationGeneration &&
-                        previewTaskGeneration === window._taskStateLoadGeneration &&
-                        previewConversation === window._currentTaskConversation()) {
+                    if (rankView && data.capability_ranking && currentPlan()) {
                         var rlines = ['Recommendations (not authorization):'];
                         (data.capability_ranking || []).slice(0, 6).forEach(function(item) {
                             rlines.push(
@@ -3580,7 +3598,7 @@ CONTROL_PANEL_TEMPLATE = """
             var current = function() {
                 var objective = document.getElementById('task-state-objective');
                 return owner && window._planOwner === owner && window._planValidated === validated &&
-                    owner.id === window._currentTaskConversation() &&
+                    window._planTaskCurrent(owner) &&
                     owner.goal === ((goalEl && goalEl.value) || (objective && objective.textContent) || '').trim();
             };
             if (!current() || !validated || !(validated.steps || []).length) {
@@ -3626,6 +3644,8 @@ CONTROL_PANEL_TEMPLATE = """
                         window._planStatus('Could not create conversation: ' + (data.error || ('HTTP ' + res.status)));
                         return;
                     }
+                    // A newly created conversation starts at revision zero.
+                    document.getElementById('task-state-expected-revision').value = '0';
                     window.setDocumentReviewConversation(cid);
                     var sel = document.getElementById('conversation-select');
                     if (sel) {

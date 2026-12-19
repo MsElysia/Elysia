@@ -5676,6 +5676,7 @@ class UIControlPanel:
                 return jsonify({"success": False, "error": "goal required"}), 400
             from project_guardian.capability_composition import (
                 CompositionError,
+                checked_plan_goal,
                 compose_plan_prompt,
                 list_composable_capabilities,
                 parse_model_plan_json,
@@ -5686,6 +5687,10 @@ class UIControlPanel:
                 configured_local_model_name,
             )
 
+            try:
+                goal = checked_plan_goal(goal)
+            except CompositionError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
             capabilities = list_composable_capabilities()
             model_name = configured_local_model_name()
             if not model_name:
@@ -5973,7 +5978,6 @@ class UIControlPanel:
                 compose_replan_prompt,
                 list_composable_capabilities,
                 parse_model_plan_json,
-                sanitize_prompt_injection_claims,
                 validate_replan_proposal,
             )
             from project_guardian.conversation_continuity import ContinuityError
@@ -6061,18 +6065,24 @@ class UIControlPanel:
                 for h in (adaptive.get("history") or [])
                 if isinstance(h, dict)
             ]
-            prompt = compose_replan_prompt(
-                str(record.get("objective") or evaluated.get("objective") or ""),
-                evaluation=evaluation,
-                verified_progress=verified,
-                failed_attempt=failed if isinstance(failed, dict) else None,
-                available_capabilities=capabilities,
-                constraints=record.get("constraints") or [],
-                prior_attempt_summaries=prior_summaries,
-            )
-            # Reject prompt-injection attempts that try to self-authorize via goal text.
+            try:
+                prompt = compose_replan_prompt(
+                    str(record.get("objective") or evaluated.get("objective") or ""),
+                    evaluation=evaluation,
+                    verified_progress=verified,
+                    failed_attempt=failed if isinstance(failed, dict) else None,
+                    available_capabilities=capabilities,
+                    constraints=record.get("constraints") or [],
+                    prior_attempt_summaries=prior_summaries,
+                )
+            except CompositionError as exc:
+                return jsonify({"success": False, "error": str(exc)}), 400
+            # A length-limited log sanitizer must never rewrite the model prompt.
             if "authorization granted" in prompt.lower() or "enable cloud" in prompt.lower():
-                prompt = sanitize_prompt_injection_claims(prompt)
+                return jsonify({
+                    "success": False,
+                    "error": "Replan contains a blocked permission phrase. Review the task inputs.",
+                }), 400
             try:
                 raw = LocalOllama(model_name).generate(
                     [{"role": "user", "content": prompt}],
@@ -6263,6 +6273,12 @@ class UIControlPanel:
                     })
                 data = request.get_json(silent=True) or {}
                 # Never accept authorization or credential fields into durable state.
+                if isinstance(data.get("objective"), str):
+                    from project_guardian.conversation_continuity import checked_objective
+                    try:
+                        checked_objective(data["objective"])
+                    except ContinuityError as exc:
+                        return jsonify({"success": False, "error": str(exc)}), 400
                 for banned in (
                     "authorization",
                     "allow_calculator",
@@ -8324,13 +8340,19 @@ class UIControlPanel:
         active_conversation_id = None
         store = None
         try:
+            from project_guardian.conversation_continuity import checked_objective
+
+            # Reject oversized goals before even creating an empty conversation.
+            checked_objective(message)
+            if task_update and isinstance(task_update.get("objective"), str):
+                checked_objective(task_update["objective"])
             # Every homepage send needs a durable conversation, including the
             # initial send before the operator has clicked Start new.
             store = self._conversation_store()
             if conversation_id:
                 record = store.get(conversation_id)
             else:
-                record = store.create(title=message[:80], objective=message[:800])
+                record = store.create(title=message[:80], objective=message)
             active_conversation_id = record["conversation_id"]
             if task_update:
                 safe_update = {

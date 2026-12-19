@@ -32,6 +32,10 @@ def configured_peer(primary):
 
 def _identity(primary, peer):
     catalog = primary._request("GET", "/api/tags").get("models")
+    return _catalog_identity(catalog, primary, peer)
+
+
+def _catalog_identity(catalog, primary, peer):
     if type(catalog) is not list:
         raise chat.ChatBoundaryError("Local model inventory unavailable.")
     identities = []
@@ -93,11 +97,11 @@ def coordinate(*, mode, question, constraints, primary, authorization, adapter, 
     rows, records = [], []
     bundle = None
     if mode == "facts":
-        bundle = chat.build_context_from_adapter(adapter, question, headers)
+        bundle = chat.build_context_from_adapter(adapter, question, headers, require_complete=True)
         rows = bundle["evidence"]
         if bundle.get("project_ambiguity"):
             raise chat.ChatBoundaryError("Specify the project before checking saved facts.")
-        if (not rows or bundle.get("evidence_budget") or len(rows) > chat.EVIDENCE_ITEM_CAP
+        if (not rows or bundle.get("evidence_budget")
                 or any(not chat._FACT_ID.fullmatch(row["source_id"]) for row in rows)):
             raise chat.ChatBoundaryError("This check needs complete saved facts only. Narrow the question or use ordinary chat.")
         current = {r["fact_id"]: r for r in chat._verified_fact_rows(adapter)}
@@ -110,17 +114,21 @@ def coordinate(*, mode, question, constraints, primary, authorization, adapter, 
     identity = _identity(primary, peer)
     original_guard = primary.generation_guard
 
+    def check_config():
+        if (primary.model != chat.configured_local_model_name()
+                or peer.model != configured_peer(primary.model)):
+            raise chat.ChatBoundaryError("Local model configuration changed. Retry the question.")
+
     @contextmanager
     def guarded():
         with original_guard():
             if rows:
-                chat.verify_selected_fact_evidence(adapter, rows)
+                chat.verify_review_fact_rows(chat._verified_fact_rows(adapter), question, rows)
+            check_config()
             yield
 
     def ask(worker, role, instruction, fields, **data):
-        if (primary.model != chat.configured_local_model_name()
-                or peer.model != configured_peer(primary.model)):
-            raise chat.ChatBoundaryError("Local model configuration changed. Retry the question.")
+        check_config()
         if calls and _identity(primary, peer) != identity:
             raise chat.ChatBoundaryError("Local models changed. Retry the question.")
         messages = [{"role": "system", "content": (
@@ -130,11 +138,24 @@ def coordinate(*, mode, question, constraints, primary, authorization, adapter, 
             {"role": "user", "content": chat.canonical({**request, **data})}]
         with guarded():
             pass
+        previous_generation = worker.generation_guard
+        previous_catalog = worker.catalog_guard
+
+        def check_catalog(catalog):
+            # Use the actual inventory observed inside generate(), before the
+            # worker reduces the catalog to names and discards model identity.
+            if _catalog_identity(catalog, primary, peer) != identity:
+                raise chat.ChatBoundaryError("Local models changed. Retry the question.")
+            if previous_catalog is not None:
+                previous_catalog(catalog)
+
         worker.generation_guard = guarded
+        worker.catalog_guard = check_catalog
         try:
             raw = chat.invoke_context_adapter("local-ollama", authorization, messages, worker)
         finally:
-            worker.generation_guard = original_guard
+            worker.generation_guard = previous_generation
+            worker.catalog_guard = previous_catalog
         with guarded():
             pass
         calls.append({"role": role, "model": worker.model,
@@ -183,6 +204,7 @@ def coordinate(*, mode, question, constraints, primary, authorization, adapter, 
 
     if _identity(primary, peer) != identity:
         raise chat.ChatBoundaryError("Local models changed. Retry the question.")
+    check_config()
     return {"answer": answer, "model": primary.model, "kind": status,
             "evidence_supplied": rows, "answer_sources": sources,
             "bundle_sha256": bundle["bundle_sha256"] if bundle else None,

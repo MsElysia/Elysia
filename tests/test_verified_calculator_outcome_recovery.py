@@ -289,6 +289,137 @@ class CalculatorRecovery(unittest.TestCase):
         finally:
             self.request.method="POST"
 
+    def _sequential_calculators(self,count,*,interrupt=False,constraints=None):
+        cid=self.store.create(objective="Prepare independent labor estimates",
+            completion_condition="Verified labor amounts")["conversation_id"]
+        if constraints:
+            self.store.update_task_fields(cid,{"constraints":constraints})
+        saved=self.store.commit_operator_task_state(cid,expected_revision=0,
+            outstanding_steps=[f"Calculate labor for room {i+1}" for i in range(count)],
+            next_safe_action="Calculate labor for room 1")
+        steps=[s["step_id"] for s in saved["conversation"]["task_steps"]]
+        receipts=[]
+        for index,step in enumerate(steps):
+            current=self.store.get(cid)["checkpoint_revision"]
+            bound=self.store.bind_operator_step(cid,step_id=step,expected_revision=current,
+                capability="calculator.labor",arguments={"hourly_rate_usd":"35","painters":2,"days":3,"hours_per_day":8})
+            eid="exec_"+hashlib.sha256(f"{cid}:{index}".encode()).hexdigest()[:16]
+            task=(cid,step,bound["checkpoint"]["revision"])
+            if interrupt and index in (0,count-1):
+                with self.fail_outcome_replace():
+                    result,status=self.execute(task,eid)
+            else:
+                result,status=self.execute(task,eid)
+            self.assertEqual(status,200,f"step {index+1}/{count}: {result}")
+            self.assertEqual(result["receipt"]["result"],"1680")
+            receipts.append(result["receipt"])
+            checkpoint=self.store.get_checkpoint(cid)
+            record=self.store.get(cid)
+            self.assertLessEqual(len(cc._canonical(checkpoint).encode("utf-8")),cc.MAX_CHECKPOINT_BYTES)
+            self.assertEqual(record["task_steps"],checkpoint["task_steps"])
+            self.assertEqual(record["checkpoint_revision"],checkpoint["revision"])
+        return cid,steps,receipts
+
+    def test_sequential_calculator_capacity(self):
+        for count in (4,6,8,10):
+            with self.subTest(count=count):
+                cid,steps,receipts=self._sequential_calculators(count)
+                self.reopen()
+                rows=self.store.get(cid)["task_steps"]
+                self.assertEqual(len(rows),count)
+                for row,receipt in zip(rows,receipts):
+                    self.assertEqual(row["status"],"completed")
+                    self.assertEqual(row["execution_receipt_id"],receipt["execution_id"])
+                    self.assertEqual(row["execution_history"][0]["result"],"1680")
+                self.assertEqual(len([e for e in self.entries() if e["task_instance_id"]==cid]),count)
+
+    def test_receipt_pressure_rollover_retains_newest_and_abstains_when_evicted(self):
+        cid,steps,receipts=self._sequential_calculators(8,interrupt=True)
+        def retained():
+            return {row["step_id"] for row in self.store.get(cid)["task_steps"]
+                    if "calculator_recovery" in row["execution_history"][0]}
+        initial=retained()
+        self.assertIn(steps[-1],initial)
+        self.assertNotIn(steps[0],initial)
+        # Add ordinary host context sufficient to force another eviction during rollover,
+        # but not enough to exceed the unchanged limit with reduced receipt rows.
+        self.store.update_task_fields(cid,{"constraints":["A"*400,"B"*400,"C"*400,"D"*400]})
+        self.store.append_message(cid,role="user",content="Unrelated note")
+        paths=(self.store._conv_path(cid),self.store._checkpoint_path(cid))
+        before_write=tuple(p.read_bytes() for p in paths)
+        real_replace=os.replace
+        def fail_checkpoint_replace(src,dst):
+            if Path(dst)==paths[1]:
+                raise OSError("synthetic checkpoint interruption")
+            return real_replace(src,dst)
+        with patch("os.replace",side_effect=fail_checkpoint_replace):
+            with self.assertRaisesRegex(cc.ContinuityError,"previous checkpoint retained"):
+                self.store.write_checkpoint(cid,reason="rollover",force=True)
+        self.assertEqual(before_write,tuple(p.read_bytes() for p in paths))
+        self.assertEqual(initial,retained())
+        self.store.write_checkpoint(cid,reason="rollover",force=True)
+        self.reopen()
+        remaining=retained()
+        self.assertTrue(remaining < initial,(initial,remaining))
+        self.assertIn(steps[-1],remaining)
+        checkpoint=self.store.get_checkpoint(cid)
+        record=self.store.get(cid)
+        self.assertEqual(record["task_steps"],checkpoint["task_steps"])
+        self.assertLessEqual(len(cc._canonical(checkpoint).encode("utf-8")),cc.MAX_CHECKPOINT_BYTES)
+        for row,receipt in zip(record["task_steps"],receipts):
+            history=row["execution_history"][0]
+            self.assertEqual({k:v for k,v in history.items() if k!="calculator_recovery"},
+                {"execution_id":receipt["execution_id"],"result":receipt["result"],"verified":True,
+                 "created_utc":receipt["created_utc"],"checkpoint_revision":receipt["checkpoint_revision"]})
+            self.assertEqual(row["execution_receipt_id"],receipt["execution_id"])
+        detail=self.detail(cid)["calculator_learning_feedback"]
+        self.assertEqual(detail[steps[0]],{"status":"unavailable"})
+        self.assertEqual(detail[steps[-1]],{"status":"pending","execution_id":receipts[-1]["execution_id"],
+            "expected_revision":checkpoint["revision"]})
+        for step in remaining-{steps[-1]}:
+            self.assertEqual(detail[step],{"status":"recorded"})
+        paths=(self.store._conv_path(cid),self.store._checkpoint_path(cid))
+        before=tuple(p.read_bytes() for p in paths)
+        prior=self.entries()
+        with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+            _,denied=self.execute((cid,steps[0],checkpoint["revision"]),receipts[0]["execution_id"],recovery=True)
+            self.assertGreaterEqual(denied,400)
+            self.assertEqual(self.entries(),prior)
+            recovered,status=self.execute((cid,steps[-1],checkpoint["revision"]),receipts[-1]["execution_id"],recovery=True)
+            self.assertEqual(status,200)
+            self.assertFalse(recovered["executed"])
+            self.assertEqual(recovered["outcome_feedback_status"],"recorded")
+            self.assertEqual(self.entries()[-1]["strategy_context"]["completion_condition"],"Verified labor amounts")
+        self.assertEqual(before,tuple(p.read_bytes() for p in paths))
+        # Even after optional proof eviction, genuine oversized baseline content still fails closed.
+        self.store.update_task_fields(cid,{"constraints":["Z"*400]*12})
+        blocked=tuple(p.read_bytes() for p in paths)
+        with self.assertRaisesRegex(cc.ContinuityError,"checkpoint too large"):
+            self.store.write_checkpoint(cid,reason="rollover",force=True)
+        self.assertEqual(blocked,tuple(p.read_bytes() for p in paths))
+
+    def test_latest_receipt_survives_when_all_optional_proofs_are_evicted(self):
+        cid,steps,receipts=self._sequential_calculators(10,interrupt=True,
+            constraints=["A"*400,"B"*400,"C"*400,"D"*200])
+        checkpoint=self.store.get_checkpoint(cid)
+        self.assertEqual(checkpoint["last_execution_receipt"],receipts[-1])
+        self.assertFalse(any("calculator_recovery" in history
+            for row in checkpoint["task_steps"] for history in row["execution_history"]))
+        self.reopen()
+        detail=self.detail(cid)["calculator_learning_feedback"]
+        self.assertEqual(detail[steps[-1]],{"status":"pending","execution_id":receipts[-1]["execution_id"],
+            "expected_revision":checkpoint["revision"]-1})
+        with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+            recovered,status=self.execute((cid,steps[-1],checkpoint["revision"]-1),
+                receipts[-1]["execution_id"],recovery=True)
+        self.assertEqual(status,200)
+        self.assertEqual(recovered["outcome_feedback_status"],"recorded")
+        self.assertFalse(recovered["executed"])
+        self.store.write_checkpoint(cid,reason="rollover",force=True)
+        self.reopen()
+        self.assertEqual(self.detail(cid)["calculator_learning_feedback"][steps[-1]],{"status":"unavailable"})
+        self.assertTrue(self.store.recommendation_observation_matches(self.entries()[-1]))
+
     def test_historical_recovery_after_unrelated_revisions(self):
         for path in ("bind", "edit", "rollover", "execute"):
             with self.subTest(path=path):

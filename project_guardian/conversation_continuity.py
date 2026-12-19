@@ -3810,6 +3810,45 @@ class ConversationStore:
                 duration_ms=duration_ms,
             )
 
+    def _fit_checkpoint_unlocked(
+        self, record: Dict[str, Any], checkpoint: Dict[str, Any],
+    ) -> None:
+        """Fit optional recovery proofs without shrinking ordinary durable history.
+
+        The final checkpoint includes any execution-specific fields before this
+        check. Discard oldest full calculator proof extensions only as needed,
+        leaving their original reduced history rows, step state and the latest
+        execution receipt intact. A missing extension cannot authorize historical
+        recovery. Never enlarge the existing checkpoint limit.
+        """
+        if len(_canonical(checkpoint).encode("utf-8")) <= MAX_CHECKPOINT_BYTES:
+            return
+        # _build_checkpoint normalizes step containers but shares each history
+        # row with the in-memory record. Removing only this extension therefore
+        # updates both copies before either is persisted.
+        rows = [
+            row for step in checkpoint.get("task_steps", [])
+            for row in step.get("execution_history", [])
+            if "calculator_recovery" in row
+        ]
+        rows.sort(key=lambda row: (
+            row["checkpoint_revision"] if type(row.get("checkpoint_revision")) is int else -1
+        ))
+        for row in rows:
+            row.pop("calculator_recovery")
+            # The SHA256 hex string has fixed length; refresh it on final fit.
+            if len(_canonical(checkpoint).encode("utf-8")) <= MAX_CHECKPOINT_BYTES:
+                if _normalize_task_steps(record.get("task_steps")) != checkpoint["task_steps"]:
+                    raise ContinuityError("calculator history checkpoint mismatch")
+                fields = {k: v for k, v in checkpoint.items()
+                          if k not in {"created_utc", "revision", "reason", "content_sha256"}}
+                checkpoint["content_sha256"] = hashlib.sha256(
+                    _canonical(fields).encode("utf-8")
+                ).hexdigest()
+                return
+        # Even removing every optional extension could not fit ordinary data.
+        raise ContinuityError("checkpoint too large; continuity cannot be preserved reliably")
+
     def _persist_operator_mutation_unlocked(
         self,
         record: Dict[str, Any],
@@ -3842,9 +3881,7 @@ class ConversationStore:
         checkpoint["content_sha256"] = hashlib.sha256(
             _canonical(content_for_hash).encode("utf-8")
         ).hexdigest()
-        encoded = _canonical(checkpoint).encode("utf-8")
-        if len(encoded) > MAX_CHECKPOINT_BYTES:
-            raise ContinuityError("checkpoint too large; continuity cannot be preserved reliably")
+        self._fit_checkpoint_unlocked(record, checkpoint)
         try:
             _atomic_write_json(cpath, checkpoint)
         except Exception:
@@ -3957,9 +3994,7 @@ class ConversationStore:
                 except (OSError, json.JSONDecodeError):
                     previous = None
             checkpoint = self._build_checkpoint(record, reason=reason)
-            encoded = _canonical(checkpoint).encode("utf-8")
-            if len(encoded) > MAX_CHECKPOINT_BYTES:
-                raise ContinuityError("checkpoint too large; continuity cannot be preserved reliably")
+            self._fit_checkpoint_unlocked(record, checkpoint)
             # Idempotent: identical content keeps prior revision without duplicating progress.
             if (
                 not force

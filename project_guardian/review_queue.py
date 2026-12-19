@@ -10,8 +10,14 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 from dataclasses import dataclass, asdict, replace
 
+from .contained_startup import ContainedStartupError, admit_runtime_storage_path
+
 if TYPE_CHECKING:
     from .memory import MemoryCore
+
+
+class ReviewQueueStorageUnavailable(OSError):
+    """Review queue destination is not admitted for runtime storage."""
 
 
 @dataclass
@@ -88,9 +94,17 @@ class ReviewQueue:
             queue_file = project_root / "REPORTS" / "review_queue.jsonl"
         
         self.queue_file = Path(queue_file)
+        self.queue_file = self._admit_storage()
         self.queue_file.parent.mkdir(parents=True, exist_ok=True)
         self.memory = memory  # Optional MemoryCore for logging status reversal attempts
     
+    def _admit_storage(self) -> Path:
+        """Reuse runtime admission; reject stable redirects before any I/O."""
+        try:
+            return admit_runtime_storage_path(self.queue_file, directory=False)
+        except ContainedStartupError as exc:
+            raise ReviewQueueStorageUnavailable("Review queue storage unavailable") from exc
+
     def enqueue(self, component: str, action: str, context: Dict[str, Any]) -> str:
         """
         Enqueue a review request.
@@ -124,7 +138,7 @@ class ReviewQueue:
         previous audit rows; such a tail requires explicit reconciliation.
         """
         payload = (json.dumps(request.to_dict(), allow_nan=False) + "\n").encode("utf-8")
-        with open(self.queue_file, "a+b") as f:
+        with open(self._admit_storage(), "a+b") as f:
             f.seek(0, os.SEEK_END)
             if f.tell():
                 f.seek(-1, os.SEEK_END)
@@ -145,7 +159,7 @@ class ReviewQueue:
         instead of implying a partial or empty queue is the complete state.
         """
         try:
-            f = open(self.queue_file, "rb")
+            f = open(self._admit_storage(), "rb")
         except FileNotFoundError:
             return {}
         latest: Dict[str, ReviewRequest] = {}

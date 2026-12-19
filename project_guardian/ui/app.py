@@ -72,7 +72,7 @@ except ImportError:
 import sys
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from project_guardian.review_queue import ReviewQueue, ReviewRequest
+from project_guardian.review_queue import ReviewQueue, ReviewRequest, ReviewQueueStorageUnavailable
 from project_guardian.approval_store import ApprovalStore, ApprovalHistoryUnavailable
 from project_guardian.eai_safety import EAISafetyFramework, load_eai_safety_config
 
@@ -745,7 +745,10 @@ async def review_detail(request: Request, request_id: str):
     if not FASTAPI_AVAILABLE:
         return HTMLResponse("<h1>FastAPI not available</h1>")
     
-    req = review_queue.get_request(request_id)
+    try:
+        req = review_queue.get_request(request_id)
+    except ReviewQueueStorageUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Review queue storage unavailable; restore safe storage before retrying") from exc
     if not req:
         raise HTTPException(status_code=404, detail="Review request not found")
     
@@ -822,6 +825,8 @@ async def approve_review(request_id: str, notes: str = Form(""), approver: str =
         })
     except HTTPException:
         raise
+    except ReviewQueueStorageUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Review queue storage unavailable; restore safe storage before retrying") from exc
     except ApprovalHistoryUnavailable as exc:
         raise HTTPException(status_code=503, detail="Approval history unavailable; restore verified history before retrying") from exc
     except Exception as e:
@@ -874,6 +879,8 @@ async def deny_review(request_id: str, notes: str = Form(""), approver: str = Fo
         })
     except HTTPException:
         raise
+    except ReviewQueueStorageUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Review queue storage unavailable; restore safe storage before retrying") from exc
     except ApprovalHistoryUnavailable as exc:
         raise HTTPException(status_code=503, detail="Approval history unavailable; restore verified history before retrying") from exc
     except Exception as e:

@@ -16,7 +16,7 @@ from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from project_guardian.approval_store import ApprovalStore, ApprovalHistoryUnavailable
-from project_guardian.review_queue import ReviewQueue
+from project_guardian.review_queue import ReviewQueue, ReviewQueueStorageUnavailable
 
 
 @pytest.fixture
@@ -32,6 +32,7 @@ def endpoints(tmp_path):
     scope = dict(app=FastAPI(), Request=Request, Form=Form,
                  HTTPException=HTTPException, JSONResponse=JSONResponse,
                  ApprovalHistoryUnavailable=ApprovalHistoryUnavailable,
+                 ReviewQueueStorageUnavailable=ReviewQueueStorageUnavailable,
                  review_queue=queue, approval_store=store)
     exec(compile(ast.Module(body=declared, type_ignores=[]), str(source), "exec"), scope)
     return queue, store, scope

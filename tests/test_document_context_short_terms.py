@@ -14,7 +14,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from project_guardian.document_ingestion import DocumentLibrary
-from project_guardian.local_memory_chat import ChatBoundaryError, build_context_from_adapter
+from project_guardian.local_memory_chat import (
+    ChatBoundaryError,
+    EVIDENCE_BYTE_CAP,
+    build_context_from_adapter,
+    canonical,
+)
 from project_guardian.memory import MemoryCore
 
 
@@ -55,6 +60,20 @@ class DocumentContextShortTermsTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "completed")
         return receipt
 
+    def _seed_completed_chunk(self, library, source_id: str, text: str) -> None:
+        library._save("document_source", "Synthetic completed receipt", {
+            "source_id": source_id,
+            "status": "completed",
+        })
+        library._save("document_chunk", text, {
+            "source_id": source_id,
+            "chunk_id": source_id + ":document-v1:0",
+            "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "filename": source_id + ".txt",
+            "page": 1,
+            "trust": "untrusted_document",
+        })
+
     def test_two_short_terms_reach_actual_search_and_context_with_provenance(self):
         text = "The lab power note says AC converts to DC at the verified bench."
         receipt = self._import("power.txt", text)
@@ -64,6 +83,7 @@ class DocumentContextShortTermsTests(unittest.TestCase):
         matches = self.library.search("AC DC", context_distinct=True)
         self.assertEqual(len(matches), 1)
         row = matches[0]
+        self.assertNotIn("_long_query_hits", row)
         self.assertEqual(row["source_id"], receipt["source_id"])
         self.assertEqual(row["chunk_id"], receipt["source_id"] + ":document-v1:0")
         self.assertEqual(row["content_sha256"], hashlib.sha256(text.encode()).hexdigest())
@@ -165,6 +185,65 @@ class DocumentContextShortTermsTests(unittest.TestCase):
         self.assertLessEqual(len(bundle["evidence"]), 4)
         self.assertEqual(bundle["evidence"][0]["source_id"], strong["source_id"])
         self.assertEqual(bundle["evidence"][0]["matched_tokens"], ["ac", "dc", "turbine"])
+
+    def test_short_only_candidates_cannot_saturate_distinctive_long_evidence(self):
+        scenarios = (
+            ("AC turbine", "AC sample number {index}"),
+            ("AC DC turbine", "AC DC sample number {index}"),
+        )
+        for query, distractor_template in scenarios:
+            for strong_first in (False, True):
+                for strong_sorts_first in (False, True):
+                    with self.subTest(
+                        query=query,
+                        strong_first=strong_first,
+                        strong_sorts_first=strong_sorts_first,
+                    ):
+                        path = self.root / (
+                            f"saturation-{len(query)}-{strong_first}-{strong_sorts_first}.json"
+                        )
+                        library = DocumentLibrary(_memory(path))
+                        strong_id = "a_strong" if strong_sorts_first else "z_strong"
+                        distractor_prefix = "z_noise" if strong_sorts_first else "a_noise"
+                        strong_text = "Turbine calibration identifies the exact rotor setting."
+                        rows = [(strong_id, strong_text)] + [
+                            (
+                                f"{distractor_prefix}_{index}",
+                                distractor_template.format(index=index),
+                            )
+                            for index in range(6)
+                        ]
+                        if not strong_first:
+                            rows.reverse()
+                        for source_id, text in rows:
+                            self._seed_completed_chunk(library, source_id, text)
+
+                        before = path.read_bytes()
+                        ordinary = library.search(query)
+                        self.assertEqual([row["source_id"] for row in ordinary], [strong_id])
+                        candidates = library.search(query, context_distinct=True)
+                        self.assertGreaterEqual(len(candidates), 1)
+                        self.assertLessEqual(len(candidates), 6)
+                        self.assertIn(strong_id, {row["source_id"] for row in candidates})
+
+                        bundle = build_context_from_adapter(
+                            _ReadOnlyAdapter(library.memory), query, {}
+                        )
+                        self.assertEqual(path.read_bytes(), before)
+                        evidence = bundle["evidence"]
+                        self.assertLessEqual(len(evidence), 4)
+                        self.assertLessEqual(
+                            len(canonical(evidence).encode("utf-8")), EVIDENCE_BYTE_CAP
+                        )
+                        strong = next(row for row in evidence if row["source_id"] == strong_id)
+                        self.assertEqual(strong["chunk_id"], strong_id + ":document-v1:0")
+                        self.assertEqual(
+                            strong["source_sha256"],
+                            hashlib.sha256(strong_text.encode()).hexdigest(),
+                        )
+                        self.assertEqual(strong["highlights"][0]["text"], strong_text)
+                        self.assertEqual(strong["trust"], "untrusted_document")
+                        self.assertFalse(bundle["no_memory_support"])
 
 
 if __name__ == "__main__":

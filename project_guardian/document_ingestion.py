@@ -558,6 +558,7 @@ class DocumentLibrary:
             from project_guardian.local_memory_chat import _context_tokens
             tokenize = _context_tokens
             tokens = set(tokenize(query))
+            long_tokens = {token for token in tokens if len(token) >= 6}
         else:
             tokenize = lambda text: re.findall(r'\w{3,}', text.casefold())
             tokens = set(tokenize(query)) - {'the', 'what', 'which', 'does', 'and', 'from', 'with'}
@@ -578,10 +579,19 @@ class DocumentLibrary:
             if context_distinct and not is_context_document(dict(meta, text=text)):
                 continue
             overlap = tokens & set(tokenize(text))
+            if context_distinct and len(overlap) < 2 and not (overlap & long_tokens):
+                continue
             if overlap:
-                found.append(dict(meta, text=text, score=len(overlap) / len(tokens)))
+                row = dict(meta, text=text, score=len(overlap) / len(tokens))
+                if context_distinct:
+                    # Preserve evidence for a distinctive long query term when
+                    # short-only matches would otherwise fill the bounded six
+                    # candidates before the chat scorer can rank them.
+                    row['_long_query_hits'] = len(overlap & long_tokens)
+                found.append(row)
         if context_distinct:
-            ranked = sorted(found, key=lambda x: (-x['score'], x['source_id'], x['chunk_id']))
+            ranked = sorted(found, key=lambda x: (
+                -bool(x['_long_query_hits']), -x['score'], x['source_id'], x['chunk_id']))
             # Group only exact original text, not token sets, normalized
             # paraphrases, or untrusted source hash metadata.
             seen = set()
@@ -589,6 +599,7 @@ class DocumentLibrary:
             for row in ranked:
                 if row['text'] not in seen:
                     seen.add(row['text'])
+                    row.pop('_long_query_hits')
                     distinct.append(row)
             ranked = distinct
         else:

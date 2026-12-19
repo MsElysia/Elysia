@@ -5,12 +5,16 @@
 import os
 import json
 import tempfile
-import stat
 import shutil
 import logging
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timedelta
 from pathlib import Path
+
+if __package__:
+    from .contained_startup import ContainedStartupError, admit_runtime_storage_path
+else:
+    from contained_startup import ContainedStartupError, admit_runtime_storage_path
 
 logger = logging.getLogger(__name__)
 
@@ -27,20 +31,40 @@ class MemorySnapshot:
         backup_shards: int = 3,
         retention_days: int = 30
     ):
-        self.snapshot_dir = Path(snapshot_dir)
+        self.snapshot_dir = admit_runtime_storage_path(snapshot_dir, directory=True)
         self.backup_shards = backup_shards
         self.retention_days = retention_days
-        
-        # Ensure directories exist
-        self.snapshot_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Create shard directories
-        self.shard_dirs = []
-        for i in range(backup_shards):
-            shard_dir = self.snapshot_dir / f"shard_{i+1}"
-            shard_dir.mkdir(parents=True, exist_ok=True)
-            self.shard_dirs.append(shard_dir)
-            
+        self.shard_dirs = [
+            self.snapshot_dir / f"shard_{i+1}" for i in range(backup_shards)
+        ]
+
+        # Admit the entire configured layout before creating any directory.
+        self._admit_directories()
+        for directory in (self.snapshot_dir, *self.shard_dirs):
+            admit_runtime_storage_path(directory, directory=True).mkdir(
+                parents=True, exist_ok=True
+            )
+
+    def _admit_directories(self) -> None:
+        """Reject stable redirects before any paired publication or retention."""
+        for directory in (self.snapshot_dir, *self.shard_dirs):
+            admit_runtime_storage_path(directory, directory=True)
+
+    @staticmethod
+    def _admitted_files(directory: Path, pattern: str) -> List[Path]:
+        """Do not inspect contents or remove entries with inadmissible paths."""
+        try:
+            directory = admit_runtime_storage_path(directory, directory=True)
+            files = []
+            for path in directory.glob(pattern):
+                try:
+                    files.append(admit_runtime_storage_path(path, directory=False))
+                except ContainedStartupError:
+                    continue
+            return files
+        except (ContainedStartupError, OSError):
+            return []
+
     def create_snapshot(
         self,
         memory_data: List[Dict[str, Any]],
@@ -70,21 +94,22 @@ class MemorySnapshot:
         
         staged = []
         try:
+            self._admit_directories()
             # Stage independent copies outside the recovery glob before publishing.
             shard_idx = len(list(self.shard_dirs[0].glob("*.json"))) % self.backup_shards
             shard_dir = self.shard_dirs[shard_idx]
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                             dir=self.snapshot_dir, suffix=".tmp",
+                                             dir=admit_runtime_storage_path(self.snapshot_dir, directory=True), suffix=".tmp",
                                              delete=False) as f:
                 staged.append(Path(f.name))
                 json.dump(snapshot_data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             # Copy the serialized bytes, not the potentially mutable input.
-            with tempfile.NamedTemporaryFile(mode="wb", dir=shard_dir,
+            with tempfile.NamedTemporaryFile(mode="wb", dir=admit_runtime_storage_path(shard_dir, directory=True),
                                              suffix=".tmp", delete=False) as f:
                 staged.append(Path(f.name))
-                with staged[0].open("rb") as source:
+                with admit_runtime_storage_path(staged[0], directory=False).open("rb") as source:
                     shutil.copyfileobj(source, f)
                 f.flush()
                 os.fsync(f.fileno())
@@ -94,6 +119,9 @@ class MemorySnapshot:
                 name = f"snapshot_{timestamp}{suffix}.json"
                 snapshot_file = self.snapshot_dir / name
                 shard_file = shard_dir / name
+                self._admit_directories()
+                for path in staged:
+                    admit_runtime_storage_path(path, directory=False)
                 # A hard link publishes a complete file without replacing an
                 # existing destination. Each copy has its own staged inode.
                 try:
@@ -103,6 +131,7 @@ class MemorySnapshot:
                 try:
                     os.link(staged[0], snapshot_file)
                 except Exception as exc:
+                    admit_runtime_storage_path(shard_file.parent, directory=True)
                     shard_file.unlink()
                     if isinstance(exc, FileExistsError):
                         continue
@@ -116,8 +145,9 @@ class MemorySnapshot:
         finally:
             for path in staged:
                 try:
+                    admit_runtime_storage_path(path.parent, directory=True)
                     path.unlink()
-                except OSError as e:
+                except (ContainedStartupError, OSError) as e:
                     logger.warning(f"Failed to remove snapshot staging file: {e}")
 
     def create_daily_snapshot(
@@ -137,9 +167,12 @@ class MemorySnapshot:
         """
         staged = None
         try:
+            self._admit_directories()
             now = datetime.now()
             timestamp = now.strftime("%Y%m%d")
-            snapshot_file = self.snapshot_dir / f"daily_{timestamp}.json"
+            snapshot_file = admit_runtime_storage_path(
+                self.snapshot_dir / f"daily_{timestamp}.json", directory=False
+            )
             snapshot_data = {
                 "timestamp": now.isoformat(),
                 "memory_count": len(memory_data),
@@ -148,12 +181,15 @@ class MemorySnapshot:
                 "vector_index_path": vector_index_path
             }
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                             dir=self.snapshot_dir, suffix=".tmp",
+                                             dir=admit_runtime_storage_path(self.snapshot_dir, directory=True), suffix=".tmp",
                                              delete=False) as f:
                 staged = Path(f.name)
                 json.dump(snapshot_data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
+            self._admit_directories()
+            admit_runtime_storage_path(staged, directory=False)
+            admit_runtime_storage_path(snapshot_file, directory=False)
             os.replace(staged, snapshot_file)
             staged = None
         except Exception as e:
@@ -162,20 +198,21 @@ class MemorySnapshot:
         finally:
             if staged is not None:
                 try:
+                    admit_runtime_storage_path(staged.parent, directory=True)
                     staged.unlink()
-                except OSError as e:
+                except (ContainedStartupError, OSError) as e:
                     logger.warning(f"Failed to remove daily staging file: {e}")
 
         # Publication succeeded. Retention is best effort and must never
         # remove the same-day destination or a newer writer's dated backup.
         try:
-            for old_snapshot in self.snapshot_dir.glob("daily_*.json"):
+            for old_snapshot in self._admitted_files(self.snapshot_dir, "daily_*.json"):
                 date = old_snapshot.stem.removeprefix("daily_")
                 if len(date) != 8 or not date.isascii() or not date.isdigit() or date >= timestamp:
                     continue
                 try:
-                    old_snapshot.unlink(missing_ok=True)
-                except OSError as e:
+                    admit_runtime_storage_path(old_snapshot, directory=False).unlink(missing_ok=True)
+                except (ContainedStartupError, OSError) as e:
                     logger.warning(f"Failed to retire daily snapshot {old_snapshot}: {e}")
         except OSError as e:
             logger.warning(f"Failed to enumerate old daily snapshots: {e}")
@@ -193,7 +230,8 @@ class MemorySnapshot:
             Snapshot data or None if failed
         """
         try:
-            with open(snapshot_path, 'r', encoding='utf-8') as f:
+            path = admit_runtime_storage_path(snapshot_path, directory=False)
+            with open(path, 'r', encoding='utf-8') as f:
                 snapshot_data = json.load(f)
             if not isinstance(snapshot_data, dict) or not isinstance(snapshot_data.get("memories"), list):
                 raise ValueError("Snapshot must contain a memories list")
@@ -209,7 +247,7 @@ class MemorySnapshot:
             
     def get_latest_snapshot(self) -> Optional[str]:
         """Get path to latest snapshot."""
-        snapshots = list(self.snapshot_dir.glob("snapshot_*.json"))
+        snapshots = self._admitted_files(self.snapshot_dir, "snapshot_*.json")
         if not snapshots:
             return None
             
@@ -219,7 +257,7 @@ class MemorySnapshot:
         
     def get_latest_daily_snapshot(self) -> Optional[str]:
         """Get the newest calendar-dated daily snapshot, regardless of mtime."""
-        for path in sorted(self.snapshot_dir.glob("daily_*.json"), reverse=True):
+        for path in sorted(self._admitted_files(self.snapshot_dir, "daily_*.json"), reverse=True):
             name = path.name
             date = name[6:-5]
             if name != f"daily_{date}.json" or len(date) != 8 or not date.isascii() or not date.isdigit():
@@ -229,9 +267,9 @@ class MemorySnapshot:
             except ValueError:
                 continue
             try:
-                if stat.S_ISREG(path.lstat().st_mode):
+                if admit_runtime_storage_path(path, directory=False).is_file():
                     return str(path)
-            except FileNotFoundError:
+            except (ContainedStartupError, OSError):
                 continue
         return None
         
@@ -245,7 +283,7 @@ class MemorySnapshot:
         Returns:
             List of snapshot info
         """
-        snapshots = list(self.snapshot_dir.glob("snapshot_*.json"))
+        snapshots = self._admitted_files(self.snapshot_dir, "snapshot_*.json")
         snapshots.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         
         snapshot_info = []
@@ -267,26 +305,23 @@ class MemorySnapshot:
         cutoff_date = datetime.now() - timedelta(days=self.retention_days)
         
         removed_count = 0
-        for snapshot_file in self.snapshot_dir.glob("snapshot_*.json"):
-            try:
-                file_date = datetime.fromtimestamp(snapshot_file.stat().st_mtime)
-                if file_date < cutoff_date:
-                    snapshot_file.unlink()
-                    removed_count += 1
-            except Exception as e:
-                logger.warning(f"Failed to remove old snapshot {snapshot_file}: {e}")
-                
-        # Also cleanup shard snapshots
-        for shard_dir in self.shard_dirs:
-            for snapshot_file in shard_dir.glob("snapshot_*.json"):
+        try:
+            self._admit_directories()
+        except ContainedStartupError:
+            logger.warning("Snapshot retention refused: storage unavailable")
+            return 0
+
+        for directory in (self.snapshot_dir, *self.shard_dirs):
+            for snapshot_file in self._admitted_files(directory, "snapshot_*.json"):
                 try:
-                    file_date = datetime.fromtimestamp(snapshot_file.stat().st_mtime)
+                    path = admit_runtime_storage_path(snapshot_file, directory=False)
+                    file_date = datetime.fromtimestamp(path.stat().st_mtime)
                     if file_date < cutoff_date:
-                        snapshot_file.unlink()
+                        admit_runtime_storage_path(path, directory=False).unlink()
                         removed_count += 1
-                except Exception as e:
-                    logger.warning(f"Failed to remove old shard snapshot {snapshot_file}: {e}")
-                    
+                except (ContainedStartupError, OSError) as e:
+                    logger.warning(f"Failed to retire snapshot: {e}")
+
         if removed_count > 0:
             logger.info(f"Cleaned up {removed_count} old snapshots")
             

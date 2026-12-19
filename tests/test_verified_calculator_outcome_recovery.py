@@ -1,13 +1,16 @@
 """Actual contained execute callback, durable outcome interruption and retry."""
 import ast
 import hashlib
+import hmac
 import json
 import os
+import secrets
 from pathlib import Path
 import tempfile
 import subprocess
 import shutil
 import types
+from typing import Optional
 import unittest
 from unittest.mock import patch
 
@@ -17,28 +20,61 @@ from project_guardian import local_memory_chat as chat
 ROOT = Path(__file__).resolve().parents[1]
 EID = "exec_bbbbbbbbbbbbbbbb"
 
+
+class _JsonResponse(dict):
+    """Minimal Flask jsonify response surface used by the real admission helper."""
+    def get_json(self):
+        return dict(self)
+
+
 class CalculatorRecovery(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         path = ROOT / "project_guardian/ui_control_panel.py"
-        names = {"api_execute_task_step", "api_composition_outcome_feedback", "api_conversation_detail", "api_composition_rank_capabilities"}
-        methods = [n for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        routes = {"api_execute_task_step", "api_composition_outcome_feedback",
+                  "api_conversation_detail", "api_composition_rank_capabilities"}
+        cls.panel_methods = {
+            "_contained_workflow_admission_failure", "_contained_data_admission_failure",
+            "_dashboard_operator_auth_failure", "_dashboard_operator_token_matches",
+            "_dashboard_operator_token", "_restricted_routes_enabled",
+            "_contained_startup_active",
+        }
+        names = routes | cls.panel_methods | {"_normalize_loopback_addr", "_is_loopback_addr"}
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        methods = [n for n in ast.walk(tree)
                    if isinstance(n, ast.FunctionDef) and n.name in names]
+        constants = [n for n in tree.body if isinstance(n, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id in {
+                         "_DASHBOARD_OPERATOR_IDENTITY", "_LOOPBACK_HOSTS"} for t in n.targets)]
+        if {n.name for n in methods} != names or len(methods) != len(names) or len(constants) != 2:
+            raise AssertionError("calculator harness must extract the current route and admission definitions")
         for node in methods:
-            node.decorator_list=[]
-        cls.code=compile(ast.Module(methods,type_ignores=[]),str(path),"exec")
+            node.decorator_list = []
+        cls.code = compile(ast.Module(constants + methods, type_ignores=[]), str(path), "exec")
 
     def setUp(self):
         self.root=Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store=cc.ConversationStore(cc.resolve_conversation_root(self.root))
         self.body={}
-        self.request=types.SimpleNamespace(remote_addr="127.0.0.1",method="POST",
-            get_json=lambda **kwargs:dict(self.body))
-        self.panel=types.SimpleNamespace(_contained_startup_active=lambda:True,
-            _conversation_store=lambda:self.store)
-        self.scope={"request":self.request,"jsonify":lambda x:x,"self":self.panel,
-                    "_is_loopback_addr":lambda x:x=="127.0.0.1"}
-        exec(self.code,self.scope)
+        self.request = types.SimpleNamespace(remote_addr="127.0.0.1", method="POST",
+            get_json=lambda **kwargs: dict(self.body), headers={})
+        # Only replace transport and disposable store plumbing. Bind the real
+        # admission helpers and use a fresh synthetic process-local credential.
+        token = secrets.token_urlsafe(32)
+        self.panel = types.SimpleNamespace(
+            host="127.0.0.1",
+            orchestrator=types.SimpleNamespace(config={"contained_startup": True}),
+            _dashboard_operator_token_value=token,
+            _conversation_store=lambda: self.store,
+        )
+        self.scope = {"request": self.request, "jsonify": _JsonResponse, "self": self.panel,
+                      "hashlib": hashlib, "hmac": hmac, "Optional": Optional,
+                      "os": os, "secrets": secrets}
+        exec(self.code, self.scope)
+        for name in self.panel_methods:
+            setattr(self.panel, name, types.MethodType(self.scope[name], self.panel))
+        self.request.headers = {"X-Elysia-Identity": self.scope["_DASHBOARD_OPERATOR_IDENTITY"],
+                                "X-Elysia-Token": token}
         for target in ("socket.create_connection","socket.socket.connect","http.client.HTTPConnection.connect"):
             blocked=self.enterContext(patch(target,side_effect=AssertionError("offline only")))
             self.addCleanup(blocked.assert_not_called)
@@ -78,6 +114,48 @@ class CalculatorRecovery(unittest.TestCase):
 
     def reopen(self):
         self.store=cc.ConversationStore(cc.resolve_conversation_root(self.root))
+
+    def test_shared_admission_denies_before_request_or_store_access(self):
+        cid, step, rev = self.seed()
+        self.body = {"expected_revision": rev, "authorize_calculator": True,
+                     "authorize_record_completion": True, "execution_id": EID}
+        auth = dict(self.request.headers)
+        cases = [
+            ("missing", {}, "127.0.0.1", "127.0.0.1", True, 401),
+            ("wrong token", dict(auth, **{"X-Elysia-Token": "invalid"}), "127.0.0.1", "127.0.0.1", True, 401),
+            ("wrong identity", dict(auth, **{"X-Elysia-Identity": "invalid"}), "127.0.0.1", "127.0.0.1", True, 401),
+            ("remote peer", auth, "127.0.0.1", "192.0.2.1", True, 403),
+            ("remote bind", auth, "0.0.0.0", "127.0.0.1", True, 403),
+            ("not contained", auth, "127.0.0.1", "127.0.0.1", False, 400),
+        ]
+        calls = [
+            ("POST", "api_execute_task_step", (cid, step)),
+            ("GET", "api_conversation_detail", (cid,)),
+            ("GET", "api_composition_outcome_feedback", ()),
+            ("POST", "api_composition_rank_capabilities", ()),
+        ]
+        def snapshot():
+            return {p.relative_to(self.root): p.read_bytes()
+                    for p in self.root.rglob("*") if p.is_file()}
+        before = snapshot()
+        with patch.object(self.request, "get_json", side_effect=AssertionError("denied request parsed")) as parse, \
+                patch.object(self.panel, "_conversation_store", side_effect=AssertionError("denied state access")) as store:
+            for label, headers, host, peer, contained, expected in cases:
+                self.request.headers = dict(headers)
+                self.panel.host = host
+                self.request.remote_addr = peer
+                self.panel.orchestrator.config["contained_startup"] = contained
+                for method, route, args in calls:
+                    with self.subTest(case=label, route=route):
+                        self.request.method = method
+                        response, status = self.scope[route](*args)
+                        self.assertEqual(status, expected, response)
+                        self.assertIs(response["success"], False)
+                        self.assertIs(response["saved"], False)
+                        self.assertIs(response["executed"], False)
+                        self.assertEqual(snapshot(), before)
+            parse.assert_not_called()
+            store.assert_not_called()
 
     def test_failed_write_then_reopen_retry_no_execution_replay(self):
         prior_task=self.seed()
@@ -474,10 +552,10 @@ class CalculatorRecovery(unittest.TestCase):
         denied,status=rank(request["body"])
         self.assertEqual(status,403)
         self.request.remote_addr="127.0.0.1"
-        self.panel._contained_startup_active=lambda:False
+        self.panel.orchestrator.config["contained_startup"]=False
         denied,status=rank(request["body"])
         self.assertEqual(status,400)
-        self.panel._contained_startup_active=lambda:True
+        self.panel.orchestrator.config["contained_startup"]=True
         self.assertEqual(path.read_bytes(),damaged)
         path.write_text("broken history")
         self.reopen()

@@ -288,6 +288,15 @@ def validated_approved_semantic_links(
     return [dict(item) for item in source if item["state"] == "selected_existing"]
 
 
+def _approved_association_keys(links: Sequence[Mapping[str, Any]]) -> frozenset:
+    """Compare normalized effective approvals, not ordering or event provenance."""
+    return frozenset(
+        (link["concept"], link["project_id"], alias)
+        for link in links if link["state"] == "selected_existing"
+        for alias in link["aliases"]
+    )
+
+
 class RestrictedRuntimeAdapter:
     """
     Local API adapter over one existing MemoryCore.
@@ -512,7 +521,11 @@ class RestrictedRuntimeAdapter:
                         or cached[-1]["statement"] != current["statement"]
                         or ("expected_statement" in body and expected_statement != current["statement"])):
                     return _error(409, "revision_conflict", "fact changed; retrieve and review the current revision")
-            if statement == current["statement"]:
+            association_only = statement == current["statement"]
+            if association_only and (
+                not conditional or "expected_statement" not in body
+                or SEMANTIC_LINKS_FIELD not in body
+            ):
                 return _error(400, "invalid_request", "statement is unchanged")
             prior_revision = int(current["revision"])
             prior_statement = current["statement"]
@@ -524,6 +537,16 @@ class RestrictedRuntimeAdapter:
                 ) if SEMANTIC_LINKS_FIELD in body else None)
             except ValueError as exc:
                 return _error(400, "invalid_request", str(exc))
+            if association_only:
+                previous_approvals = _approved_association_keys(current.get(SEMANTIC_LINKS_FIELD, []))
+                new_approvals = _approved_association_keys(links or [])
+                # Only additive reviewed approvals in this slice. Omission of an
+                # existing valid alias/project is not authority to revoke it.
+                # Candidates, ordering, normalization and newly minted revision
+                # provenance cannot make unchanged approvals a material change.
+                if not previous_approvals < new_approvals:
+                    return _error(400, "invalid_request",
+                                  "same-statement correction requires additional approved associations without removals")
             record = self._append_event(
                 fact_id=fact_id,
                 revision=new_revision,
@@ -534,15 +557,21 @@ class RestrictedRuntimeAdapter:
                 approved_semantic_links=links,
                 hold_lock=True,
             )
-            verified, fail_category = self._verify_correct_persisted(
-                fact_id=fact_id,
-                new_revision=new_revision,
-                new_statement=statement,
-                prior_revision=prior_revision,
-                prior_statement=prior_statement,
-            )
-            if verified and links is not None and not self._verify_semantic_links_write(fact_id, new_revision, links):
-                verified, fail_category = False, "semantic_links_readback_mismatch"
+            if association_only:
+                verified, fail_category = self._verify_association_revision_persisted(
+                    fact_id=fact_id, prior=current, new_revision=new_revision,
+                    actor=principal.identity, links=links,
+                )
+            else:
+                verified, fail_category = self._verify_correct_persisted(
+                    fact_id=fact_id,
+                    new_revision=new_revision,
+                    new_statement=statement,
+                    prior_revision=prior_revision,
+                    prior_statement=prior_statement,
+                )
+                if verified and links is not None and not self._verify_semantic_links_write(fact_id, new_revision, links):
+                    verified, fail_category = False, "semantic_links_readback_mismatch"
         if not verified:
             _record_memory_write_failure("memory.correct", fail_category)
             return _error(
@@ -617,6 +646,48 @@ class RestrictedRuntimeAdapter:
             return False, "content_mismatch"
         if current["statement"] == prior_statement:
             return False, "correction_not_applied"
+        return True, ""
+
+    def _verify_association_revision_persisted(
+        self, *, fact_id: str, prior: Mapping[str, Any], new_revision: int,
+        actor: str, links: List[Dict[str, Any]],
+    ) -> Tuple[bool, str]:
+        """Prove an association delta from the actual primary, not cached text."""
+        try:
+            entries, digest = self.memory.verified_primary_snapshot()
+            if digest != self.memory._primary_digest:
+                return False, "primary_generation_changed"
+            revisions = self._revisions_for(fact_id, self._fact_records(entries))
+            earlier = [row for row in revisions if row["revision"] == prior["revision"]]
+            latest = [row for row in revisions if row["revision"] == new_revision]
+            if earlier != [prior] or len(latest) != 1 or revisions[-1] != latest[0]:
+                return False, "association_revision_history_mismatch"
+            current = latest[0]
+            if (current["statement"] != prior["statement"]
+                    or current["previous_statement"] != prior["statement"]
+                    or current["operation"] != "correct" or current["actor"] != actor):
+                return False, "association_revision_content_mismatch"
+            expected = validated_approved_semantic_links(
+                links, fact_id=fact_id, revision=new_revision,
+                statement=prior["statement"], actor=actor,
+            )
+            if (current.get(SEMANTIC_LINKS_FIELD) != expected
+                    or not _approved_association_keys(prior.get(SEMANTIC_LINKS_FIELD, []))
+                    < _approved_association_keys(expected)):
+                return False, "association_delta_mismatch"
+            # Also verify the exact raw payload including any quarantined
+            # candidates; the effective projection deliberately omits them.
+            raw = [
+                entry["metadata"] for entry in entries
+                if isinstance(entry, dict) and isinstance(entry.get("metadata"), dict)
+                and entry["metadata"].get("kind") == FACT_KIND
+                and entry["metadata"].get("fact_id") == fact_id
+                and entry["metadata"].get("revision") == new_revision
+            ]
+            if len(raw) != 1 or raw[0].get(SEMANTIC_LINKS_FIELD) != links:
+                return False, "semantic_links_readback_mismatch"
+        except Exception:
+            return False, "association_readback_unavailable"
         return True, ""
 
     def _verify_semantic_links_write(

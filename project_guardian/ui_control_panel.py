@@ -8410,7 +8410,7 @@ class UIControlPanel:
         """Memory-bounded local Ollama chat; tools only with host checkbox authorization."""
         import secrets
 
-        from project_guardian.conversation_continuity import ContinuityError
+        from project_guardian.conversation_continuity import ConstraintConflict, ContinuityError
         from project_guardian.local_memory_chat import (
             LOCAL_MODEL_ENV,
             ChatBoundaryError,
@@ -8519,6 +8519,15 @@ class UIControlPanel:
         rolled_over = False
         active_conversation_id = None
         store = None
+        expected_constraints = None
+
+        def constraint_conflict(exc):
+            return jsonify({
+                "success": False, "error": str(exc), "reply": None,
+                "provider": "local-ollama", "memory_written": False,
+                "conversation_id": active_conversation_id,
+                "authorization_inherited": False,
+            }), 409
         try:
             from project_guardian.conversation_continuity import checked_objective, checked_constraints
 
@@ -8599,6 +8608,9 @@ class UIControlPanel:
                     message,
                     memory_bundle=bundle,
                 )
+                expected_constraints = tuple(assembled["constraints"])
+                model.generation_guard = lambda: store.chat_constraint_guard(
+                    active_conversation_id, expected_constraints)
                 rolled_over = bool(assembled.get("rolled_over"))
                 recent = assembled.get("recent_conversation") or ()
                 conv_record = store.chat_summaries(
@@ -8682,6 +8694,10 @@ class UIControlPanel:
             # Observe the authoritative primary again after inference, against
             # the final fitted evidence, before publishing/persisting the reply.
             verify_selected_fact_evidence(adapter, result.get("evidence_supplied") or [])
+            with model.generation_guard():
+                pass
+        except ConstraintConflict as exc:
+            return constraint_conflict(exc)
         except ContinuityError as exc:
             return jsonify({
                 "success": False,
@@ -8730,14 +8746,18 @@ class UIControlPanel:
 
         if store is not None and active_conversation_id:
             try:
-                store.append_message(active_conversation_id, role="user", content=message)
+                store.append_message(active_conversation_id, role="user", content=message,
+                                     expected_constraints=expected_constraints)
                 if result.get("answer"):
                     store.append_message(
                         active_conversation_id,
                         role="assistant",
                         content=str(result.get("answer")),
                         source_references=result.get("answer_sources") or [],
+                        expected_constraints=expected_constraints,
                     )
+            except ConstraintConflict as exc:
+                return constraint_conflict(exc)
             except Exception:
                 logger.error("Could not persist conversation turn")
                 return jsonify({

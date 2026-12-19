@@ -10,6 +10,7 @@ import base64
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from contextlib import contextmanager
 from decimal import Decimal
 import hashlib
 import json
@@ -36,6 +37,10 @@ MAX_RECENT_RAW_MESSAGES = 8
 
 class ContinuityError(ValueError):
     pass
+
+
+class ConstraintConflict(RuntimeError):
+    """Current durable constraints no longer match this chat attempt."""
 
 
 class SynthesisAttemptError(ContinuityError):
@@ -4529,6 +4534,28 @@ class ConversationStore:
             "saved": True,
         }
 
+    @staticmethod
+    def _require_chat_constraints(record, expected):
+        try:
+            current = checked_constraints(record.get("constraints"))
+        except ContinuityError as exc:
+            raise ConstraintConflict("Current chat constraints are invalid; refresh before retrying.") from exc
+        if current != list(expected):
+            raise ConstraintConflict("Chat constraints changed during this request. Refresh and retry.")
+
+    @contextmanager
+    def chat_constraint_guard(self, conversation_id: str, expected: Sequence[str]):
+        """Linearize a short send/check against edits in this conversation store."""
+        with self._lock:
+            try:
+                record = self._load_unlocked(conversation_id)
+            except (ContinuityError, ValueError, OSError) as exc:
+                raise ConstraintConflict("Current chat constraints unavailable; refresh before retrying.") from exc
+            if record.get("conversation_id") != conversation_id:
+                raise ConstraintConflict("Current conversation identity changed; refresh before retrying.")
+            self._require_chat_constraints(record, expected)
+            yield
+
     def append_message(
         self,
         conversation_id: str,
@@ -4537,6 +4564,7 @@ class ConversationStore:
         content: str,
         kind: str = "chat",
         source_references: Optional[Sequence[Mapping[str, Any]]] = None,
+        expected_constraints: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         if role not in {"user", "assistant", "system"}:
             raise ContinuityError("invalid message role")
@@ -4544,7 +4572,16 @@ class ConversationStore:
         if not text or len(text) > 8000:
             raise ContinuityError("invalid message content")
         with self._lock:
-            record = self._load_unlocked(conversation_id)
+            try:
+                record = self._load_unlocked(conversation_id)
+            except (ContinuityError, ValueError, OSError) as exc:
+                if expected_constraints is not None:
+                    raise ConstraintConflict("Current chat constraints unavailable; refresh before retrying.") from exc
+                raise
+            if expected_constraints is not None:
+                if record.get("conversation_id") != conversation_id:
+                    raise ConstraintConflict("Current conversation identity changed; refresh before retrying.")
+                self._require_chat_constraints(record, expected_constraints)
             if role == "user" and not record.get("objective"):
                 # Validate before writing any overflow archive or conversation bytes.
                 record["objective"] = checked_objective(text)

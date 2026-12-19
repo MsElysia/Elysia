@@ -5,6 +5,7 @@ import pytest
 
 from test_control_panel_restricted_runtime import _auth, _memory, _panel
 from project_guardian import local_memory_chat as chat
+REAL_LOCAL_REQUEST = chat.LocalOllama._request
 
 
 @pytest.fixture
@@ -168,3 +169,121 @@ def test_stale_checkpoint_projection_does_not_edit_historical_record(circuit):
     assembled = store.assemble_model_context(cid, "Describe sample", budget_tokens=8192)
     assert assembled["constraints"] == assembled["checkpoint"]["constraints"] == []
     assert store.get_checkpoint(cid) == before
+
+
+@pytest.mark.parametrize("phase", ["show", "chat", "retry_show", "persist"])
+def test_constraint_change_during_request_conflicts(circuit, monkeypatch, tmp_path, phase):
+    reopen, captured = circuit
+    panel = reopen()
+    cid = create(panel, ["Discuss only the fictional cobalt gate"])
+    new = ["Exclude the fictional cobalt gate"]
+    show_count = 0
+    original_request = chat.LocalOllama._request
+    def edit():
+        response = panel.app.test_client().patch(f"/api/conversations/{cid}",
+            headers=_auth(panel), json={"constraints": new})
+        assert response.status_code == 200, response.get_json()
+    def interleave(model, method, route, payload=None):
+        nonlocal show_count
+        if route == "/api/show":
+            show_count += 1
+            if phase == "show" or (phase == "retry_show" and show_count == 2):
+                edit()
+        result = original_request(model, method, route, payload)
+        if phase == "chat" and route == "/api/chat":
+            edit()
+        return result
+    monkeypatch.setattr(chat.LocalOllama, "_request", interleave)
+    if phase == "persist":
+        store_type = type(panel._conversation_store())
+        original_append = store_type.append_message
+        def interleave_append(self, conversation_id, **kwargs):
+            if kwargs["role"] == "assistant":
+                edit()
+            return original_append(self, conversation_id, **kwargs)
+        monkeypatch.setattr(store_type, "append_message", interleave_append)
+    extra = {}
+    if phase == "retry_show":
+        extra = {"message": "Describe the fictional document.",
+                 "allow_documents_search": True, "documents_folder": str(tmp_path)}
+    result = ask(panel, cid, **extra)
+    assert result.status_code == 409, result.get_json()
+    assert result.get_json()["reply"] is None
+    assert result.get_json()["success"] is False
+    assert panel._conversation_store().get(cid)["constraints"] == new
+    assert not any(m["role"] == "assistant" for m in panel._conversation_store().get(cid)["messages"])
+    assert len(captured) == (0 if phase == "show" else 1)
+
+
+def test_correction_during_connection_setup_never_sends(circuit, monkeypatch):
+    reopen, captured = circuit
+    panel = reopen()
+    cid = create(panel, ["Old constraint"])
+    original = chat.LocalOllama._request  # fixture's offline metadata probes
+    # Recover the real method from the class before the fixture replaced it.
+    # The fixture exposes the captured original below; no socket is opened.
+    def transport(model, method, route, payload=None):
+        if route == "/api/chat":
+            return REAL_LOCAL_REQUEST(model, method, route, payload)
+        return original(model, method, route, payload)
+
+    class FakeConnection:
+        def __init__(self, *args, **kwargs):
+            self.sock = self
+        def connect(self):
+            patched = panel.app.test_client().patch(f"/api/conversations/{cid}",
+                headers=_auth(panel), json={"constraints": ["New constraint"]})
+            assert patched.status_code == 200
+        def settimeout(self, seconds):
+            pass
+        def request(self, *args, **kwargs):
+            pytest.fail("obsolete payload reached actual transport send")
+        def close(self):
+            pass
+
+    monkeypatch.setattr(chat.http.client, "HTTPConnection", FakeConnection)
+    monkeypatch.setattr(chat.LocalOllama, "_request", transport)
+    response = ask(panel, cid)
+    assert response.status_code == 409, response.get_json()
+    assert response.get_json()["reply"] is None
+    assert not captured
+    assert panel._conversation_store().get(cid)["constraints"] == ["New constraint"]
+
+
+def test_matching_echo_does_not_revert_late_explicit_edit(circuit, monkeypatch):
+    reopen, captured = circuit
+    panel = reopen()
+    cid = create(panel, ["First constraint"])
+    store_type = type(panel._conversation_store())
+    original_get = store_type.get
+    changed = False
+    def interleave_get(self, conversation_id):
+        nonlocal changed
+        record = original_get(self, conversation_id)
+        if conversation_id == cid and not changed:
+            changed = True
+            response = panel.app.test_client().patch(f"/api/conversations/{cid}",
+                headers=_auth(panel), json={"constraints": ["Revised constraint"]})
+            assert response.status_code == 200
+        return record
+    monkeypatch.setattr(store_type, "get", interleave_get)
+    result = ask(panel, cid, task_update={"constraints": ["First constraint"]})
+    assert result.status_code == 200, result.get_json()
+    constraints_on_wire(captured, ["Revised constraint"])
+    assert panel._conversation_store().get(cid)["constraints"] == ["Revised constraint"]
+
+
+def test_invalid_saved_constraints_fail_before_model_transport(circuit):
+    reopen, captured = circuit
+    panel = reopen()
+    cid = create(panel, ["Valid constraint"])
+    store = panel._conversation_store()
+    path = store._conv_path(cid)
+    record = store.get(cid)
+    record["constraints"] = ["Invalid extra constraint"] * 13
+    path.write_text(json.dumps(record), encoding="utf-8")
+    before = path.read_bytes()
+    result = ask(panel, cid)
+    assert result.status_code == 400, result.get_json()
+    assert not captured
+    assert path.read_bytes() == before

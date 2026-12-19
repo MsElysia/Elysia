@@ -6,6 +6,7 @@ Generated conversation text is never persisted by this module.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal, DecimalException, localcontext
 import ast
@@ -937,6 +938,8 @@ class LocalOllama:
         ):
             raise ChatBoundaryError("literal IPv4 loopback HTTP endpoint required")
         self.model, self.port = model, port
+        # A host-owned request guard, never supplied by a model or UI payload.
+        self.generation_guard = nullcontext
 
     def _request(self, method: str, path: str, payload: Any = None) -> Dict[str, Any]:
         connection = None
@@ -963,9 +966,13 @@ class LocalOllama:
             active_socket = connection.sock
             active_socket.settimeout(30)
             body = canonical(payload).encode("utf-8") if payload is not None else None
-            connection.request(
-                method, path, body=body, headers={"Content-Type": "application/json"}
-            )
+            # Hold the conversation edit lock only across the generation send,
+            # not connection setup or inference. Metadata probes need no guard.
+            guard = self.generation_guard if (method, path) == ("POST", "/api/chat") else nullcontext
+            with guard():
+                connection.request(
+                    method, path, body=body, headers={"Content-Type": "application/json"}
+                )
             response = connection.getresponse()
             if response.status != 200:
                 raise ChatBoundaryError("local model HTTP error: " + str(response.status))
@@ -1016,6 +1023,9 @@ class LocalOllama:
             or not info["model_info"].get("general.architecture")
         ):
             raise ChatBoundaryError("selected model is not verifiably local")
+        # A correction may have committed during the model inventory/show probes.
+        with self.generation_guard():
+            pass
         result = self._request(
             "POST",
             "/api/chat",
@@ -1558,7 +1568,13 @@ def converse_bundle(
         # Re-project the complete envelope on every attempt (including retry
         # and tool results). The actual destination is fixed by the exact
         # LocalOllama gate above, not by model/user content.
-        return invoke_context_adapter("local-ollama", authorization, attempt_messages, model)
+        with model.generation_guard():
+            pass
+        generated = invoke_context_adapter("local-ollama", authorization, attempt_messages, model)
+        # Reject stale output before processing a proposed tool or starting a retry.
+        with model.generation_guard():
+            pass
+        return generated
 
     def _parse_proposal(raw: str) -> Dict[str, Any]:
         cleaned_local = raw.strip()

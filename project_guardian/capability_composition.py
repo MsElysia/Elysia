@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
+import unicodedata
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
@@ -407,6 +408,128 @@ def _amount_present(text: str, amount: str) -> bool:
     return False
 
 
+def _complete_bound_amount(text: str, start: int, end: int) -> bool:
+    """Accept an unsigned, ungrouped USD literal only at a full numeric token.
+
+    This is a conservative lexical check, not a currency/locale parser. Signs,
+    accounting parentheses, adjoining digit groups, and clipped numeric
+    boundaries cannot authorize the unsigned amount. Ordinary punctuation
+    that does not continue a number is allowed.
+    """
+    # Search excerpts mark clipped edges with an ellipsis. Do not infer the
+    # missing side of a numeric token at such an edge.
+    left = text[:start].rsplit("\n", 1)[-1]
+    right = text[end:].split("\n", 1)[0]
+    if left.rstrip().endswith("…") or right.lstrip().startswith("…"):
+        return False
+
+    def context(value):
+        # Normalize only neighbouring punctuation for rejection, never to
+        # turn a different spelling of the selected literal into a match.
+        return "".join(ch for ch in unicodedata.normalize("NFKC", value)
+                       if unicodedata.category(ch) != "Cf")
+
+    left, right = context(left), context(right)
+    # Adjacent digits joined by grouping/decimal punctuation or horizontal
+    # separators may be part of one larger amount. A sentence-ending period
+    # followed by whitespace is not a decimal continuation on the right.
+    if (re.search(r"[\w.]$", left) or re.match(r"\w", right)
+            or re.search(r"\d[.,'’٬٫\s]+$", left)
+            or re.match(r"(?:[.,'’٬٫]+\d|[,'’٬٫][^\S\n]+\d|[^\S\n]+\d)", right)):
+        return False
+    # Unwrap currency markers for boundary inspection, not conversion.
+    # A sign or clipped edge before USD / $ still belongs to the number.
+    prefix = re.sub(r"(?:(?:(?<!\w)(?:USD|US\$)|\$)\s*)+$",
+                    "", left.rstrip(), flags=re.I).rstrip()
+    suffix = right.lstrip()
+    if suffix[:3].upper() == "USD" and (len(suffix) == 3 or not suffix[3].isalnum()):
+        suffix = suffix[3:].lstrip()
+    def sign(ch):
+        return ch in "+-−±∓" or unicodedata.category(ch) == "Pd"
+
+    if (prefix.endswith("...") or suffix.startswith("...")
+            or (prefix and (sign(prefix[-1]) or prefix[-1] in "(/"
+                            or unicodedata.category(prefix[-1]) == "Sc"))
+            or (suffix and (sign(suffix[0]) or suffix[0] in "%/‰‱"
+                            or unicodedata.category(suffix[0]) == "Sc"))):
+        return False
+    return True
+
+
+def bound_source_claim_fields(steps, evidence):
+    """Use existing verified step IDs and the structured extraction field shape.
+
+    Restrict each field to its bound path AND literal span in the same retained
+    excerpt. Independent path/phrase hits do not prove the association.
+    """
+    fields = {}
+    for ev in evidence:
+        if ev.get("capability") != "local.documents.search":
+            continue
+        sid = ev["step_id"]
+        step = next((s for s in steps if s.get("step_id") == sid), {})
+        args = step.get("arguments") or {}
+        path, phrase = args.get("expected_relative_path"), args.get("required_substring")
+        if not isinstance(path, str) or not path or not isinstance(phrase, str) or not phrase:
+            raise CompositionError("structured source claim needs a bound path and literal phrase")
+        boundary = r"(?<![\w.])" + re.escape(phrase) + r"(?!\w|\.[0-9])"
+        numeric = extract_amount_usd_from_required(phrase)
+        if ev.get("amount_usd") != numeric:
+            raise CompositionError("bound source claim amount differs from selected evidence")
+
+        def contains_complete_claim(text):
+            return any(numeric is None or _complete_bound_amount(text, *match.span())
+                       for match in re.finditer(boundary, text, re.I))
+
+        excerpts = [row for row in ev.get("excerpts") or []
+                    if isinstance(row, Mapping) and row.get("relative_path") == path
+                    and isinstance(row.get("excerpt"), str)
+                    and contains_complete_claim(row["excerpt"])]
+        if not excerpts:
+            raise CompositionError("bound source claim is not retained in the selected source")
+        fields[sid] = {"relative_path": path, "value": phrase, "source_span": phrase,
+                       "excerpts": excerpts, "amount_usd": ev.get("amount_usd")}
+    return fields
+
+
+def render_structured_source_claims(raw, fields, *, banner, evidence, aggregated):
+    """Validate model field proposals, then render only host-owned values.
+
+    The existing extraction validator permits path fallback, so constrain it to
+    the exact selected path's excerpts and require the entire explicit field
+    to match before invoking it. No model-authored prose becomes a draft.
+    """
+    from project_guardian.local_memory_chat import _unique_json_object
+    from project_guardian.structured_field_extraction import apply_model_candidate
+
+    if not isinstance(raw, str) or len(raw) > 24000:
+        raise CompositionError("structured source claim proposal size invalid")
+    try:
+        parsed = json.loads(raw, object_pairs_hook=_unique_json_object)
+    except (ValueError, TypeError) as exc:
+        raise CompositionError("structured source claim JSON invalid") from exc
+    if (type(parsed) is not dict or set(parsed) != {"fields"}
+            or type(parsed["fields"]) is not dict or set(parsed["fields"]) != set(fields)):
+        raise CompositionError("structured source claim IDs do not match selected evidence")
+    verified = []
+    for sid, expected in fields.items():
+        candidate = parsed["fields"][sid]
+        exact = {k: expected[k] for k in ("relative_path", "value", "source_span")}
+        if type(candidate) is not dict or candidate != exact:
+            raise CompositionError("structured source claim differs from selected evidence")
+        result = apply_model_candidate({"id": sid, "type": "string", "max_length": 120},
+                                       candidate, expected["excerpts"])
+        if not result or result.get("status") != "verified":
+            raise CompositionError("structured source claim failed excerpt validation")
+        verified.append(expected)
+    # Reuse the host summary renderer for verified non-search and aggregate
+    # evidence, without inserting requested-but-unverified phrases.
+    return host_grounded_summary_draft(
+        banner=banner, evidence=[e for e in evidence if e.get("step_id") not in fields],
+        aggregated=aggregated, source_claims=verified,
+    )
+
+
 def verify_synthesize_output(
     draft: str,
     *,
@@ -489,9 +612,20 @@ def host_grounded_summary_draft(
     aggregated: Optional[Mapping[str, Any]] = None,
     required_phrases: Optional[Sequence[str]] = None,
     required_amounts: Optional[Sequence[str]] = None,
+    source_claims: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> str:
     """Deterministic fallback draft from verified host evidence only."""
-    lines = [banner, "Host-assembled grounded summary (model draft rejected)."]
+    lines = [banner, ("Host-assembled verified source claims."
+                      if source_claims is not None else "Host-assembled grounded summary (model draft rejected).")]
+    for claim in source_claims or []:
+        amount = claim.get("amount_usd")
+        value = claim["value"]
+        if amount is not None:
+            # Retain the exact evidence spelling even if host money
+            # normalization changes it (e.g. leading zeros).
+            value = (f"USD {amount}" if value in str(amount)
+                     else f"{value} (USD {amount})")
+        lines.append(f"- {claim['relative_path']}: {value}")
     for ev in evidence:
         path = ev.get("top_relative_path") or ev.get("folder_label") or "source"
         amount = ev.get("amount_usd")

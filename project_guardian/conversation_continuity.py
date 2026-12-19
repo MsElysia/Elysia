@@ -1697,6 +1697,8 @@ class ConversationStore:
             assemble_estimate_subtotal,
             build_draft_user_payload,
             build_synthesize_payload,
+            bound_source_claim_fields,
+            render_structured_source_claims,
             draft_system_prompt,
             extract_amount_usd_from_required,
             host_grounded_summary_draft,
@@ -2944,69 +2946,71 @@ class ConversationStore:
                 for ev in evidence:
                     if ev.get("amount_usd"):
                         required_amounts.append(str(ev["amount_usd"]))
-                payload = build_synthesize_payload(
-                    objective=str(record.get("objective") or ""),
-                    evidence=evidence,
-                    aggregated=aggregated,
-                    mode=mode,
-                    banner=banner,
-                    scope_notes=str(args.get("scope_notes") or ""),
-                )
                 try:
+                    source_fields = bound_source_claim_fields(steps, evidence)
+                except CompositionError as exc:
+                    raise ContinuityError(str(exc)) from exc
+                if source_fields:
                     from project_guardian.local_memory_chat import canonical
-
+                    # Same field contract used by structured extraction; key by the
+                    # already verified search step ID rather than model prose.
+                    expected = {sid: {k: field[k] for k in ("relative_path", "value", "source_span")}
+                                for sid, field in source_fields.items()}
                     messages = [
-                        {
-                            "role": "system",
-                            "content": synthesize_system_prompt(
-                                mode=mode,
-                                banner=banner,
-                                required_amounts=required_amounts,
-                            ),
-                        },
-                        {"role": "user", "content": canonical(payload)},
+                        {"role": "system", "content": (
+                            "Return only JSON with a fields object keyed by the supplied search step IDs. "
+                            "Each field must contain exact relative_path, value, and source_span copied "
+                            "from the selected evidence. No additional fields, prose, or invented values.")},
+                        {"role": "user", "content": canonical({
+                            "expected_fields": expected, "verified_evidence": evidence,
+                            "verified_aggregate": aggregated, "objective": record.get("objective"),
+                        })},
                     ]
-                    phrases = args.get("required_phrases") or []
-                    draft_text = None
                     draft_check = None
-                    try:
-                        raw_out = draft_model.generate(messages, json_mode=True)
-                        draft_text = parse_model_draft(raw_out)
-                        draft_check = verify_synthesize_output(
-                            draft_text,
-                            banner=banner,
-                            required_amounts=required_amounts,
-                            required_phrases=phrases,
-                        )
-                    except Exception:
+                    for attempt in range(2):
                         try:
-                            retry_messages = messages + (
-                                [
-                                    {"role": "assistant", "content": raw_out},
-                                    {
-                                        "role": "user",
-                                        "content": (
-                                            "Rejected: keep the exact banner, include required "
-                                            f"source phrases {phrases}, and include these exact "
-                                            f"amounts with no other totals over 100: "
-                                            f"{required_amounts}. "
-                                            'Return JSON {"draft":"..."} only.'
-                                        ),
-                                    },
-                                ]
-                                if "raw_out" in locals()
-                                else [
-                                    {
-                                        "role": "user",
-                                        "content": (
-                                            "Retry once. Keep the banner and use only verified "
-                                            f"amounts {required_amounts} and phrases {phrases}. "
-                                            'Return JSON {"draft":"..."} only.'
-                                        ),
-                                    }
-                                ]
-                            )
-                            raw_out = draft_model.generate(retry_messages, json_mode=True)
+                            raw_out = draft_model.generate(messages, json_mode=True)
+                            draft_text = render_structured_source_claims(
+                                raw_out, source_fields, banner=banner,
+                                evidence=evidence, aggregated=aggregated)
+                            draft_check = verify_synthesize_output(
+                                draft_text, banner=banner, required_amounts=required_amounts,
+                                required_phrases=args.get("required_phrases") or [])
+                            break
+                        except Exception:
+                            if attempt == 0:
+                                messages = messages + [{"role": "user", "content":
+                                    "Rejected: retry once with exactly the expected fields and no other content."}]
+                    if draft_check is None:
+                        raise ContinuityError("compose.synthesize rejected: structured source claim verification failed")
+                else:
+                    payload = build_synthesize_payload(
+                        objective=str(record.get("objective") or ""),
+                        evidence=evidence,
+                        aggregated=aggregated,
+                        mode=mode,
+                        banner=banner,
+                        scope_notes=str(args.get("scope_notes") or ""),
+                    )
+                    try:
+                        from project_guardian.local_memory_chat import canonical
+
+                        messages = [
+                            {
+                                "role": "system",
+                                "content": synthesize_system_prompt(
+                                    mode=mode,
+                                    banner=banner,
+                                    required_amounts=required_amounts,
+                                ),
+                            },
+                            {"role": "user", "content": canonical(payload)},
+                        ]
+                        phrases = args.get("required_phrases") or []
+                        draft_text = None
+                        draft_check = None
+                        try:
+                            raw_out = draft_model.generate(messages, json_mode=True)
                             draft_text = parse_model_draft(raw_out)
                             draft_check = verify_synthesize_output(
                                 draft_text,
@@ -3015,36 +3019,72 @@ class ConversationStore:
                                 required_phrases=phrases,
                             )
                         except Exception:
-                            draft_text = None
-                            draft_check = None
-                    if draft_check is None:
-                        # Host-grounded fallback: verified evidence only, no invented totals.
-                        draft_text = host_grounded_summary_draft(
-                            banner=banner,
-                            evidence=evidence,
-                            aggregated=aggregated,
-                            required_phrases=phrases,
-                            required_amounts=required_amounts,
-                        )
-                        try:
-                            draft_check = verify_synthesize_output(
-                                draft_text,
+                            try:
+                                retry_messages = messages + (
+                                    [
+                                        {"role": "assistant", "content": raw_out},
+                                        {
+                                            "role": "user",
+                                            "content": (
+                                                "Rejected: keep the exact banner, include required "
+                                                f"source phrases {phrases}, and include these exact "
+                                                f"amounts with no other totals over 100: "
+                                                f"{required_amounts}. "
+                                                'Return JSON {"draft":"..."} only.'
+                                            ),
+                                        },
+                                    ]
+                                    if "raw_out" in locals()
+                                    else [
+                                        {
+                                            "role": "user",
+                                            "content": (
+                                                "Retry once. Keep the banner and use only verified "
+                                                f"amounts {required_amounts} and phrases {phrases}. "
+                                                'Return JSON {"draft":"..."} only.'
+                                            ),
+                                        }
+                                    ]
+                                )
+                                raw_out = draft_model.generate(retry_messages, json_mode=True)
+                                draft_text = parse_model_draft(raw_out)
+                                draft_check = verify_synthesize_output(
+                                    draft_text,
+                                    banner=banner,
+                                    required_amounts=required_amounts,
+                                    required_phrases=phrases,
+                                )
+                            except Exception:
+                                draft_text = None
+                                draft_check = None
+                        if draft_check is None:
+                            # Host-grounded fallback: verified evidence only, no invented totals.
+                            draft_text = host_grounded_summary_draft(
                                 banner=banner,
-                                required_amounts=required_amounts,
+                                evidence=evidence,
+                                aggregated=aggregated,
                                 required_phrases=phrases,
+                                required_amounts=required_amounts,
                             )
-                        except CompositionError as exc:
-                            raise ContinuityError(
-                                f"compose.synthesize rejected: {exc}"
-                            ) from exc
-                except ContinuityError:
-                    raise
-                except CompositionError as exc:
-                    raise ContinuityError(f"compose.synthesize rejected: {exc}") from exc
-                except Exception as exc:
-                    raise ContinuityError(
-                        f"compose.synthesize generation failed: {exc}"
-                    ) from exc
+                            try:
+                                draft_check = verify_synthesize_output(
+                                    draft_text,
+                                    banner=banner,
+                                    required_amounts=required_amounts,
+                                    required_phrases=phrases,
+                                )
+                            except CompositionError as exc:
+                                raise ContinuityError(
+                                    f"compose.synthesize rejected: {exc}"
+                                ) from exc
+                    except ContinuityError:
+                        raise
+                    except CompositionError as exc:
+                        raise ContinuityError(f"compose.synthesize rejected: {exc}") from exc
+                    except Exception as exc:
+                        raise ContinuityError(
+                            f"compose.synthesize generation failed: {exc}"
+                        ) from exc
                 now = _utc_now()
                 next_rev = current_rev + 1
                 receipt = {

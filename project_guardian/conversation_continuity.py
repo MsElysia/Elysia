@@ -1407,19 +1407,24 @@ class ConversationStore:
             raise ContinuityError("nothing to save")
 
         # Manual edits remain revision-scoped. Plan application additionally
-        # carries the original objective and all constraints as a precondition,
+        # carries the original requirements as preconditions,
         # not as fields to write or as an authority grant.
         expected_goal = None
         expected_constraints = None
+        expected_completion = ""
         if plan_context is not None:
             if (not isinstance(plan_context, Mapping)
-                    or set(plan_context) != {"objective", "constraints"}
+                    or set(plan_context) - {"completion_condition"} != {"objective", "constraints"}
                     or not isinstance(plan_context["objective"], str)
                     or not plan_context["objective"].strip()
                     or not isinstance(plan_context["constraints"], list)):
                 raise ContinuityError("plan_context requires an objective and constraints list")
             expected_goal = checked_objective(plan_context["objective"])
             expected_constraints = checked_constraints(plan_context["constraints"])
+            # Older clients omit the condition. They can only match an empty one.
+            expected_completion = plan_context.get("completion_condition", "")
+            if not isinstance(expected_completion, str) or len(expected_completion) > 800:
+                raise ContinuityError("Invalid plan completion condition")
 
         cleaned_steps: Optional[List[str]] = None
         if outstanding_steps is not None:
@@ -1455,12 +1460,13 @@ class ConversationStore:
                     existing = None
 
             # Check the live record under the shared lock, even for a retry.
-            # PATCH can change either field without advancing the checkpoint.
+            # PATCH can change requirements without advancing the checkpoint.
             if expected_goal is not None and (
                 record.get("objective") != expected_goal
                 or record.get("constraints", []) != expected_constraints
+                or record.get("completion_condition", "") != expected_completion
             ):
-                raise StaleTaskEditError("Plan objective or constraints changed; propose a new plan.")
+                raise StaleTaskEditError("Plan requirements changed. Reload the task and propose a new plan.")
 
             # Idempotent retry after a successful commit whose response was lost:
             # current is already expected_revision+1 with matching operator content.
@@ -1481,6 +1487,7 @@ class ConversationStore:
                     same_context = expected_goal is None or (
                         existing.get("objective") == expected_goal
                         and existing.get("constraints") == expected_constraints
+                        and existing.get("completion_condition", "") == expected_completion
                     )
                     if same_steps and same_next and same_context and (
                         _same_plan(existing, rows) if rows else not existing.get("plan_applied")

@@ -72,6 +72,43 @@ class OutcomeFeedbackError(ValueError):
     pass
 
 
+def _synthesis_generation(value: Any, *, success: bool) -> Optional[Dict[str, Any]]:
+    """Validate bounded host provenance; never store model text or raw errors."""
+    if value is None:
+        return None
+    if (not isinstance(value, Mapping)
+            or set(value) != {"source", "model_attempts", "model_failures"}):
+        raise OutcomeFeedbackError("invalid generation metadata")
+    source = value.get("source")
+    attempts = value.get("model_attempts")
+    failures = value.get("model_failures")
+    if (not isinstance(source, str) or source not in {"local_model", "host_fallback"}
+            or type(attempts) is not int or not 0 <= attempts <= 2
+            or not isinstance(failures, list)
+            or any(not isinstance(f, str) or f not in {"generation_failed", "output_rejected"}
+                   for f in failures)):
+        raise OutcomeFeedbackError("invalid generation metadata")
+    expected_failures = attempts - 1 if source == "local_model" and success else attempts
+    if (len(failures) != expected_failures
+            or (source == "host_fallback" and attempts != 2)
+            or (source == "local_model" and success and attempts == 0)):
+        raise OutcomeFeedbackError("inconsistent generation metadata")
+    return {"source": source, "model_attempts": attempts, "model_failures": list(failures)}
+
+
+def _synthesis_credit(
+    generation: Optional[Mapping[str, Any]], *, success: bool, eligible: bool,
+) -> Tuple[Optional[bool], bool]:
+    """Derive model credit from validated host evidence, never from output alone."""
+    if generation is None:
+        return None, False
+    model_success = success and generation["source"] == "local_model"
+    # A rejected reply is evidence even if the other call failed. No reply
+    # (including failure before the first call) says nothing about quality.
+    observed = model_success or "output_rejected" in generation["model_failures"]
+    return model_success, eligible and observed
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -592,12 +629,12 @@ class OutcomeFeedbackStore:
             if not isinstance(dur, int) or dur < 0 or dur > 3_600_000:
                 raise OutcomeFeedbackError("duration_ms out of bounds")
 
-        # Strategy success for ranking: host verified AND completion not explicitly unmet.
-        strategy_success = bool(success_flag and verified and completion_met is not False)
+        # Preserve useful recovered output separately from the strategy that failed.
+        output_success = bool(success_flag and verified and completion_met is not False)
 
         entry = {
             "entry_id": _entry_id(
-                receipt_id, capability, tc, strategy_success, comparison_key=ck
+                receipt_id, capability, tc, output_success, comparison_key=ck
             ),
             "receipt_id": receipt_id,
             "capability": capability,
@@ -612,7 +649,7 @@ class OutcomeFeedbackStore:
                 "context_complete": ctx.get("context_complete"),
             },
             "task_instance_id": task_instance,
-            "success": strategy_success,
+            "success": output_success,
             "verification_status": "verified" if verified else "failed",
             "failure_category": str(failure_category)[:80] if failure_category else None,
             "failure_class": failure_class,
@@ -627,6 +664,13 @@ class OutcomeFeedbackStore:
             "host_execution_path": True,
             "created_utc": _utc_now(),
         }
+        if capability == "compose.synthesize":
+            generation = _synthesis_generation(receipt.get("generation"), success=output_success)
+            entry["strategy_success"], entry["counts_toward_reliability"] = _synthesis_credit(
+                generation, success=output_success, eligible=counts_toward_reliability,
+            )
+            if generation is not None:
+                entry["generation"] = generation
 
         with self._lock:
             store = self._load()
@@ -718,6 +762,14 @@ class OutcomeFeedbackStore:
             eligible = entry["failure_class"] not in {
                 FAILURE_CLASS_UNAUTHORIZED, FAILURE_CLASS_UNAVAILABLE, FAILURE_CLASS_ENVIRONMENT,
             }
+            if cap == "compose.synthesize" and ("generation" in entry or "strategy_success" in entry):
+                generation = _synthesis_generation(entry.get("generation"), success=entry["success"])
+                credit, eligible = _synthesis_credit(
+                    generation, success=entry["success"], eligible=eligible,
+                )
+                if ("strategy_success" not in entry or entry["strategy_success"] is not credit
+                        or (credit and entry["recovery"] is not None)):
+                    return False
             if entry["counts_toward_reliability"] is not eligible:
                 return False
             duration, recovery = entry["duration_ms"], entry["recovery"]
@@ -759,6 +811,10 @@ class OutcomeFeedbackStore:
         history_available = True
         if read_only_history:
             raw, history_available = self._read_explanation_entries()
+        else:
+            with self._lock:
+                raw = [e for e in (self._load().get("entries") or []) if isinstance(e, dict)]
+        if read_only_history or capability == "compose.synthesize":
             receipt_counts: Dict[str, int] = {}
             entry_counts: Dict[str, int] = {}
             for item in raw:
@@ -766,41 +822,58 @@ class OutcomeFeedbackStore:
                     value = item.get(field)
                     if isinstance(value, str):
                         counts[value] = counts.get(value, 0) + 1
+
+            def valid_observation(item: Mapping[str, Any]) -> bool:
+                return (self._valid_comparable_observation(item)
+                        and receipt_counts.get(item["receipt_id"]) == 1
+                        and entry_counts.get(item["entry_id"]) == 1)
+
+        if read_only_history:
             entries = []
             for item in raw:
                 if item.get("capability") != capability:
                     continue
-                if (not self._valid_comparable_observation(item)
-                        or receipt_counts.get(item["receipt_id"]) != 1
-                        or entry_counts.get(item["entry_id"]) != 1
+                if (not valid_observation(item)
                         or (observation_validator is not None and ck and item.get("comparison_key") == ck
                             and not observation_validator(item))):
                     excluded_damaged += 1
                     continue
                 entries.append(item)
         else:
-            with self._lock:
-                store = self._load()
-                entries = [
-                    e for e in (store.get("entries") or [])
-                    if isinstance(e, dict)
-                    and e.get("capability") == capability
-                    and e.get("provenance") == "host_verified_receipt"
-                ]
+            entries = [
+                e for e in raw if e.get("capability") == capability
+                and e.get("provenance") == "host_verified_receipt"
+            ]
         if ck:
             entries = [e for e in entries if e.get("comparison_key") == ck]
         elif task_class:
             # Without a comparison key, task-class alone is insufficient for measured
             # cross-capability ranking; still allow scoped diagnostics.
             entries = [e for e in entries if e.get("task_class") == task_class]
-        quality = [
-            e
-            for e in entries
-            if e.get("counts_toward_reliability") is not False
-        ]
+        quality = []
+        recovered_output_count = 0
+        unattributed_success_count = 0
+        for entry in entries:
+            eligible = entry.get("counts_toward_reliability") is not False
+            strategy_success = entry.get("success")
+            if capability == "compose.synthesize":
+                # Both ranking paths require the same provenance. Old successes
+                # remain visible even though their origin cannot be recovered.
+                if entry.get("generation") is None or (
+                    not read_only_history and not valid_observation(entry)
+                ):
+                    unattributed_success_count += int(entry.get("success") is True)
+                    continue
+                strategy_success = entry["success"] and entry["generation"]["source"] == "local_model"
+                if entry["success"] and not strategy_success:
+                    recovered_output_count += 1
+            if eligible:
+                # This is a scoring view only. Historical output receipts remain
+                # unchanged, including recovered success and unknown provenance.
+                quality.append({**entry, "strategy_success": strategy_success})
         quality = self._independent_observations(quality)
-        successes = [e for e in quality if e.get("success") is True]
-        failures = [e for e in quality if e.get("success") is not True]
+        successes = [e for e in quality if e.get("strategy_success") is True]
+        failures = [e for e in quality if e.get("strategy_success") is not True]
         instances = {
             e.get("task_instance_id")
             for e in quality
@@ -826,6 +899,8 @@ class OutcomeFeedbackStore:
             "comparison_key": ck,
             "sample_size": sample_size,
             "raw_entry_count": len(entries),
+            "recovered_output_count": recovered_output_count,
+            "unattributed_success_count": unattributed_success_count,
             "verified_success_count": len(successes),
             "failure_count": len(failures),
             "task_instance_count": len(instances),

@@ -2583,8 +2583,14 @@ CONTROL_PANEL_TEMPLATE = """
                     if (outEl) outEl.value = (steps || []).join('\\n');
                     if (nextEl) nextEl.value = nextAction || '';
                     if (expEl) expEl.value = String(rev);
+                    var draftFailed = function(step) {
+                        return step.capability === 'compose.synthesize' && step.status === 'pending' &&
+                            step.execution_status === 'failed' && step.verification_status === 'failed';
+                    };
                     if (reviewEl) {
-                        reviewEl.textContent = conv.advancement_needs_review
+                        reviewEl.textContent = taskSteps.some(draftFailed)
+                            ? 'A draft failed. Select the failed step to evaluate it or propose a new plan.'
+                            : conv.advancement_needs_review
                             ? 'Task progression needs operator review: next action was preserved and is not linked to the completed step.'
                             : '';
                     }
@@ -2619,6 +2625,16 @@ CONTROL_PANEL_TEMPLATE = """
                                     (done ? ' <span style="color: var(--text-secondary);">(completed)</span>' : '') +
                                     (capLabel ? ' <span style="color: var(--text-secondary);">' + capLabel + '</span>' : '') +
                                     '</span>';
+                                if (draftFailed(step)) {
+                                    html += '<span>Draft failed. Review this step before retrying or replanning.</span>';
+                                } else if (boundComposeSyn && done && step.verification_status === 'verified') {
+                                    var ref = step.result_reference || {};
+                                    var origin = (ref.generation || {}).source;
+                                    if (!ref.stale && origin === 'host_fallback')
+                                        html += '<span>Verified draft from the host fallback.</span>';
+                                    if (!ref.stale && origin === 'local_model')
+                                        html += '<span>Verified draft from the local model.</span>';
+                                }
                                 html += '<button type="button" onclick="selectPlanStep(\\'' +
                                     window._escapeHtml(step.step_id || '') +
                                     '\\')">Select</button>';
@@ -3050,6 +3066,12 @@ CONTROL_PANEL_TEMPLATE = """
                 if (saveStatus) saveStatus.textContent = 'Document search requires an absolute folder path for this request.';
                 return;
             }
+            // Consume request-only grants before dispatch, including on network errors.
+            ['calculator', 'documents', 'assemble', 'draft', 'compose-aggregate',
+             'compose-synthesize', 'compose-extract', 'compose-extract-records', 'record'].forEach(function(name) {
+                var grant = document.getElementById('authorize-step-' + name);
+                if (grant) grant.checked = false;
+            });
             // Supersede previous task-view callbacks, including another execute
             // in the same conversation. Never publish a response into a newer view.
             var requestGeneration = ++window._taskStateLoadGeneration;
@@ -3058,7 +3080,7 @@ CONTROL_PANEL_TEMPLATE = """
                     requestGeneration === window._taskStateLoadGeneration;
             };
             if (saveStatus) saveStatus.textContent = 'Executing authorized bound step...';
-            containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
+            return containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/task-steps/' + encodeURIComponent(stepId) + '/execute', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -3080,18 +3102,51 @@ CONTROL_PANEL_TEMPLATE = """
                     if (!currentExecution()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
+                        if (data.failure_recorded === true && data.saved === true) {
+                            var reload = window.loadTaskStatePanel(id);
+                            var refreshGeneration = window._taskStateLoadGeneration;
+                            if (reload) return reload.then(function() {
+                                if (id !== window._currentTaskConversation() ||
+                                    refreshGeneration !== window._taskStateLoadGeneration || !saveStatus) return;
+                                if (data.checkpoint_saved === false || data.index_saved === false) {
+                                    saveStatus.textContent = 'Draft failed. The attempt was saved, but ' +
+                                        (data.checkpoint_saved === false ? 'the checkpoint' : 'the conversation list') +
+                                        ' could not be refreshed. Review the saved task before retrying.';
+                                }
+                            });
+                            return;
+                        }
+                        if (data.failure_recorded === false) {
+                            if (saveStatus) saveStatus.textContent = 'Draft failed. Saving the attempt could not be confirmed. Reload before retrying.';
+                            return;
+                        }
                         if (saveStatus) saveStatus.textContent = 'Execute rejected: ' + (data.error || res.status);
                         return;
                     }
                     var receipt = data.receipt || {};
+                    var synthesisReplay = receipt.capability === 'compose.synthesize' &&
+                        data.idempotent === true && data.executed === false && data.verified === true;
                     if (saveStatus) {
-                        saveStatus.textContent = 'Verified ' + (receipt.result || receipt.match_count || '?') +
+                        saveStatus.textContent = (synthesisReplay ? 'Verified draft retained · no new execution' :
+                            receipt.capability === 'compose.synthesize' ? 'Verified draft' :
+                            'Verified ' + (receipt.result || receipt.match_count || '?')) +
                             ' · checkpoint r' + ((data.checkpoint || {}).revision || '?') +
                             (data.advanced ? (' · next: ' + ((data.conversation || {}).next_safe_action || '')) : '') +
                             (data.outcome_feedback_status === 'pending' ? ' · learning feedback pending' : '');
                     }
                     var refresh = window.loadTaskStatePanel(id);
                     var generation = window._taskStateLoadGeneration;
+                    if (synthesisReplay && refresh) {
+                        refresh.then(function() {
+                            if (id === window._currentTaskConversation() &&
+                                generation === window._taskStateLoadGeneration &&
+                                window._taskStateSnapshot &&
+                                window._taskStateSnapshot.revision === (data.checkpoint || {}).revision &&
+                                saveStatus && !saveStatus.textContent) {
+                                saveStatus.textContent = 'Verified draft retained · no new execution.';
+                            }
+                        });
+                    }
                     if (data.outcome_feedback_status === 'pending' && refresh) {
                         refresh.then(function() {
                             if (id === window._currentTaskConversation() &&
@@ -6294,6 +6349,16 @@ class UIControlPanel:
             missing = []
             from project_guardian.runtime_activity import record as record_event
             record_event('Conversation resumed')
+            # A failed draft can be saved before a secondary checkpoint write
+            # fails at the same edit revision. Never claim the old snapshot is current.
+            failures = [s for s in (record.get("task_steps") or []) if isinstance(s, dict)
+                        and s.get("capability") == "compose.synthesize"
+                        and s.get("execution_status") == "failed" and s.get("status") == "pending"]
+            if failures and (not checkpoint or checkpoint.get("revision") != record.get("checkpoint_revision")
+                             or not isinstance(checkpoint.get("task_steps"), list)
+                             or any(s not in checkpoint["task_steps"] for s in failures)):
+                missing.append("current_failure_checkpoint")
+                checkpoint = None
             if not (record.get("objective") or (checkpoint or {}).get("objective")):
                 missing.append("objective")
             next_step = record.get("next_safe_action") or (checkpoint or {}).get("next_safe_action")
@@ -6554,12 +6619,13 @@ class UIControlPanel:
             methods=['POST'],
         )
         def api_execute_task_step(conversation_id: str, step_id: str):
-            """Authorize, execute, verify, and durably complete a bound calculator step."""
+            """Execute an authorized bound step and report what was persisted."""
             denial = self._contained_workflow_admission_failure()
             if denial is not None:
                 return denial
             from project_guardian.conversation_continuity import (
                 CalculatorFeedbackUnavailableError, ContinuityError, StaleTaskEditError,
+                SynthesisAttemptError,
             )
 
             data = request.get_json(silent=True) or {}
@@ -6677,6 +6743,15 @@ class UIControlPanel:
                     "compose_extract_records_authorized_this_request": authorize_compose_extract_records,
                     "record_completion_authorized_this_request": authorize_record,
                 })
+            except SynthesisAttemptError as exc:
+                # Saving an attempt is distinct from completing its step.
+                return jsonify({
+                    "success": False, "verified": False, "advanced": False,
+                    "executed": exc.attempts > 0, "execution_id": exc.execution_id,
+                    "saved": exc.recorded, "failure_recorded": exc.recorded,
+                    "checkpoint_saved": exc.checkpoint_saved, "index_saved": exc.index_saved,
+                    "error": str(exc), "authorization_inherited": False,
+                }), 400
             except CalculatorFeedbackUnavailableError as exc:
                 return jsonify({
                     "success": False, "saved": False, "executed": False,

@@ -420,6 +420,139 @@ class CalculatorRecovery(unittest.TestCase):
         self.assertEqual(self.detail(cid)["calculator_learning_feedback"][steps[-1]],{"status":"unavailable"})
         self.assertTrue(self.store.recommendation_observation_matches(self.entries()[-1]))
 
+    def _synthesis_request(self,cid,step,revision,eid,*,synthesis=True,record=True,recovery=False):
+        self.body={"expected_revision":revision,"execution_id":eid,
+                   "authorize_compose_synthesize":synthesis,"authorize_record_completion":record}
+        if recovery:
+            self.body.update(recover_calculator_feedback_only=True,authorize_calculator=True)
+        result=self.scope["api_execute_task_step"](cid,step)
+        return result if isinstance(result,tuple) else (result,200)
+
+    def test_synthesis_replay_route_fresh_grants_and_no_calculator_crossover(self):
+        cid,calc,rev=self.seed()
+        with self.fail_outcome_replace():
+            initial,status=self.execute((cid,calc,rev))
+        self.assertEqual(status,200)
+        synth=self.store.get(cid)["task_steps"][1]["step_id"]
+        bound=self.store.bind_operator_step(cid,step_id=synth,expected_revision=rev+1,
+            capability="compose.synthesize",arguments={"evidence_step_ids":[calc],"banner":"WORKING DRAFT"})
+        revision=bound["checkpoint"]["revision"]
+        eid="exec_0000000000000061"
+        model=types.SimpleNamespace(generate=lambda *args,**kwargs: json.dumps({"draft":"WORKING DRAFT\nVerified amount USD 1680."}))
+        with patch.object(chat,"configured_local_model_name",return_value="synthetic-model"),patch.object(
+                chat,"LocalOllama",return_value=model),patch.object(model,"generate",wraps=model.generate) as generate:
+            done,status=self._synthesis_request(cid,synth,revision,eid)
+            self.assertEqual(status,200,done)
+            self.assertTrue(done["executed"])
+            self.reopen()
+            paths=(self.store._conv_path(cid),self.store._checkpoint_path(cid))
+            before=tuple(p.read_bytes() for p in paths)
+            prior=self.entries()
+            for args in ((cid,synth,revision,eid,False,True), (cid,synth,revision,eid,True,False),
+                         (cid,"step_000000000000",revision,eid,True,True),
+                         (cid,calc,revision,eid,True,True)):
+                _,denied=self._synthesis_request(*args[:4],synthesis=args[4],record=args[5])
+                self.assertGreaterEqual(denied,400)
+            _,denied=self._synthesis_request(cid,synth,revision,eid,synthesis=False,recovery=True)
+            self.assertGreaterEqual(denied,400)
+            replay,status=self._synthesis_request(cid,synth,revision,eid)
+            self.assertEqual(status,200,replay)
+            self.assertTrue(replay["idempotent"])
+            self.assertFalse(replay["executed"])
+            self.assertFalse(replay["advanced"])
+            self.assertEqual(replay["receipt"],done["receipt"])
+            self.assertEqual(generate.call_count,1)
+            self.assertEqual(self.entries(),prior)
+            self.assertEqual(before,tuple(p.read_bytes() for p in paths))
+            pending=self.detail(cid)["calculator_learning_feedback"][calc]
+            self.assertEqual(pending,{"status":"pending","execution_id":EID,"expected_revision":revision+1})
+            with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+                recovered,status=self.execute((cid,calc,revision+1),recovery=True)
+            self.assertEqual(status,200,recovered)
+            self.assertFalse(recovered["executed"])
+            self.assertEqual(recovered["receipt"],initial["receipt"])
+            self.assertEqual(len(self.entries()),len(prior)+1)
+            self.assertEqual(before,tuple(p.read_bytes() for p in paths))
+
+    def test_same_revision_synthesis_failure_preserves_immediate_calculator_retry(self):
+        cid,calc,rev=self.seed()
+        synth=self.store.get(cid)["task_steps"][1]["step_id"]
+        bound=self.store.bind_operator_step(cid,step_id=synth,expected_revision=rev,
+            capability="compose.synthesize",arguments={"evidence_step_ids":[calc],"banner":"WORKING DRAFT",
+                "required_phrases":["inspection: complete"]})
+        base=bound["checkpoint"]["revision"]
+        with self.fail_outcome_replace():
+            initial,status=self.execute((cid,calc,base))
+        self.assertEqual(status,200)
+        model=types.SimpleNamespace(generate=lambda *args,**kwargs: '{"draft":"bad"}')
+        with patch.object(chat,"configured_local_model_name",return_value="synthetic-model"),patch.object(
+                chat,"LocalOllama",return_value=model):
+            failed,status=self._synthesis_request(cid,synth,base+1,"exec_0000000000000063")
+        self.assertEqual(status,400,failed)
+        self.assertTrue(failed.get("checkpoint_saved"),failed)
+        self.reopen()
+        checkpoint=self.store.get_checkpoint(cid)
+        self.assertEqual(checkpoint["revision"],base+1)
+        self.assertEqual(checkpoint["last_execution_receipt"],initial["receipt"])
+        self.assertEqual(self.detail(cid)["calculator_learning_feedback"][calc],
+            {"status":"pending","execution_id":EID,"expected_revision":base})
+        with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+            recovered,status=self.execute((cid,calc,base),recovery=True)
+        self.assertEqual(status,200,recovered)
+        self.assertEqual(recovered["receipt"],initial["receipt"])
+        self.assertFalse(recovered["executed"])
+
+    def test_synthesis_failure_at_checkpoint_pressure_keeps_calculator_recovery(self):
+        cid,steps,receipts=self._sequential_calculators(8,interrupt=True)
+        rev=self.store.get(cid)["checkpoint_revision"]
+        self.store.update_task_fields(cid,{"constraints":["A"*400,"B"*400]})
+        saved=self.store.commit_operator_task_state(cid,expected_revision=rev,
+            outstanding_steps=["Draft labor summary"],next_safe_action="Draft labor summary")
+        synth=next(s["step_id"] for s in saved["conversation"]["task_steps"] if s["status"]=="pending")
+        bound=self.store.bind_operator_step(cid,step_id=synth,expected_revision=saved["checkpoint"]["revision"],
+            capability="compose.synthesize",arguments={"evidence_step_ids":[steps[-1]],"banner":"WORKING DRAFT",
+                "required_phrases":["inspection: complete"]})
+        rev=bound["checkpoint"]["revision"]
+        def retained():
+            return {row["step_id"] for row in self.store.get(cid)["task_steps"]
+                    if any("calculator_recovery" in history for history in row["execution_history"])}
+        previous=retained()
+        self.assertIn(steps[-1],previous)
+        eid="exec_0000000000000062"
+        model=types.SimpleNamespace(generate=lambda *args,**kwargs: '{"draft":"bad"}')
+        with patch.object(chat,"configured_local_model_name",return_value="synthetic-model"),patch.object(
+                chat,"LocalOllama",return_value=model),patch.object(model,"generate",wraps=model.generate) as generate:
+            failed,status=self._synthesis_request(cid,synth,rev,eid)
+            self.assertEqual(status,400,failed)
+            self.assertTrue(failed.get("failure_recorded"),failed)
+            self.assertTrue(failed["checkpoint_saved"],failed)
+            self.assertEqual(generate.call_count,2)
+            self.reopen()
+            state=self.store.get(cid)
+            checkpoint=self.store.get_checkpoint(cid)
+            self.assertEqual(state["checkpoint_revision"],rev)
+            self.assertEqual(state["task_steps"],checkpoint["task_steps"])
+            self.assertLessEqual(len(cc._canonical(checkpoint).encode()),cc.MAX_CHECKPOINT_BYTES)
+            self.assertTrue(retained() < previous,(retained(),previous))
+            self.assertIn(steps[-1],retained())
+            self.assertEqual(state["task_steps"][-1]["execution_status"],"failed")
+            paths=(self.store._conv_path(cid),self.store._checkpoint_path(cid))
+            before=tuple(p.read_bytes() for p in paths)
+            _,denied=self._synthesis_request(cid,synth,rev,eid)
+            self.assertGreaterEqual(denied,400)
+            self.assertEqual(generate.call_count,2)
+            self.assertEqual(before,tuple(p.read_bytes() for p in paths))
+            detail=self.detail(cid)["calculator_learning_feedback"]
+            self.assertEqual(detail[steps[0]],{"status":"unavailable"})
+            self.assertEqual(detail[steps[-1]],{"status":"pending","execution_id":receipts[-1]["execution_id"],
+                "expected_revision":rev})
+            with patch.object(chat,"calculate_local",side_effect=AssertionError("execution replay")):
+                recovered,status=self.execute((cid,steps[-1],rev),receipts[-1]["execution_id"],recovery=True)
+            self.assertEqual(status,200,recovered)
+            self.assertFalse(recovered["executed"])
+            self.assertEqual(recovered["receipt"],receipts[-1])
+            self.assertEqual(before,tuple(p.read_bytes() for p in paths))
+
     def test_historical_recovery_after_unrelated_revisions(self):
         for path in ("bind", "edit", "rollover", "execute"):
             with self.subTest(path=path):

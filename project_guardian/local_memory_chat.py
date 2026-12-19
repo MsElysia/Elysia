@@ -924,6 +924,7 @@ class LocalOllama:
             raise ChatBoundaryError("invalid local generation limit")
         self._output_limit = output_limit
         self.last_token_counts = (None, None)
+        self.last_generation_attempted = False
         if not isinstance(model, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", model
         ):
@@ -949,6 +950,7 @@ class LocalOllama:
         self.model, self.port = model, port
         # A host-owned request guard, never supplied by a model or UI payload.
         self.generation_guard = nullcontext
+        self.catalog_guard = None
 
     def _request(self, method: str, path: str, payload: Any = None) -> Dict[str, Any]:
         connection = None
@@ -979,6 +981,8 @@ class LocalOllama:
             # not connection setup or inference. Metadata probes need no guard.
             guard = self.generation_guard if (method, path) == ("POST", "/api/chat") else nullcontext
             with guard():
+                if (method, path) == ("POST", "/api/chat"):
+                    self.last_generation_attempted = True
                 connection.request(
                     method, path, body=body, headers={"Content-Type": "application/json"}
                 )
@@ -1008,6 +1012,8 @@ class LocalOllama:
         models = tags.get("models")
         if type(models) is not list:
             raise ChatBoundaryError("malformed model catalog")
+        if self.catalog_guard is not None:
+            self.catalog_guard(models)
         return [
             m["name"]
             for m in models
@@ -1021,6 +1027,7 @@ class LocalOllama:
 
     def generate(self, messages: Sequence[Mapping[str, str]], *, json_mode: bool = False) -> str:
         self.last_token_counts = (None, None)
+        self.last_generation_attempted = False
         if len(canonical(messages).encode("utf-8")) > PROMPT_BYTE_CAP:
             raise ChatBoundaryError("prompt too large")
         if self.model not in self.installed_models():
@@ -1047,6 +1054,12 @@ class LocalOllama:
                 "options": {"temperature": 0, "num_predict": self._output_limit, "num_ctx": 8192},
             },
         )
+        self.last_generation_attempted = True
+        # Failed model output can consume tokens too. This is diagnostic only.
+        self.last_token_counts = tuple(
+            n if type(n) is int and n >= 0 else None
+            for n in (result.get("prompt_eval_count"), result.get("eval_count"))
+        )
         message = result.get("message")
         text = message.get("content") if isinstance(message, dict) else None
         if (
@@ -1058,10 +1071,6 @@ class LocalOllama:
             or message.get("tool_calls")
         ):
             raise ChatBoundaryError("invalid, incomplete, or tool-calling local output")
-        self.last_token_counts = tuple(
-            n if type(n) is int and n >= 0 else None
-            for n in (result.get("prompt_eval_count"), result.get("eval_count"))
-        )
         return text.strip()
 
 

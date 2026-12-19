@@ -22,6 +22,10 @@ $report = Join-Path $env:TEMP ("elysia-comparison-" + [guid]::NewGuid() + ".json
 python -m tools.local_comparison --run-installed-local-models | Out-File -Encoding utf8 -FilePath $report
 if ($LASTEXITCODE -ne 0) { throw "Comparison incomplete" }
 $result = Get-Content -Raw $report | ConvertFrom-Json
+$result.model_digests
+$result.all_trials_comparable
+$result.matched_results | Format-Table
+$result.review_effects
 $result.scores
 $result.costs
 $report
@@ -45,6 +49,16 @@ Raw controls still receive the same facts. This isolates instruction preparation
 Calibration uses five tasks. Freeze the configuration with the most correct answers, preferring fewer calls then lexical order on ties. Exclude configurations with unavailable or over-budget calibration attempts. No qualifying correct result means no suggestion. Evaluate all arms on five different tasks in construction, business, research, math and household planning. Order rotates between tasks. These public fixtures are a smoke test. They cannot establish general intelligence, cross-profession transfer or statistical superiority.
 
 Each evaluated arm has five trials. Count correct results out of all five. A valid answer must carry the exact unit, source, revision and integer. Two-pass answers must agree. A separate known answer checks correctness. Host comparison supplies no replacement answer. An invalid response, unavailable model, budget overrun, disagreement or joint error never earns credit. Compare pair scores against both prepared and both repeat controls. Compare each raw arm with its own prepared arm. Inspect failures and costs before considering a larger study.
+
+## Reading the comparison
+
+The runner records a distinct digest for each fixed local model. It checks both names at preflight, in each worker inventory and at each phase boundary. A detected identity conflict stops the comparison. Observations cannot lock the model server between checks. A correction or a second matching record discovered at dispatch or return makes that trial unavailable.
+
+Start with `all_trials_comparable`. Every planned generation must have a positive reported output count within its limit and the trial must finish without an availability error. Missing output measurements keep descriptive scores visible but cannot qualify an arm for selection. A missing input count leaves input cost unknown. The output ceiling alone does not equalize total computation. Attempts and prompt bytes count generation request attempts, including failures during send. Inventory, connection setup and refusals before send add no generation bytes. Delivery is not guaranteed.
+
+Read `matched_results` by task. Compare pair-01 with repeat-0 and pair-10 with repeat-1 to isolate changing the checker. Compare prepared with raw for each model to assess prompting. The result counts cases where only the candidate, only the control, both or neither were correct. Unverified comparisons are separate. Absent count fields mean zero.
+
+The second answer can only confirm or veto the first. In `review_effects`, `error_caught` means a correct second calculation blocked a wrong first one. It earns no correct answer. `correct_rejected` counts the reverse. `different_errors` means two different wrong answers and `same_error` means both agreed on a wrong answer. Inspect invalid and unavailable trials separately. Use all five held-out cases as the denominator. These are arithmetic controls and do not evaluate the dashboard's quotation selection or drafting workflows.
 
 ## Next review
 

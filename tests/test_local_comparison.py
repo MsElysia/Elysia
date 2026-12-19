@@ -21,7 +21,8 @@ def wire(calls, change=None):
 
     def request(method, path, payload=None):
         if path == "/api/tags":
-            return {"models": [{"name": m} for m in bench.MODELS]}
+            return {"models": [{"name": name, "digest": digit * 64}
+                               for name, digit in zip(bench.MODELS, "ab")]}
         if path == "/api/show":
             return {"model_info": {"general.architecture": "fixture"}}
         assert (method, path) == ("POST", "/api/chat")
@@ -60,6 +61,10 @@ def test_experiment_complete_and_matched():
     assert len({c.args[1].request_id for c in gate.call_args_list}) == 120
     assert all(c.args[0] == "local-ollama" for c in gate.call_args_list)
     assert all(score == {"correct": 5} for score in report["scores"].values())
+    assert report["model_digests"] == dict(zip(bench.MODELS, ["a" * 64, "b" * 64]))
+    assert report["all_trials_comparable"]
+    assert len(report["matched_results"]) == 8
+    assert all(r["both_correct"] == 5 for r in report["matched_results"])
     assert len(bench.ARMS[report["suggestion"]]) == 1
     for row in report["rows"]:
         assert sum(m["limit"] for m in row["calls"]) == 512
@@ -82,9 +87,11 @@ def test_ordinary_generation_unchanged_and_no_stale_meter():
                                            "revision": 2}, "raw"), json_mode=True)
     assert calls[0]["options"]["num_predict"] == 512
     assert model.last_token_counts == (82, 20)
+    assert model.last_generation_attempted
     with patch.object(model, "_request", return_value={"models": []}), pytest.raises(chat.ChatBoundaryError):
         model.generate([])
     assert model.last_token_counts == (None, None)
+    assert not model.last_generation_attempted
 
 
 @pytest.mark.parametrize("change,status", [
@@ -139,22 +146,29 @@ def test_duplicate_and_incomplete_evidence():
     assert bench.recommendation([{"arm": "raw-0", "status": "unavailable"}]) is None
 
 
-def test_missing_metadata_and_calibration_freeze():
+@pytest.mark.parametrize("metered", [False, True])
+def test_missing_metadata_and_calibration_freeze(metered):
     calls = []
     reply = wire(calls)
 
     def transport(method, path, payload=None):
         result = reply(method, path, payload)
-        result.pop("eval_count", None)
+        if not metered:
+            result.pop("eval_count", None)
         if path == "/api/chat" and len(calls) > 60:
             result["message"]["content"] = "{}"
         return result
 
     with patch.object(chat.LocalOllama, "_request", side_effect=transport):
         report = bench.compare()
-    assert report["suggestion"] is not None
-    assert report["suggested_score"] == {"invalid": 5}
-    assert all(item["output_tokens"] is None for item in report["costs"].values())
+    assert report["all_trials_comparable"] is metered
+    if metered:
+        assert report["suggestion"] is not None
+        assert report["suggested_score"] == {"invalid": 5}
+    else:
+        assert report["suggestion"] is None and report["suggested_score"] is None
+        assert all(item["output_tokens"] is None for item in report["costs"].values())
+        assert all(r["unverified"] == 5 for r in report["matched_results"])
     assert report["costs"]["raw-0"]["attempts"] == 5
     assert report["costs"]["pair-01"]["attempts"] == 10
 
@@ -183,3 +197,195 @@ def test_over_budget_never_scores(tmp_path):
         row = bench.trial(case, reopen, source, "pair-01")
     assert row["status"] == "over_budget" and len(row["calls"]) == 1
     assert row["answer"] is None
+
+
+@pytest.mark.parametrize("issue", ["same", "missing", "duplicate", "malformed", "remote"])
+def test_distinct_installed_identities_required_before_inference(issue):
+    calls = []
+    send = wire(calls)
+
+    def transport(method, path, payload=None):
+        data = send(method, path, payload)
+        if path == "/api/tags":
+            tags = data["models"]
+            if issue == "same":
+                tags[1]["digest"] = "sha256:" + tags[0]["digest"]
+            elif issue == "missing":
+                del tags[0]["digest"]
+            elif issue == "duplicate":
+                tags.append(dict(tags[1]))
+            elif issue == "malformed":
+                tags[1]["digest"] = "abc"
+            else:
+                tags[1]["remote_host"] = "fixture"
+        return data
+
+    with patch.object(chat.LocalOllama, "_request", side_effect=transport), pytest.raises(chat.ChatBoundaryError):
+        bench.compare()
+    assert not calls
+
+
+@pytest.mark.parametrize("stage", ["worker", "phase", "last"])
+def test_catalog_change_invalidates_even_an_otherwise_perfect_run(stage):
+    calls = []
+    send = wire(calls)
+    seen = 0
+
+    def transport(method, path, payload=None):
+        nonlocal seen
+        data = send(method, path, payload)
+        if path == "/api/tags":
+            seen += 1
+            # An isolated mismatch on the worker's own lookup, a swap after
+            # calibration, or a change while the last answer is being made.
+            if ((stage == "worker" and seen == 2)
+                    or (stage == "phase" and len(calls) >= 60)
+                    or (stage == "last" and len(calls) == 120)):
+                data["models"][0]["digest"] = "c" * 64
+        return data
+
+    with patch.object(chat.LocalOllama, "_request", side_effect=transport), pytest.raises(chat.ChatBoundaryError):
+        bench.compare()
+    assert len(calls) == {"worker": 0, "phase": 60, "last": 120}[stage]
+
+
+def test_unavailable_metadata_does_not_count_as_a_generation(tmp_path):
+    case = bench.cases(True)[0]
+    reopen, source = bench.fixture(tmp_path, case)
+    calls = []
+    send = wire(calls)
+
+    def transport(method, path, payload=None):
+        if path == "/api/show":
+            raise chat.ChatBoundaryError("metadata unavailable")
+        return send(method, path, payload)
+
+    with patch.object(chat.LocalOllama, "_request", side_effect=transport):
+        row = bench.trial(case, reopen, source, "pair-01")
+    assert row["status"] == "unavailable"
+    assert not calls and not row["calls"]
+
+
+@pytest.mark.parametrize("route,step,count", [
+    ("/api/show", 0, 0), ("/api/show", 1, 1), ("/api/chat", 1, 2)])
+@pytest.mark.parametrize("edit", ["correction", "match", "unrelated"])
+def test_matching_set_rechecked_at_send_and_return(tmp_path, route, step, count, edit):
+    case = bench.cases(True)[0]
+    reopen, source = bench.fixture(tmp_path, case)
+    calls, writes = [], []
+    send = wire(calls)
+
+    def transport(method, path, payload=None):
+        if path == route and len(calls) == step and not writes:
+            store = reopen()
+            who = next(iter(store._principals.values()))
+            target = bench.runtime.API_PREFIX + "/facts"
+            if edit == "correction":
+                target += f"/{source}/corrections"
+            fact = ("Orchids prefer shade." if edit == "unrelated"
+                    else "Porch tiles fill 11 rows of 4 tiles plus 6 spares.")
+            result = store.handle("POST", target,
+                                  {"X-Elysia-Identity": who.identity, "X-Elysia-Token": who.token},
+                                  {"statement": fact})
+            assert result.status in (200, 201)
+            writes.append(result.status)
+        return send(method, path, payload)
+
+    with patch.object(chat.LocalOllama, "_request", side_effect=transport):
+        row = bench.trial(case, reopen, source, "pair-01")
+    assert len(writes) == 1
+    if edit == "unrelated":
+        assert row["status"] == "correct" and len(calls) == 2
+    else:
+        assert row["status"] == "unavailable" and row["answer"] is None
+        assert len(row["calls"]) == len(calls) == count
+
+
+@pytest.mark.parametrize("first,second,effect,status", [
+    (0, 0, "correct_kept", "correct"),
+    (0, 1, "correct_rejected", "disagree"),
+    (1, 0, "error_caught", "disagree"),
+    (1, 2, "different_errors", "disagree"),
+    (1, 1, "same_error", "wrong"),
+])
+def test_blind_check_separates_wrong_agreement_and_lost_answers(
+        tmp_path, first, second, effect, status):
+    case = bench.cases(True)[2]
+    reopen, source = bench.fixture(tmp_path, case)
+    calls = []
+
+    def change(answer, index):
+        answer["value"] += (first, second)[index - 1]
+
+    with patch.object(chat.LocalOllama, "_request", side_effect=wire(calls, change)):
+        row = bench.trial(case, reopen, source, "pair-01")
+    assert row["status"] == status and bench.review_effect(row) == effect
+    assert (row["answer"] is not None) == (status == "correct")
+    assert calls[0]["messages"][1] == calls[1]["messages"][1]
+
+
+def test_rotated_case_matching_and_missing_meters():
+    rows = []
+    for i, case in enumerate(bench.cases(True)):
+        names = list(bench.ARMS)
+        for arm in names[i:] + names[:i]:
+            correct = (arm, i) in {("repeat-0", 0), ("pair-01", 1), ("pair-01", 2),
+                                    ("repeat-0", 2), ("pair-01", 4)}
+            rows.append({"domain": case.domain, "arm": arm,
+                         "status": "correct" if correct else "wrong",
+                         "output_budget_verified": (arm, i) != ("repeat-0", 4)})
+    comparison = next(r for r in bench.matched_results(rows) if r["candidate"] == "pair-01"
+                      and r["control"] == "repeat-0")
+    assert comparison == {"candidate": "pair-01", "control": "repeat-0", "candidate_only": 1,
+                          "control_only": 1, "both_correct": 1, "neither_correct": 1, "unverified": 1}
+
+
+def test_incomplete_calibration_and_evaluation_cannot_vote():
+    rows = [{"domain": c.domain, "phase": "calibration", "arm": "raw-1",
+             "status": "correct", "output_budget_verified": True} for c in bench.cases(False)]
+    assert bench.recommendation(rows) == "raw-1"
+    assert bench.recommendation(rows[:-1]) is None
+    assert bench.recommendation(rows[:-1] + rows[:1]) is None
+    assert bench.recommendation([dict(r, phase="evaluation") for r in rows]) is None
+    rows[1]["output_budget_verified"] = False
+    assert bench.recommendation(rows) is None
+
+
+def test_unusable_generation_still_counts_attempt_and_cost(tmp_path):
+    case = bench.cases(False)[4]
+    reopen, source = bench.fixture(tmp_path, case)
+    send = wire([])
+
+    def transport(method, path, payload=None):
+        data = send(method, path, payload)
+        if path == "/api/chat":
+            data["done"] = False
+        return data
+
+    with patch.object(chat.LocalOllama, "_request", side_effect=transport):
+        row = bench.trial(case, reopen, source, "raw-0")
+    assert not bench.comparable(row) and row["status"] == "unavailable"
+    assert len(row["calls"]) == 1 and row["calls"][0]["output_tokens"] == 20
+
+
+@pytest.mark.parametrize("failure", ["connect", "send"])
+def test_generation_accounting_starts_with_http_request(tmp_path, failure):
+    case = bench.cases(True)[0]
+    reopen, source = bench.fixture(tmp_path, case)
+    original = chat.LocalOllama._request
+    metadata = wire([])
+
+    def transport(model, method, path, payload=None):
+        if path == "/api/chat":
+            return original(model, method, path, payload)
+        return metadata(method, path, payload)
+
+    with patch.object(chat.LocalOllama, "_request", transport), patch(
+            "http.client.HTTPConnection") as connection:
+        client = connection.return_value
+        if failure == "connect":
+            client.connect.side_effect = OSError("before sending")
+        client.request.side_effect = OSError("during send")
+        row = bench.trial(case, reopen, source, "raw-0")
+        assert row["status"] == "unavailable"
+        assert len(row["calls"]) == client.request.call_count == int(failure == "send")

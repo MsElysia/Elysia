@@ -8418,6 +8418,7 @@ class UIControlPanel:
             ManualAuthorization,
             build_context_from_adapter,
             verify_selected_fact_evidence,
+            verify_history_fact_refs,
             configured_local_model_name,
             converse_bundle,
             refuse_requested_tool,
@@ -8602,15 +8603,25 @@ class UIControlPanel:
         try:
             model = LocalOllama(model_name)
             bundle = build_context_from_adapter(adapter, message, headers)
+            current_facts = lambda: adapter.current_fact_snapshots(verify_primary=True)
             if store is not None and active_conversation_id:
                 assembled = store.assemble_model_context(
                     active_conversation_id,
                     message,
                     memory_bundle=bundle,
+                    current_facts=current_facts,
                 )
                 expected_constraints = tuple(assembled["constraints"])
-                model.generation_guard = lambda: store.chat_constraint_guard(
-                    active_conversation_id, expected_constraints)
+                history_fact_refs = assembled["history_fact_refs"]
+                from contextlib import contextmanager
+
+                @contextmanager
+                def generation_guard():
+                    with store.chat_constraint_guard(active_conversation_id, expected_constraints):
+                        verify_history_fact_refs(current_facts, history_fact_refs)
+                        yield
+
+                model.generation_guard = generation_guard
                 rolled_over = bool(assembled.get("rolled_over"))
                 recent = assembled.get("recent_conversation") or ()
                 conv_record = store.chat_summaries(
@@ -8621,6 +8632,7 @@ class UIControlPanel:
                 if conv_record.get("withhold_recent"):
                     # A historical reply can repeat the very total being withheld.
                     recent = ()
+                    history_fact_refs = {}
                     action = "Recheck the source evidence before relying on the saved result."
                     assembled["next_safe_action"] = action
                     assembled["operator_task_state"] = {
@@ -8688,7 +8700,7 @@ class UIControlPanel:
                 model,
                 recent=recent,
                 continuity_context=continuity_payload,
-                current_facts=lambda: adapter.current_fact_snapshots(verify_primary=True),
+                current_facts=current_facts,
                 document_folder=documents_folder if allow_documents_search else None,
             )
             # Observe the authoritative primary again after inference, against

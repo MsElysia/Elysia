@@ -68,7 +68,7 @@ class StructuredMemoryAnswerChat(unittest.TestCase):
         self.assertEqual(response.status, 200 if source else 201, response.body)
         return response.body["fact"]["fact_id"]
 
-    def ask_wire(self, question, make_proposal, *, expect_error=False):
+    def ask_wire(self, question, make_proposal, *, expect_error=False, history_check=None):
         """Real generate path; fake only loopback HTTP and inspect actual prompt."""
         captured = []
         primary = Path(self.adapter.memory.filepath)
@@ -79,7 +79,10 @@ class StructuredMemoryAnswerChat(unittest.TestCase):
             if (method, path) == ("POST", "/api/show"):
                 return {"model_info": {"general.architecture": "fixture"}}
             if (method, path) == ("POST", "/api/chat"):
-                bundle = json.loads(payload["messages"][1]["content"])["context_bundle"]
+                envelope = json.loads(payload["messages"][1]["content"])
+                bundle = envelope["context_bundle"]
+                if history_check:
+                    history_check(envelope["recent_conversation"])
                 captured.append(bundle)
                 proposal = make_proposal(bundle)
                 return {"done": True, "model": "fixture", "message": {
@@ -317,6 +320,42 @@ class StructuredMemoryAnswerChat(unittest.TestCase):
         self.assertFalse(result["tools_executed"])
         self.assertIn("did not authorize",result["reply"])
         self.assertFalse(saved.get("source_references"))
+
+
+    def test_corrected_fact_history_replay(self):
+        source = self.save(193)
+        old = "The saved price was $193."
+        _, original = self.ask_wire(LOOKUP, lambda _: {
+            "answer": old, "citations": [self.citation(source)]})
+        self.ask_wire("Write a checklist reminder.", lambda _: {"answer": "Keep the checklist concise."})
+        self.save(247, source)
+        self.store().write_checkpoint(self.cid, reason="shutdown")
+        def check(history):
+            contents = [m["content"] for m in history]
+            self.assertNotIn(old, contents)
+            self.assertIn("Keep the checklist concise.", contents)
+        self.ask_wire(LOOKUP, lambda _: {
+            "answer": "The saved price was $247.", "citations": [self.citation(source, 2)]},
+            history_check=check)
+        def greeting(bundle):
+            self.assertFalse(bundle["evidence"])
+            return {"answer": "Hello again."}
+        self.ask_wire("Hello again.", greeting, history_check=check)
+        self.assertIn(original, self.store().get(self.cid)["messages"])
+
+    def test_history_only_fact_changes_during_inference(self):
+        source = self.save(193)
+        old = "The saved price was $193."
+        self.ask_wire(LOOKUP, lambda _: {"answer": old, "citations": [self.citation(source)]})
+        def check(history):
+            self.assertIn(old, [m["content"] for m in history])
+        def proposal(bundle):
+            self.assertFalse(bundle["evidence"])
+            self.correct(self.other(), source)
+            return {"answer": old}
+        result, _ = self.ask_wire("Hello again.", proposal, expect_error=True, history_check=check)
+        self.assertIn("history unavailable", result["error"])
+        self.assertIsNone(result["reply"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -1266,6 +1266,119 @@ _DOC_CHUNK = re.compile(r"doc_[0-9a-f]{64}:document-v1:(?:0|[1-9][0-9]*)")
 _PRINTED_NUMBER = re.compile(r"([-+−]?)[$€£]?((?:\d+(?:[.,]\d+)*|[.]\d+)(?:[Ee][-+]?\d+)?)")
 
 
+def _history_fact_versions(current_facts):
+    """Detached current primary identity; never trust a cached conversation."""
+    if current_facts is None:
+        return {}
+    versions = {}
+    try:
+        for fact in current_facts():
+            source = fact.get("fact_id")
+            if not isinstance(source, str) or not _FACT_ID.fullmatch(source):
+                continue
+            if source in versions:
+                versions[source] = None
+            elif (type(fact.get("revision")) is int and fact["revision"] > 0
+                    and fact.get("current") is True
+                    and isinstance(fact.get("statement"), str)):
+                versions[source] = (fact["revision"], hashlib.sha256(
+                    fact["statement"].encode("utf-8")).hexdigest())
+            else:
+                versions[source] = None
+    except Exception:
+        return {}
+    return versions
+
+
+def _history_fact_links(message):
+    """Read the persisted *structured* citation contract (revision is a string)."""
+    rows = message.get("source_references", [])
+    if not isinstance(rows, list) or len(rows) > 6:
+        return None
+    facts = {}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return None
+        source = row.get("source_id")
+        revision = row.get("revision")
+        digest = row.get("source_sha256")
+        chunk = row.get("chunk_id")
+        if (not isinstance(source, str) or not isinstance(revision, str)
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", revision)
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not isinstance(chunk, str) or (source, chunk) in seen):
+            return None
+        seen.add((source, chunk))
+        if _FACT_ID.fullmatch(source) and chunk == source:
+            facts[source] = (int(revision), digest)
+        elif not (_DOC_ID.fullmatch(source) and _DOC_CHUNK.fullmatch(chunk)
+                  and chunk.startswith(source + ":")):
+            return None
+    return facts
+
+
+def _history_literals(content):
+    # A bounded echo heuristic, not semantic entailment. Keep $ amounts
+    # distinct from unrelated plain numbers (e.g. room 193).
+    content = re.sub(r"\bUSD\s+(?=\d)", "$", content, flags=re.I)
+    content = re.sub(r"\b(\d+(?:\.\d{1,2})?)\s+(?:dollars?|USD)\b",
+                     r"$\1", content, flags=re.I)
+    values = set()
+    for match in _PRINTED_NUMBER.finditer(content):
+        token = match[0]
+        if re.fullmatch(r"\$\d+\.\d{1,2}", token):
+            token = token.rstrip("0").rstrip(".")
+        values.add(token)
+    return values
+
+
+def review_fact_history(messages, current_facts, *, window, bundle=None):
+    """Review only a bounded replay window; never modify stored messages."""
+    turns = [m for m in messages if m.get("role") in {"user", "assistant"}][-2 * window:]
+    links = [_history_fact_links(m) if m["role"] == "assistant" else {} for m in turns]
+    versions = _history_fact_versions(current_facts) if any(links) else {}
+    context = bundle or {}
+    evidence = context.get("evidence") or []
+    # Do not use history to circumvent a scoped/ambiguous/abridged retrieval.
+    # The current evidence remains available via its ordinary bounded channel.
+    restricted = (context.get("project_ambiguity") or context.get("evidence_budget")
+                  or re.search(r"\bprojects?\b", str(context.get("query", "")), re.I)
+                  or any(row.get("project_ids") or row.get("project_id")
+                         or any(h.get("excerpt_basis") == "approved_source_alias"
+                                for h in row.get("highlights") or [])
+                         for row in evidence))
+    suspects = set()
+    stale_text = set()
+    reviewed = []
+    for turn, (message, refs) in enumerate(zip(turns, links)):
+        content = str(message.get("content") or "")
+        if message["role"] == "assistant":
+            if refs is None or (refs and (restricted or any(
+                    versions.get(source) != value for source, value in refs.items()))):
+                suspects.update(_history_literals(content))
+                if content.strip():
+                    stale_text.add(content.strip().casefold())
+                continue
+            if (not refs and not message.get("source_references")
+                    and (suspects.intersection(_history_literals(content))
+                         or any(old in content.casefold() for old in stale_text))):
+                continue
+        # Never pull in older turns to fill holes created by filtering.
+        if turn >= len(turns) - window:
+            reviewed.append((message, refs))
+    return reviewed
+
+
+def verify_history_fact_refs(current_facts, refs):
+    """Recheck the exact historical revisions actually admitted to the prompt."""
+    if refs:
+        versions = _history_fact_versions(current_facts)
+        if any(versions.get(source) != value for source, value in refs.items()):
+            raise ChatBoundaryError(
+                "Durable fact history unavailable: a cited fact changed during the request. Retry with current memory.")
+
+
 def _structured_answer_refs(citations, evidence, current_facts):
     """Return selected rows or None on any invalid citation. No text parsing."""
     if type(citations) is not list or len(citations) > EVIDENCE_ITEM_CAP:

@@ -4674,6 +4674,7 @@ class ConversationStore:
         memory_bundle: Optional[Mapping[str, Any]] = None,
         system_text: str = "",
         budget_tokens: Optional[int] = None,
+        current_facts=None,
     ) -> Dict[str, Any]:
         """Bounded context for Ollama: checkpoint + recent messages within budget."""
         budget = int(budget_tokens or configured_context_budget_tokens())
@@ -4725,9 +4726,11 @@ class ConversationStore:
         else:
             base += estimate_tokens(_canonical({"constraints": constraints}))
         remaining = max(0, usable - base)
-        for msg in reversed(messages):
-            if msg.get("role") not in {"user", "assistant"}:
-                continue
+        from project_guardian.local_memory_chat import review_fact_history
+        reviewed = review_fact_history(messages, current_facts,
+                                       window=MAX_RECENT_RAW_MESSAGES, bundle=memory_bundle)
+        history_fact_refs = {}
+        for msg, refs in reversed(reviewed):
             piece = {"role": str(msg["role"]), "content": str(msg.get("content") or "")[:1500]}
             cost = estimate_tokens(piece["content"]) + 4
             if cost > remaining and recent:
@@ -4736,8 +4739,10 @@ class ConversationStore:
                 # Keep a truncated last message rather than inventing content.
                 piece["content"] = piece["content"][: max(40, remaining * CHARS_PER_TOKEN)]
                 recent.append(piece)
+                history_fact_refs.update(refs)
                 break
             recent.append(piece)
+            history_fact_refs.update(refs)
             remaining -= cost
             if len(recent) >= MAX_RECENT_RAW_MESSAGES:
                 break
@@ -4786,6 +4791,7 @@ class ConversationStore:
             "usable_tokens": usable,
             "estimated_tokens": usable - remaining,
             "recent_conversation": recent,
+            "history_fact_refs": history_fact_refs,
             "checkpoint": facing_checkpoint,
             "operator_task_state": operator_task,
             "continuity_note": continuity_note,

@@ -594,15 +594,16 @@ class GoalFidelity(unittest.TestCase):
         self.enable_real_admission()
         request = self.scope["request"]
         from project_guardian import local_documents_search as docs_module
-        for count, long_body in ((6, False), (7, False), (12, False), (12, True)):
-            with self.subTest(count=count, long_body=long_body):
-                directory = self.root / ("range-" + str(count) + ("-long" if long_body else ""))
+        for count, long_body in ((6, ""), (7, ""), (12, ""), (12, "abcdefghij"*23),
+                                 (12, "\u65e5"*60), (12, "\u00e9"*60), (7, "\u00e9"*150)):
+            with self.subTest(count=count, chars=len(long_body), kind=long_body[:1]):
+                directory = self.root / ("range-" + str(count) + "-" + str(len(long_body)) + "-" + str(ord(long_body[0]) if long_body else 0))
                 directory.mkdir()
                 # A requirement and its path occur only in the last match.
                 paths = [directory / f"source-{n:02}.txt" for n in range(count)]
                 for n, path in enumerate(paths):
                     path.write_text("  lesson " + ("required phrase" if n == count - 1 else "ordinary")
-                                    + (" " + "abcdefghij"*23 if long_body else "") + "  \n",
+                                    + (" " + long_body if long_body else "") + "  \n",
                                     encoding="utf-8")
                 (directory / "review.txt").write_text("Review task", encoding="utf-8")
                 goal = "Read all lesson matches then review"
@@ -625,11 +626,20 @@ class GoalFidelity(unittest.TestCase):
                 grants = {"authorize_documents_search": True, "authorize_record_completion": True,
                           "documents_folder": str(directory)}
                 result = call("api_execute_task_step", root, **grants)
+                self.assertIsInstance(result, dict, result)
                 self.assertTrue(result["verified"])
                 self.assertEqual(result["receipt"]["match_count"], count)
+                self.assertLessEqual(len(self.continuity._canonical(json.loads(self.store._checkpoint_path(cid).read_text(encoding="utf-8"))).encode("utf-8")),
+                                     self.continuity.MAX_CHECKPOINT_BYTES)
+                self.assertFalse(list(self.root.rglob("*.pending.json")))
                 step = result["conversation"]["task_steps"][0]
                 self.assertEqual(len(step["result_reference"]["excerpts"]), 6)
-                self.assertEqual(len(step["execution_history"][-1].get("verification_tail", [])), count - 6)
+                proof = step["execution_history"][-1].get("verification_tail")
+                if count > 6:
+                    self.assertEqual(len(proof), 3)
+                    self.assertEqual(len(proof[0]), count - 6)
+                else:
+                    self.assertIsNone(proof)
                 facing = self.store._model_facing_checkpoint(result["checkpoint"])
                 self.assertNotIn("verification_tail", facing["task_steps"][0]["execution_history"][-1])
                 replay = {**grants, "expected_revision": result["checkpoint"]["revision"] - 1,
@@ -649,8 +659,9 @@ class GoalFidelity(unittest.TestCase):
                         if kind == "missing":
                             row.pop("verification_tail")
                         else:
-                            row["verification_tail"][-1][2] += " changed"
-                        with patch.object(docs_module, "verify_document_matches", side_effect=AssertionError("invalid proof read")):
+                            row["verification_tail"][0][-1] = "review.txt"
+                        with patch.object(docs_module, "verify_document_matches", side_effect=AssertionError("invalid proof read")), \
+                             patch.object(docs_module, "reconstruct_document_tail", side_effect=AssertionError("invalid manifest read")):
                             check = self.store._current_evidence_checker(damaged, authorize_documents_search=True,
                                                                         documents_folder=str(directory))
                             self.assertFalse(check(root))
@@ -662,9 +673,14 @@ class GoalFidelity(unittest.TestCase):
                 self.assertFalse(same["executed"])
                 self.assertEqual(before, self.snapshot())
                 if long_body:
-                    # Near-maximal excerpt sizes also fit the original budget
-                    # for an initial receipt and an authorized dependent.
-                    self.assertTrue(call("api_execute_task_step", child, **grants)["verified"])
+                    # Near-maximal and multilingual excerpts must also fit
+                    # the existing budget for initial and dependent receipts.
+                    dependent = call("api_execute_task_step", child, **grants)
+                    self.assertIsInstance(dependent, dict, dependent)
+                    self.assertTrue(dependent["verified"])
+                    self.assertLessEqual(len(self.continuity._canonical(json.loads(self.store._checkpoint_path(cid).read_text(encoding="utf-8"))).encode("utf-8")),
+                                         self.continuity.MAX_CHECKPOINT_BYTES)
+                    self.assertFalse(list(self.root.rglob("*.pending.json")))
                     continue
                 # A late match, beyond the presentation excerpt cap, gets edited.
                 if count == 7:
@@ -681,3 +697,41 @@ class GoalFidelity(unittest.TestCase):
                 self.assertIsInstance(again, dict, again)
                 self.assertTrue(again["verified"])
                 self.assertTrue(call("api_execute_task_step", child, **grants)["verified"])
+
+    def test_scoped_tail_reconstructs_shared_file_and_match_kinds(self):
+        from project_guardian import local_documents_search as docs_module
+        directory = self.root / "scope"
+        directory.mkdir()
+        shared = directory / "needle.txt"
+        shared.write_text("\n".join("needle item " + str(i) for i in range(16)), encoding="utf-8")
+        unrelated = directory / "other.txt"
+        unrelated.write_text("Unrelated private synthetic source", encoding="utf-8")
+        captured = docs_module.search_local_documents(str(directory), "needle", authorize_search=True)["matches"]
+        self.assertEqual(len(captured), 12)
+        self.assertEqual(captured[0]["match_kind"], "filename")
+        self.assertTrue(all(hit["relative_path"] == "needle.txt" for hit in captured))
+        paths = ["needle.txt"]
+        original_read = docs_module._read_bounded
+        reads = []
+        def read(path, limit):
+            reads.append(path)
+            self.assertEqual(path, shared)
+            self.assertLessEqual(limit, docs_module.DEFAULT_MAX_FILE_BYTES)
+            return original_read(path, limit)
+        with patch.object(docs_module.os, "scandir", side_effect=AssertionError("unexpected traversal")), \
+             patch.object(docs_module, "_read_bounded", side_effect=read):
+            with self.assertRaises(docs_module.DocumentSearchError):
+                docs_module.reconstruct_document_tail(str(directory), "needle", captured[:6],
+                    paths, count=6, authorize_search=False)
+            self.assertEqual(reads, [])
+            rebuilt = docs_module.reconstruct_document_tail(str(directory), "needle", captured[:6],
+                paths, count=6, authorize_search=True)
+            self.assertEqual(rebuilt, captured[6:])
+            self.assertEqual(reads, [shared])
+        # A deterministic token fallback uses the same shared matcher.
+        token_file = directory / "tokens.txt"
+        token_file.write_text("alpha value beta", encoding="utf-8")
+        token = docs_module.search_local_documents(str(directory), "alpha beta", authorize_search=True)["matches"]
+        self.assertEqual(token[0]["match_kind"], "token_and")
+        self.assertEqual(docs_module.reconstruct_document_tail(str(directory), "alpha beta", [],
+                         ["tokens.txt"], count=1, authorize_search=True), token)

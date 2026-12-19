@@ -191,6 +191,131 @@ def _read_bounded(path: Path, limit: int) -> bytes:
         return stream.read(limit + 1)
 
 
+def _matches_in_source(
+    entry_path: Path, rel: str, data: bytes, text: str, q: str, *,
+    max_matches: int, max_excerpt_chars: int,
+) -> List[Dict[str, Any]]:
+    """Shared deterministic excerpt generation for search and scoped recheck."""
+    matches: List[Dict[str, Any]] = []
+    query_l = q.casefold()
+    name_hit = query_l in entry_path.name.casefold()
+    # Filename match counts as a hit with first lines as excerpt.
+    if name_hit and len(matches) < max_matches:
+        lines = text.splitlines() or [""]
+        excerpt = _excerpt_around("\n".join(lines[:8]), 0, min(120, len(text)), limit=max_excerpt_chars)
+        matches.append(
+            {
+                "relative_path": rel,
+                "filename": entry_path.name,
+                "match_kind": "filename",
+                "line": 1,
+                "excerpt": excerpt,
+                "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+                "source_sha256": hashlib.sha256(data).hexdigest(),
+            }
+        )
+    # Literal phrase matches (case-insensitive). Include nearby lines so
+    # cost/brand context on adjacent lines remains available to the model.
+    lines = text.splitlines()
+    text_l = text.casefold()
+    phrase_hits = 0
+    for line_no, line in enumerate(lines, start=1):
+        if len(matches) >= max_matches:
+            break
+        idx = line.casefold().find(query_l)
+        if idx < 0:
+            continue
+        phrase_hits += 1
+        # Keep nearby labeled fields available for structured extraction.
+        lo = max(0, line_no - 5)
+        hi = min(len(lines), line_no + 5)
+        window = "\n".join(lines[lo:hi])
+        widx = window.casefold().find(query_l)
+        if widx < 0:
+            widx = 0
+            wend = min(len(window), max_excerpt_chars)
+        else:
+            wend = widx + len(q)
+        excerpt = _excerpt_around(window, widx, wend, limit=max_excerpt_chars)
+        matches.append(
+            {
+                "relative_path": rel,
+                "filename": entry_path.name,
+                "match_kind": "text",
+                "line": line_no,
+                "excerpt": excerpt,
+                "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+                "source_sha256": hashlib.sha256(data).hexdigest(),
+            }
+        )
+    # Deterministic multi-token fallback (still literal, not semantic):
+    # drop stopwords, then require all remaining contentful tokens in-file.
+    if phrase_hits == 0 and not name_hit and len(matches) < max_matches:
+        stop = {
+            "the",
+            "and",
+            "for",
+            "that",
+            "with",
+            "from",
+            "this",
+            "have",
+            "used",
+            "find",
+            "tell",
+            "me",
+            "previous",
+            "using",
+            "about",
+            "what",
+            "which",
+            "into",
+            "were",
+            "was",
+            "are",
+            "is",
+        }
+        tokens = [
+            t
+            for t in re.findall(r"[a-z0-9][a-z0-9.\-]{2,}", query_l)
+            if t not in stop
+        ]
+        tokens = list(dict.fromkeys(tokens))[:8]
+        # Prefer longer distinctive tokens when many remain.
+        if len(tokens) > 5:
+            tokens = sorted(tokens, key=len, reverse=True)[:5]
+        if len(tokens) >= 2 and all(t in text_l for t in tokens):
+            # Anchor excerpt on the longest token occurrence.
+            anchor = max(tokens, key=len)
+            line_no = 1
+            for i, line in enumerate(lines, start=1):
+                if anchor in line.casefold():
+                    line_no = i
+                    break
+            lo = max(0, line_no - 5)
+            hi = min(len(lines), line_no + 5)
+            window = "\n".join(lines[lo:hi])
+            widx = window.casefold().find(anchor)
+            if widx < 0:
+                widx = 0
+                wend = min(len(window), max_excerpt_chars)
+            else:
+                wend = widx + len(anchor)
+            excerpt = _excerpt_around(window, widx, wend, limit=max_excerpt_chars)
+            matches.append(
+                {
+                    "relative_path": rel,
+                    "filename": entry_path.name,
+                    "match_kind": "token_and",
+                    "line": line_no,
+                    "excerpt": excerpt,
+                    "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+                    "source_sha256": hashlib.sha256(data).hexdigest(),
+                }
+            )
+    return matches
+
+
 def search_local_documents(
     folder: str,
     query: str,
@@ -301,121 +426,11 @@ def search_local_documents(
                     skipped.append({"path": _safe_relative(root, entry_path), "reason": "decode_failed"})
                     continue
             rel = _safe_relative(root, entry_path)
-            name_hit = query_l in entry_path.name.casefold()
-            # Filename match counts as a hit with first lines as excerpt.
-            if name_hit and len(matches) < lim.max_matches:
-                lines = text.splitlines() or [""]
-                excerpt = _excerpt_around("\n".join(lines[:8]), 0, min(120, len(text)), limit=lim.max_excerpt_chars)
-                matches.append(
-                    {
-                        "relative_path": rel,
-                        "filename": entry_path.name,
-                        "match_kind": "filename",
-                        "line": 1,
-                        "excerpt": excerpt,
-                        "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
-                        "source_sha256": hashlib.sha256(data).hexdigest(),
-                    }
-                )
-            # Literal phrase matches (case-insensitive). Include nearby lines so
-            # cost/brand context on adjacent lines remains available to the model.
-            lines = text.splitlines()
-            text_l = text.casefold()
-            phrase_hits = 0
-            for line_no, line in enumerate(lines, start=1):
-                if len(matches) >= lim.max_matches:
-                    break
-                idx = line.casefold().find(query_l)
-                if idx < 0:
-                    continue
-                phrase_hits += 1
-                # Keep nearby labeled fields available for structured extraction.
-                lo = max(0, line_no - 5)
-                hi = min(len(lines), line_no + 5)
-                window = "\n".join(lines[lo:hi])
-                widx = window.casefold().find(query_l)
-                if widx < 0:
-                    widx = 0
-                    wend = min(len(window), lim.max_excerpt_chars)
-                else:
-                    wend = widx + len(q)
-                excerpt = _excerpt_around(window, widx, wend, limit=lim.max_excerpt_chars)
-                matches.append(
-                    {
-                        "relative_path": rel,
-                        "filename": entry_path.name,
-                        "match_kind": "text",
-                        "line": line_no,
-                        "excerpt": excerpt,
-                        "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
-                        "source_sha256": hashlib.sha256(data).hexdigest(),
-                    }
-                )
-            # Deterministic multi-token fallback (still literal, not semantic):
-            # drop stopwords, then require all remaining contentful tokens in-file.
-            if phrase_hits == 0 and not name_hit and len(matches) < lim.max_matches:
-                stop = {
-                    "the",
-                    "and",
-                    "for",
-                    "that",
-                    "with",
-                    "from",
-                    "this",
-                    "have",
-                    "used",
-                    "find",
-                    "tell",
-                    "me",
-                    "previous",
-                    "using",
-                    "about",
-                    "what",
-                    "which",
-                    "into",
-                    "were",
-                    "was",
-                    "are",
-                    "is",
-                }
-                tokens = [
-                    t
-                    for t in re.findall(r"[a-z0-9][a-z0-9.\-]{2,}", query_l)
-                    if t not in stop
-                ]
-                tokens = list(dict.fromkeys(tokens))[:8]
-                # Prefer longer distinctive tokens when many remain.
-                if len(tokens) > 5:
-                    tokens = sorted(tokens, key=len, reverse=True)[:5]
-                if len(tokens) >= 2 and all(t in text_l for t in tokens):
-                    # Anchor excerpt on the longest token occurrence.
-                    anchor = max(tokens, key=len)
-                    line_no = 1
-                    for i, line in enumerate(lines, start=1):
-                        if anchor in line.casefold():
-                            line_no = i
-                            break
-                    lo = max(0, line_no - 5)
-                    hi = min(len(lines), line_no + 5)
-                    window = "\n".join(lines[lo:hi])
-                    widx = window.casefold().find(anchor)
-                    if widx < 0:
-                        widx = 0
-                        wend = min(len(window), lim.max_excerpt_chars)
-                    else:
-                        wend = widx + len(anchor)
-                    excerpt = _excerpt_around(window, widx, wend, limit=lim.max_excerpt_chars)
-                    matches.append(
-                        {
-                            "relative_path": rel,
-                            "filename": entry_path.name,
-                            "match_kind": "token_and",
-                            "line": line_no,
-                            "excerpt": excerpt,
-                            "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
-                            "source_sha256": hashlib.sha256(data).hexdigest(),
-                        }
-                    )
+            matches.extend(_matches_in_source(
+                entry_path, rel, data, text, q,
+                max_matches=lim.max_matches - len(matches),
+                max_excerpt_chars=lim.max_excerpt_chars,
+            ))
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     receipt_id = "dsearch_" + uuid.uuid4().hex[:16]
@@ -614,6 +629,69 @@ def verify_document_matches(
         "folder_fingerprint": hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16],
         "matches": safe_matches,
     }
+
+
+def reconstruct_document_tail(
+    folder: str, query: str, prefix: Sequence[Mapping[str, Any]],
+    paths: Sequence[str], *, count: int, authorize_search: bool,
+) -> List[Dict[str, Any]]:
+    """Rebuild only the captured tail sources; never traverse the folder.
+
+    The caller must check the saved manifest commitment before this call and
+    compare the reconstructed match commitment before accepting evidence.
+    """
+    if authorize_search is not True:
+        raise DocumentSearchError("document search not authorized for this request")
+    if (not isinstance(query, str) or not query.strip() or len(query.strip()) > 200
+            or not isinstance(prefix, (list, tuple)) or len(prefix) > 6
+            or any(not isinstance(hit, Mapping) for hit in prefix)
+            or type(count) is not int or not 1 <= count <= DEFAULT_MAX_MATCHES - len(prefix)
+            or not isinstance(paths, (list, tuple)) or not 1 <= len(paths) <= count
+            or any(not isinstance(rel, str) or not rel.strip() or "\x00" in rel for rel in paths)
+            or len(set(paths)) != len(paths)):
+        raise DocumentSearchError("invalid retained match sources")
+    root = resolve_authorized_root(folder)
+    q = query.strip()
+    prior_counts: Dict[str, int] = {}
+    for hit in prefix:
+        rel = hit.get("relative_path")
+        if not isinstance(rel, str):
+            raise DocumentSearchError("invalid retained prefix source")
+        prior_counts[rel] = prior_counts.get(rel, 0) + 1
+    matches: List[Dict[str, Any]] = []
+    bytes_read = 0
+    for rel in paths:
+        relative = Path(rel)
+        if relative.anchor or not relative.parts or ".." in relative.parts:
+            raise DocumentSearchError("invalid relative_path in match")
+        src = root / relative
+        _require_source_path(root, src)
+        if src.suffix.casefold() not in SUPPORTED_EXTENSIONS:
+            raise DocumentSearchError("unsupported source type during verification")
+        remaining = min(DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_TOTAL_BYTES - bytes_read)
+        if remaining <= 0:
+            raise DocumentSearchError("source verification byte budget exhausted")
+        try:
+            data = _read_bounded(src, remaining)
+        except OSError as exc:
+            raise DocumentSearchError("could not re-read source for verification") from exc
+        if len(data) > remaining or b"\x00" in data:
+            raise DocumentSearchError("source exceeds limit or is binary during verification")
+        bytes_read += len(data)
+        skip = prior_counts.get(rel, 0)
+        needed = count - len(matches)
+        if needed <= 0:
+            raise DocumentSearchError("unexpected extra retained source")
+        batch = _matches_in_source(
+            src, _safe_relative(root, src), data, data.decode("utf-8", errors="replace"), q,
+            max_matches=skip + needed, max_excerpt_chars=DEFAULT_MAX_EXCERPT_CHARS,
+        )[skip:]
+        if not batch:
+            raise DocumentSearchError("retained match source no longer contributes evidence")
+        matches.extend(batch)
+    if len(matches) != count:
+        raise DocumentSearchError("retained match count differs from captured evidence")
+    return matches
 
 
 def meets_evidence_criteria(

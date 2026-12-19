@@ -73,7 +73,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from project_guardian.review_queue import ReviewQueue, ReviewRequest
-from project_guardian.approval_store import ApprovalStore
+from project_guardian.approval_store import ApprovalStore, ApprovalHistoryUnavailable
 from project_guardian.eai_safety import EAISafetyFramework, load_eai_safety_config
 
 # Initialize FastAPI app
@@ -757,6 +757,8 @@ async def review_detail(request: Request, request_id: str):
     approval = None
     try:
         approval = approval_store.get_approval(request_id)
+    except ApprovalHistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Approval history unavailable; restore verified history before retrying") from exc
     except Exception:
         # Approval store read failed - continue without approval info
         pass
@@ -820,6 +822,8 @@ async def approve_review(request_id: str, notes: str = Form(""), approver: str =
         })
     except HTTPException:
         raise
+    except ApprovalHistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Approval history unavailable; restore verified history before retrying") from exc
     except Exception as e:
         raise HTTPException(status_code=500, detail="Error approving request") from e
 
@@ -870,6 +874,8 @@ async def deny_review(request_id: str, notes: str = Form(""), approver: str = Fo
         })
     except HTTPException:
         raise
+    except ApprovalHistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Approval history unavailable; restore verified history before retrying") from exc
     except Exception as e:
         raise HTTPException(status_code=500, detail="Error denying request") from e
 

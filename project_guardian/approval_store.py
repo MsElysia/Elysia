@@ -4,10 +4,24 @@
 
 import json
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Optional
 from dataclasses import dataclass, asdict
+
+
+class ApprovalHistoryUnavailable(RuntimeError):
+    """The authoritative approval history cannot be safely read or extended."""
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate approval history field")
+        result[key] = value
+    return result
 
 
 @dataclass
@@ -52,16 +66,47 @@ class ApprovalStore:
         self.store_file = Path(store_file)
         self.store_file.parent.mkdir(parents=True, exist_ok=True)
     
+    @staticmethod
+    def _validate_store(store: Any) -> None:
+        """Validate the entire authoritative map, not just the requested ID."""
+        if not isinstance(store, dict):
+            raise ValueError("Invalid approval history map")
+        for request_id, data in store.items():
+            if not isinstance(request_id, str) or not request_id.strip() or not isinstance(data, dict):
+                raise ValueError("Invalid approval history identity")
+            record = ApprovalRecord.from_dict(data)
+            if (record.request_id != request_id or type(record.approved) is not bool
+                    or not isinstance(record.timestamp, str) or not record.timestamp.strip()
+                    or not isinstance(record.approver, str) or not record.approver.strip()
+                    or not isinstance(record.notes, str)
+                    or not isinstance(record.context_hash, str)):
+                raise ValueError("Invalid approval history record")
+            datetime.fromisoformat(record.timestamp)
+            if record.approved:
+                if not re.fullmatch(r"[0-9a-f]{16}", record.context_hash):
+                    raise ValueError("Invalid approval context binding")
+            elif record.context_hash != "":
+                raise ValueError("Invalid denial context binding")
+
     def _load_store(self) -> Dict[str, Dict[str, Any]]:
-        """Load approval store from file"""
-        if not self.store_file.exists():
-            return {}
-        
+        """Read complete history; only an actually absent file is empty."""
         try:
             with open(self.store_file, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
-            return {}
+                store = json.load(f, object_pairs_hook=_unique_json_object)
+            self._validate_store(store)
+            return store
+        except FileNotFoundError as exc:
+            # A dangling file entry is not a new empty store. Do not rely on
+            # exists(), which may also mask an inaccessible destination.
+            try:
+                self.store_file.lstat()
+            except FileNotFoundError:
+                return {}
+            except OSError as inspection_error:
+                raise ApprovalHistoryUnavailable("Approval history unavailable") from inspection_error
+            raise ApprovalHistoryUnavailable("Approval history unavailable") from exc
+        except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as exc:
+            raise ApprovalHistoryUnavailable("Approval history unavailable") from exc
     
     def _save_store(self, store: Dict[str, Dict[str, Any]]) -> None:
         """
@@ -73,6 +118,7 @@ class ApprovalStore:
         Note: Single-writer assumption - no file locking implemented.
         For multi-writer scenarios, add file locking (e.g., fcntl on Unix, msvcrt on Windows).
         """
+        self._validate_store(store)
         tmp_file = self.store_file.with_suffix('.tmp')
         
         # Write to temporary file
@@ -177,7 +223,10 @@ class ApprovalStore:
         Returns:
             True if approved and context matches, False otherwise
         """
-        store = self._load_store()
+        try:
+            store = self._load_store()
+        except ApprovalHistoryUnavailable:
+            return False
         if not isinstance(request_id, str) or not request_id.strip() or not isinstance(store, dict):
             return False
         record_data = store.get(request_id)
@@ -209,7 +258,8 @@ class ApprovalStore:
             request_id: Request ID to look up
             
         Returns:
-            ApprovalRecord or None if not found
+            ApprovalRecord or None if not found; raises ApprovalHistoryUnavailable
+            if authoritative history cannot be read
         """
         store = self._load_store()
         

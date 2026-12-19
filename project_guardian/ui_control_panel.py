@@ -5827,6 +5827,31 @@ class UIControlPanel:
                     constraints = stored_constraints
             except CompositionError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
+            # Independent review/preview is not integrated into this route.
+            # Never silently downgrade an explicit opt-in to an ordinary plan
+            # or let a caller-selected checker imply an additional model call.
+            review_flags = ("run_local_reviews", "preview_review_prompts")
+            checker = data.get("checker_model")
+            if (any(name in data and type(data[name]) is not bool for name in review_flags)
+                    or (checker is not None and not isinstance(checker, str))):
+                return jsonify({
+                    "success": False,
+                    "error": "invalid_plan_review_options",
+                    "detail": "Review flags must be booleans and checker_model must be a string or null.",
+                    "review_status": "invalid_options",
+                    "review_calls": 0,
+                    "authorization_granted": False,
+                }), 400
+            if any(data.get(name) is True for name in review_flags) or (checker and checker.strip()):
+                return jsonify({
+                    "success": False,
+                    "error": "local_plan_review_unsupported",
+                    "detail": "Independent local plan review and review prompt previews are not available. "
+                              "Retry without review options for an ordinary single-model proposal.",
+                    "review_status": "unsupported",
+                    "review_calls": 0,
+                    "authorization_granted": False,
+                }), 400
             capabilities = list_composable_capabilities()
             model_name = configured_local_model_name()
             if not model_name:

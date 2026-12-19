@@ -599,6 +599,26 @@ class MemoryCore:
         print("[Guardian Memory] All memories cleared.")
         
 
+    def _admit_primary_paths(self):
+        """Preflight the lexical primary and cooperating lock before disk access.
+
+        Do not resolve the path first: that would hide an existing redirected
+        ancestor. Reuse the contained runtime guard for reparse points, file
+        types and hard links. This is not a hostile concurrent filesystem fence.
+        """
+        if __package__:
+            from .contained_startup import admit_runtime_storage_path
+        else:
+            from contained_startup import admit_runtime_storage_path
+
+        primary = admit_runtime_storage_path(self.filepath, directory=False)
+        if os.path.normcase(str(primary)) != os.path.normcase(os.path.abspath(self.filepath)):
+            raise RuntimeError("MemoryCore primary path must resolve lexically")
+        lock = admit_runtime_storage_path(
+            str(primary) + ".memorycore.lock", directory=False
+        )
+        return primary, lock
+
     @contextmanager
     def _primary_process_lock(self):
         """Bounded OS sidecar lock for all cooperating Elysia MemoryCore writers.
@@ -611,14 +631,14 @@ class MemoryCore:
         import stat
         import time
 
-        lock_path = os.path.normcase(os.path.realpath(os.path.abspath(self.filepath))) + ".memorycore.lock"
         fd = None
         acquired = False
         windows = os.name == "nt"
         try:
-            if os.path.islink(self.filepath):
-                raise RuntimeError("MemoryCore primary symlink is not a safe write target")
+            _primary, lock = self._admit_primary_paths()
+            lock_path = os.path.normcase(str(lock))
             os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            self._admit_primary_paths()
             flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
             nofollow = getattr(os, "O_NOFOLLOW", 0)
             try:
@@ -659,6 +679,7 @@ class MemoryCore:
                         raise TimeoutError("MemoryCore process lock timed out") from exc
                     time.sleep(0.025)
             check_sidecar_identity()
+            self._admit_primary_paths()
         except Exception as exc:
             if fd is not None:
                 os.close(fd)
@@ -684,9 +705,10 @@ class MemoryCore:
 
     def _current_primary_digest(self) -> Optional[bytes]:
         """Hash exact primary bytes, distinguishing missing from unreadable."""
+        primary, _lock = self._admit_primary_paths()
         try:
             digest = hashlib.sha256()
-            with open(self.filepath, "rb") as source:
+            with open(primary, "rb") as source:
                 for block in iter(lambda: source.read(1024 * 1024), b""):
                     digest.update(block)
             return digest.digest()
@@ -698,7 +720,8 @@ class MemoryCore:
 
         Caller holds the existing instance/save and OS sidecar locks.
         """
-        with open(self.filepath, "rb") as source:
+        primary, _lock = self._admit_primary_paths()
+        with open(primary, "rb") as source:
             raw = source.read()
         decoded = json.loads(raw.decode("utf-8"))
         if not isinstance(decoded, list) or any(not isinstance(x, dict) for x in decoded):

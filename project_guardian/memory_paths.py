@@ -69,7 +69,9 @@ def resolve_memory_paths(
     # Normalize to absolute path
     p = Path(resolved)
     if not p.is_absolute():
-        p = (proj / p).resolve()
+        # Keep the configured lexical path so MemoryCore can admit every
+        # component before following an existing link or reparse point.
+        p = (proj / p).absolute()
     # Preserve forward slashes for /tmp etc on Windows when input was path-like
     resolved = str(p)
 

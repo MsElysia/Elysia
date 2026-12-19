@@ -920,8 +920,9 @@ class ConversationStore:
             ExtractionError, aggregate_record_line_items,
         )
         from project_guardian.local_documents_search import (
-            DEFAULT_MAX_EXCERPT_CHARS, DEFAULT_MAX_MATCHES, DocumentSearchError, folder_fingerprint,
-            meets_evidence_criteria, reconstruct_document_tail, verify_document_matches,
+            DEFAULT_MAX_EXCERPT_CHARS, DEFAULT_MAX_MATCHES, DocumentSearchError,
+            expand_document_reference_excerpts, expand_document_tail_paths, folder_fingerprint, meets_evidence_criteria,
+            reconstruct_document_tail, verify_document_matches,
         )
 
         by_id = {s["step_id"]: s for s in steps}
@@ -932,13 +933,14 @@ class ConversationStore:
                     or not isinstance(documents_folder, str) or not documents_folder.strip()):
                 return False
             ref = step.get("result_reference") or {}
-            excerpts = ref.get("excerpts")
+            stored_excerpts = ref.get("excerpts")
             tail = history.get("verification_tail")
             count = ref.get("match_count")
             if (type(count) is not int or not 1 <= count <= DEFAULT_MAX_MATCHES
-                    or not isinstance(excerpts, list) or len(excerpts) != min(6, count)):
+                    or not isinstance(stored_excerpts, list) or len(stored_excerpts) != min(6, count)):
                 return False
             try:
+                excerpts = expand_document_reference_excerpts(ref)
                 identity = folder_fingerprint(documents_folder)
                 if (identity != ref.get("folder_fingerprint")
                         or any(not isinstance(hit, dict)
@@ -956,14 +958,19 @@ class ConversationStore:
                     # folder-bound manifest digest].
                     if not isinstance(tail, list) or len(tail) != 3:
                         return False
-                    paths, matches_sha256, manifest_sha256 = tail
+                    path_payload, matches_sha256, manifest_sha256 = tail
+                    paths = expand_document_tail_paths(path_payload)
                     if (not isinstance(paths, list)
                             or not 1 <= len(paths) <= count - 6
                             or not all(isinstance(path, str) for path in paths)
                             or not isinstance(matches_sha256, str)
                             or re.fullmatch(r"[A-Za-z0-9_-]{43}", matches_sha256) is None):
                         return False
-                    proof = _compact_document_digest([identity, paths, matches_sha256])
+                    # New compact references bind their exact prefix rows and
+                    # common scope to the same manifest, without another digest.
+                    proof = _compact_document_digest(
+                        [identity, ref["folder_label"], stored_excerpts, paths, matches_sha256]
+                        if "excerpt_format" in ref else [identity, paths, matches_sha256])
                     if manifest_sha256 != proof:
                         return False
                     rebuilt = reconstruct_document_tail(
@@ -2029,7 +2036,8 @@ class ConversationStore:
             folder_fingerprint,
             meets_evidence_criteria,
             search_local_documents,
-            verify_document_matches,
+            verify_document_matches, SHARED_EXCERPT_FORMAT, compact_document_excerpt,
+            compact_document_tail_paths,
         )
         from project_guardian.capability_composition import (
             CAPABILITY_AGGREGATE,
@@ -2438,18 +2446,18 @@ class ConversationStore:
                         "excerpt": m["excerpt"],
                         "excerpt_sha256": m["excerpt_sha256"],
                         "source_sha256": m["source_sha256"],
-                        "folder_fingerprint": verified["folder_fingerprint"],
                     }
-                    bounded_excerpts.append({
-                        **hit, "filename": m["filename"],
-                        "folder_label": verified["folder_label"],
-                    })
+                    if len(matches) <= 6:
+                        hit.update(filename=m["filename"], folder_label=verified["folder_label"],
+                                   folder_fingerprint=verified["folder_fingerprint"])
+                    bounded_excerpts.append(compact_document_excerpt(hit) if len(matches) > 6 else hit)
                 verification_tail = None
                 if len(matches) > 6:
                     paths = list(dict.fromkeys(m["relative_path"] for m in matches[6:]))
                     matches_sha256 = _document_tail_digest(matches[6:])
-                    verification_tail = [paths, matches_sha256, _compact_document_digest(
-                        [verified["folder_fingerprint"], paths, matches_sha256])]
+                    verification_tail = [compact_document_tail_paths(paths), matches_sha256, _compact_document_digest(
+                        [verified["folder_fingerprint"], verified["folder_label"],
+                         bounded_excerpts, paths, matches_sha256])]
                 receipt = {
                     "execution_id": execution_id,
                     "step_id": step_id,
@@ -2487,6 +2495,7 @@ class ConversationStore:
                     "result_type": "material_amount_usd" if amount_usd else "document_evidence",
                     "currency": "USD" if amount_usd else None,
                     "excerpts": bounded_excerpts,
+                    **({"excerpt_format": SHARED_EXCERPT_FORMAT} if verification_tail else {}),
                     "stale": False,
                 }
                 history_entry = {
@@ -4794,6 +4803,35 @@ class ConversationStore:
         return body
 
     def _model_facing_checkpoint(self, checkpoint: Mapping[str, Any]) -> Dict[str, Any]:
+        # Keep the prior readable excerpt/provenance projection, never send
+        # encoded storage data or verification-only tail evidence to a model.
+        from project_guardian.local_documents_search import (
+            DocumentSearchError, expand_document_reference_excerpts,
+        )
+        def readable_reference(ref):
+            if not isinstance(ref, dict) or "excerpt_format" not in ref:
+                return ref
+            readable = {k: v for k, v in ref.items() if k != "excerpt_format"}
+            try:
+                readable["excerpts"] = expand_document_reference_excerpts(ref)
+            except DocumentSearchError:
+                readable.update(excerpts=[], stale=True, stale_reason="invalid compact document evidence")
+            return readable
+
+        def readable_step(step):
+            result = {**step, "result_reference": readable_reference(step.get("result_reference"))}
+            history = []
+            for row in step.get("execution_history", []):
+                shown = {k: v for k, v in row.items()
+                         if k not in {"calculator_recovery", "verification_tail", "verification_tail_sha256"}}
+                prior = shown.get("prior_completion")
+                if isinstance(prior, dict):
+                    shown["prior_completion"] = {
+                        **prior, "result_reference": readable_reference(prior.get("result_reference"))}
+                history.append(shown)
+            result["execution_history"] = history
+            return result
+
         # Strip hashes/internal ids that are unnecessary for the model; keep provenance refs.
         return {
             "schema": SCHEMA_CHECKPOINT,
@@ -4806,12 +4844,7 @@ class ConversationStore:
             "completed_work": checkpoint.get("completed_work"),
             "outstanding_steps": checkpoint.get("outstanding_steps"),
             "task_steps": [
-                {**step, "execution_history": [
-                    {k: v for k, v in row.items()
-                     if k not in {"calculator_recovery", "verification_tail", "verification_tail_sha256"}}
-                    for row in step.get("execution_history", [])
-                ]}
-                for step in _normalize_task_steps(checkpoint.get("task_steps"))
+                readable_step(step) for step in _normalize_task_steps(checkpoint.get("task_steps"))
             ],
             "next_safe_action": checkpoint.get("next_safe_action"),
             "advancement_needs_review": bool(checkpoint.get("advancement_needs_review")),

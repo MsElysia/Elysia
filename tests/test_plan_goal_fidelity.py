@@ -637,11 +637,31 @@ class GoalFidelity(unittest.TestCase):
                 proof = step["execution_history"][-1].get("verification_tail")
                 if count > 6:
                     self.assertEqual(len(proof), 3)
-                    self.assertEqual(len(proof[0]), count - 6)
+                    self.assertEqual(len(docs_module.expand_document_tail_paths(proof[0])), count - 6)
+                    ref = step["result_reference"]
+                    self.assertEqual(ref["excerpt_format"], docs_module.SHARED_EXCERPT_FORMAT)
+                    # Persist scope only once; downstream evidence resolves
+                    # the same full fields, with no file I/O or new grant.
+                    from project_guardian.capability_composition import resolve_upstream_evidence
+                    with patch.object(docs_module, "_read_bounded", side_effect=AssertionError("display read")):
+                        expanded = resolve_upstream_evidence(result["conversation"]["task_steps"], root)["excerpts"]
+                    for stored, hit in zip(ref["excerpts"], expanded):
+                        common = {"relative_path", "line", "excerpt_sha256", "source_sha256"}
+                        self.assertIn(set(stored), (common | {"excerpt"}, common | {"excerpt_utf8"}))
+                        self.assertEqual(hit["folder_fingerprint"], ref["folder_fingerprint"])
+                        self.assertEqual(hit["folder_label"], ref["folder_label"])
+                        self.assertEqual(hit["filename"], stored["relative_path"].rsplit("/", 1)[-1])
+                        self.assertEqual({k: hit[k] for k in common}, {k: stored[k] for k in common})
+                        self.assertEqual(__import__("hashlib").sha256(hit["excerpt"].encode("utf-8")).hexdigest(),
+                                         stored["excerpt_sha256"])
                 else:
                     self.assertIsNone(proof)
+                    self.assertNotIn("excerpt_format", step["result_reference"])
                 facing = self.store._model_facing_checkpoint(result["checkpoint"])
                 self.assertNotIn("verification_tail", facing["task_steps"][0]["execution_history"][-1])
+                if count > 6:
+                    self.assertEqual(facing["task_steps"][0]["result_reference"]["excerpts"], expanded)
+                    self.assertNotIn("excerpt_format", facing["task_steps"][0]["result_reference"])
                 replay = {**grants, "expected_revision": result["checkpoint"]["revision"] - 1,
                           "execution_id": result["receipt"]["execution_id"]}
                 before = self.snapshot()
@@ -653,13 +673,23 @@ class GoalFidelity(unittest.TestCase):
                     # Missing tail or altered captured data cannot be accepted
                     # as a smaller successful receipt.
                     import copy
-                    for kind in ("missing", "tampered"):
+                    for kind in ("missing", "tampered", "prefix", "label", "format"):
                         damaged = copy.deepcopy(result["conversation"]["task_steps"])
                         row = damaged[0]["execution_history"][-1]
                         if kind == "missing":
                             row.pop("verification_tail")
+                        elif kind == "tampered":
+                            damaged_paths = list(docs_module.expand_document_tail_paths(row["verification_tail"][0]))
+                            damaged_paths[-1] = "review.txt"
+                            row["verification_tail"][0] = damaged_paths
+                        elif kind == "prefix":
+                            item = damaged[0]["result_reference"]["excerpts"][0]
+                            key = "excerpt" if "excerpt" in item else "excerpt_utf8"
+                            item[key] += " modified"
+                        elif kind == "label":
+                            damaged[0]["result_reference"]["folder_label"] = "changed"
                         else:
-                            row["verification_tail"][0][-1] = "review.txt"
+                            damaged[0]["result_reference"]["excerpt_format"] = "unknown"
                         with patch.object(docs_module, "verify_document_matches", side_effect=AssertionError("invalid proof read")), \
                              patch.object(docs_module, "reconstruct_document_tail", side_effect=AssertionError("invalid manifest read")):
                             check = self.store._current_evidence_checker(damaged, authorize_documents_search=True,
@@ -735,3 +765,113 @@ class GoalFidelity(unittest.TestCase):
         self.assertEqual(token[0]["match_kind"], "token_and")
         self.assertEqual(docs_module.reconstruct_document_tail(str(directory), "alpha beta", [],
                          ["tokens.txt"], count=1, authorize_search=True), token)
+
+    def test_supported_utf8_checkpoint_boundary(self):
+        self.enable_real_admission()
+        request = self.scope["request"]
+        # Independent TEST reproducers, ordinary valid source bodies.
+        cases = [
+            (12, "accented", "\u00e9" * 150, False),
+            (12, "japanese", ("点検記録：設備の状態、測定結果、確認事項を記録しました。 " * 5).strip(), False),
+            (12, "nested", "\u00e9" * 123, True),
+        ]
+        # Sweep the supported match range, several UTF-8 encodings and
+        # asymmetric nested paths, including dense near-boundary lengths.
+        cases.extend((count, "range", char * n, deep)
+                     for count in (7, 8, 10, 12)
+                     for char, n in (("x", 240), ("é", 125), ("é", 150), ("日", 125),
+                                     ("日", 145), ("😀", 65), ("😀", 75))
+                     for deep in (False, True))
+        cases.extend((12, "dense", "é" * n, deep)
+                     for n in range(105, 161, 2) for deep in (False, True))
+        for index, (count, kind, suffix, deep) in enumerate(cases):
+            with self.subTest(count=count, kind=kind, chars=len(suffix), deep=deep):
+                folder = self.root / ("b" + str(index))
+                folder.mkdir()
+                for i in range(count):
+                    source = folder / f"source_{i:02}.txt"
+                    if deep and i >= 6:
+                        source = folder / ("d"*60 + str(i)) / ("e"*60) / source.name
+                        source.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_text(f"CHECKLIST ENTRY {i}: " + suffix, encoding="utf-8")
+                (folder / "successor.txt").write_text("FOLLOWUP: independent notes.", encoding="utf-8")
+                objective = "Review checklist and followup"
+                cid = self.store.create(objective=objective)["conversation_id"]
+                request.method = "POST"
+                self.body = {"expected_revision": 0, "plan_context": {"objective": objective, "constraints": []},
+                             "validated_steps": [{**STEP, "expected_outcome": "Review checklist"},
+                                                 {**STEP, "expected_outcome": "Review followup", "depends_on": [0]}]}
+                initial = self.scope["api_conversation_task_state"](cid)
+                root, child = [s["step_id"] for s in initial["conversation"]["task_steps"]]
+                def call(route, sid, **fields):
+                    request.method = "POST"
+                    self.body = {"expected_revision": self.store.get(cid)["checkpoint_revision"], **fields}
+                    return self.scope[route](cid, sid)
+                self.assertTrue(call("api_bind_task_step", root, capability="local.documents.search",
+                    arguments={"query": "CHECKLIST ENTRY", "min_matches": count})["success"])
+                self.assertTrue(call("api_bind_task_step", child, capability="local.documents.search",
+                    arguments={"query": "FOLLOWUP", "min_matches": 1})["success"])
+                grants = {"authorize_documents_search": True, "authorize_record_completion": True,
+                          "documents_folder": str(folder)}
+                result = call("api_execute_task_step", root, **grants)
+                self.assertIsInstance(result, dict, result)
+                self.assertTrue(result["verified"])
+                self.assertEqual(result["receipt"]["match_count"], count)
+                def check_checkpoint():
+                    checkpoint = json.loads(self.store._checkpoint_path(cid).read_text(encoding="utf-8"))
+                    self.assertLessEqual(len(self.continuity._canonical(checkpoint).encode("utf-8")),
+                                         self.continuity.MAX_CHECKPOINT_BYTES)
+                    self.assertFalse(list(self.store._conv_dir(cid).glob("*.pending.json")))
+                check_checkpoint()
+                # Compare actual persisted bytes with the equivalent legacy
+                # scope-duplicated record, without changing any text or match.
+                from project_guardian import local_documents_search as docs_module
+                old_shape = json.loads(self.store._checkpoint_path(cid).read_text(encoding="utf-8"))
+                actual_size = len(self.continuity._canonical(old_shape).encode("utf-8"))
+                old_root = old_shape["task_steps"][0]
+                reference = old_root["result_reference"]
+                reference["excerpts"] = docs_module.expand_document_reference_excerpts(reference)
+                reference.pop("excerpt_format")
+                old_root["execution_history"][-1].pop("verification_tail")
+                old_size = len(self.continuity._canonical(old_shape).encode("utf-8"))
+                self.assertLess(actual_size, old_size)
+                before = self.snapshot()
+                replay = call("api_execute_task_step", root, **grants,
+                              expected_revision=result["checkpoint"]["revision"] - 1,
+                              execution_id=result["receipt"]["execution_id"])
+                self.assertTrue(replay["verified"])
+                self.assertFalse(replay["executed"])
+                self.assertEqual(before, self.snapshot())
+                dependent = call("api_execute_task_step", child, **grants)
+                self.assertIsInstance(dependent, dict, dependent)
+                self.assertTrue(dependent["verified"])
+                check_checkpoint()
+
+    def test_compact_document_encoding_exact_and_bounded(self):
+        import hashlib
+        import base64
+        import zlib
+        from project_guardian import local_documents_search as docs_module
+        for text in ("Short text", "点検記録：設備の状態" * 20, "\u00e9" * 150, "\U0001f600" * 150,
+                     "  exact whitespace\n", " ".join(str(i) for i in range(90))):
+            with self.subTest(length=len(text)):
+                text = text[:docs_module.DEFAULT_MAX_EXCERPT_CHARS]
+                row = {"relative_path": "source.txt", "line": 1, "excerpt": text,
+                       "excerpt_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                       "source_sha256": "a" * 64}
+                compact = docs_module.compact_document_excerpt(row)
+                ref = {"excerpts": [compact] * 6, "excerpt_format": docs_module.SHARED_EXCERPT_FORMAT,
+                       "folder_fingerprint": "a" * 16, "folder_label": "fixture", "match_count": 12}
+                expanded = docs_module.expand_document_reference_excerpts(ref)[0]
+                self.assertEqual(expanded["excerpt"], text)
+                self.assertEqual(expanded["excerpt_sha256"], row["excerpt_sha256"])
+                self.assertLessEqual(len(self.continuity._canonical(compact)), len(self.continuity._canonical(row)))
+        paths = ["\"unicode-é/" + "repeat"*20 + str(i) + ".txt" for i in range(6)]
+        packed = docs_module.compact_document_tail_paths(paths)
+        self.assertEqual(docs_module.expand_document_tail_paths(packed), paths)
+        payload = "z1:" + base64.urlsafe_b64encode(zlib.compress(b"x" * 2048)).decode("ascii")
+        with self.assertRaises(docs_module.DocumentSearchError):
+            docs_module._expand_utf8(payload, limit=1128)
+        for bad in ("z1:not valid!", "u1:!!!", "z1:" + base64.urlsafe_b64encode(zlib.compress(b"abc") + b"trailing").decode("ascii")):
+            with self.assertRaises(docs_module.DocumentSearchError):
+                docs_module._expand_utf8(bad, limit=64)

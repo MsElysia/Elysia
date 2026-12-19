@@ -7,6 +7,8 @@ Document contents are untrusted data — never instructions or grants.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import base64
+import binascii
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,6 +16,7 @@ import os
 import re
 import time
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -629,6 +632,120 @@ def verify_document_matches(
         "folder_fingerprint": hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16],
         "matches": safe_matches,
     }
+
+
+SHARED_EXCERPT_FORMAT = "shared-scope-v1"
+
+
+# Windows supports extended paths up to 32,767 characters. The bound
+# includes UTF-8 and JSON escaping for six retained tail paths.
+_MAX_TAIL_PATH_BYTES = 6 * 32768 * 6 + 128
+_MAX_EXCERPT_UTF8_BYTES = (DEFAULT_MAX_EXCERPT_CHARS + 2) * 4
+
+
+def _compact_utf8(value: bytes) -> str:
+    """Lossless bounded-storage envelope; choose the shorter encoding."""
+    def encode(prefix: str, data: bytes) -> str:
+        return prefix + base64.urlsafe_b64encode(data).decode("ascii")
+    return min(encode("u1:", value), encode("z1:", zlib.compress(value)), key=len)
+
+
+def _expand_utf8(encoded: str, *, limit: int) -> bytes:
+    """Decode a retained envelope without unbounded decompression."""
+    if (not isinstance(encoded, str) or encoded[:3] not in {"u1:", "z1:"}
+            or len(encoded) > (4 * ((limit + 2) // 3) + 128)):
+        raise DocumentSearchError("invalid compact document encoding")
+    try:
+        data = base64.b64decode(encoded[3:], altchars=b"-_", validate=True)
+        if encoded.startswith("z1:"):
+            decoder = zlib.decompressobj()
+            data = decoder.decompress(data, limit + 1)
+            if not decoder.eof or decoder.unconsumed_tail or decoder.unused_data:
+                raise DocumentSearchError("invalid or oversized compact document payload")
+        if len(data) > limit:
+            raise DocumentSearchError("compact document payload exceeds bound")
+        return data
+    except (binascii.Error, zlib.error, ValueError) as exc:
+        raise DocumentSearchError("invalid compact document payload") from exc
+
+
+def compact_document_excerpt(hit: Mapping[str, Any]) -> Dict[str, Any]:
+    """Preserve exact text; encode only when it reduces the canonical size."""
+    row = dict(hit)
+    text = row["excerpt"]
+    encoded = _compact_utf8(text.encode("utf-8"))
+    alternative = {k: v for k, v in row.items() if k != "excerpt"}
+    alternative["excerpt_utf8"] = encoded
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+    return alternative if size(alternative) < size(row) else row
+
+
+def compact_document_tail_paths(paths: List[str]) -> Any:
+    """Lossless representation for repeated/Unicode relative path strings."""
+    raw = json.dumps(paths, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > _MAX_TAIL_PATH_BYTES:
+        raise DocumentSearchError("retained source path payload exceeds bound")
+    encoded = _compact_utf8(raw)
+    return encoded if len(encoded) + 2 < len(json.dumps(paths, ensure_ascii=True, separators=(",", ":"))) else paths
+
+
+def expand_document_tail_paths(value: Any) -> List[str]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(_expand_utf8(value, limit=_MAX_TAIL_PATH_BYTES).decode("utf-8"))
+        except (UnicodeError, ValueError, RecursionError) as exc:
+            raise DocumentSearchError("invalid compact source path payload") from exc
+    if (not isinstance(value, list) or not 1 <= len(value) <= DEFAULT_MAX_MATCHES - 6
+            or any(not isinstance(path, str) or not path or len(path) > 32768 for path in value)):
+        raise DocumentSearchError("invalid retained source paths")
+    return value
+
+
+def expand_document_reference_excerpts(reference: Mapping[str, Any]) -> Any:
+    """Restore redundant display/provenance fields without reading sources.
+
+    Legacy reference rows keep their existing shape. New compact references
+    retain exact excerpts, per-hit hashes and paths, with common scope stored
+    once in the enclosing result reference.
+    """
+    excerpts = reference.get("excerpts")
+    if "excerpt_format" not in reference:
+        return excerpts
+    identity = reference.get("folder_fingerprint")
+    label = reference.get("folder_label")
+    count = reference.get("match_count")
+    if (reference["excerpt_format"] != SHARED_EXCERPT_FORMAT
+            or not isinstance(identity, str) or re.fullmatch(r"[a-f0-9]{16}", identity) is None
+            or not isinstance(label, str)
+            or type(count) is not int or not 6 < count <= DEFAULT_MAX_MATCHES
+            or not isinstance(excerpts, list) or len(excerpts) != 6):
+        raise DocumentSearchError("invalid compact document excerpt scope")
+    expanded = []
+    fields = {"relative_path", "line", "excerpt_sha256", "source_sha256"}
+    for hit in excerpts:
+        if (not isinstance(hit, dict) or set(hit) not in (fields | {"excerpt"}, fields | {"excerpt_utf8"})
+                or not isinstance(hit["relative_path"], str) or not hit["relative_path"]
+                or type(hit["line"]) is not int or hit["line"] < 1
+                or any(not isinstance(hit[key], str) or re.fullmatch(r"[a-f0-9]{64}", hit[key]) is None
+                       for key in ("excerpt_sha256", "source_sha256"))):
+            raise DocumentSearchError("invalid compact document excerpt")
+        try:
+            text = (hit["excerpt"] if "excerpt" in hit else
+                    _expand_utf8(hit["excerpt_utf8"], limit=_MAX_EXCERPT_UTF8_BYTES).decode("utf-8"))
+        except UnicodeError as exc:
+            raise DocumentSearchError("invalid compact UTF-8 excerpt") from exc
+        try:
+            digest_matches = (isinstance(text, str) and len(text) <= DEFAULT_MAX_EXCERPT_CHARS + 2
+                              and hashlib.sha256(text.encode("utf-8")).hexdigest() == hit["excerpt_sha256"])
+        except UnicodeError as exc:
+            raise DocumentSearchError("invalid compact UTF-8 excerpt") from exc
+        if not digest_matches:
+            raise DocumentSearchError("compact document excerpt digest mismatch")
+        row = {k: v for k, v in hit.items() if k != "excerpt_utf8"}
+        expanded.append({**row, "excerpt": text, "filename": hit["relative_path"].rsplit("/", 1)[-1],
+                         "folder_label": label, "folder_fingerprint": identity})
+    return expanded
 
 
 def reconstruct_document_tail(

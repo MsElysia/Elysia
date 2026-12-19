@@ -261,6 +261,15 @@ def resolve_upstream_evidence(
     ref = target.get("result_reference") if isinstance(target.get("result_reference"), dict) else {}
     if ref.get("stale"):
         raise CompositionError(f"upstream step result is stale: {step_id}")
+    excerpts = ref.get("excerpts")
+    if target.get("capability") == "local.documents.search":
+        from project_guardian.local_documents_search import (
+            DocumentSearchError, expand_document_reference_excerpts,
+        )
+        try:
+            excerpts = expand_document_reference_excerpts(ref)
+        except DocumentSearchError as exc:
+            raise CompositionError(str(exc)) from exc
     return {
         "step_id": step_id,
         "capability": target.get("capability"),
@@ -271,7 +280,7 @@ def resolve_upstream_evidence(
         "amount_usd": ref.get("amount_usd"),
         "components": ref.get("components"),
         "fields": ref.get("fields"),
-        "excerpts": ref.get("excerpts"),
+        "excerpts": excerpts,
         "top_relative_path": ref.get("top_relative_path"),
         "folder_label": ref.get("folder_label"),
         "source_fingerprint": ref.get("folder_fingerprint"),

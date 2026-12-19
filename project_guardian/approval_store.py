@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Dict, Any, Optional, TYPE_CHECKING
 from dataclasses import dataclass, asdict
 
+from .contained_startup import ContainedStartupError, admit_runtime_storage_path
+
 if TYPE_CHECKING:
     from .review_queue import ReviewQueue
 
@@ -67,8 +69,19 @@ class ApprovalStore:
             store_file = project_root / "REPORTS" / "approval_store.json"
         
         self.store_file = Path(store_file)
+        self.store_file = self._admit_storage(write=True)
         self.store_file.parent.mkdir(parents=True, exist_ok=True)
     
+    def _admit_storage(self, *, write: bool = False) -> Path:
+        """Admit history and its existing atomic-write sidecar before mutation."""
+        try:
+            primary = admit_runtime_storage_path(self.store_file, directory=False)
+            if write:
+                admit_runtime_storage_path(primary.with_suffix(".tmp"), directory=False)
+            return primary
+        except ContainedStartupError as exc:
+            raise ApprovalHistoryUnavailable("Approval storage unavailable") from exc
+
     @staticmethod
     def _validate_store(store: Any) -> None:
         """Validate the entire authoritative map, not just the requested ID."""
@@ -94,7 +107,7 @@ class ApprovalStore:
     def _load_store(self) -> Dict[str, Dict[str, Any]]:
         """Read complete history; only an actually absent file is empty."""
         try:
-            with open(self.store_file, 'r', encoding='utf-8') as f:
+            with open(self._admit_storage(), 'r', encoding='utf-8') as f:
                 store = json.load(f, object_pairs_hook=_unique_json_object)
             self._validate_store(store)
             return store
@@ -122,14 +135,15 @@ class ApprovalStore:
         For multi-writer scenarios, add file locking (e.g., fcntl on Unix, msvcrt on Windows).
         """
         self._validate_store(store)
-        tmp_file = self.store_file.with_suffix('.tmp')
+        primary = self._admit_storage(write=True)
+        tmp_file = primary.with_suffix('.tmp')
         
         # Write to temporary file
         with open(tmp_file, 'w', encoding='utf-8') as f:
             json.dump(store, f, indent=2)
         
         # Atomic replace: tmp -> target (POSIX-compliant, works on Windows too)
-        os.replace(tmp_file, self.store_file)
+        os.replace(tmp_file, primary)
     
     def _hash_context(self, context: Dict[str, Any]) -> str:
         """Create a hash of context for matching"""
@@ -269,6 +283,9 @@ class ApprovalStore:
         store = self._load_store()
 
         if review_queue is not None:
+            # The decision handler writes the queue first. Check the authority
+            # destination AND its sidecar before that irreversible append.
+            self._admit_storage(write=True)
             # A missing file or valid but incomplete map cannot be treated as
             # a fresh store when the durable queue records earlier decisions.
             # The strict fold also prevents damaged queue data from falsely

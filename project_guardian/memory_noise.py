@@ -46,6 +46,12 @@ def is_low_value_memory_text(text: Optional[str], *, min_chars_for_substantive: 
         "initialized",
     ):
         return True
+    # A telemetry word does not make the whole record disposable.  Keep the
+    # existing importance contract authoritative for substantive failures,
+    # safety decisions, and user/conversation records that happen to mention
+    # a heartbeat or poll.  Exact trivial controls above remain filtered.
+    if thought_indicates_important_memory(s):
+        return False
     low = s.lower()
     if "heartbeat" in low or "pulse cycle" in low or "telemetry pulse" in low:
         return True

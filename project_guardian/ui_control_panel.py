@@ -2659,7 +2659,8 @@ CONTROL_PANEL_TEMPLATE = """
                     var taskSteps = conv.task_steps || [];
                     window._taskStateSnapshot = {
                         conversationId: conversationId,
-                        generation: generation,
+                        // Publish the current generation only after the form renders.
+                        generation: null,
                         calculatorFeedback: data.calculator_learning_feedback || {},
                         stepIds: taskSteps.map(function(step) { return step.step_id; }),
                         blockedPlanSteps: data.blocked_plan_steps || [],
@@ -2823,6 +2824,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (composeExtAuth) composeExtAuth.checked = false;
                     if (composeExtRecAuth) composeExtRecAuth.checked = false;
                     if (recAuth) recAuth.checked = false;
+                    window._taskStateSnapshot.generation = generation;
                     if (saveStatus) saveStatus.textContent = '';
                 })
                 .catch(function(err) {
@@ -3386,11 +3388,14 @@ CONTROL_PANEL_TEMPLATE = """
                 if (saveStatus) saveStatus.textContent = 'Select or start a conversation first.';
                 return;
             }
-            var outRaw = ((document.getElementById('task-state-outstanding') || {}).value || '');
-            var nextRaw = ((document.getElementById('task-state-next-action') || {}).value || '').trim();
-            var expected = parseInt(((document.getElementById('task-state-expected-revision') || {}).value || '0'), 10);
-            var steps = outRaw.split(/\\r?\\n/).map(function(s) { return s.trim(); }).filter(Boolean);
+            var expected, steps, nextRaw;
+            if (window._chatNavigationPending) {
+                if (saveStatus) saveStatus.textContent = 'Reload the current task before saving.';
+                return;
+            }
             if (planApplication) {
+                // A validated plan carries an explicit payload, including a newly
+                // created conversation for which no editable form has loaded yet.
                 if (planApplication.conversationId !== id) {
                     if (saveStatus) saveStatus.textContent = 'Plan conversation changed; propose again.';
                     return;
@@ -3398,12 +3403,30 @@ CONTROL_PANEL_TEMPLATE = """
                 expected = planApplication.revision;
                 steps = planApplication.steps;
                 nextRaw = steps[0] || '';
+            } else {
+                // Same numeric revision is not proof that these fields belong to
+                // the active task. Do not read or submit a previous task's form.
+                var snap = window._taskStateSnapshot;
+                var revEl = document.getElementById('task-state-expected-revision');
+                var outEl = document.getElementById('task-state-outstanding');
+                var nextEl = document.getElementById('task-state-next-action');
+                if (id !== window._activeConversationId || !snap ||
+                    snap.conversationId !== id || snap.generation !== generation ||
+                    window._estimateReopenPending.has(id) ||
+                    !Number.isSafeInteger(snap.revision) || snap.revision < 0 ||
+                    !revEl || revEl.value !== String(snap.revision) || !outEl || !nextEl) {
+                    if (saveStatus) saveStatus.textContent = 'Reload the current task before saving; edits were not submitted.';
+                    return;
+                }
+                expected = snap.revision;
+                var outRaw = outEl.value || '';
+                nextRaw = (nextEl.value || '').trim();
+                steps = outRaw.split(/\\r?\\n/).map(function(s) { return s.trim(); }).filter(Boolean);
             }
             if (!nextRaw) {
                 if (saveStatus) saveStatus.textContent = 'Save rejected: next action is required.';
                 return;
             }
-            if (window._chatNavigationPending) return;
             saveGeneration = window._taskStateSaveGeneration = (window._taskStateSaveGeneration || 0) + 1;
             if (saveStatus) saveStatus.textContent = 'Saving task state...';
             var body = {

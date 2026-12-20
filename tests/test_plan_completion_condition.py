@@ -102,3 +102,50 @@ def test_legacy_empty_condition_accepts_and_idempotent_retry(task):
     assert response.status_code == 200
     assert response.get_json()["checkpoint"]["completion_condition"] == ""
     assert save(body).get_json()["idempotent"]
+
+
+@pytest.mark.parametrize("case", ["pending", "failed", "normal"])
+def test_manual_dashboard_dispatch_uses_only_loaded_conversation(tmp_path, case):
+    def reopen():
+        return _panel(_memory(tmp_path / "memory.json"), config={
+            "contained_startup": True, "disposable_root": str(tmp_path)})
+    panel = reopen()
+    client = panel.app.test_client()
+    headers = _auth(panel)
+    ids = [client.post("/api/conversations", headers=headers, json={"objective": name})
+           .get_json()["conversation_id"] for name in ("Synthetic A", "Synthetic B")]
+    a, b = ids
+    store = panel._conversation_store()
+    # Preserve unrelated messages alongside the task records.
+    store.append_message(a, role="user", content="A conversation message")
+    store.append_message(b, role="user", content="B conversation message")
+    before_a, before_b = store.get(a), store.get(b)
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "tests/test_plan_refresh_ui.js").read_text()
+    harness = source.split("test('a pending or failed refresh", 1)[0]
+    invocation = f"manualSaveMatrix({json.dumps(a)}, {json.dumps(b)})"
+    script = harness + invocation + ".then(x=>console.log(JSON.stringify(x))).catch(e=>{console.error(e);process.exitCode=1;});"
+    run = subprocess.run(["node", "-e", script], cwd=root, text=True, check=True, capture_output=True)
+    matrix = json.loads(run.stdout)
+    packet = matrix[case]["request"]
+    response = None
+    if packet is not None:
+        assert packet["url"] == f"/api/conversations/{b}/task-state"
+        response = client.post(packet["url"], headers=headers, json=packet["body"])
+    after = reopen()._conversation_store()
+    assert after.get(a) == before_a
+    if case != "normal":
+        # On prior HEAD the captured unsafe request really writes B. No POST at
+        # all is the required fix, not merely a handler rejecting the response.
+        assert packet is None, (
+            response.status_code, after.get(b)["checkpoint_revision"],
+            after.get(b)["next_safe_action"])
+        assert after.get(b) == before_b
+    else:
+        assert response.status_code == 200 and after.get(b)["checkpoint_revision"] == 1
+        assert after.get(b)["next_safe_action"] == "Synthetic B-only next action"
+        assert after.get(b)["messages"] == before_b["messages"]
+        retry = matrix["retry"]["request"]
+        assert retry == packet
+        assert client.post(retry["url"], headers=headers, json=retry["body"]).get_json()["idempotent"]
+        assert reopen()._conversation_store().get(b)["next_safe_action"] == "Synthetic B-only next action"

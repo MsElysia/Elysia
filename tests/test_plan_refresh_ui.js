@@ -58,6 +58,41 @@ function panel(id = 'A') {
     return {window, calls, field, load, propose, ready, take};
 }
 
+// Shared by the Node assertions and authenticated Flask bridge.
+async function manualSaveMatrix(a = 'A', b = 'B') {
+    const p = panel(a);
+    await p.load(0);
+    p.field('task-state-outstanding').value = 'Synthetic A-only work';
+    p.field('task-state-next-action').value = 'Synthetic A-only next action';
+    p.window.loadChatHistory = () => {};
+    p.field('conversation-select').value = b;
+    p.window.resumeSelectedConversation();
+    p.take('/api/conversations/' + b + '/resume').reply({
+        success: true, conversation_id: b, continuity_recovered: true
+    });
+    await tick();
+    const refresh = p.take('/api/conversations/' + b);
+    function capture() {
+        p.window.saveTaskState();
+        assert(p.calls.length <= 1);
+        const call = p.calls.shift();
+        return {request: call ? {url: call.url, body: call.body} : null,
+            status: p.field('task-state-save-status').textContent,
+            outstanding: p.field('task-state-outstanding').value,
+            next: p.field('task-state-next-action').value};
+    }
+    const pending = capture();
+    refresh.reject(new Error('fixture failed refresh'));
+    await tick();
+    const failed = capture();
+    await p.load(0);
+    p.field('task-state-outstanding').value = 'Synthetic B-only work';
+    p.field('task-state-next-action').value = 'Synthetic B-only next action';
+    const normal = capture();
+    const retry = capture(); // No acknowledged response: same snapshot and payload.
+    return {pending, failed, normal, retry};
+}
+
 test('a pending or failed refresh blocks Apply and new proposals until recovery', async () => {
     const p = panel();
     await p.load();
@@ -240,4 +275,89 @@ test('a superseded save response cannot refresh or replace the current save', as
     second.reply({success: false, error: 'Current revision changed'});
     await tick();
     assert.match(status.textContent, /Current revision changed/);
+});
+
+
+test('manual Save cannot dispatch former task fields while new task refresh is pending or failed', async () => {
+    const matrix = await manualSaveMatrix();
+    for (const mode of ['pending', 'failed']) {
+        assert.equal(matrix[mode].request, null);
+        assert.match(matrix[mode].status, /reload|refresh/i);
+        assert.equal(matrix[mode].outstanding, 'Synthetic A-only work');
+        assert.equal(matrix[mode].next, 'Synthetic A-only next action');
+    }
+    assert.equal(matrix.normal.request.url, '/api/conversations/B/task-state');
+    assert.equal(matrix.normal.request.body.next_safe_action, 'Synthetic B-only next action');
+    assert.deepEqual(matrix.retry.request, matrix.normal.request);
+});
+
+test('same-conversation refresh, invalid response and late refresh cannot admit a manual save', async () => {
+    const p = panel();
+    await p.load(0);
+    p.field('task-state-next-action').value = 'Existing edit';
+    const pending = p.window.loadTaskStatePanel('A');
+    const first = p.take('/api/conversations/A');
+    p.window.saveTaskState();
+    assert.equal(p.calls.length, 0);
+    first.reply({success: true, conversation: {conversation_id: 'B', checkpoint_revision: 0}});
+    await pending;
+    p.window.saveTaskState();
+    assert.equal(p.calls.length, 0);
+    const older = p.window.loadTaskStatePanel('A');
+    const oldReq = p.take('/api/conversations/A');
+    const latest = p.window.loadTaskStatePanel('A');
+    const latestReq = p.take('/api/conversations/A');
+    latestReq.reject(new Error('Latest failed'));
+    await latest;
+    oldReq.reply({success: true, conversation: {conversation_id: 'A', checkpoint_revision: 0,
+        objective: goal, outstanding_steps: ['Obsolete'], next_safe_action: 'Obsolete'}});
+    await older;
+    p.window.saveTaskState();
+    assert.equal(p.calls.length, 0);
+    await p.load(0);
+    p.field('task-state-next-action').value = 'Current edit';
+    p.window.saveTaskState();
+    assert.equal(p.take('/api/conversations/A/task-state').body.next_safe_action, 'Current edit');
+});
+
+test('manual Save rejects invalid form revision, navigation, reopen and A-B-A without refresh', async () => {
+    const p = panel();
+    await p.load(0);
+    p.field('task-state-next-action').value = 'Current edit';
+    for (const invalid of ['1', '0junk', '', '-1']) {
+        p.field('task-state-expected-revision').value = invalid;
+        p.window.saveTaskState();
+        assert.equal(p.calls.length, 0);
+    }
+    p.field('task-state-expected-revision').value = '0';
+    p.window._estimateReopenPending.add('A');
+    p.window.saveTaskState();
+    assert.equal(p.calls.length, 0);
+    p.window._estimateReopenPending.delete('A');
+    p.window.setDocumentReviewConversation('A', true);
+    p.window.saveTaskState();
+    assert.equal(p.calls.length, 0);
+    p.window.setDocumentReviewConversation('B');
+    p.window.setDocumentReviewConversation('A');
+    p.window.saveTaskState();
+    assert.equal(p.calls.length, 0);
+    await p.load(0);
+    p.field('task-state-next-action').value = 'Fresh edit';
+    p.window.saveTaskState();
+    assert.equal(p.take('/api/conversations/A/task-state').body.next_safe_action, 'Fresh edit');
+});
+
+test('render failure cannot mark an incomplete task form ready to save', async () => {
+    const p = panel();
+    await p.load(0);
+    p.field('task-state-next-action').value = 'Previous form';
+    const pending = p.window.loadTaskStatePanel('A');
+    p.take('/api/conversations/A').reply({success: true, conversation: {
+        conversation_id: 'A', checkpoint_revision: 0, objective: goal,
+        outstanding_steps: 'Malformed non-array'
+    }});
+    await pending;
+    p.window.saveTaskState();
+    assert.equal(p.calls.length, 0);
+    assert.match(p.field('task-state-save-status').textContent, /reload|refresh/i);
 });

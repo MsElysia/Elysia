@@ -63,3 +63,15 @@ The second answer can only confirm or veto the first. In `review_effects`, `erro
 ## Next review
 
 Run on the same Windows host with fixed model versions, record the Git SHA and model digests separately, and retain unsuccessful runs. Before changing routing, use a larger unseen set with counterbalanced order, ambiguous and insufficient evidence, longer requests, non-numeric synthesis and new professions. Separate host recovery from model success. This pilot does not test the optional plan-review UI, live provider switching or distributed operation.
+
+## Explicit formula experiment
+
+Run `python -m tools.local_comparison --equations` for a separate calculator-only control. Ten synthetic corrected records contain an explicit integer expression, a label and a unit. This command uses zero model calls. For example, the saved record `Porch tiles [tiles] = 8 * 6` gives 48 tiles. Prefer this direct calculation whenever it already solves the problem.
+
+For a separately approved installed-model experiment, add `--equations` to the existing local-run command. This replaces the prose fixtures for that run. It keeps the same eight arms and at most 120 generation attempts. The additional review reuses each arm's proposals and reports its effects separately. The per-phase `host_control` also computes each fixture directly before any model attempt. No change to the normal dashboard, model prompts outside this suite, tool access or selection policy.
+
+After checking identity, source, revision, unit, output limits and the latest stored record, the host independently computes the formula. It only selects an existing proposal that equals the result. A first proposal of 55 followed by 48 yields a recovery. Two proposals of 55 yield no selection. Missing or excessive output token measurements, malformed answers and stale records block review; unknown input token counts remain unknown cost, not a verified input budget. Recheck the primary after the host calculation; a late evidence change invalidates the entire trial including original answer credit. The expected test label scores the selection and never chooses it.
+
+Read `equation_effects` alongside the original `scores`. Recovered means only the second proposal matched. Retained means only the first matched. Confirmed means both matched. Single verified means a single proposal matched. Withheld means neither available proposal matched. Ineligible means a prerequisite failed. Each row records the selected value, unit, source and revision when available. Recovery counts as host assistance. The original model scores stay unchanged.
+
+This experiment supports explicit integer addition, subtraction, multiplication and parentheses. It cannot infer a formula from prose, adjudicate factual disagreements or establish a model-quality benefit.

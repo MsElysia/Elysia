@@ -17,6 +17,12 @@ Agreement means the same sources were selected. It does not establish real-world
 
 If two current facts match the same approved phrase, selecting just one can hide a different answer. The host checks every matching approved phrase after both reviewers agree. For example, if one fact matches both “boathouse door” and “boathouse door color,” the shorter match cannot hide another fact tagged “boathouse door color.” These extra match details stay local to the host. Ordinary chat still records the first match per link. If any phrase appears in both the selected and omitted records, Elysia withholds the reply. This conservative rule can also withhold compatible details. Both records can still be quoted together. The check does not detect contradictions expressed under different phrases or certify either statement as true.
 
+A saved fact may also give a value directly. For example, a fact tagged with the approved phrase “boathouse door color” and a separate fact saying “Boathouse door color is red” must be reviewed together if either is selected. Both facts must already qualify for the question. The host compares an opening label followed by “is”, “are”, a colon or an equals sign against a matching approved phrase with at least two distinct content words. An initial “the” is optional. A mention later in a sentence does not count.
+
+Ordinary chat checks the same labels when it cites a saved fact, including when the only citation is the plain statement. The host checks all eligible facts before applying the four-record limit, then checks again inside the assistant save operation. Incomplete coverage leads to a clarification or a retry if the evidence changed at save time. The check cannot catch uncited prose or ensure the answer mentions everything it cites.
+
+This check can withhold compatible values. It cannot recognize arbitrary paraphrases. It adds no approval or citation to the plain statement. The extra source IDs count toward the existing evidence limit and stay out of worker prompts.
+
 Identical statements in the same project scope take one slot. A duplicate may carry the only matching phrase shared with a different answer. The host checks those overlaps again before saving the reply. Only the retained record supplies citation details. The duplicate does not transfer its approvals to that record or get an extra vote.
 
 Fact review has room for up to four distinct matching records. If more qualify or the full text cannot fit, narrow the question, for example by naming the project or a specific item. Ordinary chat still uses the best matches. If matching facts change during review, retry the question to check the new evidence. Elysia does not automatically repeat a review.
@@ -40,7 +46,7 @@ For this match the evidence retains the original `matched_alias` and adds `match
 From the repository root with the existing dashboard dependencies, pytest and Node available, run these checks.
 
 ```text
-python -m pytest -q tests/test_intelligence_coordinator.py tests/test_coordinator_freshness.py tests/test_approved_phrase_variants.py tests/test_control_panel_restricted_runtime.py tests/test_chat_constraint_propagation.py tests/test_destination_context_contract.py
+python -m pytest -q tests/test_intelligence_coordinator.py tests/test_coordinator_freshness.py tests/test_approved_phrase_variants.py tests/test_review_labeled_facts.py tests/test_ordinary_labeled_facts.py tests/test_control_panel_restricted_runtime.py tests/test_chat_constraint_propagation.py tests/test_destination_context_contract.py
 node --test tests/test_chat_navigation_ui.js
 ```
 

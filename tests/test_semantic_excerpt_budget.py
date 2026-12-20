@@ -91,7 +91,8 @@ class SemanticExcerptBudgetTests(unittest.TestCase):
                 self.chat.LocalOllama, '_request', side_effect=offline_request), patch(
                 'socket.create_connection', side_effect=AssertionError('network prohibited')), patch(
                 'http.client.HTTPConnection.connect', side_effect=AssertionError('network prohibited')):
-            response = scope['_contained_local_model_chat'](panel, question, allow_calculator=False)
+            response = scope['_contained_local_model_chat'](
+                panel, question, operator_headers=self.headers, allow_calculator=False)
             self.assertIsInstance(response, dict, response)
             self.assertTrue(response['success'], response)
             self.assertEqual(len(captured), 1)

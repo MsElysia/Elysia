@@ -89,8 +89,7 @@ def test_duplicate_pressure_preserves_distinct_evidence():
     ]
 
 
-@pytest.mark.xfail(strict=True, reason="Existing lexical retrieval has no semantic synonym matching")
-def test_semantic_paraphrase_records_lexical_limitation():
+def test_semantic_paraphrase_recalls_matching_document():
     result = _context([], [_doc("medical", "Physician appointment begins at noon.")],
                       "When does the doctor visit start?")
     assert any(e["source_id"] == "doc_medical" for e in result["evidence"])

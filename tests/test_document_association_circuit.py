@@ -31,6 +31,7 @@ class AssociationCircuit(unittest.TestCase):
     def setUp(self):
         fixtures.StructuredMemoryAnswerChat.setUp(self)
         paths = {"document_request_gate", "api_documents", "api_documents_preview",
+                 "_contained_data_admission_failure", "_restricted_routes_enabled",
                  "_dashboard_operator_auth_failure", "_dashboard_operator_token_matches"}
         nodes = [n for n in ast.walk(ast.parse((ROOT / "project_guardian/ui_control_panel.py").read_text()))
                  if isinstance(n, ast.FunctionDef) and n.name in paths]
@@ -39,6 +40,10 @@ class AssociationCircuit(unittest.TestCase):
         self.scope.update(self=self.panel, hashlib=hashlib, hmac=hmac)
         exec(compile(ast.Module(nodes, type_ignores=[]), "exact document routes", "exec"), self.scope)
         self.panel._runtime_memory_core = lambda: self.adapter.memory
+        self.panel.host = "127.0.0.1"
+        self.panel._restricted_routes_enabled = types.MethodType(self.scope["_restricted_routes_enabled"], self.panel)
+        self.panel._contained_data_admission_failure = types.MethodType(
+            self.scope["_contained_data_admission_failure"], self.panel)
         self.panel._dashboard_operator_auth_failure = lambda: self.scope["_dashboard_operator_auth_failure"](self.panel)
         self.panel._dashboard_operator_token_matches = lambda a,b: self.scope["_dashboard_operator_token_matches"](self.panel,a,b)
         # HTTP exception class only: no Flask/Werkzeug installed in this runner.

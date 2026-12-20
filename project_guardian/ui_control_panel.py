@@ -2047,7 +2047,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.invalidateDocumentAssociationReviews = function() {
             (window._documentPreviewQueue || []).forEach(function(item) {
-                if (item.review && item.review.approve.checked) {
+                if (item.review && (item.approval || item.review.approve.checked)) {
                     item.review.approve.checked = false;
                     item.approval = null;
                     item.review.status.textContent = 'Conversation changed. Review and approve again, or clear the association.';
@@ -2072,7 +2072,7 @@ CONTROL_PANEL_TEMPLATE = """
                 window._chatPending = false;
                 window._chatNavigationPending = !!navigating;
             }
-            if (window._activeConversationId !== id) window.invalidateDocumentAssociationReviews();
+            if (navigating || window._activeConversationId !== id) window.invalidateDocumentAssociationReviews();
             if ((navigating || window._activeConversationId !== id) && window._discardPlan) {
                 ++window._taskStateLoadGeneration;
                 window._discardPlan();
@@ -2156,6 +2156,10 @@ CONTROL_PANEL_TEMPLATE = """
             approve.addEventListener('change', function() {
                 item.approval = null;
                 if (!approve.checked) { edited(); return; }
+                if (window._chatNavigationPending) {
+                    reset('Conversation navigation pending. Review and approve after it finishes, or clear the association.');
+                    return;
+                }
                 var c = concept.value.trim();
                 var a = aliases.value.split(',').map(function(value) { return value.trim(); });
                 if (!/^#?[a-zA-Z][a-zA-Z0-9_]{1,47}$/.test(c) || a.length > 8 ||
@@ -2184,7 +2188,8 @@ CONTROL_PANEL_TEMPLATE = """
             if (!r) return null;
             var a = item.approval;
             if (!a && !r.concept.value.trim() && !r.aliases.value.trim() && !r.approve.checked) return null;
-            if (!a || !r.approve.checked || a.file !== item.file || a.digest !== item.preview.sha256 ||
+            if (window._chatNavigationPending || !a || !r.approve.checked ||
+                a.file !== item.file || a.digest !== item.preview.sha256 ||
                 a.source !== item.preview.source_id || a.generation !== window._documentPreviewGeneration ||
                 a.context !== window.documentAssociationContext() ||
                 a.concept !== r.concept.value || a.aliases !== r.aliases.value) {
@@ -2245,8 +2250,9 @@ CONTROL_PANEL_TEMPLATE = """
             preview.textContent = '';
             try {
                 for (var file of Array.from(files || [])) {
-                    if (window._cancelDocumentQueue || generation !== window._documentPreviewGeneration) {
-                        status.textContent += '\\nRemaining files cancelled or selection changed.';
+                    if (generation !== window._documentPreviewGeneration) break;
+                    if (window._cancelDocumentQueue) {
+                        status.textContent += '\\nRemaining files cancelled.';
                         break;
                     }
                     status.textContent += '\\nExtracting ' + file.name + '...';
@@ -2254,12 +2260,14 @@ CONTROL_PANEL_TEMPLATE = """
                         var form = new FormData(); form.append('file', file);
                         var response = await fetch('/api/documents/preview', {method: 'POST', headers: restrictedUploadHeaders(), body: form});
                         var data = await response.json();
+                        if (generation !== window._documentPreviewGeneration) break;
                         if (!response.ok || !data.success) throw new Error(data.error || ('HTTP ' + response.status));
-                        if (generation !== window._documentPreviewGeneration) {
-                            status.textContent += ' Discarded because the file selection changed.';
-                            break;
-                        }
                         var p = data.preview;
+                        if (!p || typeof p !== 'object' || Array.isArray(p) ||
+                            typeof p.filename !== 'string' || !p.filename ||
+                            typeof p.source_id !== 'string' || !p.source_id) {
+                            throw new Error('Invalid document preview response.');
+                        }
                         var item = {file: file, preview: p, generation: generation};
                         window._documentPreviewQueue.push(item);
                         window.addDocumentAssociationReview(item);
@@ -2268,11 +2276,14 @@ CONTROL_PANEL_TEMPLATE = """
                             'source_id=' + p.source_id + ' · chunks=' + p.chunk_count +
                             ' · settings=' + JSON.stringify(p.chunk_settings) + '\\n' +
                             (p.ocr_note || '') + '\\n--- extracted preview ---\\n' + (p.preview_text || '(empty)') + '\\n\\n';
-                    } catch (err) { status.textContent += ' Failed: ' + err.message; }
+                    } catch (err) {
+                        if (generation === window._documentPreviewGeneration) status.textContent += ' Failed: ' + err.message;
+                    }
                 }
                 if (saveBtn && generation === window._documentPreviewGeneration) saveBtn.disabled = window._documentPreviewQueue.length === 0;
             } finally {
                 window._documentImportBusy = false;
+                // Release the shared busy lock; no new extraction can start until here.
                 if (previewBtn) previewBtn.disabled = false;
             }
         };
@@ -2294,8 +2305,9 @@ CONTROL_PANEL_TEMPLATE = """
             window.setDocumentAssociationBusy(queue, true);
             try {
                 for (var item of queue) {
-                    if (window._cancelDocumentQueue || generation !== window._documentPreviewGeneration) {
-                        status.textContent += '\\nRemaining saves cancelled or selection changed.';
+                    if (generation !== window._documentPreviewGeneration) break;
+                    if (window._cancelDocumentQueue) {
+                        status.textContent += '\\nRemaining saves cancelled.';
                         break;
                     }
                     status.textContent += '\\nSaving ' + item.file.name + ' to durable memory...';
@@ -2306,6 +2318,16 @@ CONTROL_PANEL_TEMPLATE = """
                         var response = await fetch('/api/documents', {method: 'POST', headers: restrictedUploadHeaders(), body: form});
                         var data = await response.json();
                         if (!response.ok || !data.success) throw new Error(data.error || ('HTTP ' + response.status));
+                        if (!data.document || typeof data.document !== 'object' || Array.isArray(data.document) ||
+                            typeof data.document.source_id !== 'string' || !data.document.source_id) {
+                            throw new Error('Invalid document save response.');
+                        }
+                        if (generation !== window._documentPreviewGeneration) {
+                            // The dispatched import may have committed shared memory.
+                            // Refresh the library, never the new selection's receipt.
+                            window.refreshDocumentLibrary();
+                            break;
+                        }
                         status.textContent += data.document.duplicate
                             ? (' Already indexed (' + data.document.source_id + '); no duplicates created.')
                             : (' Saved · ' + (data.document.chunk_count || 0) + ' chunks'
@@ -2317,8 +2339,10 @@ CONTROL_PANEL_TEMPLATE = """
                             if (savedIndex !== -1) window._documentPreviewQueue.splice(savedIndex, 1);
                             if (item.reviewElement) item.reviewElement.remove();
                         }
-                    } catch (err) { status.textContent += ' Failed: ' + err.message; }
-                    window.refreshDocumentLibrary();
+                    } catch (err) {
+                        if (generation === window._documentPreviewGeneration) status.textContent += ' Failed: ' + err.message;
+                    }
+                    if (generation === window._documentPreviewGeneration) window.refreshDocumentLibrary();
                 }
             } finally {
                 window._documentImportBusy = false;
@@ -2327,8 +2351,10 @@ CONTROL_PANEL_TEMPLATE = """
                         return item.generation === generation;
                     });
                 }
+                // Release the shared input lock; do not modify detached reviews
+                // belonging to a superseded file selection.
                 if (fileInput) fileInput.disabled = false;
-                window.setDocumentAssociationBusy(queue, false);
+                if (generation === window._documentPreviewGeneration) window.setDocumentAssociationBusy(queue, false);
             }
         };
         window.importSelectedDocuments = function(files) {

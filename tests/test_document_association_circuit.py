@@ -178,3 +178,42 @@ class AssociationCircuit(unittest.TestCase):
         result=self.route("api_documents")
         self.assertTrue(result["success"])
         self.assertNotIn(FIELD,result["document"])
+
+
+def test_navigation_reapproval_payload_reaches_real_flask_import(tmp_path):
+    """Actual navigation JS output -> authenticated Flask route, disposable data."""
+    from test_control_panel_restricted_runtime import _auth, _memory, _panel
+    from project_guardian.document_ingestion import DocumentLibrary
+    path = tmp_path / "memory.json"
+    panel = _panel(_memory(path), config={"contained_startup": True})
+    client = panel.app.test_client()
+    headers = _auth(panel)
+    before = path.read_bytes() if path.exists() else None
+    preview = client.post("/api/documents/preview", headers=headers,
+                          data={"file": (io.BytesIO(RAW), NAME)})
+    assert preview.status_code == 200, preview.get_json()
+    p = preview.get_json()["preview"]
+    output = subprocess.check_output(
+        ["node", "tests/test_document_association_ui.js", "--emit-navigation"],
+        cwd=ROOT, input=json.dumps({NAME: p}), text=True)
+    result = json.loads(output)
+    assert result["pendingCalls"] == result["settledCalls"] == 0
+    assert len(result["calls"]) == 1
+    call = result["calls"][0]
+    assert call["file"]["text"].encode() == RAW
+    assert call["file"]["name"] == NAME
+    approval = json.loads(call["approval"])
+    assert approval["preview_sha256"] == p["sha256"]
+    assert approval["links"] == [{"concept": "#insulation_choice",
+                                  "aliases": ["thermal barrier"],
+                                  "state": "selected_existing"}]
+    assert (path.read_bytes() if path.exists() else None) == before
+    library = DocumentLibrary(panel._runtime_memory_core())
+    assert library.receipts() == []
+    uploaded = client.post("/api/documents", headers=headers,
+                           data={"file": (io.BytesIO(RAW), NAME), FIELD: call["approval"]})
+    assert uploaded.status_code == 200, uploaded.get_json()
+    receipt = uploaded.get_json()["document"]
+    assert receipt["source_id"] == p["source_id"]
+    assert receipt[FIELD]["raw_sha256"] == p["sha256"]
+    assert len(library.receipts()) == 1

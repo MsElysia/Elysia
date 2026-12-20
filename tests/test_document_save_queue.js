@@ -16,7 +16,9 @@ window.refreshDocumentLibrary = () => {};
 
 let calls = [];
 let saveHandler;
+let previewHandler;
 global.fetch = (url, options) => {
+  if (url === '/api/documents/preview') return previewHandler(options.body.file);
   if (url !== '/api/documents') throw Error('unexpected ' + url);
   const file = options.body.file;
   calls.push(file.name);
@@ -96,6 +98,45 @@ const reset = fileNames => {
   assert(JSON.stringify(calls) === '["old-A.txt"]', 'selection change allowed later write ' + JSON.stringify(calls));
   assert(names().length === 0, 'stale selection revived ' + JSON.stringify(names()));
   assert(elements['document-import-button'].disabled, 'stale generation enabled Save');
+  // Delayed responses for a superseded file selection must not append
+  // receipt/error/cancel messages to the current selection message.
+  for (const outcome of ['success','failure','malformed']) {
+    reset(['stale.txt','remaining.txt']);
+    let release;
+    saveHandler = () => new Promise(resolve => { release=resolve; });
+    const saving=savePreviewedDocuments();
+    invalidateDocumentPreviewSelection('New selection awaiting preview');
+    release(outcome==='success' ? await response({name:'stale.txt'}) :
+      outcome==='failure' ? await response({name:'stale.txt'},{ok:false}) :
+      {ok:true,json:async()=>{throw Error('bad JSON');}});
+    await saving;
+    assert(elements['document-import-status'].textContent==='New selection awaiting preview', 'stale save status '+outcome+': '+elements['document-import-status'].textContent);
+    assert(names().length===0 && elements['document-import-button'].disabled,'stale save revived selection');
+    assert(JSON.stringify(calls)==='["stale.txt"]','stale save sent more items');
+    assert(!elements['document-files'].disabled,'file input remained locked');
+  }
+  for (const outcome of ['success','failure','malformed']) {
+    let release;
+    previewHandler=()=>new Promise(resolve=>{release=resolve;});
+    const previewing=previewSelectedDocuments([{name:'old-preview.txt'},{name:'remaining.txt'}]);
+    invalidateDocumentPreviewSelection('New selection awaiting extraction');
+    release(outcome==='success' ? {ok:true,json:async()=>({success:true,preview:{filename:'old-preview.txt',chunk_count:1}})} :
+      outcome==='failure' ? {ok:false,json:async()=>({success:false,error:'old error'})} :
+      {ok:true,json:async()=>{throw Error('bad JSON');}});
+    await previewing;
+    assert(elements['document-import-status'].textContent==='New selection awaiting extraction','stale preview status '+outcome);
+    assert(names().length===0 && elements['document-import-button'].disabled,'stale preview revived queue');
+    assert(!elements['document-preview-button'].disabled,'preview remained locked');
+  }
+  // A malformed current response is a failure, not an import receipt or preview.
+  reset(['bad-receipt.txt']);
+  saveHandler=()=>Promise.resolve({ok:true,json:async()=>({success:true,document:{}})});
+  await savePreviewedDocuments();
+  assert(JSON.stringify(names())==='["bad-receipt.txt"]','malformed receipt removed item');
+  assert(!elements['document-import-button'].disabled,'malformed receipt lost retry');
+  previewHandler=()=>Promise.resolve({ok:true,json:async()=>({success:true,preview:{}})});
+  await previewSelectedDocuments([{name:'bad-preview.txt'}]);
+  assert(names().length===0 && elements['document-import-button'].disabled,'malformed preview enabled save');
   console.log('PASS save queue recovery');
 })().catch(error => {
   console.error(error.message);

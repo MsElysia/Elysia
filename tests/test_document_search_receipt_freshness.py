@@ -218,3 +218,112 @@ def test_legacy_tail_commitment_is_not_rewritten_or_silently_certified(tmp_path,
     assert check(rows)
     assert check(legacy) is (not misanchored)
     assert source.read_bytes() == body.encode("utf-8")
+
+
+def _query_verify(folder, rows, query, **kwargs):
+    # Exercise the real old public API on BASE, not a missing-argument error.
+    import inspect
+    if "query" in inspect.signature(docs.verify_document_matches).parameters:
+        kwargs["query"] = query
+    else:
+        kwargs.pop("limits", None)
+    return docs.verify_document_matches(str(folder), rows, authorize_search=True, **kwargs)
+
+
+@pytest.mark.parametrize("mutation", [
+    "wrong_line", "forged_kind", "forged_filename", "joined", "empty",
+    "bool_line", "zero_line", "out_of_range", "missing_line",
+    "duplicate", "reordered", "unrelated_query", "omitted_first", "omitted_last",
+])
+def test_exact_query_replay_rejects_self_consistent_wrong_rows(tmp_path, mutation):
+    (tmp_path / "fixture.txt").write_text(
+        "price: FIRST 10\n" + "x" * 500 + "\nprice: SECOND 90", encoding="utf-8")
+    query = "price"
+    rows = docs.search_local_documents(str(tmp_path), query, authorize_search=True)["matches"]
+    if mutation == "wrong_line":
+        rows[0]["line"] = 3
+    elif mutation == "forged_kind":
+        rows[0]["match_kind"] = "not_real"
+    elif mutation == "forged_filename":
+        rows[0]["filename"] = "unrelated.txt"
+    elif mutation in {"joined", "empty"}:
+        rows[0]["excerpt"] = "price: FIRST 10\nprice: SECOND 90" if mutation == "joined" else ""
+        rows[0]["excerpt_sha256"] = hashlib.sha256(rows[0]["excerpt"].encode()).hexdigest()
+    elif mutation in {"bool_line", "zero_line", "out_of_range"}:
+        rows[0]["line"] = {"bool_line": True, "zero_line": 0, "out_of_range": 99}[mutation]
+    elif mutation == "missing_line":
+        rows[0].pop("line")
+    elif mutation == "duplicate":
+        rows.insert(0, dict(rows[0]))
+    elif mutation == "reordered":
+        rows.reverse()
+    elif mutation == "unrelated_query":
+        query = "unrelated"
+    elif mutation == "omitted_first":
+        rows = rows[1:]
+    elif mutation == "omitted_last":
+        rows = rows[:1]
+    with pytest.raises(docs.DocumentSearchError):
+        _query_verify(tmp_path, rows, query)
+
+
+def test_exact_replay_capped_multisource_and_missing_optional_fields(tmp_path, monkeypatch):
+    (tmp_path / "price.txt").write_text("price: A\nprice: B", encoding="utf-8")
+    (tmp_path / "other.txt").write_text("ß" * 400 + " price: C\nprice: D\nprice: E\nprice: F", encoding="utf-8")
+    lim = docs.SearchLimits(max_matches=5, max_excerpt_chars=40)
+    result = docs.search_local_documents(str(tmp_path), "price", authorize_search=True, limits=lim)
+    rows = result["matches"]
+    assert len(rows) == 5 and len({row["relative_path"] for row in rows}) == 2
+    monkeypatch.setattr(docs.os, "scandir", lambda *a, **k: pytest.fail("unexpected traversal"))
+    legacy = [{k: v for k, v in row.items() if k not in {"filename", "match_kind"}} for row in rows]
+    checked = _query_verify(tmp_path, legacy, "price", limits=lim)
+    assert checked["verified_count"] == 5
+    assert checked.get("exact_verified") is True
+    assert [m["match_kind"] for m in checked["matches"]] == [m["match_kind"] for m in rows]
+
+
+@pytest.mark.parametrize("name,body,query", [
+    ("needle.txt", "needle price 10", "needle"),
+    ("source.txt", "ß" * 400 + " material price 10\nbrand", "material brand"),
+    ("source.txt", "İ" * 400 + " Straße price 10", "STRASSE"),
+    ("needle.txt", "", "needle"),
+])
+def test_exact_query_replay_positive(tmp_path, name, body, query):
+    (tmp_path / name).write_text(body, encoding="utf-8")
+    rows = docs.search_local_documents(str(tmp_path), query, authorize_search=True)["matches"]
+    checked = _query_verify(tmp_path, rows, query)
+    assert checked["verified_count"] == len(rows) > 0
+    assert checked.get("exact_verified") is True
+    assert docs.verify_document_matches(str(tmp_path), rows, authorize_search=True).get("exact_verified") is False
+
+
+def test_exact_replay_enforces_total_source_byte_budget(tmp_path):
+    for i in range(2):
+        (tmp_path / f"source{i}.txt").write_text("price " + "x" * 25, encoding="utf-8")
+    rows = docs.search_local_documents(str(tmp_path), "price", authorize_search=True)["matches"]
+    assert len(rows) == 2
+    with pytest.raises(docs.DocumentSearchError, match="limit|budget"):
+        _query_verify(tmp_path, rows, "price", limits=docs.SearchLimits(max_total_bytes=40))
+
+
+def test_exact_replay_refuses_interleaved_duplicate_source(tmp_path):
+    for name in ("first.txt", "second.txt"):
+        (tmp_path / name).write_text("price 10\nprice 20", encoding="utf-8")
+    rows = docs.search_local_documents(str(tmp_path), "price", authorize_search=True)["matches"]
+    assert len(rows) == 4
+    with pytest.raises(docs.DocumentSearchError):
+        _query_verify(tmp_path, [rows[0], rows[2], rows[1], rows[3]], "price")
+
+
+def test_exact_replay_rejects_stale_source_and_no_grant(tmp_path):
+    import inspect
+
+    source = tmp_path / "fixture.txt"
+    source.write_text("price 10", encoding="utf-8")
+    rows = docs.search_local_documents(str(tmp_path), "price", authorize_search=True)["matches"]
+    source.write_text("price 10\nchanged", encoding="utf-8")
+    with pytest.raises(docs.DocumentSearchError, match="source changed"):
+        _query_verify(tmp_path, rows, "price")
+    kwargs = {"query": "price"} if "query" in inspect.signature(docs.verify_document_matches).parameters else {}
+    with pytest.raises(docs.DocumentSearchError, match="not authorized"):
+        docs.verify_document_matches(str(tmp_path), rows, authorize_search=False, **kwargs)

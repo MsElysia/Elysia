@@ -1046,8 +1046,10 @@ class ConversationStore:
                     hits.extend(rebuilt)
                 elif tail is not None or "verification_tail_sha256" in history:
                     return False
-                result = verify_document_matches(documents_folder, hits, authorize_search=True)
-                return (result.get("ok") is True and result.get("verified_count") == len(hits)
+                result = verify_document_matches(
+                    documents_folder, hits, authorize_search=True, query=args["query"])
+                return (result.get("ok") is True and result.get("exact_verified") is True
+                        and result.get("verified_count") == len(hits)
                         and result.get("folder_fingerprint") == identity
                         and meets_evidence_criteria(
                             hits, min_matches=args["min_matches"],
@@ -2457,7 +2459,14 @@ class ConversationStore:
                         documents_folder,
                         matches,
                         authorize_search=True,
+                        query=args["query"],
+                        require_full_rows=True,
                     )
+                    if (verified.get("exact_verified") is not True
+                            or verified.get("verified_count") != len(matches)
+                            or matches and (type(search.get("match_count")) is not int
+                                            or search["match_count"] != len(matches))):
+                        raise DocumentSearchError("exact document query evidence verification required")
                 except DocumentSearchError as exc:
                     target["execution_status"] = "succeeded"
                     target["verification_status"] = "failed"

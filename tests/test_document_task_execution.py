@@ -383,3 +383,116 @@ def test_document_failure_persistence_error_refuses_advancement(
     reopened = ConversationStore(resolve_conversation_root(tmp_path))
     assert reopened.get(cid) == record
     assert reopened.get_checkpoint(cid) == checkpoint
+
+
+@pytest.mark.parametrize("mutation", ["wrong_line", "forged_kind", "joined", "unrelated_query", "missing_kind", "wrong_count"])
+def test_task_refuses_forged_search_rows_after_producer_verification(store, estimates, tmp_path, monkeypatch, mutation):
+    import hashlib
+    from project_guardian import local_documents_search as docs
+
+    target = estimates / "paint-estimate-duration.md"
+    target.write_text("Duration exterior paint 482.50\n" + "x" * 500 + "\nUnrelated 482.50", encoding="utf-8")
+    cid, step_id, rev = _seed_docs_bound(store, estimates)
+    real_search = docs.search_local_documents
+    def search_then_forge(folder, query, **kwargs):
+        result = real_search(folder, "Unrelated" if mutation == "unrelated_query" else query, **kwargs)
+        hit = result["matches"][0]
+        if mutation == "wrong_line":
+            hit["line"] = 3
+        elif mutation == "forged_kind":
+            hit["match_kind"] = "not_real"
+        elif mutation == "missing_kind":
+            hit.pop("match_kind")
+        elif mutation == "wrong_count":
+            result["match_count"] += 1
+        elif mutation == "joined":
+            hit["excerpt"] = "Duration exterior paint 482.50\nUnrelated 482.50"
+            hit["excerpt_sha256"] = hashlib.sha256(hit["excerpt"].encode()).hexdigest()
+        return result
+    monkeypatch.setattr(docs, "search_local_documents", search_then_forge)
+    with pytest.raises(ContinuityError, match="verification failed"):
+        store.execute_verified_bound_step(cid, step_id=step_id, expected_revision=rev,
+            authorize_documents_search=True, authorize_record_completion=True, documents_folder=str(estimates))
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    record = reopened.get(cid)
+    assert record["checkpoint_revision"] == rev
+    assert record["task_steps"][0]["status"] == "pending"
+    assert not record["task_steps"][0].get("result_reference")
+
+
+@pytest.mark.parametrize("count", [2, 9])
+@pytest.mark.parametrize("mutation", ["unchanged", "wrong_line", "wrong_excerpt"])
+def test_reopened_plan_evidence_requires_exact_rows(store, tmp_path, count, mutation):
+    import hashlib
+    from project_guardian import local_documents_search as docs
+    from project_guardian.conversation_continuity import _compact_document_digest
+
+    directory = tmp_path / "docs"
+    directory.mkdir()
+    source = directory / "fixture.txt"
+    source.write_text("\n".join(f"price: VALUE {i:02d} " + "x" * 500 for i in range(count)), encoding="utf-8")
+    (directory / "review.txt").write_text("review task", encoding="utf-8")
+    goal = "Read prices then review"
+    cid = store.create(objective=goal)["conversation_id"]
+    plan = store.commit_operator_task_state(cid, expected_revision=0,
+        plan_context={"objective": goal, "constraints": []},
+        validated_steps=[{"capability": "local.documents.search", "expected_outcome": "Read prices"},
+                         {"capability": "local.documents.search", "expected_outcome": "Review", "depends_on": [0]}])
+    first, child = [s["step_id"] for s in plan["conversation"]["task_steps"]]
+    for step, query in ((first, "price"), (child, "review task")):
+        store.bind_operator_step(cid, step_id=step, expected_revision=store.get(cid)["checkpoint_revision"],
+                                 capability="local.documents.search", arguments={"query": query})
+    grants = {"authorize_documents_search": True, "authorize_record_completion": True,
+              "documents_folder": str(directory)}
+    result = store.execute_verified_bound_step(cid, step_id=first,
+        expected_revision=store.get(cid)["checkpoint_revision"], **grants)
+    assert result["verified"]
+    record = store.get(cid)
+    if mutation != "unchanged":
+        step = record["task_steps"][0]
+        ref = step["result_reference"]
+        excerpts = docs.expand_document_reference_excerpts(ref)
+        row = excerpts[0]
+        if mutation == "wrong_line":
+            row["line"] = 2
+        else:
+            row["excerpt"] = excerpts[1]["excerpt"]
+            row["excerpt_sha256"] = hashlib.sha256(row["excerpt"].encode()).hexdigest()
+        if count > 6:
+            ref["excerpts"][0] = docs.compact_document_excerpt({k: row[k] for k in
+                ("relative_path", "line", "excerpt", "excerpt_sha256", "source_sha256")})
+            proof = step["execution_history"][-1]["verification_tail"]
+            paths = docs.expand_document_tail_paths(proof[0])
+            proof[2] = _compact_document_digest([ref["folder_fingerprint"], ref["folder_label"],
+                                                  ref["excerpts"], paths, proof[1]])
+        else:
+            ref["excerpts"][0] = row
+        store._conv_path(cid).write_text(json.dumps(record), encoding="utf-8")
+    before = store._conv_path(cid).read_bytes()
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    checker = reopened._current_evidence_checker(reopened.get(cid)["task_steps"],
+        authorize_documents_search=True, documents_folder=str(directory))
+    assert checker(first) is (mutation == "unchanged")
+    evaluated = reopened.evaluate_bound_step(cid, step_id=first, authorize_documents_search=True,
+                                              documents_folder=str(directory))["evaluation"]
+    assert evaluated["receipt_verified"] is (mutation == "unchanged")
+    denied = reopened.evaluate_bound_step(cid, step_id=first)["evaluation"]
+    assert not denied["receipt_verified"]
+    wrong = tmp_path / "wrong"
+    wrong.mkdir()
+    assert not reopened.evaluate_bound_step(cid, step_id=first, authorize_documents_search=True,
+                                           documents_folder=str(wrong))["evaluation"]["receipt_verified"]
+    assert reopened._conv_path(cid).read_bytes() == before
+    replay = {"step_id": first, "expected_revision": record["checkpoint_revision"] - 1,
+              "execution_id": result["receipt"]["execution_id"], **grants}
+    if mutation == "unchanged":
+        assert reopened.execute_verified_bound_step(cid, **replay)["idempotent"]
+        assert reopened.execute_verified_bound_step(cid, step_id=child,
+            expected_revision=record["checkpoint_revision"], **grants)["verified"]
+    else:
+        with pytest.raises(ContinuityError, match="evidence|prerequisite"):
+            reopened.execute_verified_bound_step(cid, **replay)
+        with pytest.raises(ContinuityError, match="evidence|prerequisite"):
+            reopened.execute_verified_bound_step(cid, step_id=child,
+                expected_revision=record["checkpoint_revision"], **grants)
+        assert reopened._conv_path(cid).read_bytes() == before

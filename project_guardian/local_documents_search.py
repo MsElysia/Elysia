@@ -554,48 +554,144 @@ def folder_fingerprint(folder: str) -> str:
     return hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
 
 
+def _validated_document_row(root: Path, raw: Mapping[str, Any]):
+    """Validate captured paths and digests before any source read."""
+    if not isinstance(raw, Mapping):
+        raise DocumentSearchError("invalid match entry")
+    rel = raw.get("relative_path")
+    excerpt = raw.get("excerpt")
+    if not isinstance(rel, str) or not rel.strip() or "\x00" in rel:
+        raise DocumentSearchError("invalid relative_path in match")
+    relative = Path(rel)
+    if relative.anchor or not relative.parts or ".." in relative.parts:
+        raise DocumentSearchError("invalid relative_path in match")
+    if not isinstance(excerpt, str):
+        raise DocumentSearchError("invalid excerpt in match")
+    expected = raw.get("source_sha256")
+    expected_excerpt = raw.get("excerpt_sha256")
+    for field, value in (("source_sha256", expected), ("excerpt_sha256", expected_excerpt)):
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise DocumentSearchError(f"invalid captured {field}")
+    try:
+        excerpt_digest = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError as exc:
+        raise DocumentSearchError("invalid UTF-8 excerpt in match") from exc
+    if excerpt_digest != expected_excerpt:
+        raise DocumentSearchError("excerpt_sha256 differs from captured excerpt")
+    src = root / relative
+    return src, excerpt, expected, excerpt_digest
+
+
+def _verify_query_rows(
+    root: Path, matches: Sequence[Mapping[str, Any]], query: str,
+    limits: SearchLimits, *, require_full_rows: bool,
+) -> Dict[str, Any]:
+    """Replay only captured sources, using the same per-source match budget."""
+    if not isinstance(query, str) or not query.strip() or len(query.strip()) > 200:
+        raise DocumentSearchError("valid query required for exact evidence verification")
+    if not isinstance(limits, SearchLimits) or any(
+        type(n) is not int or n < 0 for n in (
+            limits.max_files, limits.max_matches, limits.max_file_bytes,
+            limits.max_total_bytes, limits.max_excerpt_chars,
+        )
+    ):
+        raise DocumentSearchError("invalid document verification limits")
+    if len(matches) > limits.max_matches:
+        raise DocumentSearchError("match count exceeds verification limit")
+    identity = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
+    prepared = []
+    for raw in matches:
+        src, excerpt, _, _ = _validated_document_row(root, raw)
+        if raw["relative_path"] != _safe_relative(root, src):
+            raise DocumentSearchError("noncanonical relative_path in match")
+        if type(raw.get("line")) is not int or raw["line"] < 1:
+            raise DocumentSearchError("invalid line in match")
+        if ("filename" in raw and raw["filename"] != src.name
+                or "match_kind" in raw and raw["match_kind"] not in ("filename", "text", "token_and")
+                or require_full_rows and not {"filename", "match_kind"} <= raw.keys()):
+            raise DocumentSearchError("invalid filename or match_kind in match")
+        if ("folder_fingerprint" in raw and raw["folder_fingerprint"] != identity
+                or "folder_label" in raw and raw["folder_label"] != root.name):
+            raise DocumentSearchError("match folder identity differs from authorized source")
+        if len(excerpt) > limits.max_excerpt_chars + 2:
+            raise DocumentSearchError("excerpt exceeds verification limit")
+        prepared.append((src, raw))
+
+    seen = set()
+    bytes_read = 0
+    verified = []
+    for src, group in groupby(prepared, key=lambda item: item[0]):
+        rows = [raw for _, raw in group]
+        key = os.path.normcase(str(src))
+        if key in seen or len(seen) >= limits.max_files:
+            raise DocumentSearchError("duplicate source group or source count exceeds verification limit")
+        seen.add(key)
+        _require_source_path(root, src)
+        if src.suffix.casefold() not in SUPPORTED_EXTENSIONS:
+            raise DocumentSearchError("unsupported source type during verification")
+        remaining = min(limits.max_file_bytes, limits.max_total_bytes - bytes_read)
+        try:
+            data = _read_bounded(src, remaining)
+        except OSError as exc:
+            raise DocumentSearchError("could not re-read source for verification") from exc
+        if len(data) > remaining or b"\x00" in data:
+            raise DocumentSearchError("source exceeds verification byte limit or is binary")
+        bytes_read += len(data)
+        digest = hashlib.sha256(data).hexdigest()
+        if any(raw["source_sha256"] != digest for raw in rows):
+            raise DocumentSearchError("source changed between retrieval and verification; refusing stale result")
+        expected = _matches_in_source(
+            src, _safe_relative(root, src), data, data.decode("utf-8", errors="replace"),
+            query.strip(), max_matches=limits.max_matches - len(verified),
+            max_excerpt_chars=limits.max_excerpt_chars,
+        )
+        if len(expected) != len(rows):
+            raise DocumentSearchError("source row count differs from query replay; re-search required")
+        for raw, row in zip(rows, expected):
+            # Legacy persisted prefixes omit match_kind (and may omit filename).
+            # Every actually captured identity field must equal the replay.
+            fields = {"relative_path", "line", "excerpt", "source_sha256", "excerpt_sha256"}
+            fields.update(field for field in ("filename", "match_kind") if field in raw)
+            if any(raw[field] != row[field] for field in fields):
+                raise DocumentSearchError("source row differs from exact query replay; re-search required")
+            verified.append({k: v for k, v in row.items() if k != "excerpt"})
+    return {
+        "ok": True, "exact_verified": True, "verification_mode": "exact_query",
+        "verified_count": len(verified), "folder_label": root.name,
+        "folder_fingerprint": identity, "matches": verified,
+    }
+
+
 def verify_document_matches(
     folder: str,
     matches: Sequence[Mapping[str, Any]],
     *,
     authorize_search: bool,
+    query: Optional[str] = None,
+    limits: Optional[SearchLimits] = None,
+    require_full_rows: bool = False,
 ) -> Dict[str, Any]:
-    """Re-read sources and confirm excerpts / source hashes still match.
+    """Verify exact query rows when query is supplied.
 
-    Raises DocumentSearchError if a source escaped the root, became a reparse
-    point, or changed since the match was captured.
+    No-query compatibility checks verify source digest and excerpt presence
+    only. They explicitly do not verify query, line or match attribution and
+    must not certify task evidence. Exact mode verifies only captured sources,
+    not completeness across files outside the captured result.
     """
     if not authorize_search:
         raise DocumentSearchError("document search not authorized for this request")
-    if not isinstance(matches, Sequence):
+    if not isinstance(matches, Sequence) or isinstance(matches, (str, bytes)):
         raise DocumentSearchError("matches must be a sequence")
     root = resolve_authorized_root(folder)
+    if query is not None:
+        return _verify_query_rows(root, matches, query, SearchLimits() if limits is None else limits,
+                                  require_full_rows=require_full_rows)
+    if require_full_rows or limits is not None:
+        raise DocumentSearchError("query required for exact evidence verification")
     verified = 0
     safe_matches: List[Dict[str, Any]] = []
     for raw in matches:
-        if not isinstance(raw, Mapping):
-            raise DocumentSearchError("invalid match entry")
-        rel = raw.get("relative_path")
-        excerpt = raw.get("excerpt")
-        if not isinstance(rel, str) or not rel.strip() or "\x00" in rel:
-            raise DocumentSearchError("invalid relative_path in match")
-        relative = Path(rel)
-        if relative.anchor or not relative.parts or ".." in relative.parts:
-            raise DocumentSearchError("invalid relative_path in match")
-        if not isinstance(excerpt, str):
-            raise DocumentSearchError("invalid excerpt in match")
-        expected = raw.get("source_sha256")
-        expected_excerpt = raw.get("excerpt_sha256")
-        for field, value in (("source_sha256", expected), ("excerpt_sha256", expected_excerpt)):
-            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
-                raise DocumentSearchError(f"invalid captured {field}")
-        try:
-            excerpt_digest = hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
-        except UnicodeEncodeError as exc:
-            raise DocumentSearchError("invalid UTF-8 excerpt in match") from exc
-        if excerpt_digest != expected_excerpt:
-            raise DocumentSearchError("excerpt_sha256 differs from captured excerpt")
-        src = root / relative
+        src, excerpt, expected, excerpt_digest = _validated_document_row(root, raw)
         _require_source_path(root, src)
         if src.suffix.casefold() not in SUPPORTED_EXTENSIONS:
             raise DocumentSearchError("unsupported source type during verification")
@@ -640,6 +736,8 @@ def verify_document_matches(
         )
     return {
         "ok": True,
+        "exact_verified": False,
+        "verification_mode": "presence_only",
         "verified_count": verified,
         "folder_label": root.name,
         "folder_fingerprint": hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16],

@@ -131,13 +131,32 @@ def fixture(root, case):
 
 def evidence(reopen, case, source):
     adapter = reopen()
-    bundle = chat.build_context_from_adapter(adapter, case.request, {})
+    # Use one detached, verified current primary snapshot for both checks.
+    # Ordinary context intentionally deduplicates text and caps evidence;
+    # neither operation can establish this synthetic experiment's one-source
+    # premise. Inspect identities before any cross-source deduplication.
+    facts = chat._verified_fact_rows(adapter)
+    tokens = chat._context_tokens(case.request)
+    matching_ids = []
+    for fact in facts:
+        # Reuse the existing eligibility logic on a single source. With no
+        # other source in this view, an exact duplicate cannot disappear.
+        # The full view below also checks cross-source ranking and ambiguity.
+        single = chat._rank_context(case.request, tokens, [fact], require_complete=True)
+        if single.get("project_ambiguity") or single.get("evidence_budget"):
+            raise chat.ChatBoundaryError("unverified synthetic evidence eligibility")
+        if single["evidence"] or fact["statement"] == case.statement:
+            matching_ids.append(fact["fact_id"])
+    if matching_ids != [source]:
+        raise chat.ChatBoundaryError("unexpected or stale evidence")
+    bundle = chat._rank_context(case.request, tokens, facts, adapter=adapter,
+                                require_complete=True)
     rows = bundle["evidence"]
     if (len(rows) != 1 or bundle.get("project_ambiguity") or bundle.get("evidence_budget")
             or rows[0]["source_id"] != source or rows[0]["revision"] != 2
             or [h["text"] for h in rows[0]["highlights"]] != [case.statement]):
         raise chat.ChatBoundaryError("unexpected or stale evidence")
-    chat.verify_selected_fact_evidence(adapter, rows)
+    chat.verify_selected_fact_rows(facts, rows)
     return rows, {"source_id": source, "revision": 2, "text": case.statement}
 
 

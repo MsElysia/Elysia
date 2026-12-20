@@ -52,7 +52,7 @@ Each evaluated arm has five trials. Count correct results out of all five. A val
 
 ## Reading the comparison
 
-The runner records a distinct digest for each fixed local model. It checks both names at preflight, in each worker inventory and at each phase boundary. A detected identity conflict stops the comparison. Observations cannot lock the model server between checks. A correction or a second matching record discovered at dispatch or return makes that trial unavailable.
+The runner records a distinct digest for each fixed local model. It checks both names at preflight, in each worker inventory and at each phase boundary. A detected identity conflict stops the comparison. Observations cannot lock the model server between checks. A correction or a second matching record discovered at dispatch or return makes that trial unavailable. The pilot checks each current fact identity in a detached verified primary snapshot before cross-source deduplication, then checks the complete ranked context from those rows. Even identical text from a second current source invalidates the experiment; normal chat deduplication is unchanged.
 
 Start with `all_trials_comparable`. Every planned generation must have a positive reported output count within its limit and the trial must finish without an availability error. Missing output measurements keep descriptive scores visible but cannot qualify an arm for selection. A missing input count leaves input cost unknown. The output ceiling alone does not equalize total computation. Attempts and prompt bytes count generation request attempts, including failures during send. Inventory, connection setup and refusals before send add no generation bytes. Delivery is not guaranteed.
 

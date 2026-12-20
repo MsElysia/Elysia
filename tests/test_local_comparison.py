@@ -117,10 +117,12 @@ def test_no_unverified_result(tmp_path, change, status):
 def test_missing_context_stops_before_transport(tmp_path):
     case = bench.cases(False)[3]
     reopen, source = bench.fixture(tmp_path, case)
-    with patch.object(chat, "build_context_from_adapter", return_value={"evidence": []}), patch.object(
+    with patch.object(bench.runtime.RestrictedRuntimeAdapter, "current_fact_snapshots",
+                      return_value=[]) as snapshot, patch.object(
             chat.LocalOllama, "_request") as wire_mock:
         row = bench.trial(case, reopen, source, "pair-01")
     assert row["status"] == "unavailable"
+    snapshot.assert_called_once_with(verify_primary=True)
     wire_mock.assert_not_called()
 
 
@@ -422,3 +424,72 @@ def test_real_transport_completion_and_attempt_meters(tmp_path, reason, accepted
     assert row["calls"][0]["output_tokens"] == 20
     assert row["status"] == ("correct" if accepted else "unavailable")
     assert bench.comparable(row) is accepted
+
+
+@pytest.mark.parametrize("arm,step,route", [
+    ("raw-0", 0, "/api/show"), ("raw-0", 0, "/api/chat"),
+    ("pair-01", 1, "/api/show"), ("pair-10", 1, "/api/chat"),
+])
+@pytest.mark.parametrize("added_id", ["0000000000000001", "ffffffffffffffff"])
+@pytest.mark.parametrize("edit", ["duplicate", "different_match", "unrelated"])
+def test_distinct_duplicate_identity_before_dedup(tmp_path, arm, step, route, added_id, edit):
+    from types import SimpleNamespace
+
+    ids = iter(("1000000000000000", "2000000000000000", added_id))
+    uuid = SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=next(ids)))
+    case = bench.cases(True)[0]
+    calls, writes = [], []
+    added_statement = {"duplicate": case.statement,
+                       "different_match": "Porch tiles fill 11 rows of 4 tiles plus 6 spares.",
+                       "unrelated": "Orchids prefer shade."}[edit]
+    with patch.object(bench.runtime, "uuid", uuid):
+        reopen, source = bench.fixture(tmp_path, case)
+        scripted = wire(calls)
+
+        def respond(method, path, body=None, headers=None):
+            if path == route and len(calls) == step and not writes:
+                store = reopen()
+                who = next(iter(store._principals.values()))
+                result = store.handle("POST", bench.runtime.API_PREFIX + "/facts",
+                                      {"X-Elysia-Identity": who.identity, "X-Elysia-Token": who.token},
+                                      {"statement": added_statement})
+                assert result.status == 201 and result.body["persistence_verified"]
+                writes.append(result.body["fact"]["fact_id"])
+                current = reopen().current_fact_snapshots(verify_primary=True)
+                assert {f["fact_id"] for f in current} == {
+                    "fact_1000000000000000", source, "fact_" + added_id}
+                assert {f["fact_id"] for f in current if f["statement"] == case.statement} == (
+                    {source, "fact_" + added_id} if edit == "duplicate" else {source})
+                assert {f["revision"] for f in current if f["fact_id"] == source} == {2}
+            data = scripted(method, path, json.loads(body) if body else None)
+            if path == "/api/chat":
+                data["done_reason"] = "stop"
+            response.read.return_value = json.dumps(data).encode()
+
+        with patch("http.client.HTTPConnection") as connection:
+            client = connection.return_value
+            response = client.getresponse.return_value
+            response.status = 200
+            client.request.side_effect = respond
+            row = bench.trial(case, reopen, source, arm)
+        assert all(c.args[:2] == ("127.0.0.1", 11434) for c in connection.call_args_list)
+    assert writes == ["fact_" + added_id]
+    # The normal context is deliberately deduplicated; this is not a chat defect.
+    ordinary = chat.build_context_from_adapter(reopen(), case.request, {})["evidence"]
+    if edit == "duplicate":
+        assert [r["source_id"] for r in ordinary] == [min(source, writes[0])]
+    elif edit == "different_match":
+        assert {r["source_id"] for r in ordinary} == {source, writes[0]}
+    else:
+        assert [r["source_id"] for r in ordinary] == [source]
+    if edit == "unrelated":
+        expected_attempts = len(bench.ARMS[arm])
+        assert row["status"] == "correct" and row["source_id"] == source
+        assert row["revision"] == 2 and bench.comparable(row)
+    else:
+        expected_attempts = step + int(route == "/api/chat")
+        assert row["status"] == "unavailable"
+        assert row["answer"] is row["source_id"] is row["revision"] is None
+        assert not bench.comparable(row)
+    assert len(row["calls"]) == len(calls) == expected_attempts
+    assert all(c["input_tokens"] == 82 and c["output_tokens"] == 20 for c in row["calls"])

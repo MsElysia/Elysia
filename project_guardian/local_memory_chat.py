@@ -839,15 +839,35 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
     # otherwise retain the deterministic fact-first/source-ID tie break.
     # Keep the selected source's own provenance and links; never merge identities.
     distinct = {}
+    review_phrases = {}
+    duplicate_match = False
     for kind, tokens, item in sorted(
         candidates, key=lambda row: (row[0] != "fact", row[2]["source_id"], row[2]["chunk_id"])
     ):
         key = (item["highlights"][0]["text"], tuple(item.get("project_ids", ())))
+        if require_complete and kind == "fact" and item.get("recall_reasons"):
+            # A losing duplicate may be the only link to another answer.
+            # Use those phrases for coverage only, never for citation.
+            if key in review_phrases:
+                duplicate_match = True
+            review_phrases.setdefault(key, set()).update(
+                reason["matched_alias"] for reason in item["recall_reasons"]
+                if reason["type"] == "approved_semantic_tag")
         previous = distinct.get(key)
         if previous is None or (
             item.get("recall_reasons") and not previous[2].get("recall_reasons")
         ):
             distinct[key] = (kind, tokens, item)
+    # Each matched fact is eligible. Above the item cap review already
+    # refuses the whole set. Otherwise bind overlap to stable retained IDs
+    # before byte fitting and the existing commit-time snapshot comparison.
+    if duplicate_match and 1 < len(review_phrases) <= EVIDENCE_ITEM_CAP:
+        for key, phrases in review_phrases.items():
+            peers = sorted(distinct[other][2]["source_id"]
+                           for other, aliases in review_phrases.items()
+                           if other != key and not phrases.isdisjoint(aliases))
+            if peers:
+                distinct[key][2]["review_peer_ids"] = peers
     candidates = list(distinct.values())
 
     # Query-term rarity among retrieved candidates separates specific answers

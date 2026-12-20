@@ -17,6 +17,8 @@ Agreement means the same sources were selected. It does not establish real-world
 
 If two current facts match the same approved phrase, selecting just one can hide a different answer. The host checks every matching approved phrase after both reviewers agree. For example, if one fact matches both “boathouse door” and “boathouse door color,” the shorter match cannot hide another fact tagged “boathouse door color.” These extra match details stay local to the host. Ordinary chat still records the first match per link. If any phrase appears in both the selected and omitted records, Elysia withholds the reply. This conservative rule can also withhold compatible details. Both records can still be quoted together. The check does not detect contradictions expressed under different phrases or certify either statement as true.
 
+Identical statements in the same project scope take one slot. A duplicate may carry the only matching phrase shared with a different answer. The host checks those overlaps again before saving the reply. Only the retained record supplies citation details. The duplicate does not transfer its approvals to that record or get an extra vote.
+
 Fact review has room for up to four distinct matching records. If more qualify or the full text cannot fit, narrow the question, for example by naming the project or a specific item. Ordinary chat still uses the best matches. If matching facts change during review, retry the question to check the new evidence. Elysia does not automatically repeat a review.
 
 ## Host behavior

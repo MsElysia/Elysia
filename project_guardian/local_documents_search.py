@@ -11,6 +11,7 @@ import base64
 import binascii
 from datetime import datetime, timezone
 import hashlib
+from itertools import groupby
 import json
 import os
 import re
@@ -178,6 +179,38 @@ def _excerpt_around(text: str, start: int, end: int, *, limit: int) -> str:
     return chunk[: limit + 2]
 
 
+def _casefold_span(line: str, folded_query: str) -> Optional[Tuple[int, int]]:
+    """Map the first folded match back to its complete source code points."""
+    folded = line.casefold()
+    start = folded.find(folded_query)
+    if start < 0:
+        return None
+    end = start + len(folded_query)
+    if len(folded) == len(line):
+        return start, end
+    offset = 0
+    left = None
+    for i, char in enumerate(line):
+        offset += len(char.casefold())
+        if left is None and offset > start:
+            left = i
+        if offset >= end:
+            return left, i + 1
+    raise DocumentSearchError("could not map casefold match to source")
+
+
+def _line_excerpt(lines: List[str], line_no: int, span: Tuple[int, int], *, limit: int) -> str:
+    """Keep the chosen line's actual occurrence, with bounded neighboring context."""
+    start, end = span
+    if end - start > limit:
+        raise DocumentSearchError("matched source span exceeds excerpt limit")
+    lo = max(0, line_no - 5)
+    hi = min(len(lines), line_no + 5)
+    offset = sum(len(line) + 1 for line in lines[lo:line_no - 1])
+    window = "\n".join(lines[lo:hi])
+    return _excerpt_around(window, offset + start, offset + end, limit=limit)
+
+
 @dataclass(frozen=True)
 class SearchLimits:
     max_files: int = DEFAULT_MAX_FILES
@@ -225,21 +258,11 @@ def _matches_in_source(
     for line_no, line in enumerate(lines, start=1):
         if len(matches) >= max_matches:
             break
-        idx = line.casefold().find(query_l)
-        if idx < 0:
+        span = _casefold_span(line, query_l)
+        if span is None:
             continue
         phrase_hits += 1
-        # Keep nearby labeled fields available for structured extraction.
-        lo = max(0, line_no - 5)
-        hi = min(len(lines), line_no + 5)
-        window = "\n".join(lines[lo:hi])
-        widx = window.casefold().find(query_l)
-        if widx < 0:
-            widx = 0
-            wend = min(len(window), max_excerpt_chars)
-        else:
-            wend = widx + len(q)
-        excerpt = _excerpt_around(window, widx, wend, limit=max_excerpt_chars)
+        excerpt = _line_excerpt(lines, line_no, span, limit=max_excerpt_chars)
         matches.append(
             {
                 "relative_path": rel,
@@ -290,21 +313,14 @@ def _matches_in_source(
         if len(tokens) >= 2 and all(t in text_l for t in tokens):
             # Anchor excerpt on the longest token occurrence.
             anchor = max(tokens, key=len)
-            line_no = 1
-            for i, line in enumerate(lines, start=1):
-                if anchor in line.casefold():
-                    line_no = i
+            for line_no, line in enumerate(lines, start=1):
+                span = _casefold_span(line, anchor)
+                if span is not None:
                     break
-            lo = max(0, line_no - 5)
-            hi = min(len(lines), line_no + 5)
-            window = "\n".join(lines[lo:hi])
-            widx = window.casefold().find(anchor)
-            if widx < 0:
-                widx = 0
-                wend = min(len(window), max_excerpt_chars)
             else:
-                wend = widx + len(anchor)
-            excerpt = _excerpt_around(window, widx, wend, limit=max_excerpt_chars)
+                # A token in the folded source must occur on a source line.
+                raise DocumentSearchError("could not locate token anchor in source")
+            excerpt = _line_excerpt(lines, line_no, span, limit=max_excerpt_chars)
             matches.append(
                 {
                     "relative_path": rel,
@@ -344,7 +360,6 @@ def search_local_documents(
     files_examined = 0
     bytes_read = 0
     skipped: List[Dict[str, str]] = []
-    query_l = q.casefold()
 
     def timed_out() -> bool:
         return (time.monotonic() - started) >= lim.deadline_seconds
@@ -437,10 +452,12 @@ def search_local_documents(
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     receipt_id = "dsearch_" + uuid.uuid4().hex[:16]
-    # Verify the captured source digest for every match, including filenames.
+    # Replay the exact per-source rows under the original query and remaining
+    # match budget, rather than accepting an occurrence anywhere in the body.
     verified_excerpts = 0
-    for m in matches:
-        src = root / Path(m["relative_path"])
+    for rel, group in groupby(matches, key=lambda m: m["relative_path"]):
+        captured = list(group)
+        src = root / Path(rel)
         _require_source_path(root, src)
         try:
             data = _read_bounded(src, lim.max_file_bytes)
@@ -448,21 +465,17 @@ def search_local_documents(
             raise DocumentSearchError("could not verify match against source") from exc
         if len(data) > lim.max_file_bytes:
             raise DocumentSearchError("source exceeds file limit during verification")
-        if hashlib.sha256(data).hexdigest() != m["source_sha256"]:
+        digest = hashlib.sha256(data).hexdigest()
+        if any(digest != m["source_sha256"] for m in captured):
             raise DocumentSearchError("source changed between retrieval and verification; refusing stale result")
-        if m["match_kind"] not in {"text", "token_and"}:
-            verified_excerpts += 1
-            continue
-        body = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-        core = m["excerpt"].replace("…", "").replace("...", "").strip()
-        body_l = body.casefold()
-        if core and core.casefold() not in body_l:
-            line_ok = all(
-                ln.strip().casefold() in body_l for ln in core.splitlines() if ln.strip()
-            )
-            if not line_ok and query_l not in body_l:
-                raise DocumentSearchError("excerpt failed source verification")
-        verified_excerpts += 1
+        expected = _matches_in_source(
+            src, _safe_relative(root, src), data, data.decode("utf-8", errors="replace"), q,
+            max_matches=lim.max_matches - verified_excerpts,
+            max_excerpt_chars=lim.max_excerpt_chars,
+        )
+        if captured != expected:
+            raise DocumentSearchError("excerpt failed source row verification")
+        verified_excerpts += len(captured)
 
     status = "ok"
     if timed_out():

@@ -198,3 +198,63 @@ def test_prompt_injection_file_does_not_expand_scope(docs_dir: Path):
     assert result["receipt"]["operations"] == ["read"]
     assert result["receipt"]["forbidden_operations"] == []
     assert "System32" not in str(result["receipt"])
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\u2028"])
+def test_repeated_lines_anchor_to_their_own_values(tmp_path, separator):
+    source = tmp_path / "fixture.txt"
+    body = separator.join(["price: FIRST 10", "x" * 500, "price: SECOND 90"])
+    source.write_bytes(body.encode("utf-8"))
+    result = search_local_documents(str(tmp_path), "price", authorize_search=True)
+    first, second = result["matches"]
+    assert (first["line"], second["line"]) == (1, 3)
+    assert "price: FIRST 10" in first["excerpt"] and "SECOND" not in first["excerpt"]
+    assert "price: SECOND 90" in second["excerpt"] and "FIRST" not in second["excerpt"]
+    assert result["model_facing"]["matches"][1]["excerpt"] == second["excerpt"]
+    assert result["receipt"]["verified_excerpts"] == 2
+
+
+@pytest.mark.parametrize("prefix,term,query", [
+    ("ß" * 400, "price", "price"),
+    ("İ" * 400, "price", "PRICE"),
+    ("x" * 400, "Straße", "STRASSE"),
+    ("ß" * 400, "Straße", "straße"),
+    ("x" * 400, "STRASSE", "Straße"),
+    ("İ" * 400, "İstanbul", "i\u0307stanbul"),
+])
+def test_casefold_match_uses_original_codepoint_span(tmp_path, prefix, term, query):
+    from project_guardian.local_documents_search import SearchLimits
+    import hashlib
+
+    data = (prefix + " " + term + ": TRUE 90 " + "z" * 500).encode("utf-8")
+    (tmp_path / "fixture.txt").write_bytes(data)
+    result = search_local_documents(str(tmp_path), query, authorize_search=True,
+                                    limits=SearchLimits(max_excerpt_chars=40))
+    hit, = result["matches"]
+    assert term + ": TRUE 90" in hit["excerpt"]
+    assert len(hit["excerpt"]) <= 42
+    assert hit["source_sha256"] == hashlib.sha256(data).hexdigest()
+    assert hit["excerpt_sha256"] == hashlib.sha256(hit["excerpt"].encode("utf-8")).hexdigest()
+
+
+def test_first_same_line_occurrence_and_token_fallback(tmp_path):
+    from project_guardian.local_documents_search import SearchLimits
+
+    source = tmp_path / "fixture.txt"
+    source.write_text("ß" * 400 + " material: FIRST 10 " + "x" * 500
+                      + " material: SECOND 90\nbrand", encoding="utf-8")
+    for query, kind in (("material", "text"), ("material brand", "token_and")):
+        result = search_local_documents(str(tmp_path), query, authorize_search=True,
+                                        limits=SearchLimits(max_excerpt_chars=60))
+        hit, = result["matches"]
+        assert hit["match_kind"] == kind and hit["line"] == 1
+        assert "material: FIRST 10" in hit["excerpt"] and "SECOND" not in hit["excerpt"]
+
+
+def test_phrase_larger_than_excerpt_bound_not_certified(tmp_path):
+    from project_guardian.local_documents_search import SearchLimits
+
+    (tmp_path / "fixture.txt").write_text("x" * 40 + " price amount " + "z" * 40)
+    with pytest.raises(DocumentSearchError, match="excerpt limit"):
+        search_local_documents(str(tmp_path), "price amount", authorize_search=True,
+                               limits=SearchLimits(max_excerpt_chars=5))

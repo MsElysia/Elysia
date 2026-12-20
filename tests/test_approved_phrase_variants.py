@@ -149,3 +149,60 @@ def test_distinct_phrase_can_still_be_omitted(rig):
     response = rig.send("facts", question)
     assert response.status_code == 200, response.json
     assert VALUE in response.json["reply"] and "Brushed brass." not in response.json["reply"]
+
+
+@pytest.mark.parametrize("question", [QUESTION, "Which boathouse door color?"])
+@pytest.mark.parametrize("earlier", ["alias", "concept"])
+@pytest.mark.parametrize("index", [1, 2])
+def test_first_match_cannot_mask_shared_phrase(rig, question, earlier, index):
+    first = payload()
+    link = first["approved_semantic_links_v1"][0]
+    if earlier == "alias":
+        link["aliases"].append("boathouse door")
+    else:
+        link["concept"] = "boathouse_door"
+    for data in (first, dict(payload(), statement="Vermilion red.")):
+        saved = rig.client.post("/api/restricted/v1/facts", headers=rig.headers, json=data)
+        assert saved.status_code == 201, saved.json
+    rig.replies = [{"indices": [index]}] * 2
+    response = rig.send("facts", question)
+    assert len(rig.calls) == 2
+    assert response.status_code == 400
+    assert "same approved phrase" in response.json["error"]
+    assert response.json["reply"] is None and not response.json.get("answer_sources")
+    for _, body in rig.calls:
+        assert len(body["records"]) == 2
+        assert all(set(row) == {"index", "text", "revision"} for row in body["records"])
+    cid = response.json["conversation_id"]
+    messages = rig.reopen()._conversation_store().get(cid)["messages"]
+    assert [row["role"] for row in messages] == ["user"]
+
+
+def test_review_only_collects_distinct_matching_phrases(store):
+    _, headers, reopen = store
+    data = payload()
+    link = data["approved_semantic_links_v1"][0]
+    link["concept"] = "boathouse_door"
+    link["aliases"].extend(["boathouse door", "unrelated label"])
+    saved = reopen().handle("POST", "/api/restricted/v1/facts", headers=headers, body=data)
+    assert saved.status == 201
+    ordinary, = build_context_from_adapter(reopen(), QUESTION, headers)["evidence"]
+    review, = build_context_from_adapter(reopen(), QUESTION, headers, require_complete=True)["evidence"]
+    assert [r["matched_alias"] for r in ordinary["recall_reasons"]] == ["boathouse door"]
+    assert [r["matched_alias"] for r in review["recall_reasons"]] == ["boathouse door", ALIAS]
+    assert review["recall_reasons"][1]["match_form"] == "attribute_of_subject"
+
+
+def test_review_can_commit_all_sources_after_multiple_phrase_matches(rig):
+    first = payload()
+    first["approved_semantic_links_v1"][0]["aliases"].append("boathouse door")
+    for data in (first, dict(payload(), statement="Vermilion red.")):
+        saved = rig.client.post("/api/restricted/v1/facts", headers=rig.headers, json=data)
+        assert saved.status_code == 201
+    rig.replies = [{"indices": [1, 2]}] * 2
+    response = rig.send("facts", QUESTION)
+    assert response.status_code == 200, response.json
+    assert len(response.json["answer_sources"]) == 2
+    cid = response.json["conversation_id"]
+    messages = rig.reopen()._conversation_store().get(cid)["messages"]
+    assert [row["role"] for row in messages] == ["user", "assistant"]

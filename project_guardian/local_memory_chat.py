@@ -472,17 +472,23 @@ def _fit_evidence_item(
 
 
 def _approved_phrase_match(question, link):
+    """Ordinary chat and document recall keep the first reason per link."""
+    return next(_approved_phrase_matches(question, link), (None, None))
+
+
+def _approved_phrase_matches(question, link):
     """Prefer literal matches. Only rotate a complete, approved alias in chat."""
     query = " ".join(re.findall(r"[a-z0-9]+", question.casefold()))
-    for phrase in [link["concept"].replace("_", " ")] + link["aliases"]:
+    phrases = [link["concept"].replace("_", " ")] + link["aliases"]
+    for phrase in dict.fromkeys(phrases):
         if f" {phrase} " in f" {query} ":
-            return phrase, None
+            yield phrase, None
 
     # Keep punctuation, qualifiers and project cues from silently disappearing.
     # One 'of' separates two contiguous spans. Preserve order within each.
     text = question.strip().lower().removesuffix("?").strip()
     if not re.fullmatch(r"[a-z0-9 ]+", text):
-        return None, None
+        return
     text = " ".join(text.split())
     project = link.get("project_id")
     if project:
@@ -497,8 +503,7 @@ def _approved_phrase_match(question, link):
     alias = f"{subject} {attribute}"
     if (sep and attribute and subject and alias in link["aliases"]
             and not {"of", "or", "and", "not", "no", "for", "project"} & set(alias.split())):
-        return alias, "attribute_of_subject"
-    return None, None
+        yield alias, "attribute_of_subject"
 
 
 def _verified_fact_rows(adapter: Any) -> list:
@@ -730,8 +735,9 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
             project = link["project_id"]
             if explicit_project and project not in (None, explicit_project):
                 continue
-            matched, form = _approved_phrase_match(question, link)
-            if matched is not None:
+            # Cross-check every shared phrase even when a shorter literal or
+            # the concept itself matched before a more specific alias.
+            for matched, form in _approved_phrase_matches(question, link):
                 reasons.append({
                     "type": "approved_semantic_tag",
                     "concept": link["concept"],
@@ -741,6 +747,8 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
                     "method": link["method"],
                     "rule_version": link["rule_version"],
                 })
+                if not require_complete:
+                    break
         related = related_match(expansion, statement) if not reasons and len(overlap) < 2 else ()
         if not overlap and not reasons and not related:
             continue

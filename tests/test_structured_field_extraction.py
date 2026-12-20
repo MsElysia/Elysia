@@ -432,7 +432,19 @@ def test_unfamiliar_library_fine_schema():
 
 @pytest.mark.parametrize(
     "signed_amount",
-    ["-$12.50", "$-12.50", "-12.50", "\N{MINUS SIGN}$12.50", "($12.50)"],
+    [
+        "-$12.50",
+        "$-12.50",
+        "-12.50",
+        "\N{MINUS SIGN}$12.50",
+        "($12.50)",
+        "$(12.50)",
+        "$12.50-",
+        "12.50\N{MINUS SIGN}",
+        "-+$12.50",
+        "-$1,234.56",
+        "$1,234.56-",
+    ],
 )
 def test_negative_currency_sign_is_never_verified_positive(signed_amount: str):
     schema = {
@@ -491,6 +503,12 @@ def test_negative_currency_sign_is_never_verified_positive(signed_amount: str):
         ("12.50", "12.50"),
         ("$0.00", "0.00"),
         ("$1,234.56", "1234.56"),
+        ("+$12.50", "12.50"),
+        ("$+12.50", "12.50"),
+        ("$12.50.", "12.50"),
+        ("$12.50,", "12.50"),
+        ("$12.50 invoice INV-42", "12.50"),
+        ("invoice INV-42; charge $12.50", "12.50"),
     ],
 )
 def test_positive_currency_formats_remain_verified(amount: str, expected: str):
@@ -524,6 +542,72 @@ def test_positive_currency_formats_remain_verified(amount: str, expected: str):
     assert field["source_sha256"] == "source-positive"
 
 
+def test_model_currency_candidate_cannot_omit_adjacent_source_sign():
+    schema = {
+        "fields": [
+            {
+                "id": "amount",
+                "type": "currency_amount",
+                "required": True,
+                "labels": ["Amount"],
+                "currency": "USD",
+            }
+        ]
+    }
+
+    class SubstringModel:
+        def __init__(self, source_span: str):
+            self.source_span = source_span
+
+        def generate(self, messages, *, json_mode=False):
+            del messages, json_mode
+            return json.dumps(
+                {
+                    "fields": {
+                        "amount": {
+                            "value": "12.50",
+                            "source_span": self.source_span,
+                            "relative_path": "model-source.txt",
+                        }
+                    }
+                }
+            )
+
+    rejected = extract_fields(
+        schema=schema,
+        excerpts=[
+            {
+                "relative_path": "model-source.txt",
+                "source_sha256": "source-model-negative",
+                "excerpt": "Amount: -$12.50",
+            }
+        ],
+        model=SubstringModel("$12.50"),
+    )
+    assert rejected["model_attempted"] is True
+    assert rejected["ok"] is False
+    assert rejected["required_unverified"] == ["amount"]
+    assert rejected["fields"]["amount"]["status"] != "verified"
+    assert rejected["fields"]["amount"]["normalized_value"] is None
+
+    accepted = extract_fields(
+        schema=schema,
+        excerpts=[
+            {
+                "relative_path": "model-source.txt",
+                "source_sha256": "source-model-positive",
+                "excerpt": "Unlabeled charge: $12.50 invoice INV-42",
+            }
+        ],
+        model=SubstringModel("$12.50"),
+    )
+    assert accepted["model_attempted"] is True
+    assert accepted["ok"] is True
+    assert accepted["fields"]["amount"]["status"] == "verified"
+    assert accepted["fields"]["amount"]["normalized_value"] == "12.50"
+    assert accepted["fields"]["amount"]["source_sha256"] == "source-model-positive"
+
+
 def test_negative_currency_table_row_cannot_reach_aggregation():
     schema = {
         "schema_id": "signed_line_items",
@@ -552,36 +636,37 @@ def test_negative_currency_table_row_cannot_reach_aggregation():
         ],
     }
 
-    rejected = extract_records(
-        schema=schema,
-        excerpts=[
-            {
-                "relative_path": "credits.md",
-                "source_sha256": "source-negative-table",
-                "excerpt": (
-                    "| Item | Quantity | Unit price |\n"
-                    "|---|---|---|\n"
-                    "| Credit | 1 each | -$12.50 |"
-                ),
-            }
-        ],
-        structures=["markdown_table"],
-    )
-    record = rejected["records"][0]
-    price = record["fields"]["unit_price"]
-    assert rejected["ok"] is False
-    assert rejected["verified_record_count"] == 0
-    assert record["status"] != "verified"
-    assert record["source_document"] == "credits.md"
-    assert record["source_sha256"] == "source-negative-table"
-    assert price["status"] != "verified"
-    assert price["normalized_value"] is None
-    with pytest.raises(ExtractionError, match="no verified records"):
-        aggregate_record_line_items(
-            rejected["records"],
-            quantity_field="quantity",
-            unit_price_field="unit_price",
+    for signed_price in ("-$12.50", "$12.50-", "12.50\N{MINUS SIGN}", "-+$12.50"):
+        rejected = extract_records(
+            schema=schema,
+            excerpts=[
+                {
+                    "relative_path": "credits.md",
+                    "source_sha256": "source-negative-table",
+                    "excerpt": (
+                        "| Item | Quantity | Unit price |\n"
+                        "|---|---|---|\n"
+                        f"| Credit | 1 each | {signed_price} |"
+                    ),
+                }
+            ],
+            structures=["markdown_table"],
         )
+        record = rejected["records"][0]
+        price = record["fields"]["unit_price"]
+        assert rejected["ok"] is False
+        assert rejected["verified_record_count"] == 0
+        assert record["status"] != "verified"
+        assert record["source_document"] == "credits.md"
+        assert record["source_sha256"] == "source-negative-table"
+        assert price["status"] != "verified"
+        assert price["normalized_value"] is None
+        with pytest.raises(ExtractionError, match="no verified records"):
+            aggregate_record_line_items(
+                rejected["records"],
+                quantity_field="quantity",
+                unit_price_field="unit_price",
+            )
 
     accepted = extract_records(
         schema=schema,

@@ -52,16 +52,25 @@ MAX_LABELS = 8
 
 _ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _US_DATE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
-_MONEY = re.compile(
-    r"(?<![0-9.])\$?\s*([0-9]{1,7}(?:\.[0-9]{1,2})?)(?![0-9])"
+_MONEY_NUMBER = re.compile(
+    r"(?<![0-9.])"
+    r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\.[0-9]{1,2})?)"
+    r"(?![0-9])"
 )
-_NEGATIVE_MONEY = re.compile(
-    r"(?<![0-9.])(?:"
-    r"[-\N{MINUS SIGN}]\s*\$?\s*[0-9]{1,7}(?:\.[0-9]{1,2})?"
-    r"|\$\s*[-\N{MINUS SIGN}]\s*[0-9]{1,7}(?:\.[0-9]{1,2})?"
-    r"|\(\s*\$?\s*[0-9]{1,7}(?:\.[0-9]{1,2})?\s*\)"
-    r")(?![0-9])"
+_MONEY_TOKEN = re.compile(
+    r"(?P<leading>[+\-\N{MINUS SIGN}]?)"
+    r"(?P<currency>\$?)"
+    r"(?P<middle>[+\-\N{MINUS SIGN}]?)"
+    r"(?P<amount>(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\.[0-9]{1,2})?)"
+    r"(?P<trailing>[+\-\N{MINUS SIGN}]?)"
 )
+_MONEY_ACCOUNTING = re.compile(
+    r"(?:"
+    r"\(\$?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\.[0-9]{1,2})?\)"
+    r"|\$\((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\.[0-9]{1,2})?\)"
+    r")"
+)
+_MONEY_EDGE_CHARS = frozenset("$+-\N{MINUS SIGN}")
 _INT = re.compile(r"(?<![0-9.])(-?[0-9]{1,9})(?![0-9.])")
 _DEC = re.compile(r"(?<![0-9.])(-?[0-9]{1,9}(?:\.[0-9]{1,6})?)(?![0-9])")
 _QTY = re.compile(
@@ -81,6 +90,128 @@ def _utc_now() -> str:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _currency_candidates(text: str) -> List[Dict[str, Any]]:
+    """Return bounded monetary tokens without borrowing signs from other text."""
+    candidates: List[Dict[str, Any]] = []
+    for match in _MONEY_NUMBER.finditer(text):
+        left = match.start()
+        right = match.end()
+        while left > 0 and (
+            text[left - 1] in _MONEY_EDGE_CHARS or text[left - 1] in " \t"
+        ):
+            left -= 1
+        while right < len(text) and (
+            text[right] in _MONEY_EDGE_CHARS or text[right] in " \t"
+        ):
+            right += 1
+
+        # Parentheses carry accounting sign semantics only when they pair
+        # immediately around this token. Do not borrow prose punctuation.
+        if left > 0 and right < len(text) and text[left - 1] == "(" and text[right] == ")":
+            left -= 1
+            right += 1
+            probe = left
+            while probe > 0 and text[probe - 1] in " \t":
+                probe -= 1
+            if probe > 0 and text[probe - 1] == "$":
+                left = probe - 1
+
+        token = text[left:right].strip()
+        candidates.append(
+            {
+                "start": left,
+                "end": right,
+                "token": token,
+                "number": match.group(1),
+                # Prefer explicit currency, then a decimal/grouped amount,
+                # before preserving the historical left-to-right choice.
+                "score": (
+                    1 if "$" in token else 0,
+                    1 if "." in match.group(1) or "," in match.group(1) else 0,
+                    -match.start(),
+                ),
+            }
+        )
+    return candidates
+
+
+def _select_currency_candidate(
+    text: str,
+    *,
+    overlap: Optional[Tuple[int, int]] = None,
+) -> Optional[Dict[str, Any]]:
+    candidates = _currency_candidates(text)
+    if overlap is not None:
+        start, end = overlap
+        candidates = [
+            item
+            for item in candidates
+            if item["start"] < end and item["end"] > start
+        ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item["score"])
+
+
+def _normalize_currency_candidate(
+    candidate: Mapping[str, Any],
+) -> Tuple[Any, str, Optional[str]]:
+    compact = re.sub(r"\s+", "", str(candidate.get("token") or ""))
+    if _MONEY_ACCOUNTING.fullmatch(compact):
+        return None, FIELD_STATUS_INVALID, "negative currency amount not allowed"
+    match = _MONEY_TOKEN.fullmatch(compact)
+    if not match:
+        return None, FIELD_STATUS_INVALID, "currency sign arrangement invalid"
+    signs = [
+        sign
+        for sign in (
+            match.group("leading"),
+            match.group("middle"),
+            match.group("trailing"),
+        )
+        if sign
+    ]
+    if len(signs) > 1:
+        return None, FIELD_STATUS_INVALID, "currency sign arrangement invalid"
+    if signs and signs[0] in {"-", "\N{MINUS SIGN}"}:
+        return None, FIELD_STATUS_INVALID, "negative currency amount not allowed"
+    try:
+        amount = Decimal(match.group("amount").replace(",", ""))
+    except InvalidOperation:
+        return None, FIELD_STATUS_INVALID, "currency parse failed"
+    if amount >= Decimal("10000000"):
+        return None, FIELD_STATUS_INVALID, "currency out of range"
+    return format(amount.quantize(Decimal("0.01")), "f"), "ok", None
+
+
+def _currency_source_span_matches(
+    source_span: str,
+    excerpt_text: str,
+    normalized: str,
+) -> bool:
+    """Ensure a model-selected span did not omit an adjacent source sign."""
+    folded_excerpt = excerpt_text.casefold()
+    folded_span = source_span.casefold()
+    starts: List[int] = []
+    pos = 0
+    while folded_span and (found := folded_excerpt.find(folded_span, pos)) >= 0:
+        starts.append(found)
+        pos = found + max(1, len(folded_span))
+    if not starts:
+        return False
+    for start in starts:
+        candidate = _select_currency_candidate(
+            excerpt_text,
+            overlap=(start, start + len(source_span)),
+        )
+        if candidate is None:
+            return False
+        source_value, status, _ = _normalize_currency_candidate(candidate)
+        if status != "ok" or source_value != normalized:
+            return False
+    return True
 
 
 def validate_extraction_schema(raw: Any) -> Dict[str, Any]:
@@ -295,19 +426,10 @@ def _normalize_scalar(
         places = int(field.get("decimal_places") or 2)
         return format(d.quantize(Decimal(10) ** -places), "f"), "ok", None
     if ftype == "currency_amount":
-        currency_text = text.replace(",", "")
-        if _NEGATIVE_MONEY.search(currency_text):
-            return None, FIELD_STATUS_INVALID, "negative currency amount not allowed"
-        m = _MONEY.search(currency_text)
-        if not m:
+        candidate = _select_currency_candidate(text)
+        if candidate is None:
             return None, FIELD_STATUS_INVALID, "currency amount not found"
-        try:
-            d = Decimal(m.group(1))
-        except InvalidOperation:
-            return None, FIELD_STATUS_INVALID, "currency parse failed"
-        if d < 0 or d >= Decimal("10000000"):
-            return None, FIELD_STATUS_INVALID, "currency out of range"
-        return format(d.quantize(Decimal("0.01")), "f"), "ok", None
+        return _normalize_currency_candidate(candidate)
     if ftype == "quantity":
         m = _QTY.search(text.replace(",", ""))
         units = [u.casefold() for u in (field.get("units") or [])]
@@ -640,6 +762,12 @@ def apply_model_candidate(
         return None  # lists stay deterministic for now
     norm, st, note = _normalize_scalar(ftype, value, field)
     if st == "ok" and norm is not None:
+        if (
+            ftype == "currency_amount"
+            and isinstance(norm, str)
+            and not _currency_source_span_matches(span, matched_ex["excerpt"], norm)
+        ):
+            return None
         return _field_result(
             field_id=field["id"],
             status=FIELD_STATUS_VERIFIED,

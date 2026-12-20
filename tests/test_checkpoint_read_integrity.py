@@ -19,6 +19,7 @@ CASES = [
     "revision_missing", "identity", "schema", "wrong_list", "wrong_steps",
     "wrong_auth", "wrong_operator", "wrong_timestamp", "record_bool", "record_float",
     "record_negative", "record_missing_revision", "record_duplicate", "record_identity",
+    "record_missing", "record_malformed_shape", "record_truncated",
 ]
 
 
@@ -46,13 +47,21 @@ def damage(store, cid, case):
     if case == "duplicate_root":
         cp.write_text('{"revision":99,' + json.dumps(data)[1:]); return
     if case == "duplicate_nested":
-        cp.write_text(json.dumps(data).replace('"outstanding_steps": false',
-                      '"outstanding_steps": true, "outstanding_steps": false')); return
+        raw = json.dumps(data)
+        value = json.dumps(data["operator_authored"]["outstanding_steps"])
+        cp.write_text(raw.replace('"outstanding_steps": ' + value,
+                      '"outstanding_steps": false, "outstanding_steps": ' + value)); return
     if case.startswith("record_"):
         record = json.loads(rp.read_text())
-        if case == "record_duplicate":
+        if case == "record_missing":
+            rp.unlink(); return
+        if case == "record_malformed_shape":
+            record["task_steps"] = [1]
+        elif case == "record_truncated":
+            record = {k: record[k] for k in ("schema", "conversation_id", "checkpoint_revision")}
+        elif case == "record_duplicate":
             rp.write_text('{"checkpoint_revision":99,' + json.dumps(record)[1:]); return
-        if case == "record_missing_revision":
+        elif case == "record_missing_revision":
             del record["checkpoint_revision"]
         elif case == "record_identity":
             record["conversation_id"] = "conv_0000000000000000"

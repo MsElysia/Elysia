@@ -1272,6 +1272,30 @@ class ConversationStore:
                 or type(record.get("checkpoint_revision")) is not int
                 or record["checkpoint_revision"] < 0):
             raise ValueError("invalid conversation identity or revision")
+        for key in ("title", "objective", "completion_condition", "next_safe_action",
+                    "status", "created_utc", "updated_utc", "authorization_note"):
+            if type(record.get(key)) is not str:
+                raise ValueError("invalid conversation text fields")
+        for key in ("confirmed_facts", "assumptions", "completed_work", "outstanding_steps",
+                    "unresolved_questions", "memory_refs"):
+            items = record.get(key)
+            if type(items) is not list or any(type(item) not in (str, dict) for item in items):
+                raise ValueError("invalid conversation list")
+        if type(record.get("constraints")) is not list:
+            raise ValueError("invalid conversation constraints")
+        checked_constraints(record["constraints"])
+        for key in ("messages", "task_steps"):
+            items = record.get(key)
+            if type(items) is not list or any(type(item) is not dict for item in items):
+                raise ValueError("invalid conversation rows")
+        if any(type(step.get("step_id")) is not str or step.get("status") not in ("pending", "completed")
+               for step in record["task_steps"]):
+            raise ValueError("invalid conversation step")
+        operator = record.get("operator_task_state")
+        if (type(operator) is not dict or
+                any(type(operator.get(key)) is not bool for key in ("locked", "outstanding_steps", "next_safe_action"))
+                or type(record.get("advancement_needs_review")) is not bool):
+            raise ValueError("invalid conversation task ownership")
         return record
 
     @staticmethod
@@ -1335,23 +1359,45 @@ class ConversationStore:
         if hashlib.sha256(_canonical(hashed).encode("utf-8")).hexdigest() != digest:
             raise ValueError("checkpoint checksum mismatch")
 
+    def _read_context_pair_unlocked(self, conversation_id: str, *, allow_checkpoint_unavailable=False):
+        try:
+            record = self._context_record_unlocked(conversation_id)
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+            raise ContinuityError("Conversation record unavailable or invalid") from None
+        try:
+            path = self._checkpoint_path(conversation_id)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                if record["checkpoint_revision"] != 0:
+                    raise ValueError("committed checkpoint missing")
+                return record, None, False
+            checkpoint = self._read_strict_context_json(path)
+            self._validate_checkpoint_envelope(checkpoint, conversation_id, record["checkpoint_revision"])
+            return record, checkpoint, False
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+            if allow_checkpoint_unavailable:
+                return record, None, True
+            raise ContinuityError("Conversation checkpoint unavailable or invalid") from None
+
     def _read_context_pair(self, conversation_id: str) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
         """Observe record and checkpoint under the same in-process read lock."""
         with self._lock:
-            try:
-                record = self._context_record_unlocked(conversation_id)
-                path = self._checkpoint_path(conversation_id)
-                try:
-                    path.lstat()
-                except FileNotFoundError:
-                    if record["checkpoint_revision"] != 0:
-                        raise ValueError("committed checkpoint missing")
-                    return record, None
-                checkpoint = self._read_strict_context_json(path)
-                self._validate_checkpoint_envelope(checkpoint, conversation_id, record["checkpoint_revision"])
-                return record, checkpoint
-            except (OSError, ValueError, TypeError, RecursionError, OverflowError):
-                raise ContinuityError("Conversation checkpoint unavailable or invalid") from None
+            record, checkpoint, _ = self._read_context_pair_unlocked(conversation_id)
+            return record, checkpoint
+
+    def inspect_context(self, conversation_id: str):
+        """Read-only dashboard recovery: never downgrade an invalid record."""
+        with self._lock:
+            return self._read_context_pair_unlocked(conversation_id, allow_checkpoint_unavailable=True)
+
+    def admit_chat(self, conversation_id: str, updates: Optional[Mapping[str, Any]] = None):
+        """Validate the committed pair and apply any chat edit in one locked admission."""
+        with self._lock:
+            record, _, _ = self._read_context_pair_unlocked(conversation_id)
+            if updates:
+                return self._update_task_fields_unlocked(conversation_id, record, updates)
+            return record
 
     def get_checkpoint(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         """Read only a complete, consistent, checksummed committed checkpoint."""
@@ -1361,59 +1407,62 @@ class ConversationStore:
         """Host-side field merge. Operator-locked next/outstanding cannot be overwritten here."""
         with self._lock:
             record = self._load_unlocked(conversation_id)
-            ops = record.get("operator_task_state") if isinstance(record.get("operator_task_state"), dict) else {}
-            for key in (
-                "objective",
-                "completion_condition",
-                "next_safe_action",
-                "status",
-                "title",
-            ):
-                if key in updates and isinstance(updates[key], str):
-                    if key == "next_safe_action" and ops.get("next_safe_action"):
-                        # Explicit operator correction wins over model/host summaries.
-                        continue
-                    record[key] = (
-                        checked_objective(updates[key]) if key == "objective"
-                        else updates[key].strip()[:800]
-                    )
-            if "constraints" in updates:
-                record["constraints"] = checked_constraints(updates["constraints"])
-            for key in (
-                "confirmed_facts",
-                "assumptions",
-                "completed_work",
-                "outstanding_steps",
-                "unresolved_questions",
-                "memory_refs",
-            ):
-                if key in updates and isinstance(updates[key], list):
-                    if key == "outstanding_steps" and ops.get("outstanding_steps"):
-                        continue
-                    cleaned = []
-                    for item in updates[key][:20]:
-                        if isinstance(item, str) and item.strip():
-                            cleaned.append(item.strip()[:400])
-                        elif isinstance(item, dict):
-                            # memory_refs may be {fact_id, revision} without statement text required
-                            ref = {}
-                            if isinstance(item.get("fact_id"), str):
-                                ref["fact_id"] = item["fact_id"][:64]
-                            if "revision" in item:
-                                try:
-                                    ref["revision"] = int(item["revision"])
-                                except (TypeError, ValueError):
-                                    pass
-                            if ref:
-                                cleaned.append(ref)
-                    record[key] = cleaned
-            # Structured task_steps are operator-controlled; never accept model/host merges.
-            updates_dict = dict(updates)
-            updates_dict.pop("task_steps", None)
-            record["updated_utc"] = _utc_now()
-            _atomic_write_json(self._conv_path(conversation_id), record)
-            self._upsert_index(record)
-            return record
+            return self._update_task_fields_unlocked(conversation_id, record, updates)
+
+    def _update_task_fields_unlocked(self, conversation_id, record, updates):
+        ops = record.get("operator_task_state") if isinstance(record.get("operator_task_state"), dict) else {}
+        for key in (
+            "objective",
+            "completion_condition",
+            "next_safe_action",
+            "status",
+            "title",
+        ):
+            if key in updates and isinstance(updates[key], str):
+                if key == "next_safe_action" and ops.get("next_safe_action"):
+                    # Explicit operator correction wins over model/host summaries.
+                    continue
+                record[key] = (
+                    checked_objective(updates[key]) if key == "objective"
+                    else updates[key].strip()[:800]
+                )
+        if "constraints" in updates:
+            record["constraints"] = checked_constraints(updates["constraints"])
+        for key in (
+            "confirmed_facts",
+            "assumptions",
+            "completed_work",
+            "outstanding_steps",
+            "unresolved_questions",
+            "memory_refs",
+        ):
+            if key in updates and isinstance(updates[key], list):
+                if key == "outstanding_steps" and ops.get("outstanding_steps"):
+                    continue
+                cleaned = []
+                for item in updates[key][:20]:
+                    if isinstance(item, str) and item.strip():
+                        cleaned.append(item.strip()[:400])
+                    elif isinstance(item, dict):
+                        # memory_refs may be {fact_id, revision} without statement text required
+                        ref = {}
+                        if isinstance(item.get("fact_id"), str):
+                            ref["fact_id"] = item["fact_id"][:64]
+                        if "revision" in item:
+                            try:
+                                ref["revision"] = int(item["revision"])
+                            except (TypeError, ValueError):
+                                pass
+                        if ref:
+                            cleaned.append(ref)
+                record[key] = cleaned
+        # Structured task_steps are operator-controlled; never accept model/host merges.
+        updates_dict = dict(updates)
+        updates_dict.pop("task_steps", None)
+        record["updated_utc"] = _utc_now()
+        _atomic_write_json(self._conv_path(conversation_id), record)
+        self._upsert_index(record)
+        return record
 
     @staticmethod
     def _plan_document_sources(steps, target, *, include_target=False):

@@ -570,7 +570,9 @@ def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
 @pytest.mark.parametrize("case", ["healthy", "initial", "truncated", "missing_hash",
                                   "bad_hash", "changed_content", "duplicate_root",
                                   "duplicate_nested", "missing_file", "revision_bool",
-                                  "wrong_list", "record_duplicate"])
+                                  "wrong_list", "revision_mismatch", "record_duplicate", "record_bool",
+                                  "record_float", "record_identity", "record_negative", "record_missing_revision",
+                                  "record_missing", "record_malformed_shape", "record_truncated"])
 def test_checkpoint_read_boundary_actual_routes(tmp_path, monkeypatch, case):
     from unittest.mock import MagicMock
     from project_guardian import local_memory_chat as chat
@@ -587,7 +589,8 @@ def test_checkpoint_read_boundary_actual_routes(tmp_path, monkeypatch, case):
     store = panel._conversation_store()
     store.update_task_fields(cid, {"next_safe_action": "Count the boxes"})
     if case != "initial":
-        store.write_checkpoint(cid, reason="operator")
+        store.commit_operator_task_state(cid, expected_revision=0, outstanding_steps=["Count the boxes"],
+                                         next_safe_action="Count the boxes")
     if case not in ("healthy", "initial"):
         damage(store, cid, case)
     before = snapshot(tmp_path)
@@ -619,13 +622,33 @@ def test_checkpoint_read_boundary_actual_routes(tmp_path, monkeypatch, case):
     headers = _auth(panel)
     route = "/api/conversations/" + cid
     good = case in ("healthy", "initial")
+    denied = client.post("/api/chat", json={
+        "message": "Describe the fictional inventory.", "use_local_model": True,
+        "conversation_id": cid, "task_update": {"objective": "Unauthorized edit"}})
+    assert denied.status_code == 401
+    assert not wire and snapshot(tmp_path) == before
     responses = [client.get(route, headers=headers), client.post(route + "/resume", headers=headers),
                  client.get(route + "/checkpoint", headers=headers),
                  client.get(route + "/task-state", headers=headers)]
-    for response in responses:
+    degraded = not good and not case.startswith("record_")
+    for i, response in enumerate(responses):
         data = response.get_json()
         if good:
             assert response.status_code == 200, data
+        elif degraded and i < 2:
+            assert response.status_code == 200, data
+            assert data["checkpoint"] is None
+            assert data["checkpoint_status"] == "unavailable"
+            assert data["authorization_inherited"] is False
+            assert MARKER not in json.dumps(data)
+            if i == 0:
+                pending = [step["step_id"] for step in data["conversation"]["task_steps"]
+                           if step["status"] == "pending"]
+                assert pending and data["blocked_plan_steps"] == pending
+            else:
+                assert not data["continuity_recovered"]
+                assert "checkpoint" in data["missing"]
+                assert data["next_safe_action"] == "Count the boxes"
         else:
             assert 400 <= response.status_code < 500, data
             assert data["success"] is False and "checkpoint" not in data
@@ -638,9 +661,43 @@ def test_checkpoint_read_boundary_actual_routes(tmp_path, monkeypatch, case):
         assert response.status_code == 200, data
         assert [p for p, _ in wire] == ["/api/tags", "/api/show", "/api/chat"]
         assert not data["authorization_inherited"]
+        edited = client.post("/api/chat", headers=headers, json={
+            "message": "Describe the fictional inventory.", "use_local_model": True,
+            "conversation_id": cid, "task_update": {"objective": "Healthy explicit edit"}})
+        assert edited.status_code == 200, edited.get_json()
+        assert store.get(cid)["objective"] == "Healthy explicit edit"
+        if case == "healthy":
+            # Simulate corruption immediately after the existing preliminary
+            # constraint snapshot, before the locked admission and edit.
+            original_get = type(store).get
+            baseline_after_damage = []
+            def get_then_damage(self, conversation_id):
+                result = original_get(self, conversation_id)
+                if not baseline_after_damage:
+                    damage(self, conversation_id, "changed_content")
+                    baseline_after_damage.append(snapshot(tmp_path))
+                return result
+            monkeypatch.setattr(type(store), "get", get_then_damage)
+            wire.clear()
+            late = client.post("/api/chat", headers=headers, json={
+                "message": "Describe the fictional inventory.", "use_local_model": True,
+                "conversation_id": cid, "task_update": {"objective": "Late rejected edit"}})
+            assert 400 <= late.status_code < 500, late.get_json()
+            assert baseline_after_damage and snapshot(tmp_path) == baseline_after_damage[0]
+            assert not wire
     else:
         assert 400 <= response.status_code < 500, data
         assert data["success"] is False and data["reply"] is None
         assert MARKER not in json.dumps(data)
         assert not wire
         assert snapshot(tmp_path) == before
+
+        for extra in ({"task_update": {"objective": "Must not save"}},
+                      {"coordination": "facts", "task_update": {"objective": "Must not save"}},
+                      {"coordination": "facts"}):
+            rejected = client.post("/api/chat", headers=headers, json={
+                "message": "Describe the fictional inventory.", "use_local_model": True,
+                "conversation_id": cid, **extra})
+            assert 400 <= rejected.status_code < 500, rejected.get_json()
+            assert not wire
+            assert snapshot(tmp_path) == before

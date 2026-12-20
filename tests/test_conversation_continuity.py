@@ -192,3 +192,25 @@ def test_task_update_rejects_nothing_but_strips_are_host_side(store: Conversatio
     assert "allow_calculator" not in updated
     assert "token" not in updated
     assert updated["next_safe_action"] == "Ask again"
+
+
+def test_admit_chat_checkpoint_validation_precedes_merge(tmp_path, monkeypatch):
+    from project_guardian.conversation_continuity import ConversationStore, ContinuityError
+    from test_checkpoint_read_integrity import damage, snapshot
+    store = ConversationStore(tmp_path / "conversations")
+    cid = store.create(objective="Original")["conversation_id"]
+    store.write_checkpoint(cid, reason="operator")
+    original_merge = store._update_task_fields_unlocked
+    observed = []
+    def locked_merge(*args):
+        assert store._lock.locked()
+        observed.append(True)
+        return original_merge(*args)
+    monkeypatch.setattr(store, "_update_task_fields_unlocked", locked_merge)
+    assert store.admit_chat(cid, {"objective": "Healthy edit"})["objective"] == "Healthy edit"
+    damage(store, cid, "changed_content")
+    before = snapshot(tmp_path)
+    with pytest.raises(ContinuityError):
+        store.admit_chat(cid, {"objective": "Rejected edit"})
+    assert observed == [True]
+    assert snapshot(tmp_path) == before

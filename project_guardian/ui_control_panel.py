@@ -6657,13 +6657,22 @@ class UIControlPanel:
             try:
                 store = self._conversation_store()
                 if request.method == "GET":
-                    record = store.get(conversation_id)
-                    checkpoint = store.get_checkpoint(conversation_id)
+                    record, checkpoint, unavailable = store.inspect_context(conversation_id)
+                    if unavailable:
+                        readiness = {
+                            "blocked_plan_steps": [step["step_id"] for step in record["task_steps"]
+                                                   if step["status"] == "pending"],
+                            "historically_blocked_plan_steps": [],
+                            "plan_evidence_recheck_steps": [],
+                            "checkpoint_status": "unavailable",
+                        }
+                    else:
+                        readiness = store.plan_readiness(record)
                     return jsonify({
                         "success": True,
                         "conversation": record,
                         "checkpoint": checkpoint,
-                        **store.plan_readiness(record),
+                        **readiness,
                         "calculator_learning_feedback": store.calculator_learning_feedback(conversation_id, record, checkpoint),
                         "authorization_inherited": False,
                     })
@@ -6701,11 +6710,10 @@ class UIControlPanel:
 
             try:
                 store = self._conversation_store()
-                record = store.get(conversation_id)
-                checkpoint = store.get_checkpoint(conversation_id)
+                record, checkpoint, unavailable = store.inspect_context(conversation_id)
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 404
-            missing = []
+            missing = ["checkpoint"] if unavailable else []
             from project_guardian.runtime_activity import record as record_event
             record_event('Conversation resumed')
             # A failed draft can be saved before a secondary checkpoint write
@@ -6730,6 +6738,7 @@ class UIControlPanel:
                 "conversation_id": conversation_id,
                 "continuity_recovered": recovered and not missing,
                 "missing": missing,
+                **({"checkpoint_status": "unavailable"} if unavailable else {}),
                 "objective": record.get("objective") or (checkpoint or {}).get("objective") or "",
                 "next_safe_action": next_step or "",
                 "outstanding_steps": outstanding,
@@ -8833,6 +8842,7 @@ class UIControlPanel:
             else:
                 record = store.create(title=message[:80], objective=message)
             active_conversation_id = record["conversation_id"]
+            safe_update = {}
             if task_update:
                 safe_update = {
                     k: v
@@ -8852,8 +8862,7 @@ class UIControlPanel:
                     # Do not write an echoed list back over a concurrent
                     # explicit correction after the snapshot check.
                     safe_update.pop("constraints", None)
-                if safe_update:
-                    store.update_task_fields(active_conversation_id, safe_update)
+            record = store.admit_chat(active_conversation_id, safe_update)
         except ContinuityError as exc:
             return jsonify({
                 "success": False,

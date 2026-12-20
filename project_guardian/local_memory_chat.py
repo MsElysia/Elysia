@@ -1078,7 +1078,12 @@ def verify_review_fact_rows(facts, question, evidence):
 class LocalOllama:
     """Strict loopback transport: no proxies, redirects, downloads, or cloud fallback."""
 
-    def __init__(self, model: str, endpoint: str = "http://127.0.0.1:11434"):
+    def __init__(self, model: str, endpoint: str = "http://127.0.0.1:11434", *, output_limit: int = 512):
+        if type(output_limit) is not int or not 1 <= output_limit <= 512:
+            raise ChatBoundaryError("invalid local generation limit")
+        self._output_limit = output_limit
+        self.last_token_counts = (None, None)
+        self.last_generation_attempted = False
         if not isinstance(model, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", model
         ):
@@ -1135,6 +1140,8 @@ class LocalOllama:
             # not connection setup or inference. Metadata probes need no guard.
             guard = self.generation_guard if (method, path) == ("POST", "/api/chat") else nullcontext
             with guard():
+                if (method, path) == ("POST", "/api/chat"):
+                    self.last_generation_attempted = True
                 connection.request(
                     method, path, body=body, headers={"Content-Type": "application/json"}
                 )
@@ -1178,6 +1185,8 @@ class LocalOllama:
         ][:100]
 
     def generate(self, messages: Sequence[Mapping[str, str]], *, json_mode: bool = False) -> str:
+        self.last_token_counts = (None, None)
+        self.last_generation_attempted = False
         if len(canonical(messages).encode("utf-8")) > PROMPT_BYTE_CAP:
             raise ChatBoundaryError("prompt too large")
         if self.model not in self.installed_models():
@@ -1201,8 +1210,13 @@ class LocalOllama:
                 "stream": False,
                 "messages": list(messages),
                 **({"format": "json"} if json_mode else {}),
-                "options": {"temperature": 0, "num_predict": 512, "num_ctx": 8192},
+                "options": {"temperature": 0, "num_predict": self._output_limit, "num_ctx": 8192},
             },
+        )
+        self.last_generation_attempted = True
+        self.last_token_counts = tuple(
+            n if type(n) is int and n >= 0 else None
+            for n in (result.get("prompt_eval_count"), result.get("eval_count"))
         )
         message = result.get("message")
         text = message.get("content") if isinstance(message, dict) else None

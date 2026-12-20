@@ -1,0 +1,65 @@
+# Does a second local model help?
+
+This operator-run pilot tests corrected memory and blind numerical checks for #234. It does not change the dashboard, production routing or permissions. Use an isolated development checkout with the existing Guardian dependencies. No changes to the installed release are needed.
+
+## Start offline
+
+From the repository root, run the following in PowerShell.
+
+```powershell
+python -m tools.local_comparison
+python -m pytest -q tests/test_local_comparison.py tests/test_offline_prompt_formats.py tests/test_destination_context_contract.py tests/test_local_memory_chat_pilot.py tests/test_memory_diagnostics.py
+```
+
+The first command checks ten disposable save, correction, reopen and retrieval cases with no model calls. The tests use simulated model output, including fabricated citations, stale data, agreement on a wrong answer, disagreement and missing local models. Two test-only renderers measure message and content-block formats. No remote endpoint receives either.
+
+## Optional installed-model experiment
+
+Use only with operator approval for a local run and both models already installed and running through local Ollama. No download, model setup, cloud use, tool grant or access to the operator's memory is needed. Run from a reviewed checkout. The following writes a new JSON report in the Windows temporary folder.
+
+```powershell
+$report = Join-Path $env:TEMP ("elysia-comparison-" + [guid]::NewGuid() + ".json")
+python -m tools.local_comparison --run-installed-local-models | Out-File -Encoding utf8 -FilePath $report
+if ($LASTEXITCODE -ne 0) { throw "Comparison incomplete" }
+$result = Get-Content -Raw $report | ConvertFrom-Json
+$result.model_digests
+$result.all_trials_comparable
+$result.matched_results | Format-Table
+$result.review_effects
+$result.scores
+$result.costs
+$report
+```
+
+Allow time for up to 120 generations. Progress goes to stderr. The report contains synthetic answers and source IDs, scores and measurements. The host discards raw replies. No learned setting is applied. A missing or remote-only model stops preflight. An unavailable attempt is a failed trial with no substitute. Stop with Ctrl+C and discard incomplete reports.
+
+## Design
+
+Model 0 is llama3.2:3b and model 1 is qwen3:4b. Every case uses one corrected fact, a superseded fact revision and an unrelated canary. The existing restricted adapter reopens the disposable primary before each generation. The host checks current evidence before sending and before accepting output. The local policy is applied for each call. Only the selected current statement, identifier, revision, unit and full request go to the local model with formatting instructions. Every attempt starts without conversation history.
+
+| Arm | Work | Maximum generated tokens |
+| --- | --- | --- |
+| raw-0 / raw-1 | Direct question with the same factual input and answer schema | 512 |
+| prepared-0 / prepared-1 | Add explicit instructions for exclusions, units and current evidence | 512 |
+| repeat-0 / repeat-1 | One model solves and then independently recomputes without seeing its first answer | 256 + 256 |
+| pair-01 / pair-10 | Different models solve and independently recompute in each order | 256 + 256 |
+
+Raw controls still receive the same facts. This isolates instruction preparation from retrieval. All arms have equal output ceilings. Compare actual prompt bytes, reported tokens, attempts and elapsed time separately. Input costs, tokenizers, model loading, caching and wall time may differ. Unknown token counts stay null. A repeated pass can be correlated with the first.
+
+Calibration uses five tasks. Freeze the configuration with the most correct answers, preferring fewer calls then lexical order on ties. Exclude configurations with unavailable or over-budget calibration attempts. No qualifying correct result means no suggestion. Evaluate all arms on five different tasks in construction, business, research, math and household planning. Order rotates between tasks. These public fixtures are a smoke test. They cannot establish general intelligence, cross-profession transfer or statistical superiority.
+
+Each evaluated arm has five trials. Count correct results out of all five. A valid answer must carry the exact unit, source, revision and integer. Two-pass answers must agree. A separate known answer checks correctness. Host comparison supplies no replacement answer. An invalid response, unavailable model, budget overrun, disagreement or joint error never earns credit. Compare pair scores against both prepared and both repeat controls. Compare each raw arm with its own prepared arm. Inspect failures and costs before considering a larger study.
+
+## Reading the comparison
+
+The runner records a distinct digest for each fixed local model. It checks both names at preflight, in each worker inventory and at each phase boundary. A detected identity conflict stops the comparison. Observations cannot lock the model server between checks. A correction or a second matching record discovered at dispatch or return makes that trial unavailable.
+
+Start with `all_trials_comparable`. Every planned generation must have a positive reported output count within its limit and the trial must finish without an availability error. Missing output measurements keep descriptive scores visible but cannot qualify an arm for selection. A missing input count leaves input cost unknown. The output ceiling alone does not equalize total computation. Attempts and prompt bytes count generation request attempts, including failures during send. Inventory, connection setup and refusals before send add no generation bytes. Delivery is not guaranteed.
+
+Read `matched_results` by task. Compare pair-01 with repeat-0 and pair-10 with repeat-1 to isolate changing the checker. Compare prepared with raw for each model to assess prompting. The result counts cases where only the candidate, only the control, both or neither were correct. Unverified comparisons are separate. Absent count fields mean zero.
+
+The second answer can only confirm or veto the first. In `review_effects`, `error_caught` means a correct second calculation blocked a wrong first one. It earns no correct answer. `correct_rejected` counts the reverse. `different_errors` means two different wrong answers and `same_error` means both agreed on a wrong answer. Inspect invalid and unavailable trials separately. Use all five held-out cases as the denominator. These are arithmetic controls and do not evaluate the dashboard's quotation selection or drafting workflows.
+
+## Next review
+
+Run on the same Windows host with fixed model versions, record the Git SHA and model digests separately, and retain unsuccessful runs. Before changing routing, use a larger unseen set with counterbalanced order, ambiguous and insufficient evidence, longer requests, non-numeric synthesis and new professions. Separate host recovery from model success. This pilot does not test the optional plan-review UI, live provider switching or distributed operation.

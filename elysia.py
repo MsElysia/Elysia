@@ -922,7 +922,8 @@ class UnifiedElysiaSystem:
                 next_start = condensed_all[i + 1][0]
                 if end < next_start:
                     new_log.extend(log[end:next_start])
-        new_log.extend(log[to_condense:])
+        # Preserve failed chunks after the last successful condensation, plus the untouched tail.
+        new_log.extend(log[condensed_all[-1][1] :])
         # Replace and save
         memory_obj.memory_log = new_log
         if hasattr(memory_obj, "_save"):

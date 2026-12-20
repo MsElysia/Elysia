@@ -642,7 +642,7 @@ CONTROL_PANEL_TEMPLATE = """
                                         Chat, step execution, and completion authorizations stay separate checkboxes above.
                                     </p>
                                     <label for="plan-goal-input" style="font-size: 12px;">Unfamiliar goal / objective</label>
-                                    <textarea id="plan-goal-input" rows="2" style="width: 100%; margin: 4px 0 8px 0;" placeholder="Describe the general task goal…"></textarea>
+                                    <textarea id="plan-goal-input" rows="2" oninput="window._discardPlan()" style="width: 100%; margin: 4px 0 8px 0;" placeholder="Describe the general task goal…"></textarea>
                                     <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;">
                                         <button type="button" onclick="proposeCapabilityPlan()">Propose plan</button>
                                         <button type="button" onclick="rankCapabilitiesForGoal()">Show recommendations</button>
@@ -2073,11 +2073,21 @@ CONTROL_PANEL_TEMPLATE = """
                 window._chatNavigationPending = !!navigating;
             }
             if (window._activeConversationId !== id) window.invalidateDocumentAssociationReviews();
+            if (window._activeConversationId !== id && window._discardPlan) {
+                window._discardPlan();
+                var goal = document.getElementById('plan-goal-input');
+                var objective = document.getElementById('task-state-objective');
+                if (goal) goal.value = '';
+                if (objective) objective.textContent = '—';
+            }
             window._activeConversationId = id;
         };
         var documentConversationSelect = document.getElementById('conversation-select');
         if (documentConversationSelect && documentConversationSelect.addEventListener) {
-            documentConversationSelect.addEventListener('change', window.invalidateDocumentAssociationReviews);
+            documentConversationSelect.addEventListener('change', function() {
+                window.invalidateDocumentAssociationReviews();
+                if (window._discardPlan) window._discardPlan();
+            });
         }
         window.addDocumentAssociationReview = function(item) {
             var root = document.getElementById('document-association-reviews');
@@ -2419,6 +2429,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.startNewConversation = function() {
+            var generation = ++window._taskStateLoadGeneration;
+            window._discardPlan();
             var status = document.getElementById('conversation-continuity-status');
             var view = document.getElementById('conversation-checkpoint-view');
             var navigation = window._beginChatNavigation();
@@ -2431,6 +2443,7 @@ CONTROL_PANEL_TEMPLATE = """
                 .catch(function(err) { return {error: String(err)}; })
                 .finally(navigation.finish)
                 .then(function(data) {
+                    if (generation !== window._taskStateLoadGeneration) return;
                     if (!data || !data.success) {
                         if (navigation.current() && status) status.textContent = (data && data.error) || 'Create failed';
                         return;
@@ -2445,7 +2458,9 @@ CONTROL_PANEL_TEMPLATE = """
                     window.refreshConversations();
                     window.loadTaskStatePanel(data.conversation_id);
                 })
-                .catch(function(err) { if (status) status.textContent = 'Create error: ' + err; });
+                .catch(function(err) {
+                    if (generation === window._taskStateLoadGeneration && status) status.textContent = 'Create error: ' + err;
+                });
         };
 
         window.resumeSelectedConversation = function() {
@@ -2458,11 +2473,14 @@ CONTROL_PANEL_TEMPLATE = """
                 if (status) status.textContent = 'Select a saved conversation to resume.';
                 return;
             }
+            var generation = ++window._taskStateLoadGeneration;
+            window._discardPlan();
             containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/resume', { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .catch(function(err) { return {error: String(err)}; })
                 .finally(navigation.finish)
                 .then(function(data) {
+                    if (generation !== window._taskStateLoadGeneration) return;
                     if (!data || !data.success) {
                         if (navigation.current() && status) status.textContent = (data && data.error) || 'Resume failed';
                         return;
@@ -2483,7 +2501,9 @@ CONTROL_PANEL_TEMPLATE = """
                     if (calc) calc.checked = false;
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (status) status.textContent = 'Resume error: ' + err; });
+                .catch(function(err) {
+                    if (generation === window._taskStateLoadGeneration && status) status.textContent = 'Resume error: ' + err;
+                });
         };
 
         window.saveConversationCheckpoint = function() {
@@ -2609,7 +2629,7 @@ CONTROL_PANEL_TEMPLATE = """
             // A late mutation callback for a different conversation cannot clear or restore this one.
             if (conversationId && conversationId !== window._currentTaskConversation()) return;
             var generation = ++window._taskStateLoadGeneration;
-            if (window._invalidateRecommendation) window._invalidateRecommendation();
+            if (window._discardPlan) window._discardPlan();
             window._clearEstimatePresentation();
             if (!conversationId) {
                 if (panel) panel.style.display = 'none';
@@ -2649,6 +2669,7 @@ CONTROL_PANEL_TEMPLATE = """
                         planEvidenceRecheckSteps: data.plan_evidence_recheck_steps || [],
                         outstanding: steps.slice(),
                         objective: conv.objective || '',
+                        completionCondition: conv.completion_condition || '',
                         constraints: (conv.constraints || []).slice(),
                         next: nextAction,
                         revision: rev
@@ -3356,6 +3377,10 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.saveTaskState = function(planApplication) {
             var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
+            var generation = window._taskStateLoadGeneration;
+            var current = function() {
+                return generation === window._taskStateLoadGeneration && id === window._currentTaskConversation();
+            };
             var saveStatus = document.getElementById('task-state-save-status');
             var view = document.getElementById('conversation-checkpoint-view');
             if (!id) {
@@ -3396,6 +3421,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (!current()) return;
                     var data = res.data || {};
                     if (!data.success || res.status >= 400) {
                         if (saveStatus) {
@@ -3415,12 +3441,12 @@ CONTROL_PANEL_TEMPLATE = """
                     window.refreshConversations();
                 })
                 .catch(function(err) {
-                    if (saveStatus) saveStatus.textContent = 'Save failed: ' + err;
+                    if (current() && saveStatus) saveStatus.textContent = 'Save failed: ' + err;
                 });
         };
 
         window._planValidated = null;
-        window._planConversation = null;
+        window._planOwner = null;
         window._planReplan = null;
         window._planEvaluation = null;
         window._selectedPlanStepId = '';
@@ -3435,6 +3461,31 @@ CONTROL_PANEL_TEMPLATE = """
         window._planStatus = function(msg) {
             var el = document.getElementById('plan-progress-status');
             if (el) el.textContent = msg || '';
+        };
+
+        window._discardPlan = function() {
+            window._planOwner = null;
+            window._planValidated = null;
+            window._invalidateRecommendation();
+            window._planStatus('');
+            var view = document.getElementById('plan-validated-view');
+            if (view) view.textContent = '';
+        };
+
+        // A refresh can leave the old snapshot visible until the new load succeeds.
+        window._planIsCurrent = function(owner) {
+            var goal = (document.getElementById('plan-goal-input') || {}).value;
+            var objective = (document.getElementById('task-state-objective') || {}).textContent;
+            if (!owner || owner !== window._planOwner ||
+                owner.generation !== window._taskStateLoadGeneration ||
+                owner.id !== window._currentTaskConversation() ||
+                owner.goal !== (goal || objective || '').trim()) return false;
+            if (!owner.id) return true;
+            var snap = window._taskStateSnapshot;
+            return snap && snap.generation === owner.generation && snap.conversationId === owner.id &&
+                Number.isSafeInteger(owner.revision) && owner.revision >= 0 &&
+                snap.revision === owner.revision && snap.completionCondition === owner.completionCondition &&
+                String(owner.revision) === (document.getElementById('task-state-expected-revision') || {}).value;
         };
 
         window.selectPlanStep = function(stepId) {
@@ -3456,21 +3507,24 @@ CONTROL_PANEL_TEMPLATE = """
                 window._planStatus('Enter a goal before proposing a plan.');
                 return;
             }
-            window._invalidateRecommendation();
+            window._discardPlan();
             var previewGeneration = window._recommendationGeneration;
-            var previewTaskGeneration = window._taskStateLoadGeneration;
-            var previewConversation = window._currentTaskConversation();
-            window._planValidated = null;
-            window._planConversation = null;
-            window._planRevision = null;
             var snapshot = window._taskStateSnapshot;
-            if (previewConversation && (!snapshot || snapshot.conversationId !== previewConversation)) {
+            var owner = window._planOwner = {
+                id: window._currentTaskConversation(), goal: goal, generation: window._taskStateLoadGeneration,
+                revision: snapshot && snapshot.revision,
+                completionCondition: snapshot && snapshot.completionCondition
+            };
+            var current = function() {
+                return previewGeneration === window._recommendationGeneration && window._planIsCurrent(owner);
+            };
+            if (!current()) {
                 window._planStatus('Load the active conversation task state before proposing.');
                 return;
             }
             var body = {goal: goal};
-            if (previewConversation) {
-                body.conversation_id = previewConversation;
+            if (owner.id) {
+                body.conversation_id = owner.id;
                 body.constraints = snapshot.constraints || [];
             }
             window._planStatus('Proposing plan via local model (not an execution grant)...');
@@ -3482,9 +3536,7 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
-                    if (previewGeneration !== window._recommendationGeneration ||
-                        previewTaskGeneration !== window._taskStateLoadGeneration ||
-                        previewConversation !== window._currentTaskConversation()) return;
+                    if (!current()) return;
                     var data = res.data || {};
                     if (!data.success) {
                         window._planValidated = null;
@@ -3493,8 +3545,6 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     window._planValidated = data.validated || null;
-                    window._planConversation = previewConversation;
-                    window._planRevision = previewConversation ? snapshot.revision : null;
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
                     lines.push('Executable: ' + String((data.validated || {}).executable === true));
@@ -3516,10 +3566,7 @@ CONTROL_PANEL_TEMPLATE = """
                     lines.push('');
                     lines.push(data.authorization_note || 'Validated plan is not an execution grant.');
                     if (view) view.textContent = lines.join('\\n');
-                    if (rankView && data.capability_ranking &&
-                        previewGeneration === window._recommendationGeneration &&
-                        previewTaskGeneration === window._taskStateLoadGeneration &&
-                        previewConversation === window._currentTaskConversation()) {
+                    if (rankView && data.capability_ranking) {
                         var rlines = ['Recommendations (not authorization):'];
                         (data.capability_ranking || []).slice(0, 6).forEach(function(item) {
                             rlines.push(
@@ -3534,7 +3581,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Plan validated. Apply to task state, then authorize each step separately.');
                 })
                 .catch(function(err) {
-                    window._planStatus('Propose failed: ' + err);
+                    if (current()) window._planStatus('Propose failed: ' + err);
                 });
         };
 
@@ -3626,24 +3673,21 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.applyValidatedPlanToTaskState = function() {
             var validated = window._planValidated;
+            var owner = window._planOwner;
             var saveStatus = document.getElementById('task-state-save-status');
-            var goalEl = document.getElementById('plan-goal-input');
             if (!validated || !(validated.steps || []).length) {
                 window._planStatus('Propose and validate a plan first.');
                 return;
             }
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
             var goal = validated.objective;
-            var typedGoal = ((goalEl && goalEl.value) || '').trim();
             var snapshot = window._taskStateSnapshot;
-            if (!goal || (typedGoal && typedGoal !== goal) ||
-                (id || '') !== (window._planConversation || '') ||
-                (id && (!snapshot || snapshot.conversationId !== id ||
-                    snapshot.objective !== goal || snapshot.revision !== window._planRevision ||
+            if (!window._planIsCurrent(owner) || !goal || owner.goal !== goal ||
+                (owner.id && (snapshot.objective !== goal ||
                     JSON.stringify(snapshot.constraints || []) !== JSON.stringify(validated.constraints || [])))) {
-                window._planStatus('Goal or constraints changed; propose a new plan before applying.');
+                window._planStatus('Task changed. Propose a new plan before applying.');
                 return;
             }
+            var completion = owner.id ? owner.completionCondition : 'Verified step receipts for the validated plan';
             var createThen = function(conversationId, revision) {
                 var steps = (validated.steps || []).map(function(s) {
                     return s.capability + ': ' + s.expected_outcome.trim() +
@@ -3652,21 +3696,25 @@ CONTROL_PANEL_TEMPLATE = """
                 // Do not copy a proposed plan into the editable form before
                 // the host accepts its context. A rejected stale proposal must
                 // not become a manual save by accident.
-                window._planStatus('Saving validated steps with current goal and constraints...');
+                var context = {objective: goal, constraints: validated.constraints || []};
+                if (completion) context.completion_condition = completion;
                 window.setDocumentReviewConversation(conversationId);
+                window._planStatus('Saving validated steps with current requirements...');
                 if (typeof window.saveTaskState === 'function') window.saveTaskState({
                     conversationId: conversationId,
                     revision: revision,
                     steps: steps,
                     validatedSteps: validated.steps,
-                    context: {objective: goal, constraints: validated.constraints || []}
+                    context: context
                 });
                 else if (saveStatus) saveStatus.textContent = 'Task state helper unavailable.';
             };
-            if (id) {
-                createThen(id, window._planRevision);
+            if (owner.id) {
+                createThen(owner.id, owner.revision);
                 return;
             }
+            if (owner.creating) return;
+            owner.creating = true;
             containedWorkflowFetch('/api/conversations', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -3674,11 +3722,12 @@ CONTROL_PANEL_TEMPLATE = """
                     title: 'Plan: ' + (goal || 'operator goal').slice(0, 80),
                     objective: goal,
                     constraints: validated.constraints || [],
-                    completion_condition: 'Verified step receipts for the validated plan'
+                    completion_condition: completion
                 })
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (!window._planIsCurrent(owner)) return;
                     var data = res.data || {};
                     var cid = data.conversation_id;
                     if (!cid) {
@@ -3698,8 +3747,9 @@ CONTROL_PANEL_TEMPLATE = """
                     if (typeof window.refreshConversations === 'function') window.refreshConversations();
                 })
                 .catch(function(err) {
-                    window._planStatus('Conversation create failed: ' + err);
-                });
+                    if (window._planIsCurrent(owner)) window._planStatus('Conversation create failed: ' + err);
+                })
+                .finally(function() { owner.creating = false; });
         };
 
         window.evaluateSelectedPlanStep = function() {

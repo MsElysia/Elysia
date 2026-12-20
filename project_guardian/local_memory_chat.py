@@ -471,10 +471,39 @@ def _fit_evidence_item(
 
 
 
-def _semantic_phrase_present(question: str, phrase: str) -> bool:
-    """Exact locally approved alias phrase, not a model-invented synonym."""
+def _approved_phrase_match(question, link):
+    """Ordinary chat and document recall keep the first reason per link."""
+    return next(_approved_phrase_matches(question, link), (None, None))
+
+
+def _approved_phrase_matches(question, link):
+    """Prefer literal matches. Only rotate a complete, approved alias in chat."""
     query = " ".join(re.findall(r"[a-z0-9]+", question.casefold()))
-    return (" " + phrase + " ") in (" " + query + " ")
+    phrases = [link["concept"].replace("_", " ")] + link["aliases"]
+    for phrase in dict.fromkeys(phrases):
+        if f" {phrase} " in f" {query} ":
+            yield phrase, None
+
+    # Keep punctuation, qualifiers and project cues from silently disappearing.
+    # One 'of' separates two contiguous spans. Preserve order within each.
+    text = question.strip().lower().removesuffix("?").strip()
+    if not re.fullmatch(r"[a-z0-9 ]+", text):
+        return
+    text = " ".join(text.split())
+    project = link.get("project_id")
+    if project:
+        text = text.removesuffix(" for project " + project.replace("_", " "))
+    for prefix in ("what is ", "what are ", "tell me ", "which "):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    attribute, sep, subject = text.partition(" of ")
+    attribute = attribute.removeprefix("the ")
+    subject = subject.removeprefix("the ")
+    alias = f"{subject} {attribute}"
+    if (sep and attribute and subject and alias in link["aliases"]
+            and not {"of", "or", "and", "not", "no", "for", "project"} & set(alias.split())):
+        yield alias, "attribute_of_subject"
 
 
 def _verified_fact_rows(adapter: Any) -> list:
@@ -510,7 +539,9 @@ def verify_selected_fact_rows(rows, evidence):
             )
 
 
-def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str, str]) -> Dict[str, Any]:
+def build_context_from_adapter(
+    adapter: Any, question: str, headers: Mapping[str, str], *, require_complete: bool = False,
+) -> Dict[str, Any]:
     """Bounded read-only context from the pilot's RestrictedRuntimeAdapter / MemoryCore.
 
     Uses the same durable store as restricted facts. Ranking is paraphrase-tolerant
@@ -524,6 +555,68 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
     query_tokens = _context_tokens(question)
     if not query_tokens:
         raise ChatBoundaryError("query has no content words")
+    bundle = _rank_context(question, query_tokens, _verified_fact_rows(adapter),
+                           adapter=adapter, require_complete=require_complete)
+    if bundle["evidence"]:
+        from project_guardian.capability_awareness import record_capability_success
+
+        record_capability_success(
+            "memory.retrieve", verification_method="restricted_fact_context_bundle"
+        )
+    return bundle
+
+
+def _bind_review_peers(ranked, review_phrases, cited_ids, tagged_ids):
+    """Bind only already eligible facts. A label never grants recall or citation."""
+    facts = {source_id: item for _, document, source_id, _, item, _ in ranked if not document}
+    if cited_ids and not review_phrases and not tagged_ids and cited_ids.issubset(facts):
+        # No matching approvals. The original citations are still eligible.
+        return
+    groups = {}
+    for source_id, item in facts.items():
+        text = item["highlights"][0]["text"]
+        key = (text, tuple(item.get("project_ids", ())))
+        groups[source_id] = set(review_phrases.get(key, ()))
+
+    # A previously cited approval must still belong to a retained fact.
+    if any(not groups.get(source_id) for source_id in tagged_ids):
+        raise ChatBoundaryError("A cited approval changed. Review the matching facts together.")
+
+    # A plain saved statement can answer the same question as an approved
+    # alias. Require a full leading label and a value, not a passing mention.
+    approved = set().union(*groups.values())
+    for source_id, item in facts.items():
+        text = " ".join(item["highlights"][0]["text"].casefold().split())
+        match = re.match(r"^(.+?)(?: is | are | ?[:=] ?).", text)
+        if not match:
+            continue
+        label = match.group(1)
+        for phrase in (label, label.removeprefix("the ")):
+            if phrase in approved and len(set(_context_tokens(phrase))) >= 2:
+                groups[source_id].add(phrase)
+
+    if cited_ids:
+        # Ordinary chat may have more eligible facts than prompt slots.
+        # Compare both sides once, without constructing a graph of all pairs.
+        included, omitted = set(), set()
+        for source_id, phrases in groups.items():
+            target = included if source_id in cited_ids else omitted
+            target.update(phrases)
+        if included & omitted or not cited_ids.issubset(groups):
+            raise ChatBoundaryError(
+                "Saved facts no longer support this selection. Review the matching facts together.")
+        return
+
+    for source_id, item in facts.items():
+        peers = sorted(other for other, phrases in groups.items()
+                       if other != source_id and not groups[source_id].isdisjoint(phrases))
+        if peers:
+            item["review_peer_ids"] = peers
+
+
+def _rank_context(question, query_tokens, facts, *, adapter=None, require_complete=False,
+                  cited_ids=None, tagged_ids=()):
+    """Rank a detached fact snapshot. Only the initial retrieval can search documents."""
     query_set = set(query_tokens)
     # Current fact revisions and completed document chunks compete for the same
     # four evidence slots. A generic fact must not hide a specific document.
@@ -535,7 +628,7 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         SEMANTIC_LINKS_FIELD, validated_approved_semantic_links,
     )
     fact_rows = []
-    for fact in _verified_fact_rows(adapter):
+    for fact in facts:
         if not isinstance(fact, dict):
             continue
         statement, fact_id = fact.get("statement"), fact.get("fact_id")
@@ -666,7 +759,12 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         if len(queried_projects) == 1 and not unsupported_project_hints
         else None
     )
+    from .context_vocabulary import competing_subjects, expansion_terms, related_match
+    expansion = None if explicit_project or unsupported_project_hints else expansion_terms(question)
+    excluded = competing_subjects(question, (f["statement"] for f, _, links in fact_rows if not links))
     for fact, rev_n, approved in fact_rows:
+        if not approved and fact["statement"] in excluded:
+            continue
         statement, fact_id = fact["statement"], fact["fact_id"]
         fact_tokens = set(_context_tokens(statement))
         if explicit_project:
@@ -686,21 +784,22 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             project = link["project_id"]
             if explicit_project and project not in (None, explicit_project):
                 continue
-            matched = next(
-                (phrase for phrase in [link["concept"].replace("_", " ")] + link["aliases"]
-                 if _semantic_phrase_present(question, phrase)),
-                None,
-            )
-            if matched is not None:
+            # Cross-check every shared phrase even when a shorter literal or
+            # the concept itself matched before a more specific alias.
+            for matched, form in _approved_phrase_matches(question, link):
                 reasons.append({
                     "type": "approved_semantic_tag",
                     "concept": link["concept"],
                     "matched_alias": matched,
+                    **({"match_form": form} if form else {}),
                     "project_id": project,
                     "method": link["method"],
                     "rule_version": link["rule_version"],
                 })
-        if not overlap and not reasons:
+                if not require_complete:
+                    break
+        related = related_match(expansion, statement) if not reasons and len(overlap) < 2 else ()
+        if not overlap and not reasons and not related:
             continue
         item = {
             "source_id": fact_id,
@@ -730,6 +829,8 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
                 item["project_id"] = relevant_projects[0]
         if reasons:
             item["recall_reasons"] = reasons
+        if related:
+            item["related_terms"] = list(related)
         candidates.append(("fact", fact_tokens, item))
 
     from project_guardian.document_ingestion import (
@@ -754,7 +855,10 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             doc_tokens = set(_context_tokens(content))
             overlap = query_set & doc_tokens
             reasons = library.approved_recall_reasons(row, question)
-            if not overlap and not reasons:
+            # A failed association hint must not be rescued by query expansion.
+            related = (related_match(expansion, content)
+                       if not reasons and "recall_reasons" not in row and len(overlap) < 2 else ())
+            if not overlap and not reasons and not related:
                 continue
             try:
                 item = {
@@ -775,6 +879,8 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
                 continue
             if reasons:
                 item["recall_reasons"] = reasons
+            if related:
+                item["related_terms"] = list(related)
             candidates.append(("document", doc_tokens, item))
 
     # Exact-text duplicates must not multiply evidence or term-frequency votes.
@@ -782,10 +888,17 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
     # otherwise retain the deterministic fact-first/source-ID tie break.
     # Keep the selected source's own provenance and links; never merge identities.
     distinct = {}
+    review_phrases = {}
     for kind, tokens, item in sorted(
         candidates, key=lambda row: (row[0] != "fact", row[2]["source_id"], row[2]["chunk_id"])
     ):
         key = (item["highlights"][0]["text"], tuple(item.get("project_ids", ())))
+        if require_complete and kind == "fact" and item.get("recall_reasons"):
+            # A losing duplicate may be the only link to another answer.
+            # Use those phrases for coverage only, never for citation.
+            review_phrases.setdefault(key, set()).update(
+                reason["matched_alias"] for reason in item["recall_reasons"]
+                if reason["type"] == "approved_semantic_tag")
         previous = distinct.get(key)
         if previous is None or (
             item.get("recall_reasons") and not previous[2].get("recall_reasons")
@@ -812,8 +925,11 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         # Require more than a generic single-word hit unless the long term
         # itself is sufficiently distinctive. Preserve the existing threshold.
         verified_tag_hit = bool(item.get("recall_reasons"))
+        if item.get("related_terms"):
+            # Inference is neither a literal match nor an approved tag.
+            score = max(score, 0.22)
         if (len(overlap) < 2 and not any(len(t) >= 6 for t in overlap)
-                and not verified_tag_hit):
+                and not verified_tag_hit and not item.get("related_terms")):
             continue
         if score < 0.22 and len(overlap) < 2 and not verified_tag_hit:
             continue
@@ -825,7 +941,10 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         # cannot monopolize slots when documents are demonstrably stronger.
         ranked.append((score, kind != "fact", str(item["source_id"]),
                        str(item["chunk_id"]), item, tokens))
-    ranked.sort(key=lambda row: (-row[0], row[1], row[2], row[3]))
+    # Above the cap, complete review already refuses the entire set.
+    # Bind before byte fitting so dispatch and commit compare the same peers.
+    if cited_ids or (review_phrases and 1 < len(ranked) <= EVIDENCE_ITEM_CAP):
+        _bind_review_peers(ranked, review_phrases, cited_ids, tagged_ids)
     # Decide ambiguity from every eligible, validated, relevant current
     # source BEFORE four-slot/byte-cap selection can hide another project.
     eligible_project_ids = {
@@ -835,6 +954,17 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
     if len(queried_projects) > 1:
         eligible_project_ids.update(queried_projects)
 
+    ambiguous = not explicit_project and (
+        len(eligible_project_ids) > 1 or bool(unsupported_project_hints)
+    )
+    if cited_ids:
+        # All eligible sources were checked above. No new prompt is needed
+        # during citation verification or under the assistant commit lock.
+        if ambiguous:
+            raise ChatBoundaryError("Specify a project before using these saved facts.")
+        return None
+
+    ranked.sort(key=lambda row: (-row[0], row[1], row[2], row[3]))
     # Protect half of the bounded context for the strongest distinct fitted
     # evidence by relevance. Similar wording can contain a different claim.
     # Spend the remaining slots on the prior #203 redundancy penalty so
@@ -880,6 +1010,10 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             budget_omitted += 1
         else:
             break
+    # Count distinct eligible candidates, including any beyond the item cap.
+    # The regular chat path still requests best matches, not a complete set.
+    if require_complete:
+        budget_omitted = len(ranked) - len(selected)
     # Store identity is for host diagnostics. A model needs the evidence
     # revisions, never the user's absolute storage path or module name.
     bundle = {
@@ -894,9 +1028,7 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
         bundle["evidence_budget"] = {"status": "incomplete", "omitted_items": budget_omitted}
     # A missing/unknown named project or conflicting approved projects must
     # not become an answer simply because the evidence budget selected one.
-    if not explicit_project and (
-        len(eligible_project_ids) > 1 or unsupported_project_hints
-    ):
+    if ambiguous:
         ambiguity = {
             "requires_clarification": True,
             "project_ids": sorted(eligible_project_ids),
@@ -905,14 +1037,42 @@ def build_context_from_adapter(adapter: Any, question: str, headers: Mapping[str
             ambiguity["unknown_project_hints"] = unsupported_project_hints
         bundle["project_ambiguity"] = ambiguity
     bundle["bundle_sha256"] = hashlib.sha256(canonical(bundle).encode("utf-8")).hexdigest()
-    # Empty/malformed retrieval does not establish operational memory recall.
-    if selected:
-        from project_guardian.capability_awareness import record_capability_success
-
-        record_capability_success(
-            "memory.retrieve", verification_method="restricted_fact_context_bundle"
-        )
     return bundle
+
+
+def verify_cited_phrase_coverage(facts, question, evidence, sources):
+    """Recheck approved fact citations against a detached primary snapshot."""
+    from .restricted_runtime_adapter import SEMANTIC_LINKS_FIELD
+    cited = {source["source_id"] for source in sources if _FACT_ID.fullmatch(source["source_id"])}
+    tagged = {row["source_id"] for row in evidence
+              if row["source_id"] in cited and _FACT_ID.fullmatch(row["source_id"])
+              and any(reason.get("type") == "approved_semantic_tag"
+                      for reason in row.get("recall_reasons", ()))}
+    # A plain citation may have a tagged counterpart outside the prompt,
+    # including a new approval added while the model was answering.
+    if cited and (tagged or any(row.get(SEMANTIC_LINKS_FIELD) for row in facts)):
+        _rank_context(question, _context_tokens(question), facts,
+                      require_complete=True, cited_ids=cited, tagged_ids=tagged)
+
+
+def verify_review_fact_rows(facts, question, evidence):
+    """Check for new matches and changed project scope, even at assistant commit.
+
+    The caller supplies the current rows. Never reopen storage or emit telemetry
+    from inside the commit guard. A change in ranking alone is immaterial.
+    """
+    verify_selected_fact_rows(facts, evidence)
+    current = _rank_context(question, _context_tokens(question), facts, require_complete=True)
+
+    def by_source(items):
+        return {row["source_id"]: {k: v for k, v in row.items() if k != "score"}
+                for row in items}
+
+    if (current.get("project_ambiguity") or current.get("evidence_budget")
+            or by_source(current["evidence"]) != by_source(evidence)):
+        raise ChatBoundaryError(
+            "Fact review unavailable because matching facts changed. Retry with current memory."
+        )
 
 
 class LocalOllama:
@@ -944,6 +1104,7 @@ class LocalOllama:
         self.model, self.port = model, port
         # A host-owned request guard, never supplied by a model or UI payload.
         self.generation_guard = nullcontext
+        self.catalog_guard = None
 
     def _request(self, method: str, path: str, payload: Any = None) -> Dict[str, Any]:
         connection = None
@@ -1003,6 +1164,8 @@ class LocalOllama:
         models = tags.get("models")
         if type(models) is not list:
             raise ChatBoundaryError("malformed model catalog")
+        if self.catalog_guard is not None:
+            self.catalog_guard(models)
         return [
             m["name"]
             for m in models
@@ -1383,7 +1546,7 @@ def verify_history_fact_refs(current_facts, refs):
                 "Durable fact history unavailable: a cited fact changed during the request. Retry with current memory.")
 
 
-def _structured_answer_refs(citations, evidence, current_facts):
+def _structured_answer_refs(citations, evidence, current_facts, *, question=None):
     """Return selected rows or None on any invalid citation. No text parsing."""
     if type(citations) is not list or len(citations) > EVIDENCE_ITEM_CAP:
         return None
@@ -1436,6 +1599,8 @@ def _structured_answer_refs(citations, evidence, current_facts):
     if facts and current_facts is not None:
         try:
             latest = list(current_facts())
+            if question:
+                verify_cited_phrase_coverage(latest, question, evidence, refs.values())
             for key in facts:
                 matches = [r for r in latest if r.get("fact_id") == key[0]]
                 if len(matches) != 1:
@@ -1463,7 +1628,8 @@ def _unsupported_numbers(answer, refs):
 
 
 def _review_memory_answer(question, answer, citations, bundle, current_facts):
-    refs = _structured_answer_refs(citations, bundle.get("evidence") or [], current_facts)
+    refs = _structured_answer_refs(citations, bundle.get("evidence") or [], current_facts,
+                                   question=question)
     needs_source = _MEMORY_LOOKUP.search(question) or _MEMORY_CLAIM.search(answer)
     if (bundle.get("project_ambiguity") or {}).get("requires_clarification") and (needs_source or refs):
         return ("Which project do you mean? Please repeat your original question and include "

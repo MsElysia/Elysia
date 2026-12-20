@@ -548,6 +548,15 @@ CONTROL_PANEL_TEMPLATE = """
                         <button type="button" onclick="showTab('documents', document.querySelectorAll('.tab')[1]); refreshDocumentLibrary();" title="Save files into durable memory (separate from chat)">Add to Memory</button>
                     </div>
                     <div id="local-model-chat-controls" style="display: none; margin-top: 8px;">
+                        <div id="local-coordination" hidden style="margin-bottom: 10px;">
+                            <label for="local-coordination-mode">For this message</label>
+                            <select id="local-coordination-mode">
+                                <option value="">Ordinary chat</option>
+                                <option value="facts">Cross-check saved facts</option>
+                                <option value="draft">Write and review a draft</option>
+                            </select>
+                            <div id="local-coordination-detail" style="font-size: 12px; margin-top: 4px;"></div>
+                        </div>
                         <label style="display: flex; align-items: center; gap: 8px; font-size: 13px;">
                             <input type="checkbox" id="allow-labor-calculator">
                             Allow the labor calculator for this question
@@ -1260,6 +1269,13 @@ CONTROL_PANEL_TEMPLATE = """
                                 else if (!data.connected) home.textContent = 'Local model configured (' + (data.model || '?') + ') but the backend is unreachable: ' + (data.error || 'connection failed');
                                 else if (!data.available) home.textContent = 'Local model configured (' + (data.model || '?') + ') but not installed/available: ' + (data.error || 'unavailable');
                                 else home.textContent = 'Local model ready: ' + data.model + ' via ' + (data.endpoint || 'Ollama');
+                            }
+                            var group = document.getElementById('local-coordination');
+                            var detail = document.getElementById('local-coordination-detail');
+                            if (group && detail && data.available && data.review_model) {
+                                detail.textContent = data.model + ' and ' + data.review_model +
+                                    ' use this request and saved constraints. Fact checks also share matching facts. No tools or chat history in either review mode.';
+                                group.hidden = false;
                             }
                             var hint = document.getElementById('local-model-chat-hint');
                             if (!hint) return;
@@ -2038,7 +2054,24 @@ CONTROL_PANEL_TEMPLATE = """
                 }
             });
         };
-        window.setDocumentReviewConversation = function(id) {
+        window.setDocumentReviewConversation = function(id, navigating) {
+            if (navigating || window._activeConversationId !== id) {
+                var selection = document.getElementById('local-coordination-mode');
+                if (selection) selection.value = '';
+                ['api-chat-result', 'chat-history'].forEach(function(key) {
+                    var view = document.getElementById(key);
+                    if (view) view.textContent = '';
+                });
+                if (navigating || id) {
+                    ['allow-labor-calculator', 'allow-documents-search'].forEach(function(key) {
+                        var grant = document.getElementById(key);
+                        if (grant) grant.checked = false;
+                    });
+                }
+                window._coordinationEpoch = (window._coordinationEpoch || 0) + 1;
+                window._chatPending = false;
+                window._chatNavigationPending = !!navigating;
+            }
             if (window._activeConversationId !== id) window.invalidateDocumentAssociationReviews();
             window._activeConversationId = id;
         };
@@ -2305,11 +2338,20 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.loadChatHistory = function(id) {
             var view = document.getElementById('chat-history');
+            var epoch = window._coordinationEpoch;
+            var request = window._historyRequest = (window._historyRequest || 0) + 1;
+            function current() {
+                return request === window._historyRequest && epoch === window._coordinationEpoch &&
+                    id === window._activeConversationId;
+            }
             if (!id) { view.textContent = ''; return; }
             containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id))
                 .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
                 .then(function(data) {
+                    if (!current()) return;
                     if (!data.success) throw new Error(data.error || 'History unavailable');
+                    if (!data.conversation || data.conversation.conversation_id !== id)
+                        throw new Error('History does not match this conversation.');
                     view.textContent = ((data.conversation || {}).messages || []).map(function(m) {
                         var text = (m.role === 'user' ? 'You' : 'Elysia') + ': ' + m.content;
                         (m.source_references || []).forEach(function(source) {
@@ -2321,15 +2363,18 @@ CONTROL_PANEL_TEMPLATE = """
                     }).join('\\n\\n');
                     view.scrollTop = view.scrollHeight;
                 })
-                .catch(function(err) { view.textContent = 'Could not load saved history: ' + err; });
+                .catch(function(err) { if (current()) view.textContent = 'Could not load saved history: ' + err; });
         };
         window.refreshConversations = function() {
             var sel = document.getElementById('conversation-select');
             var status = document.getElementById('conversation-continuity-status');
-            if (!sel) return;
+            if (!sel || window._chatNavigationPending) return;
+            var epoch = window._coordinationEpoch;
+            var selected = sel.value;
             containedWorkflowFetch('/api/conversations')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
+                    if (epoch !== window._coordinationEpoch || selected !== sel.value) return;
                     if (!data || !data.success) throw new Error((data && data.error) || 'Conversations unavailable');
                     var rows = data.conversations || [];
                     var current = window._activeConversationId || '';
@@ -2345,25 +2390,55 @@ CONTROL_PANEL_TEMPLATE = """
                     if (status && !current) status.textContent = 'No conversation selected.';
                 })
                 .catch(function(err) {
-                    if (status) status.textContent = 'Could not load conversations: ' + err;
+                    if (status && epoch === window._coordinationEpoch) status.textContent = 'Could not load conversations: ' + err;
                 });
+        };
+
+        // A new ID is usable immediately, even before the list refresh completes.
+        window._selectCreatedChat = function(id) {
+            var sel = document.getElementById('conversation-select');
+            if (!sel) return;
+            var opt = document.createElement('option');
+            opt.value = id;
+            opt.textContent = id;
+            sel.appendChild(opt);
+            sel.value = id;
+        };
+
+        // A same-ID resume must revoke old responses too. Settle network failures
+        // like refused requests so neither can update a later navigation.
+        window._beginChatNavigation = function() {
+            window.setDocumentReviewConversation(window._activeConversationId, true);
+            var epoch = window._coordinationEpoch;
+            return {
+                current: function() { return epoch === window._coordinationEpoch; },
+                finish: function() {
+                    if (epoch === window._coordinationEpoch) window._chatNavigationPending = false;
+                }
+            };
         };
 
         window.startNewConversation = function() {
             var status = document.getElementById('conversation-continuity-status');
             var view = document.getElementById('conversation-checkpoint-view');
+            var navigation = window._beginChatNavigation();
             containedWorkflowFetch('/api/conversations', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ title: 'Dashboard conversation' })
             })
                 .then(function(r) { return r.json(); })
+                .catch(function(err) { return {error: String(err)}; })
+                .finally(navigation.finish)
                 .then(function(data) {
                     if (!data || !data.success) {
-                        if (status) status.textContent = (data && data.error) || 'Create failed';
+                        if (navigation.current() && status) status.textContent = (data && data.error) || 'Create failed';
                         return;
                     }
+                    if (!navigation.current()) return;
+                    if (!data.conversation_id) throw new Error('Missing conversation ID');
                     window.setDocumentReviewConversation(data.conversation_id);
+                    window._selectCreatedChat(data.conversation_id);
                     window.loadChatHistory(data.conversation_id);
                     if (status) status.textContent = 'Started ' + data.conversation_id + ' (no authorization carried).';
                     if (view) view.textContent = '';
@@ -2378,17 +2453,22 @@ CONTROL_PANEL_TEMPLATE = """
             var status = document.getElementById('conversation-continuity-status');
             var view = document.getElementById('conversation-checkpoint-view');
             var id = (sel && sel.value) || '';
+            var navigation = id && window._beginChatNavigation();
             if (!id) {
                 if (status) status.textContent = 'Select a saved conversation to resume.';
                 return;
             }
             containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/resume', { method: 'POST' })
                 .then(function(r) { return r.json(); })
+                .catch(function(err) { return {error: String(err)}; })
+                .finally(navigation.finish)
                 .then(function(data) {
                     if (!data || !data.success) {
-                        if (status) status.textContent = (data && data.error) || 'Resume failed';
+                        if (navigation.current() && status) status.textContent = (data && data.error) || 'Resume failed';
                         return;
                     }
+                    if (!navigation.current()) return;
+                    if (data.conversation_id !== id || sel.value !== id) throw new Error('Conversation selection changed');
                     window.setDocumentReviewConversation(id);
                     window.loadChatHistory(id);
                     var recovered = data.continuity_recovered ? 'recovered' : 'partial';
@@ -2409,23 +2489,34 @@ CONTROL_PANEL_TEMPLATE = """
         window.saveConversationCheckpoint = function() {
             var status = document.getElementById('conversation-continuity-status');
             var view = document.getElementById('conversation-checkpoint-view');
-            var id = window._activeConversationId || ((document.getElementById('conversation-select') || {}).value);
-            if (!id) {
-                if (status) status.textContent = 'No active conversation to checkpoint.';
+            var sel = document.getElementById('conversation-select');
+            var id = window._activeConversationId;
+            if (window._chatNavigationPending) return;
+            if (!id || (sel && sel.value !== id)) {
+                if (status) status.textContent = 'Start or resume the conversation before saving a checkpoint.';
                 return;
+            }
+            var epoch = window._coordinationEpoch;
+            var request = window._checkpointRequest = (window._checkpointRequest || 0) + 1;
+            function current() {
+                return request === window._checkpointRequest && epoch === window._coordinationEpoch &&
+                    id === window._activeConversationId && (!sel || sel.value === id);
             }
             containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/checkpoint', { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
+                    if (!current()) return;
                     if (!data || !data.success) {
                         if (status) status.textContent = (data && data.error) || 'Checkpoint failed';
                         return;
                     }
+                    if (!data.checkpoint || data.checkpoint.conversation_id !== id)
+                        throw new Error('Checkpoint does not match this conversation.');
                     if (status) status.textContent = 'Checkpoint saved revision ' + ((data.checkpoint || {}).revision || '?');
                     if (view) view.textContent = JSON.stringify(data.checkpoint || {}, null, 2);
                     window.loadTaskStatePanel(id);
                 })
-                .catch(function(err) { if (status) status.textContent = 'Checkpoint error: ' + err; });
+                .catch(function(err) { if (current() && status) status.textContent = 'Checkpoint error: ' + err; });
         };
 
         window._taskStateSnapshot = null;
@@ -3754,13 +3845,16 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.lookupSavedFacts = async function() {
-            if (!CONTAINED_DASHBOARD || window._chatPending) return;
+            if (!CONTAINED_DASHBOARD || window._chatPending || window._chatNavigationPending) return;
+            const epoch = window._coordinationEpoch;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             if (!restrictedReady()) { if (el) el.textContent = 'Saved-fact lookup unavailable: operator authentication required.'; return; }
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a search query first.'; return; }
             window._chatPending = true;
             try {
+                const selection = document.getElementById('local-coordination-mode');
+                if (selection) selection.value = '';
                 const calculatorGrant = document.getElementById('allow-labor-calculator');
                 const documentsGrant = document.getElementById('allow-documents-search');
                 if (calculatorGrant) calculatorGrant.checked = false;
@@ -3772,6 +3866,7 @@ CONTROL_PANEL_TEMPLATE = """
                     body: JSON.stringify({message: msg, use_local_model: false, saved_facts_only: true})
                 });
                 const data = await response.json();
+                if (epoch !== window._coordinationEpoch) return;
                 if (!response.ok || !data.success || data.error) {
                     if (el) el.textContent = 'Saved-fact lookup unavailable: ' + (data.error || ('HTTP ' + response.status));
                 } else if (data.provider !== 'restricted-memory' || typeof data.reply !== 'string') {
@@ -3780,23 +3875,36 @@ CONTROL_PANEL_TEMPLATE = """
                     if (el) el.textContent = 'Saved facts (no model): ' + data.reply;
                 }
             } catch (err) {
-                if (el) el.textContent = 'Saved-fact lookup unavailable: ' + err;
+                if (epoch === window._coordinationEpoch && el) el.textContent = 'Saved-fact lookup unavailable: ' + err;
             } finally {
-                window._chatPending = false;
+                if (epoch === window._coordinationEpoch) window._chatPending = false;
             }
         };
 
         window.sendLocalModelChat = function() {
-            if (window._chatPending) return;
+            if (window._chatPending || window._chatNavigationPending) return;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             const calculatorGrant = document.getElementById('allow-labor-calculator');
             const documentsGrant = document.getElementById('allow-documents-search');
             const docsFolder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
             const sel = document.getElementById('conversation-select');
+            const convId = window._activeConversationId || '';
+            if (sel && sel.value !== convId) {
+                if (el) el.textContent = 'Start a new conversation or resume the selected one before sending.';
+                return;
+            }
             if (!restrictedReady()) { if (el) el.textContent = 'Chat unavailable: operator authentication required.'; return; }
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a message first.'; return; }
             window._chatPending = true;
+            const selection = document.getElementById('local-coordination-mode');
+            const coordination = (selection && selection.value) || '';
+            const epoch = window._coordinationEpoch;
+            if (coordination && ((calculatorGrant && calculatorGrant.checked) || (documentsGrant && documentsGrant.checked))) {
+                window._chatPending = false;
+                if (el) el.textContent = 'Clear tool permissions or choose ordinary chat.';
+                return;
+            }
             if (el) el.textContent = 'Asking local model...';
             var body = {
                 message: msg,
@@ -3805,7 +3913,12 @@ CONTROL_PANEL_TEMPLATE = """
                 allow_documents_search: !!(documentsGrant && documentsGrant.checked),
                 documents_folder: docsFolder || null
             };
-            var convId = window._activeConversationId || (sel && sel.value) || '';
+            if (coordination) {
+                body.coordination = coordination;
+                body.documents_folder = null;
+                selection.value = '';
+                if (el) el.textContent = 'Waiting for the local models…';
+            }
             if (convId) body.conversation_id = convId;
             if (calculatorGrant) calculatorGrant.checked = false;
             if (documentsGrant) documentsGrant.checked = false;
@@ -3816,14 +3929,30 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (epoch !== window._coordinationEpoch) return;
+                    if (sel && sel.value !== convId) {
+                        if (el) el.textContent = 'Conversation selection changed. Resume to view saved answers.';
+                        return;
+                    }
                     var data = res.data || {};
+                    if (convId && data.conversation_id && data.conversation_id !== convId) {
+                        if (el) el.textContent = 'Reply does not match this conversation.';
+                        return;
+                    }
                     if (data.conversation_id) {
                         var changedConversation = data.conversation_id !== window._activeConversationId;
                         window.setDocumentReviewConversation(data.conversation_id);
-                        if (sel) sel.value = data.conversation_id;
-                        if (changedConversation) window.loadTaskStatePanel(data.conversation_id);
+                        if (changedConversation) {
+                            window._selectCreatedChat(data.conversation_id);
+                            window.loadTaskStatePanel(data.conversation_id);
+                        }
                     }
                     var text = data.reply || data.error || JSON.stringify(data);
+                    if (data.coordination) {
+                        text += '\\n\\nLocal review · ' + data.coordination.calls.map(function(call) {
+                            return call.role + ' (' + call.model + ')';
+                        }).join(' → ');
+                    }
                     if (data.rolled_over) text += '\\n\\n[context rollover used continuity checkpoint]';
                     if (data.tools_executed && data.tools_executed.length) {
                         text += '\\n\\ntools_executed: ' + JSON.stringify(data.tools_executed, null, 2);
@@ -3848,11 +3977,17 @@ CONTROL_PANEL_TEMPLATE = """
                     if (data.conversation_id) { window.loadChatHistory(data.conversation_id); window.refreshConversations(); }
                     addLog(failed ? ('Local model chat failed: ' + (data.error || text)) : 'Local model reply received', failed ? 'error' : 'info');
                 })
-                .catch(function(err) { if (el) el.textContent = 'Error: ' + err; addLog('Local model chat error: ' + err, 'error'); })
-                .finally(function() { window._chatPending = false; });
+                .catch(function(err) {
+                    if (epoch !== window._coordinationEpoch) return;
+                    if (el) el.textContent = 'Error: ' + err;
+                    addLog('Local model chat error: ' + err, 'error');
+                })
+                .finally(function() { if (epoch === window._coordinationEpoch) window._chatPending = false; });
         };
 
         window.runLocalDocumentsSearch = function() {
+            if (window._chatPending || window._chatNavigationPending) return;
+            const epoch = window._coordinationEpoch;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             const documentsGrant = document.getElementById('allow-documents-search');
@@ -3861,7 +3996,10 @@ CONTROL_PANEL_TEMPLATE = """
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a search query first.'; return; }
             if (!documentsGrant || !documentsGrant.checked) { if (el) el.textContent = 'Authorize local.documents.search for this request.'; return; }
             if (el) el.textContent = 'Searching authorized folder...';
+            window._chatPending = true;
             documentsGrant.checked = false;
+            const selection = document.getElementById('local-coordination-mode');
+            if (selection) selection.value = '';
             fetch('/api/local-documents/search', {
                 method: 'POST',
                 headers: restrictedHeaders(),
@@ -3874,13 +4012,15 @@ CONTROL_PANEL_TEMPLATE = """
             })
                 .then(function(r) { return r.json().then(function(data) { return { status: r.status, data: data }; }); })
                 .then(function(res) {
+                    if (epoch !== window._coordinationEpoch) return;
                     var data = res.data || {};
                     var text = data.answer || data.error || JSON.stringify(data);
                     if (data.match_count != null) text += '\\n\\nmatches: ' + data.match_count;
                     if (data.receipt) text += '\\n\\nreceipt: ' + JSON.stringify(data.receipt, null, 2);
                     if (el) el.textContent = text;
                 })
-                .catch(function(err) { if (el) el.textContent = 'Error: ' + err; });
+                .catch(function(err) { if (epoch === window._coordinationEpoch && el) el.textContent = 'Error: ' + err; })
+                .finally(function() { if (epoch === window._coordinationEpoch) window._chatPending = false; });
         };
 
         window.refreshWalletAccounts = function() {
@@ -5525,6 +5665,12 @@ class UIControlPanel:
                         error = "Selected local model is not installed: " + model
                 except ChatBoundaryError as exc:
                     error = str(exc)
+            reviewer = None
+            if available and self._contained_startup_active():
+                from project_guardian.intelligence_coordinator import configured_peer
+                candidate = configured_peer(model)
+                if candidate in installed:
+                    reviewer = candidate
             model_state = (connected, available, model)
             if model_state != getattr(self, '_last_model_state', None):
                 from project_guardian.runtime_activity import record
@@ -5532,6 +5678,7 @@ class UIControlPanel:
                 self._last_model_state = model_state
             return jsonify({
                 "ok": True,
+                **({"review_model": reviewer} if reviewer else {}),
                 "connected": connected,
                 "available": available,
                 "error": error,
@@ -7048,6 +7195,19 @@ class UIControlPanel:
                     return jsonify({"error": "message is required"}), 400
                 use_local_model = data.get("use_local_model") is True
                 saved_facts_only = data.get("saved_facts_only") is True
+                coordination = data.get("coordination")
+                if "coordination" in data:
+                    from project_guardian.intelligence_coordinator import MODES
+                    if (not contained or not use_local_model or saved_facts_only
+                            or coordination not in MODES
+                            or data.get("allow_calculator", False) is not False
+                            or data.get("allow_documents_search", False) is not False
+                            or data.get("documents_folder") is not None
+                            or set(data) - {"message", "use_local_model", "coordination",
+                                            "conversation_id", "allow_calculator",
+                                            "allow_documents_search", "documents_folder"}):
+                        return jsonify({"success": False, "reply": None,
+                                        "error": "Local review requires contained chat without tools or task edits."}), 400
                 if saved_facts_only:
                     if use_local_model or not contained:
                         return jsonify({"success": False, "error": "saved-fact lookup requires contained startup without a model", "reply": None, "provider": "none"}), 400
@@ -7075,6 +7235,7 @@ class UIControlPanel:
                             allow_documents_search=allow_documents_search,
                             documents_folder=documents_folder,
                             conversation_id=conversation_id or None,
+                            **({"coordination": coordination} if coordination else {}),
                             task_update=task_update,
                         )
                     try:
@@ -8430,6 +8591,7 @@ class UIControlPanel:
         allow_documents_search: bool = False,
         documents_folder: Optional[str] = None,
         conversation_id: Optional[str] = None,
+        coordination: Optional[str] = None,
         task_update: Optional[Dict[str, Any]] = None,
     ):
         """Memory-bounded local Ollama chat; tools only with host checkbox authorization."""
@@ -8520,6 +8682,8 @@ class UIControlPanel:
         headers = operator_headers
         # Authorization is request-scoped only — never loaded from conversation state.
         scopes = {"local.chat", "memory.read"}
+        if coordination:
+            scopes.add("local.review")
         if allow_calculator:
             scopes.add("calculator.execute")
         if allow_documents_search:
@@ -8628,9 +8792,26 @@ class UIControlPanel:
 
         try:
             model = LocalOllama(model_name)
-            bundle = build_context_from_adapter(adapter, message, headers)
-            current_facts = lambda: adapter.current_fact_snapshots(verify_primary=True)
-            if store is not None and active_conversation_id:
+            if coordination:
+                from contextlib import contextmanager, ExitStack
+                from project_guardian.intelligence_coordinator import coordinate
+
+                expected_constraints = tuple(checked_constraints(record.get("constraints")))
+                history_fact_refs = {}
+
+                @contextmanager
+                def review_guard():
+                    with store.chat_constraint_guard(active_conversation_id, expected_constraints):
+                        yield
+
+                model.generation_guard = review_guard
+                result = coordinate(
+                    mode=coordination, question=message, constraints=expected_constraints,
+                    primary=model, authorization=authorization, adapter=adapter, headers=headers,
+                )
+            else:
+                bundle = build_context_from_adapter(adapter, message, headers)
+                current_facts = lambda: adapter.current_fact_snapshots(verify_primary=True)
                 assembled = store.assemble_model_context(
                     active_conversation_id,
                     message,
@@ -8719,16 +8900,16 @@ class UIControlPanel:
                     "estimate_draft": draft_summary,
                     "authorization_state": "none",
                 }
-            result = converse_bundle(
-                bundle,
-                message,
-                authorization,
-                model,
-                recent=recent,
-                continuity_context=continuity_payload,
-                current_facts=current_facts,
-                document_folder=documents_folder if allow_documents_search else None,
-            )
+                result = converse_bundle(
+                    bundle,
+                    message,
+                    authorization,
+                    model,
+                    recent=recent,
+                    continuity_context=continuity_payload,
+                    current_facts=current_facts,
+                    document_folder=documents_folder if allow_documents_search else None,
+                )
             # Observe the authoritative primary again after inference, against
             # the final fitted evidence, before publishing/persisting the reply.
             verify_selected_fact_evidence(adapter, result.get("evidence_supplied") or [])
@@ -8804,12 +8985,20 @@ class UIControlPanel:
                                     "Durable fact history unavailable at reply commit; retry with current memory."
                                 ) from exc
                             verify_history_fact_refs(lambda: rows, history_fact_refs)
-                            verify_selected_fact_rows(rows, selected)
+                            if coordination == "facts":
+                                from project_guardian.local_memory_chat import verify_review_fact_rows
+                                verify_review_fact_rows(rows, message, selected)
+                            else:
+                                verify_selected_fact_rows(rows, selected)
+                                if result.get("kind") == "generated_local_model" and result.get("answer_sources"):
+                                    from project_guardian.local_memory_chat import verify_cited_phrase_coverage
+                                    verify_cited_phrase_coverage(rows, message, selected, result["answer_sources"])
                             yield
 
                     store.append_message(
                         active_conversation_id,
                         role="assistant",
+                        kind=result["kind"] if coordination else "chat",
                         content=str(result.get("answer")),
                         source_references=result.get("answer_sources") or [],
                         expected_constraints=expected_constraints,
@@ -8841,6 +9030,7 @@ class UIControlPanel:
             "error": None,
             "provider": "local-ollama",
             "model": result.get("model"),
+            **({"coordination": result["coordination"]} if coordination else {}),
             "kind": result.get("kind"),
             "evidence_supplied": result.get("evidence_supplied") or [],
             "answer_sources": result.get("answer_sources") or [],

@@ -221,3 +221,175 @@ def test_rendered_dashboard_review_handlers(tmp_path, monkeypatch):
                          env=dict(os.environ, ELYSIA_TEST_RENDERED_DASHBOARD=str(target)),
                          capture_output=True, text=True, timeout=20)
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+@pytest.mark.parametrize("mode", ["preview", "review"])
+@pytest.mark.parametrize("state", [
+    "initial", "committed", "missing", "revision_mismatch", "checkpoint_bool",
+    "checkpoint_float", "checkpoint_schema", "checkpoint_identity", "checkpoint_json",
+    "record_bool", "record_float", "record_missing_revision", "record_schema", "record_identity",
+    "record_json", "record_missing", "initial_directory", "initial_null",
+    "initial_missing_revision", "record_negative", "checkpoint_negative",
+])
+def test_committed_checkpoint_admission(tmp_path, monkeypatch, mode, state):
+    _checkpoint_circuit(tmp_path, monkeypatch, mode, state)
+
+
+@pytest.mark.parametrize("mode,phase", [
+    ("preview", "healthy"), ("review", "healthy"),
+    ("preview", "planner_delete"), ("review", "planner_delete"),
+    ("preview", "planner_alias"), ("review", "planner_alias"),
+    ("review", "first_delete"), ("review", "second_delete"),
+    ("review", "first_alias"), ("review", "second_alias"),
+    ("preview", "planner_unrelated"), ("review", "first_unrelated"),
+    ("review", "second_recordalias"), ("review", "first_recorddelete"),
+    ("review", "checker_tags_delete"), ("review", "checker_show_delete"),
+    ("review", "checker_tags_alias"), ("review", "checker_show_alias"),
+    ("ordinary", "healthy"), ("ordinary", "missing"),
+    ("denied", "missing"),
+])
+def test_checkpoint_mutation_fence(tmp_path, monkeypatch, mode, phase):
+    _checkpoint_circuit(tmp_path, monkeypatch, mode, phase)
+
+
+def _checkpoint_circuit(tmp_path, monkeypatch, mode, state):
+    """Actual persisted records and real HTTP adapter with intercepted wire."""
+    from unittest.mock import MagicMock
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", "fixture-planner:1")
+    panel = _panel(_memory(tmp_path / "memory.json"), config={
+        "contained_startup": True, "disposable_root": str(tmp_path)})
+    client = panel.app.test_client()
+    headers = _auth(panel)
+    cid = client.post("/api/conversations", headers=headers, json={
+        "objective": GOAL, "constraints": CONSTRAINTS, "completion_condition": "Show sources."
+    }).get_json()["conversation_id"]
+    store = panel._conversation_store()
+    cpath = store._checkpoint_path(cid)
+    rpath = store._conv_path(cid)
+    revision = 0 if state.startswith("initial") else 1
+    if revision:
+        assert store.write_checkpoint(cid, reason="operator")["revision"] == 1
+    def change(path, key, value):
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        obj[key] = value
+        path.write_text(json.dumps(obj), encoding="utf-8")
+    initial_changes = {
+        "revision_mismatch": (cpath, "revision", 0),
+        "checkpoint_bool": (cpath, "revision", True),
+        "checkpoint_float": (cpath, "revision", 1.0),
+        "checkpoint_schema": (cpath, "schema", "invalid"),
+        "checkpoint_identity": (cpath, "conversation_id", "other"),
+        "record_bool": (rpath, "checkpoint_revision", True),
+        "record_float": (rpath, "checkpoint_revision", 1.0),
+        "record_negative": (rpath, "checkpoint_revision", -1),
+        "checkpoint_negative": (cpath, "revision", -1),
+        "record_schema": (rpath, "schema", "invalid"),
+        "record_identity": (rpath, "conversation_id", "other"),
+    }
+    if state in initial_changes:
+        change(*initial_changes[state])
+    elif state == "missing":
+        cpath.unlink()
+    elif state in ("record_missing_revision", "initial_missing_revision"):
+        obj = json.loads(rpath.read_text()); del obj["checkpoint_revision"]
+        rpath.write_text(json.dumps(obj))
+    elif state == "checkpoint_json":
+        cpath.write_text("{")
+    elif state == "record_json":
+        rpath.write_text("{")
+    elif state == "record_missing":
+        rpath.unlink()
+    elif state == "initial_directory":
+        cpath.mkdir()
+    elif state == "initial_null":
+        cpath.write_text("null")
+
+    def snapshot():
+        return tuple((p.read_bytes() if p.is_file() else "directory" if p.is_dir() else None)
+                     for p in (rpath, cpath))
+    expected_bytes = snapshot()
+    wire = []; sent = []
+    def mutate(kind):
+        nonlocal expected_bytes
+        if kind == "delete":
+            cpath.unlink()
+        elif kind == "recordalias":
+            change(rpath, "checkpoint_revision", True)
+        elif kind == "recorddelete":
+            rpath.unlink()
+        elif kind == "unrelated":
+            change(cpath, "advancement_needs_review", 0)
+        else:
+            change(cpath, "revision", True)
+        expected_bytes = snapshot()
+    class Connection:
+        def __init__(self, host, port, timeout):
+            assert (host, port) == ("127.0.0.1", 11434)
+            self.sock = self
+        def connect(self): pass
+        def settimeout(self, seconds): pass
+        def close(self): pass
+        def request(self, method, path, body=None, headers=None):
+            payload = json.loads(body) if body else {}
+            wire.append(path)
+            self.path = path
+            if path == "/api/tags":
+                value = {"models": [{"name": "fixture-planner:1"}, {"name": "fixture-checker:2"}]}
+            elif path == "/api/show":
+                value = {"model_info": {"general.architecture": "fixture"}}
+            else:
+                assert path == "/api/chat"
+                sent.append(payload)
+                n = len(sent)
+                answers = [
+                    {"objective": GOAL, "steps": [{"capability": "local.documents.search",
+                                                  "expected_outcome": "Find quotes"}]},
+                    {"decision": "check", "step": 1, "reason": "missing_input"},
+                    {"decision": "check", "operation": "find evidence", "check": "source_match"},
+                ]
+                value = {"model": payload["model"], "done": True, "done_reason": "stop",
+                         "message": {"content": json.dumps(answers[n-1])}}
+            self.response = MagicMock()
+            self.response.status = 200
+            self.response.read.return_value = json.dumps(value).encode()
+        def getresponse(self):
+            phase, _, kind = state.rpartition("_")
+            if ((self.path == "/api/chat" and phase == {1: "planner", 2: "first", 3: "second"}[len(sent)])
+                    or (len(sent) == 0 and phase == "checker_tags" and self.path == "/api/tags")
+                    or (len(sent) == 0 and phase == "checker_show" and self.path == "/api/show")):
+                mutate(kind)
+            return self.response
+    monkeypatch.setattr(chat.http.client, "HTTPConnection", Connection)
+    body = {"goal": GOAL, "constraints": CONSTRAINTS, "conversation_id": cid,
+            "expected_revision": revision, "completion_condition": "Show sources."}
+    if mode == "preview":
+        body["preview_review_prompts"] = True
+    elif mode in ("review", "denied"):
+        body.update(run_local_reviews=True, checker_model="fixture-checker:2")
+    response = client.post(ROUTE, headers={} if mode == "denied" else headers, json=body)
+    data = response.get_json()
+    assert snapshot() == expected_bytes
+    assert not (tmp_path / "memory.json").exists()
+    if mode == "denied":
+        assert response.status_code in (401, 403) and not wire
+        return
+    if mode == "ordinary" or state in ("initial", "committed", "healthy"):
+        assert response.status_code == 200, data
+        assert len(sent) == (3 if mode == "review" else 1)
+        assert data["authorization_granted"] is False
+        if mode == "ordinary":
+            assert "review_calls" not in data and "review_previews" not in data
+        return
+    assert response.status_code == 409, data
+    assert data["authorization_granted"] is False
+    assert not ({"validated", "proposed", "review_previews", "local_review"} & data.keys())
+    assert data["review_calls"] == max(0, len(sent)-1)
+    expected_sends = {"planner": 1, "first": 2, "second": 3}
+    phase = state.rpartition("_")[0]
+    assert len(sent) == expected_sends.get(phase, 0)
+    if phase == "checker_tags":
+        assert wire == ["/api/tags"]
+    elif phase == "checker_show":
+        assert wire == ["/api/tags", "/api/show"]
+    elif phase not in expected_sends:
+        assert not wire

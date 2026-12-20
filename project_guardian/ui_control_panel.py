@@ -6167,6 +6167,23 @@ class UIControlPanel:
             from project_guardian.local_plan_review import PlanReviewStale, review_local_plan
             from project_guardian.prompts.plan_review import plan_review_previews
 
+            review_flags = ("run_local_reviews", "preview_review_prompts")
+            checker = data.get("checker_model")
+            run_review = data.get("run_local_reviews") is True
+            preview_review = data.get("preview_review_prompts") is True
+            opted_in = run_review or preview_review
+            attempts = []
+            def rejected(error, status=400):
+                return jsonify({"success": False, "error": error,
+                                "review_status": "invalid_options" if status == 400 else "unavailable",
+                                "review_calls": len(attempts), "authorization_granted": False}), status
+            def stale():
+                body = {"success": False, "error": "plan_task_state_stale",
+                        "authorization_granted": False}
+                if opted_in:
+                    body.update(review_status="stale", review_calls=len(attempts))
+                return jsonify(body), 409
+
             record = checkpoint = store = None
             cid = None
             try:
@@ -6180,8 +6197,12 @@ class UIControlPanel:
                         record = store.get(cid)
                         checkpoint = store.get_checkpoint(cid)
                     except ContinuityError as exc:
+                        if opted_in:
+                            return stale()
                         return jsonify({"success": False, "error": str(exc)}), 400
                     except (ValueError, OSError):
+                        if opted_in:
+                            return stale()
                         return jsonify({"success": False, "error": "plan_task_state_unavailable"}), 409
                     if (record.get("objective") or "").strip() != goal:
                         raise CompositionError("Goal must match the active conversation objective; start a new conversation for a different goal.")
@@ -6191,27 +6212,34 @@ class UIControlPanel:
                     constraints = stored_constraints
             except CompositionError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
-            review_flags = ("run_local_reviews", "preview_review_prompts")
-            checker = data.get("checker_model")
-            run_review = data.get("run_local_reviews") is True
-            preview_review = data.get("preview_review_prompts") is True
-            opted_in = run_review or preview_review
-            attempts = []
-            def rejected(error, status=400):
-                return jsonify({"success": False, "error": error,
-                                "review_status": "invalid_options" if status == 400 else "unavailable",
-                                "review_calls": len(attempts), "authorization_granted": False}), status
             if (any(name in data and type(data[name]) is not bool for name in review_flags)
                     or (checker is not None and (type(checker) is not str or not run_review
                                                  or not checker.strip() or "://" in checker))):
                 return rejected("invalid_plan_review_options")
 
-            def stale():
-                body = {"success": False, "error": "plan_task_state_stale",
-                        "authorization_granted": False}
-                if opted_in:
-                    body.update(review_status="stale", review_calls=len(attempts))
-                return jsonify(body), 409
+            def committed_state_valid(current_record, current_checkpoint):
+                # Equality alone aliases True/1 and 1.0/1. A committed
+                # positive revision must have its own matching checkpoint.
+                from project_guardian.conversation_continuity import (
+                    SCHEMA_CONVERSATION, SCHEMA_CHECKPOINT,
+                )
+                if (type(current_record) is not dict
+                        or current_record.get("schema") != SCHEMA_CONVERSATION
+                        or current_record.get("conversation_id") != cid):
+                    return False
+                revision = current_record.get("checkpoint_revision")
+                if type(revision) is not int or revision < 0:
+                    return False
+                if current_checkpoint is None:
+                    return revision == 0
+                return (type(current_checkpoint) is dict
+                        and current_checkpoint.get("schema") == SCHEMA_CHECKPOINT
+                        and current_checkpoint.get("conversation_id") == cid
+                        and type(current_checkpoint.get("revision")) is int
+                        and current_checkpoint["revision"] == revision)
+
+            if opted_in and cid is not None and not committed_state_valid(record, checkpoint):
+                return stale()
 
             if record is not None and checkpoint is not None and checkpoint.get("revision") != record.get("checkpoint_revision"):
                 return stale()
@@ -6233,13 +6261,42 @@ class UIControlPanel:
                 with store._lock:
                     try:
                         path = store._checkpoint_path(cid)
-                        disk_checkpoint = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
-                        current = store._load_unlocked(cid) == record and disk_checkpoint == checkpoint
+                        disk_record = store._load_unlocked(cid)
+                        if opted_in:
+                            # Distinguish an absent file from a present but
+                            # unreadable/non-file checkpoint (even at zero).
+                            try:
+                                path.lstat()
+                            except FileNotFoundError:
+                                disk_checkpoint = None
+                            else:
+                                if not path.is_file():
+                                    raise PlanReviewStale("checkpoint is not a file")
+                                disk_checkpoint = json.loads(path.read_text(encoding="utf-8"))
+                                if type(disk_checkpoint) is not dict:
+                                    raise PlanReviewStale("malformed checkpoint")
+                            current = (
+                                committed_state_valid(disk_record, disk_checkpoint)
+                                and json.dumps(disk_record, sort_keys=True) == json.dumps(record, sort_keys=True)
+                                and json.dumps(disk_checkpoint, sort_keys=True) == json.dumps(checkpoint, sort_keys=True)
+                            )
+                        else:
+                            disk_checkpoint = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+                            current = disk_record == record and disk_checkpoint == checkpoint
                     except Exception:
                         current = False
                     if not current:
                         raise PlanReviewStale("task state changed")
                     yield
+
+            # Re-read under the same guard used for generation sends, before
+            # checker metadata or planning. Do not hold the lock over HTTP.
+            if opted_in:
+                try:
+                    with task_guard():
+                        pass
+                except PlanReviewStale:
+                    return stale()
 
             capabilities = list_composable_capabilities()
             model_name = configured_local_model_name()
@@ -6254,14 +6311,28 @@ class UIControlPanel:
                 except ValueError:
                     return rejected("invalid_plan_review_options")
                 try:
-                    if checker not in target.installed_models():
+                    with task_guard():
+                        pass
+                    installed = target.installed_models()
+                    with task_guard():
+                        pass
+                    if checker not in installed:
                         return rejected("local_checker_not_installed")
                     info = target._request("POST", "/api/show", {"model": checker})
+                    with task_guard():
+                        pass
                     if (info.get("remote_model") or info.get("remote_host")
                             or type(info.get("model_info")) is not dict
                             or not info["model_info"].get("general.architecture")):
                         return rejected("local_checker_not_verified")
+                except PlanReviewStale:
+                    return stale()
                 except Exception:
+                    try:
+                        with task_guard():
+                            pass
+                    except PlanReviewStale:
+                        return stale()
                     return rejected("local_checker_unavailable", 503)
             outcome_store = None
             task_class = (
@@ -6316,6 +6387,12 @@ class UIControlPanel:
             except PlanReviewStale:
                 return stale()
             except Exception as exc:
+                if opted_in:
+                    try:
+                        with task_guard():
+                            pass
+                    except PlanReviewStale:
+                        return stale()
                 logger.error("Composition propose failed: %s", exc)
                 return jsonify({
                     "success": False,

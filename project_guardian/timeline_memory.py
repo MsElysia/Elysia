@@ -272,7 +272,9 @@ class TimelineMemory:
         task_id: Optional[str] = None,
         status: Optional[str] = None,
         module: Optional[str] = None,
-        limit: int = 100
+        limit: int = 100,
+        start_time: Optional[datetime] = None,
+        end_time: Optional[datetime] = None
     ) -> List[Dict[str, Any]]:
         """
         Get task execution history.
@@ -282,6 +284,8 @@ class TimelineMemory:
             status: Filter by status
             module: Filter by module
             limit: Maximum number of results
+            start_time: Earliest effective task timestamp (inclusive)
+            end_time: Latest effective task timestamp (inclusive)
             
         Returns:
             List of task history records
@@ -300,13 +304,29 @@ class TimelineMemory:
         if module:
             conditions.append("module = ?")
             params.append(module)
+
+        # started_at is the task's primary timeline timestamp. Older or
+        # partially populated records fall back to SQLite's created_at value,
+        # whose format uses a space rather than datetime.isoformat()'s "T".
+        # julianday() normalizes both supported SQLite/ISO representations so
+        # interval filtering happens before LIMIT without format-dependent
+        # lexical comparisons.
+        effective_timestamp = "COALESCE(started_at, created_at)"
+
+        if start_time:
+            conditions.append(f"julianday({effective_timestamp}) >= julianday(?)")
+            params.append(start_time.isoformat())
+
+        if end_time:
+            conditions.append(f"julianday({effective_timestamp}) <= julianday(?)")
+            params.append(end_time.isoformat())
         
         where_clause = " AND ".join(conditions) if conditions else "1=1"
         
         query = f"""
             SELECT * FROM task_history
             WHERE {where_clause}
-            ORDER BY started_at DESC
+            ORDER BY julianday({effective_timestamp}) DESC, id DESC
             LIMIT ?
         """
         params.append(limit)
@@ -348,6 +368,9 @@ class TimelineMemory:
         Returns:
             Combined timeline of events and task history
         """
+        if limit <= 0:
+            return []
+
         # Get events
         events = self.get_events(
             start_time=start_time,
@@ -355,14 +378,13 @@ class TimelineMemory:
             limit=limit
         )
         
-        # Get task history
-        if start_time or end_time:
-            task_history = []
-            # Would need time filtering for task_history
-            # For simplicity, just get recent tasks
-            task_history = self.get_task_history(limit=limit)
-        else:
-            task_history = self.get_task_history(limit=limit)
+        # Apply the same interval before the task query's LIMIT so newer
+        # out-of-window tasks cannot crowd eligible older records out.
+        task_history = self.get_task_history(
+            start_time=start_time,
+            end_time=end_time,
+            limit=limit
+        )
         
         # Combine and sort by timestamp
         timeline = []
@@ -381,8 +403,16 @@ class TimelineMemory:
                 "data": task
             })
         
-        # Sort by timestamp
-        timeline.sort(key=lambda x: x["timestamp"] or "", reverse=True)
+        # Normalize SQLite's "YYYY-MM-DD HH:MM:SS" created_at fallback and
+        # ISO "YYYY-MM-DDTHH:MM:SS" values before combining events and tasks.
+        def timestamp_sort_key(item):
+            timestamp = item["timestamp"] or ""
+            try:
+                return (1, datetime.fromisoformat(timestamp).isoformat())
+            except (TypeError, ValueError):
+                return (0, timestamp)
+
+        timeline.sort(key=timestamp_sort_key, reverse=True)
         
         return timeline[:limit]
     

@@ -566,7 +566,8 @@ def build_context_from_adapter(
     return bundle
 
 
-def _rank_context(question, query_tokens, facts, *, adapter=None, require_complete=False):
+def _rank_context(question, query_tokens, facts, *, adapter=None, require_complete=False,
+                  cited_ids=None):
     """Rank a detached fact snapshot. Only the initial retrieval can search documents."""
     query_set = set(query_tokens)
     # Current fact revisions and completed document chunks compete for the same
@@ -858,6 +859,17 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
             item.get("recall_reasons") and not previous[2].get("recall_reasons")
         ):
             distinct[key] = (kind, tokens, item)
+    if cited_ids:
+        # Compare before fitting. A fifth answer can share an approval even
+        # when it could never fit in the model prompt. Unrelated hits are fine.
+        included, omitted = set(), set()
+        for key, phrases in review_phrases.items():
+            target = included if distinct[key][2]["source_id"] in cited_ids else omitted
+            target.update(phrases)
+        if included & omitted or not cited_ids.issubset(
+                distinct[key][2]["source_id"] for key in review_phrases):
+            raise ChatBoundaryError(
+                "Saved facts no longer support this selection. Review the matching facts together.")
     # Each matched fact is eligible. Above the item cap review already
     # refuses the whole set. Otherwise bind overlap to stable retained IDs
     # before byte fitting and the existing commit-time snapshot comparison.
@@ -990,6 +1002,20 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         bundle["project_ambiguity"] = ambiguity
     bundle["bundle_sha256"] = hashlib.sha256(canonical(bundle).encode("utf-8")).hexdigest()
     return bundle
+
+
+def verify_cited_phrase_coverage(facts, question, evidence, sources):
+    """Recheck approved fact citations against a detached primary snapshot."""
+    cited = {source["source_id"] for source in sources}
+    tagged = {row["source_id"] for row in evidence
+              if row["source_id"] in cited and _FACT_ID.fullmatch(row["source_id"])
+              and any(reason.get("type") == "approved_semantic_tag"
+                      for reason in row.get("recall_reasons", ()))}
+    if tagged:
+        current = _rank_context(question, _context_tokens(question), facts,
+                                require_complete=True, cited_ids=tagged)
+        if current.get("project_ambiguity"):
+            raise ChatBoundaryError("Specify a project before using these saved facts.")
 
 
 def verify_review_fact_rows(facts, question, evidence):
@@ -1483,7 +1509,7 @@ def verify_history_fact_refs(current_facts, refs):
                 "Durable fact history unavailable: a cited fact changed during the request. Retry with current memory.")
 
 
-def _structured_answer_refs(citations, evidence, current_facts):
+def _structured_answer_refs(citations, evidence, current_facts, *, question=None):
     """Return selected rows or None on any invalid citation. No text parsing."""
     if type(citations) is not list or len(citations) > EVIDENCE_ITEM_CAP:
         return None
@@ -1536,6 +1562,8 @@ def _structured_answer_refs(citations, evidence, current_facts):
     if facts and current_facts is not None:
         try:
             latest = list(current_facts())
+            if question:
+                verify_cited_phrase_coverage(latest, question, evidence, refs.values())
             for key in facts:
                 matches = [r for r in latest if r.get("fact_id") == key[0]]
                 if len(matches) != 1:
@@ -1563,7 +1591,8 @@ def _unsupported_numbers(answer, refs):
 
 
 def _review_memory_answer(question, answer, citations, bundle, current_facts):
-    refs = _structured_answer_refs(citations, bundle.get("evidence") or [], current_facts)
+    refs = _structured_answer_refs(citations, bundle.get("evidence") or [], current_facts,
+                                   question=question)
     needs_source = _MEMORY_LOOKUP.search(question) or _MEMORY_CLAIM.search(answer)
     if (bundle.get("project_ambiguity") or {}).get("requires_clarification") and (needs_source or refs):
         return ("Which project do you mean? Please repeat your original question and include "

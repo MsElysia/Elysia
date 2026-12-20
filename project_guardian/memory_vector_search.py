@@ -204,8 +204,11 @@ class MemoryVectorSearch:
         if self.use_faiss and HAS_FAISS and HAS_NUMPY:
             # Add to FAISS index
             embedding_array = np.array([embedding], dtype=np.float32)
+            previous_index = self.memory_id_to_index.get(memory_id)
             index_pos = self.index.ntotal
             self.index.add(embedding_array)
+            if previous_index is not None:
+                self.index_to_memory_id.pop(previous_index, None)
             self.memory_id_to_index[memory_id] = index_pos
             self.index_to_memory_id[index_pos] = memory_id
         else:

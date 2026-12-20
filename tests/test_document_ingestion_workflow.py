@@ -425,6 +425,8 @@ def test_context_document_candidates_filter_bad_metadata_before_cap(tmp_path):
 # EA-11A-B-DOC1: real authenticated import, not a simulated tagged chunk.
 _DOC_TEXT = 'Client selected water-based deck finish.'
 _DOC_QUERY = 'Which coating did we decide on?'
+_DOC_ALIAS_QUERY = 'Which coating?'
+_DOC_OTHER_QUERY = 'opaque acrylic'
 _DOC_FIELD = 'approved_document_association_v1'
 _DOC_LINK = {'concept': '#finish_choice', 'aliases': ['coating'], 'state': 'selected_existing'}
 
@@ -441,6 +443,77 @@ def _tagged_upload(panel, raw, approval, *, headers=None):
     )
 
 
+def _assert_recall_queries_are_distinct():
+    from project_guardian.context_vocabulary import expansion_terms, related_match
+    from project_guardian.local_memory_chat import _context_tokens
+
+    text_tokens = set(_context_tokens(_DOC_TEXT))
+    assert not text_tokens & set(_context_tokens(_DOC_QUERY))
+    assert set(_context_tokens(_DOC_ALIAS_QUERY)) == {'coating'}
+    assert not text_tokens & set(_context_tokens(_DOC_ALIAS_QUERY))
+    assert expansion_terms(_DOC_ALIAS_QUERY) is None
+    assert expansion_terms(_DOC_QUERY) == ({'choose', 'coating'}, set())
+    assert related_match(expansion_terms(_DOC_QUERY), _DOC_TEXT) == ('choose', 'coating')
+
+
+def _doc_identity(raw):
+    digest = hashlib.sha256(raw).hexdigest()
+    source = 'doc_' + digest
+    return source, f'{source}:document-v1:0', digest
+
+
+def _assert_doc_row(bundle, raw, filename, *, approved=False, related=False, tokens=()):
+    """Exact source provenance, never merely a nonempty result or a tag-like word."""
+    source, chunk, digest = _doc_identity(raw)
+    row, = bundle['evidence']
+    assert row['source_id'] == source
+    assert row['chunk_id'] == chunk
+    assert row['source_sha256'] == digest
+    assert row['revision'] == 1 and row['trust'] == 'untrusted_document'
+    assert row['filename'] == filename and row['page'] == 1
+    assert row['highlights'] == [{'highlight_id': chunk, 'text': raw.decode()}]
+    assert row['matched_tokens'] == list(tokens)
+    assert 'project_id' not in row and 'project_ids' not in row
+    if approved:
+        assert row['recall_reasons'] == [{
+            'type': 'approved_semantic_tag', 'concept': 'finish_choice', 'matched_alias': 'coating',
+            'project_id': None, 'method': 'authenticated_operator', 'rule_version': 'document-tags-v1',
+        }]
+    else:
+        assert 'recall_reasons' not in row
+    if related:
+        assert row['related_terms'] == ['choose', 'coating']
+    else:
+        assert 'related_terms' not in row
+
+
+def _assert_unapproved_related(panel, raw, filename):
+    _assert_recall_queries_are_distinct()
+    adapter = panel._restricted_adapter()
+    _assert_doc_row(build_context_from_adapter(adapter, _DOC_QUERY, {}),
+                    raw, filename, related=True)
+    assert build_context_from_adapter(adapter, _DOC_ALIAS_QUERY, {})['evidence'] == []
+
+
+def _assert_approved_receipt(receipt, raw):
+    source, chunk, digest = _doc_identity(raw)
+    assert receipt['status'] == 'completed' and not receipt['duplicate']
+    assert receipt['source_id'] == source and receipt['sha256'] == digest
+    assert receipt['chunk_count'] == 1 and receipt['chunks_written'] == 1
+    assert receipt[_DOC_FIELD] == {
+        'raw_sha256': digest, 'source_id': source, 'chunk_id': chunk,
+        'content_sha256': digest, 'approving_actor': 'dashboard-operator',
+        'method': 'authenticated_operator', 'rule_version': 'document-tags-v1',
+        'links': [{'concept': 'finish_choice', 'aliases': ['coating'], 'state': 'selected_existing'}],
+    }
+
+
+def _assert_both_queries_empty(panel):
+    adapter = panel._restricted_adapter()
+    for query in (_DOC_QUERY, _DOC_ALIAS_QUERY):
+        assert build_context_from_adapter(adapter, query, {})['evidence'] == []
+
+
 def test_approved_document_association_fresh_context_and_model_payload(tmp_path, monkeypatch):
     from project_guardian.local_memory_chat import (
         EVIDENCE_BYTE_CAP, EVIDENCE_ITEM_CAP, LocalOllama, ManualAuthorization,
@@ -448,14 +521,26 @@ def test_approved_document_association_fresh_context_and_model_payload(tmp_path,
     )
     raw = _DOC_TEXT.encode()
     assert not set(_context_tokens(_DOC_TEXT)) & set(_context_tokens(_DOC_QUERY))
-    # Baseline remains RED for a real unapproved import in a separate store.
+    _assert_recall_queries_are_distinct()
+    # The unapproved store is a positive ordinary-related control AND a
+    # strict negative alias-only control, against the same raw document.
     (tmp_path / 'baseline').mkdir()
     (tmp_path / 'approved').mkdir()
     baseline = _panel(_memory(tmp_path / 'baseline' / 'memory.json'),
                       config={'contained_startup': True})
-    assert baseline.app.test_client().post('/api/documents', headers=_auth(baseline),
-        data={'file': (io.BytesIO(raw), 'decision.txt')}).status_code == 200
-    assert build_context_from_adapter(baseline._restricted_adapter(), _DOC_QUERY, {})['evidence'] == []
+    ordinary = baseline.app.test_client().post('/api/documents', headers=_auth(baseline),
+        data={'file': (io.BytesIO(raw), 'decision.txt')})
+    assert ordinary.status_code == 200, ordinary.get_json()
+    ordinary_receipt = ordinary.get_json()['document']
+    assert ordinary_receipt['source_id'] == _doc_identity(raw)[0]
+    assert ordinary_receipt['status'] == 'completed' and _DOC_FIELD not in ordinary_receipt
+    baseline_path = tmp_path / 'baseline' / 'memory.json'
+    baseline = _panel(_memory(baseline_path), config={'contained_startup': True})
+    baseline_before = baseline_path.read_bytes()
+    assert (DocumentLibrary(baseline._runtime_memory_core()).root /
+            ordinary_receipt['managed_copy']).read_bytes() == raw
+    _assert_unapproved_related(baseline, raw, 'decision.txt')
+    assert baseline_path.read_bytes() == baseline_before
     path = tmp_path / 'approved' / 'memory.json'
     panel = _panel(_memory(path), config={'contained_startup': True})
     preview = panel.app.test_client().post('/api/documents/preview', headers=_auth(panel),
@@ -464,7 +549,8 @@ def test_approved_document_association_fresh_context_and_model_payload(tmp_path,
     response = _tagged_upload(panel, raw, {'preview_sha256': preview['sha256'], 'links': [_DOC_LINK]})
     assert response.status_code == 200, response.get_json()
     receipt = response.get_json()['document']
-    assert receipt['status'] == 'completed' and not receipt['duplicate']
+    _assert_approved_receipt(receipt, raw)
+    assert preview['source_id'] == receipt['source_id'] and preview['sha256'] == _doc_identity(raw)[2]
     association = receipt[_DOC_FIELD]
     assert association['approving_actor'] == 'dashboard-operator'
     assert association['raw_sha256'] == preview['sha256']
@@ -475,6 +561,7 @@ def test_approved_document_association_fresh_context_and_model_payload(tmp_path,
     library = DocumentLibrary(restored._runtime_memory_core())
     assert (library.root / receipt['managed_copy']).read_bytes() == raw
     assert library.search(_DOC_QUERY) == []  # ordinary document search remains lexical
+    assert library.search(_DOC_ALIAS_QUERY) == []
     assert library.search('deck finish')[0]['source_id'] == receipt['source_id']
     bundle = build_context_from_adapter(restored._restricted_adapter(), _DOC_QUERY, {})
     assert [row['source_id'] for row in bundle['evidence']] == [receipt['source_id']]
@@ -488,8 +575,12 @@ def test_approved_document_association_fresh_context_and_model_payload(tmp_path,
         'type': 'approved_semantic_tag', 'concept': 'finish_choice', 'matched_alias': 'coating',
         'project_id': None, 'method': 'authenticated_operator', 'rule_version': 'document-tags-v1',
     }]
-    assert len(bundle['evidence']) <= EVIDENCE_ITEM_CAP
-    assert len(canonical(bundle['evidence']).encode()) <= EVIDENCE_BYTE_CAP
+    _assert_doc_row(bundle, raw, 'decision.txt', approved=True)
+    alias_bundle = build_context_from_adapter(restored._restricted_adapter(), _DOC_ALIAS_QUERY, {})
+    _assert_doc_row(alias_bundle, raw, 'decision.txt', approved=True)
+    for evidence_bundle in (bundle, alias_bundle):
+        assert len(evidence_bundle['evidence']) <= EVIDENCE_ITEM_CAP
+        assert len(canonical(evidence_bundle['evidence']).encode()) <= EVIDENCE_BYTE_CAP
     assert build_context_from_adapter(restored._restricted_adapter(), 'Where is the telescope?', {})['evidence'] == []
     captured = []
     def fake_generate(model, messages, *, json_mode=False):
@@ -501,6 +592,11 @@ def test_approved_document_association_fresh_context_and_model_payload(tmp_path,
     ), LocalOllama('fixture-model'), recent=())
     assert captured[0]['context_bundle'] == bundle
     assert result['tools_executed'] == [] and result['memory_written'] is False
+    alias_result = converse_bundle(alias_bundle, _DOC_ALIAS_QUERY, ManualAuthorization(
+        'doc-association-fixture', True, True, frozenset({'local.chat', 'memory.read'})
+    ), LocalOllama('fixture-model'), recent=())
+    assert captured[1]['context_bundle'] == alias_bundle
+    assert alias_result['tools_executed'] == [] and alias_result['memory_written'] is False
     assert path.read_bytes() == before
 
 
@@ -531,7 +627,7 @@ def test_document_approval_rejects_before_authoritative_writes(tmp_path, invalid
     library = DocumentLibrary(panel._runtime_memory_core())
     assert not library.receipts()
     assert not list(library.root.glob('doc_*'))
-    assert build_context_from_adapter(panel._restricted_adapter(), _DOC_QUERY, {})['evidence'] == []
+    _assert_both_queries_empty(panel)
 
 
 def test_document_approval_cannot_retag_duplicate_or_interrupted_import(tmp_path, monkeypatch):
@@ -543,11 +639,20 @@ def test_document_approval_cannot_retag_duplicate_or_interrupted_import(tmp_path
     before = path.read_bytes()
     assert _tagged_upload(panel, raw, _doc_approval(raw)).status_code == 400
     assert path.read_bytes() == before
+    _assert_unapproved_related(panel, raw, 'original.txt')
+    assert {r['source_id'] for r in library.receipts()} == {old['source_id']}
+    assert path.read_bytes() == before
     assert library.import_bytes('renamed.txt', raw)['duplicate']
     assert path.read_bytes() == before
     assert (library.root / old['managed_copy']).read_bytes() == raw
-    assert build_context_from_adapter(panel._restricted_adapter(), _DOC_QUERY, {})['evidence'] == []
+    assert old['source_id'] == _doc_identity(raw)[0] and _DOC_FIELD not in old
+    _assert_unapproved_related(panel, raw, 'original.txt')
+    assert {r['source_id'] for r in library.receipts()} == {old['source_id']}
+    assert path.read_bytes() == before
     other = b'Customer chose an opaque acrylic.'
+    other_id, _, _ = _doc_identity(other)
+    from project_guardian.local_memory_chat import _context_tokens
+    assert not set(_context_tokens(other.decode())) & set(_context_tokens(_DOC_ALIAS_QUERY))
     original = DocumentLibrary._save
     def fail_completion(self, category, text, meta):
         if category == 'document_source' and meta.get('status') == 'completed':
@@ -556,13 +661,32 @@ def test_document_approval_cannot_retag_duplicate_or_interrupted_import(tmp_path
     monkeypatch.setattr(DocumentLibrary, '_save', fail_completion)
     response = _tagged_upload(panel, other, _doc_approval(other))
     assert response.status_code == 400
-    assert build_context_from_adapter(panel._restricted_adapter(), _DOC_QUERY, {})['evidence'] == []
+    interrupted_before = path.read_bytes()
+    _assert_unapproved_related(panel, raw, 'original.txt')
+    assert build_context_from_adapter(panel._restricted_adapter(), _DOC_OTHER_QUERY, {})['evidence'] == []
+    interrupted = {r['source_id']: r for r in library.receipts()}
+    assert set(interrupted) == {old['source_id'], other_id}
+    assert interrupted[other_id]['status'] != 'completed'
+    assert _DOC_FIELD not in interrupted[other_id]
+    assert path.read_bytes() == interrupted_before
     monkeypatch.setattr(DocumentLibrary, '_save', original)
     before = path.read_bytes()
     assert _tagged_upload(panel, other, _doc_approval(other)).status_code == 400
     assert path.read_bytes() == before
-    assert library.import_bytes('decision.txt', other)['status'] == 'completed'
-    assert build_context_from_adapter(panel._restricted_adapter(), _DOC_QUERY, {})['evidence'] == []
+    _assert_unapproved_related(panel, raw, 'original.txt')
+    assert build_context_from_adapter(panel._restricted_adapter(), _DOC_OTHER_QUERY, {})['evidence'] == []
+    assert path.read_bytes() == before
+    retried = library.import_bytes('decision.txt', other)
+    assert retried['status'] == 'completed' and retried['source_id'] == other_id
+    assert _DOC_FIELD not in retried
+    assert (library.root / retried['managed_copy']).read_bytes() == other
+    assert (library.root / old['managed_copy']).read_bytes() == raw
+    restored = _panel(_memory(path), config={'contained_startup': True})
+    after_retry = path.read_bytes()
+    _assert_unapproved_related(restored, raw, 'original.txt')
+    _assert_doc_row(build_context_from_adapter(restored._restricted_adapter(), _DOC_OTHER_QUERY, {}),
+                    other, 'decision.txt', tokens=('acrylic', 'opaque'))
+    assert path.read_bytes() == after_retry
 
 
 @pytest.mark.parametrize('field', ['source_id', 'chunk_id', 'content_sha256', 'raw_sha256', 'approving_actor', 'state', 'incomplete', 'text'])
@@ -572,6 +696,15 @@ def test_document_approval_persisted_mismatch_is_not_associative_evidence(tmp_pa
     raw = _DOC_TEXT.encode()
     response = _tagged_upload(panel, raw, _doc_approval(raw))
     assert response.status_code == 200, response.get_json()
+    original_receipt = response.get_json()['document']
+    _assert_approved_receipt(original_receipt, raw)
+    _assert_recall_queries_are_distinct()
+    restored = _panel(_memory(path), config={'contained_startup': True})
+    before_corruption = path.read_bytes()
+    for query in (_DOC_QUERY, _DOC_ALIAS_QUERY):
+        _assert_doc_row(build_context_from_adapter(restored._restricted_adapter(), query, {}),
+                        raw, 'decision.txt', approved=True)
+    assert path.read_bytes() == before_corruption
     records = json.loads(path.read_text(encoding='utf-8'))
     receipt = next(e['metadata'] for e in records if e['category'] == 'document_source'
                    and e['metadata']['status'] == 'completed')
@@ -586,7 +719,13 @@ def test_document_approval_persisted_mismatch_is_not_associative_evidence(tmp_pa
     path.write_text(json.dumps(records), encoding='utf-8')
     restored = _panel(_memory(path), config={'contained_startup': True})
     before = path.read_bytes()
-    assert build_context_from_adapter(restored._restricted_adapter(), _DOC_QUERY, {})['evidence'] == []
+    if field in ('incomplete', 'text'):
+        _assert_both_queries_empty(restored)
+        assert build_context_from_adapter(restored._restricted_adapter(), 'deck finish', {})['evidence'] == []
+    else:
+        _assert_unapproved_related(restored, raw, 'decision.txt')
+    assert (DocumentLibrary(restored._runtime_memory_core()).root /
+            original_receipt['managed_copy']).read_bytes() == raw
     assert path.read_bytes() == before
 
 

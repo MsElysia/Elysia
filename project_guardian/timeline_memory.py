@@ -137,7 +137,7 @@ class TimelineMemory:
                 event_id = cursor.lastrowid
                 conn.commit()
         
-        logger.debug(f"Logged event: {event_type} - {summary}")
+        logger.debug("Timeline event saved")
         return event_id
     
     def record_task_execution(

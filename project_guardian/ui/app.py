@@ -503,6 +503,19 @@ def _resolve_report_output_dir(requested: Optional[Any] = None) -> str:
     return str(target)
 
 
+def _acceptance_json_inside_reports(acceptance_json: Path) -> Optional[Path]:
+    """Return the resolved JSON path when it is a regular file inside REPORTS/."""
+    try:
+        reports_dir = (project_root / "REPORTS").resolve()
+        resolved = acceptance_json.resolve()
+        resolved.relative_to(reports_dir)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
 def _assess_eai_dry_run(
     data: Dict[str, Any],
     framework: Optional[EAISafetyFramework] = None,
@@ -1020,12 +1033,13 @@ async def run_acceptance():
         stdout_redacted = redact_sensitive(result.stdout)
         stderr_redacted = redact_sensitive(result.stderr)
         
-        # Copy acceptance artifacts to history (if they exist)
+        # Copy acceptance artifacts to history when the JSON stays inside REPORTS/
         acceptance_json = project_root / "REPORTS" / "acceptance_last.json"
-        if acceptance_json.exists():
+        resolved_json = _acceptance_json_inside_reports(acceptance_json)
+        if resolved_json is not None:
             try:
                 # Read acceptance artifact
-                with open(acceptance_json, 'r', encoding='utf-8') as f:
+                with open(resolved_json, 'r', encoding='utf-8') as f:
                     acceptance_data = json.load(f)
                 
                 # Write to history directory
@@ -1075,7 +1089,6 @@ async def run_acceptance():
                     acceptance_data["log_copied"] = True
                 
                 # Atomic write to history
-                import os
                 tmp_history = history_file.with_suffix('.tmp')
                 with open(tmp_history, 'w', encoding='utf-8') as f:
                     json.dump(acceptance_data, f, indent=2)

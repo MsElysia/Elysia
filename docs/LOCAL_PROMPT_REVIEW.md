@@ -1,0 +1,83 @@
+# How Elysia coordinates two local plan reviews
+
+December 18, 2026 · Development candidate for [#232](https://github.com/MsElysia/Elysia/issues/232), [#234](https://github.com/MsElysia/Elysia/issues/234) and [#262](https://github.com/MsElysia/Elysia/issues/262)
+
+The local agent should do the work of asking a precise question. A second model often needs only the part of the problem it can help with. Keep intent, source documents, personal history and the decision about what to disclose on the operator's computer.
+
+## Try the candidate
+
+Start or resume a conversation in the contained dashboard. Open **Task State → Plan & Progress** and enter a synthetic goal such as “Compare the two supplier quotes. Exclude freight.” This uses the existing authorized local workflow and requires an installed, configured local model.
+
+- **Propose plan** makes one planning request and no review. **Preview review prompts (no extra calls)** makes one planning request and prepares both structural drafts without invoking either reviewer. Expand **Inspect both local review prompts** to read them.
+- **Propose and review locally** creates a fresh proposal and, if the plan is supported, makes two additional local calls. To choose a different checker, first select **List installed models** and choose a name. Otherwise the same configured model handles both roles.
+- Read the recommendations beside the validated plan. Inspect the exact prompts used for this proposal. A new proposal can differ from a previous preview. The plan remains a draft until the operator chooses what to do with it. Advice is never saved to task state.
+
+For example, a private comparison of supplier quotes can become two different questions.
+
+| Reviewer | Receives | Question |
+|---|---|---|
+| Planner | Find evidence → extract records → sum amounts, with numbered prerequisites | Which dependency should be checked first? |
+| Checker | The distinct operation types, sorted without step order, counts or dependencies | Which error could undermine the result, and how could we detect it independently? |
+
+Elysia maps the replies back to the actual step numbers locally. For this example, the first role could flag step 2 for missing inputs. The second could suggest recalculating totals. The host ties that check to step 3 even though the checker never got the step order. Neither role can establish that freight was excluded or the amounts are correct. The operator still needs to check the original evidence.
+
+## Runtime contract
+
+The existing admitted `POST /api/composition/propose` endpoint accepts `preview_review_prompts: true` for drafts, or the literal JSON boolean `run_local_reviews: true` to request both roles for this call. An optional `checker_model` selects a verified installed local name only when review is requested. Invalid flags, a checker without review, unavailable selected models or nonlocal metadata are refused before planning inference. A conversation-bound opt-in must include the exact loaded constraints, completion condition and expected revision. The host ignores caller-provided prompts, destinations and answers. The configured planner still receives the original goal and any host ranking notes. Neither additional request includes that text, the other reply, or a conversation or memory bundle.
+
+The host validates dependency indices before generating the prompts. Model plans use zero-based dependencies. The operator and reviewer see one-based numbers. Each local call checks the installed catalog, model metadata and returned model name using the existing loopback adapter. Calls run sequentially. A missing model, a timeout or a refused local check causes no fallback. The response counts additional generation sends attempted, including failed sends; metadata probes are not generations. Two names may refer to the same weights. Treat conclusions as correlated until demonstrated otherwise.
+
+Each reviewer must return a JSON object of at most 512 UTF-8 bytes. The host accepts only a listed step or operation and one applicable check from a fixed vocabulary, or a deferral with two nulls. Unknown keys, duplicate keys, prose, commands, tool calls and irrelevant choices produce no advice. The host generates the displayed text itself. It maps an operation to **all** matching steps and reports each role's status separately. No review changes a grant, ranking, memory, plan step or completion state.
+
+The host checks the durable conversation and checkpoint before planning, around generation sends, between reviewers and before returning success. A changed or unavailable bound state discards the entire result. The dashboard clears the previous goal and fallback objective on conversation changes. Editing the goal discards the displayed plan and advice. The browser ignores late replies after a switch or edit. This does not cancel a local call that already started.
+
+## Ideas recovered from the project
+
+| Earlier direction | Application |
+|---|---|
+| March–April 2026 design discussions on local routing and a distinct prompt for each job | Use the existing planner, orchestrator and critic profiles. Keep the local controller responsible for disclosure. |
+| May 2026 proposals for structured replies, prompt evaluation and a local vault | Record the profile versions and preview byte count locally. Separate model suggestions from verified evidence. Keep unselected information out by construction. |
+| [September communication rules](https://github.com/MsElysia/Elysia/blob/136932ad7974d1349d96ea41acbdb3d67759d646/elysia_collective_seed/communication_protocol.md) and [federation proposal](https://github.com/MsElysia/Elysia/blob/136932ad7974d1349d96ea41acbdb3d67759d646/elysia_collective_seed/federation_protocol.md) | Give each reviewer only its own inputs. Keep the two perspectives independent. An approved derivative would still need separate permission to leave the host. |
+| [#95](https://github.com/MsElysia/Elysia/issues/95), [#150](https://github.com/MsElysia/Elysia/issues/150), [#189](https://github.com/MsElysia/Elysia/issues/189) and [#191](https://github.com/MsElysia/Elysia/issues/191) | Preserve source links locally. Ask the smallest question that could change a decision. Allow deferral. Prefer a deterministic check whenever it can settle the issue. |
+| [#226](https://github.com/MsElysia/Elysia/issues/226) and [#88](https://github.com/MsElysia/Elysia/issues/88) | Compare single and combined methods at equal budgets. Track which method resolved a real problem. Treat repeated passes on one model as correlated. |
+
+## Earlier changes carried forward
+
+| Commit | Scope |
+|---|---|
+| [43873289](https://github.com/MsElysia/Elysia/commit/43873289eb9799055fe220cd0a7255f0989fa5e5) | Earlier fixture and corrected-evidence test across two model names on one local adapter. |
+| [4a5d715c](https://github.com/MsElysia/Elysia/commit/4a5d715c491ad4192b2d424912595521eaa52216) | Omit the store identity from newly assembled memory bundles. Remove that field from older bundles before prompting, recompute the digest of the resulting view and preserve the host copy. |
+| [80b406c0](https://github.com/MsElysia/Elysia/commit/80b406c0556f69f189145aaf56461ed76561109f) | Preserve local worker selections through parallel comparison. A missing pair or weak historical performance cannot add a cloud worker to a comparison. Repeated local passes are labeled. Withhold local answers from remote judges. |
+| [e6273829](https://github.com/MsElysia/Elysia/commit/e62738297236ba41e21e9cab467e882bd40f57a8) | Refuse oversized objectives before planning or saving a partial objective. The existing limit is 800 characters. Flag a replan containing a blocked permission phrase instead of supplying truncated log text. |
+| [b9e0ff6e](https://github.com/MsElysia/Elysia/commit/b9e0ff6ee3c0f4db0d48f7953bca6b24e1ce5d31) | Generate and display separate review drafts on the existing local proposal path. Bind the plan to its goal and conversation. Ignore late responses after a switch. |
+
+**Privacy limits.** A plan's shape can still be identifying. The review builder uses a closed vocabulary and validated dependencies. Invalid dependencies reject the proposal. Unsupported operations or a draft over 4,096 UTF-8 bytes withhold both reviews. The API still returns the original proposal to the local dashboard. Never export that full response. Removing the storage path does not scrub personal information from a user's words, evidence, files or conversation. The original contained remote-denial policy stays in place.
+
+**Routing limits.** The separate orchestration broker is distinct from contained chat. Explicit mixed-provider routes, other routing paths, model endpoints and provider configuration still require their own review. A provider label alone does not prove a loopback endpoint. This candidate supplies no per-provider export permission and no general-purpose redactor. A model could encode information even in an allowed pattern of steps. No live external route was tested.
+
+## Verification and next decisions
+
+The current port is based on [3eb09d22](https://github.com/MsElysia/Elysia/commit/3eb09d226ba51c6f8948e9e22db0c8227c3b259c). The earlier donor base was a2c4a084. The prior commits above are source references. The development branch carries their changes on the newer Windows integration base. Select changes by scope and reconcile the live source before integration.
+
+Earlier donor evidence only: a Linux source subset with Git blob checks, Python 3.12, Node 24, isolated storage and mocked local responses passed 99 Python tests and all four JavaScript scripts below. A separate simulated dashboard run exercised three proposals and seven local chat payloads through the embedded JavaScript, proposal handler and local adapter. The two additional payloads matched the displayed prompts and excluded the private test markers. These checks do not establish live model quality, speed, Windows operation, full Flask or real browser behavior, or cooperation across providers.
+
+Run the focused tests in an isolated checkout with the repository test dependencies. Set the import path to the repository root and its tests directory. These commands use a POSIX shell.
+
+```sh
+PYTHONPATH=.:tests python -B -m unittest -v \
+  test_local_plan_review test_plan_review_previews test_fact_association_revision \
+  test_fact_association_circuit test_parallel_route_privacy test_plan_goal_fidelity \
+  test_destination_context_contract test_stale_model_context test_structured_memory_answer \
+  test_local_memory_chat_pilot test_resumed_model_payload test_resumed_document_totals
+node tests/test_plan_review_preview_ui.js
+node tests/test_fact_association_ui.js
+node tests/test_strategy_recommendation_ui.js
+node tests/test_task_builder_activation.js
+```
+
+The isolated run included only imported modules, using a namespace package to avoid normal application startup. A developer checkout with full package startup can have additional dependencies. In a separate legacy routing check, the healthy serial fixture expects model alias `mistral`. The default `mistral:7b` mismatch also occurred on the base. Eight selected legacy checks passed with the fixture alias. Their count is excluded above.
+
+1. Reconcile active work via #212 and #233. Test each prospective integration at its exact revision. No bulk merge. Leave the branch unpromoted or revert only the selected commits in reverse order for rollback.
+2. Test two distinct offline adapters with the same synthetic current evidence, changing provider and revision mid-task. Re-evaluate allowed fields on every attempt. Fail on any disallowed content in a payload, fallback or log. Two roles on the same Ollama adapter do not establish this #234 proof.
+3. Before accepting outside replies, validate the exact role, schema, permitted choices and evidence revision. Have the host reject stale results and hand unresolved questions back to the operator. Demonstrate that no reply can grant authority.
+4. Compare a direct model call, a locally prepared prompt and a second independent review on held-out tasks across professions. Track omitted constraints, verified outcomes, disagreements, total bytes or tokens, time, retries, cost and corrections. Link versioned feedback to verified receipts. Keep the simpler prompt on a tie. Do not optimize from raw private logs or count host recovery as model success.

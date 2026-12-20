@@ -41,12 +41,20 @@ If you approved `boathouse door color`, chat can match “What is the color of t
 
 For this match the evidence retains the original `matched_alias` and adds `match_form=attribute_of_subject`. Corrections invalidate the previous revision’s approval. A document still requires a verified managed copy and an approved receipt. Ordinary document search stays literal. The pattern is a retrieval hint only. A phrase with multiple possible meanings still needs source review.
 
+## Measuring ordinary citation checks
+
+From the repository root run `python -m scripts.benchmark_citation_coverage`. Each result is the median of seven single checks after one warm-up on synthetic in-memory facts. The test excludes disk access, model generation and the initial prompt. Compare on the same machine with the same script on each revision.
+
+The plain case has no approvals. The sparse and dense cases each have one unrelated approval. In the dense case all records share the question's topic. The conflict case must reject a partial citation when the last record carries a matching approval.
+
+Citation verification still checks source eligibility, shared phrases and project ambiguity against the current snapshot. It skips ordering and fitting a fresh prompt after those checks. Initial retrieval and coordinated review still build their normal evidence bundles.
+
 ## Independent checks
 
 From the repository root with the existing dashboard dependencies, pytest and Node available, run these checks.
 
 ```text
-python -m pytest -q tests/test_intelligence_coordinator.py tests/test_coordinator_freshness.py tests/test_approved_phrase_variants.py tests/test_review_labeled_facts.py tests/test_ordinary_phrase_coverage.py tests/test_ordinary_labeled_facts.py tests/test_control_panel_restricted_runtime.py tests/test_chat_constraint_propagation.py tests/test_destination_context_contract.py
+python -m pytest -q tests/test_intelligence_coordinator.py tests/test_coordinator_freshness.py tests/test_approved_phrase_variants.py tests/test_review_labeled_facts.py tests/test_ordinary_phrase_coverage.py tests/test_ordinary_labeled_facts.py tests/test_citation_cost.py tests/test_control_panel_restricted_runtime.py tests/test_chat_constraint_propagation.py tests/test_destination_context_contract.py
 node --test tests/test_chat_navigation_ui.js
 ```
 

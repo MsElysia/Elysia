@@ -1,6 +1,7 @@
 """Structured field extraction: schema, provenance, composition wiring."""
 from __future__ import annotations
 
+import json
 import sys
 import types
 from pathlib import Path
@@ -25,7 +26,9 @@ from project_guardian.conversation_continuity import (
 from project_guardian.local_documents_search import folder_fingerprint
 from project_guardian.structured_field_extraction import (
     ExtractionError,
+    aggregate_record_line_items,
     extract_fields,
+    extract_records,
     validate_extraction_schema,
 )
 
@@ -425,3 +428,181 @@ def test_unfamiliar_library_fine_schema():
     assert out["fields"]["due_date"]["normalized_value"] == "2026-11-02"
     assert out["fields"]["fine_amount"]["normalized_value"] == "3.50"
     assert out["fields"]["status"]["normalized_value"] == "open"
+
+
+@pytest.mark.parametrize(
+    "signed_amount",
+    ["-$12.50", "$-12.50", "-12.50", "\N{MINUS SIGN}$12.50", "($12.50)"],
+)
+def test_negative_currency_sign_is_never_verified_positive(signed_amount: str):
+    schema = {
+        "fields": [
+            {
+                "id": "amount",
+                "type": "currency_amount",
+                "required": True,
+                "labels": ["Amount"],
+                "currency": "USD",
+            }
+        ]
+    }
+    excerpts = [
+        {
+            "relative_path": "signed-amount.txt",
+            "source_sha256": "source-signed",
+            "excerpt": f"Amount: {signed_amount}",
+        }
+    ]
+
+    class EchoModel:
+        def generate(self, messages, *, json_mode=False):
+            del messages, json_mode
+            return json.dumps(
+                {
+                    "fields": {
+                        "amount": {
+                            "value": signed_amount,
+                            "source_span": f"Amount: {signed_amount}",
+                            "relative_path": "signed-amount.txt",
+                        }
+                    }
+                }
+            )
+
+    out = extract_fields(
+        schema=schema,
+        excerpts=excerpts,
+        model=EchoModel(),
+        require_verified_required=True,
+    )
+
+    assert out["ok"] is False
+    assert out["required_unverified"] == ["amount"]
+    assert out["amount_usd"] is None
+    assert out["model_attempted"] is True
+    assert out["fields"]["amount"]["status"] != "verified"
+    assert out["fields"]["amount"]["normalized_value"] is None
+
+
+@pytest.mark.parametrize(
+    ("amount", "expected"),
+    [
+        ("$12.50", "12.50"),
+        ("12.50", "12.50"),
+        ("$0.00", "0.00"),
+        ("$1,234.56", "1234.56"),
+    ],
+)
+def test_positive_currency_formats_remain_verified(amount: str, expected: str):
+    out = extract_fields(
+        schema={
+            "fields": [
+                {
+                    "id": "amount",
+                    "type": "currency_amount",
+                    "required": True,
+                    "labels": ["Amount"],
+                    "currency": "USD",
+                }
+            ]
+        },
+        excerpts=[
+            {
+                "relative_path": "positive-amount.txt",
+                "source_sha256": "source-positive",
+                "excerpt": f"Amount: {amount}",
+            }
+        ],
+    )
+
+    field = out["fields"]["amount"]
+    assert out["ok"] is True
+    assert out["amount_usd"] == expected
+    assert field["status"] == "verified"
+    assert field["normalized_value"] == expected
+    assert field["source_document"] == "positive-amount.txt"
+    assert field["source_sha256"] == "source-positive"
+
+
+def test_negative_currency_table_row_cannot_reach_aggregation():
+    schema = {
+        "schema_id": "signed_line_items",
+        "record_key_field": "item",
+        "fields": [
+            {
+                "id": "item",
+                "type": "string",
+                "required": True,
+                "labels": ["Item"],
+            },
+            {
+                "id": "quantity",
+                "type": "quantity",
+                "required": True,
+                "labels": ["Quantity"],
+                "units": ["each"],
+            },
+            {
+                "id": "unit_price",
+                "type": "currency_amount",
+                "required": True,
+                "labels": ["Unit price"],
+                "currency": "USD",
+            },
+        ],
+    }
+
+    rejected = extract_records(
+        schema=schema,
+        excerpts=[
+            {
+                "relative_path": "credits.md",
+                "source_sha256": "source-negative-table",
+                "excerpt": (
+                    "| Item | Quantity | Unit price |\n"
+                    "|---|---|---|\n"
+                    "| Credit | 1 each | -$12.50 |"
+                ),
+            }
+        ],
+        structures=["markdown_table"],
+    )
+    record = rejected["records"][0]
+    price = record["fields"]["unit_price"]
+    assert rejected["ok"] is False
+    assert rejected["verified_record_count"] == 0
+    assert record["status"] != "verified"
+    assert record["source_document"] == "credits.md"
+    assert record["source_sha256"] == "source-negative-table"
+    assert price["status"] != "verified"
+    assert price["normalized_value"] is None
+    with pytest.raises(ExtractionError, match="no verified records"):
+        aggregate_record_line_items(
+            rejected["records"],
+            quantity_field="quantity",
+            unit_price_field="unit_price",
+        )
+
+    accepted = extract_records(
+        schema=schema,
+        excerpts=[
+            {
+                "relative_path": "charges.md",
+                "source_sha256": "source-positive-table",
+                "excerpt": (
+                    "| Item | Quantity | Unit price |\n"
+                    "|---|---|---|\n"
+                    "| Charge | 1 each | $12.50 |"
+                ),
+            }
+        ],
+        structures=["markdown_table"],
+    )
+    assert accepted["ok"] is True
+    assert accepted["verified_record_count"] == 1
+    assert accepted["records"][0]["fields"]["unit_price"]["normalized_value"] == "12.50"
+    assert aggregate_record_line_items(
+        accepted["records"],
+        quantity_field="quantity",
+        unit_price_field="unit_price",
+    )["subtotal_usd"] == "12.50"

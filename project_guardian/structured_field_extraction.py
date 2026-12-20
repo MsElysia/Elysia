@@ -55,6 +55,13 @@ _US_DATE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
 _MONEY = re.compile(
     r"(?<![0-9.])\$?\s*([0-9]{1,7}(?:\.[0-9]{1,2})?)(?![0-9])"
 )
+_NEGATIVE_MONEY = re.compile(
+    r"(?<![0-9.])(?:"
+    r"[-\N{MINUS SIGN}]\s*\$?\s*[0-9]{1,7}(?:\.[0-9]{1,2})?"
+    r"|\$\s*[-\N{MINUS SIGN}]\s*[0-9]{1,7}(?:\.[0-9]{1,2})?"
+    r"|\(\s*\$?\s*[0-9]{1,7}(?:\.[0-9]{1,2})?\s*\)"
+    r")(?![0-9])"
+)
 _INT = re.compile(r"(?<![0-9.])(-?[0-9]{1,9})(?![0-9.])")
 _DEC = re.compile(r"(?<![0-9.])(-?[0-9]{1,9}(?:\.[0-9]{1,6})?)(?![0-9])")
 _QTY = re.compile(
@@ -288,7 +295,10 @@ def _normalize_scalar(
         places = int(field.get("decimal_places") or 2)
         return format(d.quantize(Decimal(10) ** -places), "f"), "ok", None
     if ftype == "currency_amount":
-        m = _MONEY.search(text.replace(",", ""))
+        currency_text = text.replace(",", "")
+        if _NEGATIVE_MONEY.search(currency_text):
+            return None, FIELD_STATUS_INVALID, "negative currency amount not allowed"
+        m = _MONEY.search(currency_text)
         if not m:
             return None, FIELD_STATUS_INVALID, "currency amount not found"
         try:

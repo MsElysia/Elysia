@@ -282,3 +282,103 @@ const tick = ()=>new Promise(setImmediate);
 """
     subprocess.run(["node", "-e", harness], input="\n".join(handlers), text=True,
                    check=True, timeout=10)
+
+
+@pytest.mark.parametrize("mode,stage", [("facts", 1), ("facts", 2), ("draft", 1),
+                                        ("draft", 2), ("draft", 3)])
+@pytest.mark.parametrize("reason", ["length", "error", "load", "", "STOP", None, False, 7, [], {}])
+def test_explicit_incomplete_worker_termination_is_withheld(rig, monkeypatch, mode, stage, reason):
+    source = rig.save(ORIGINAL)
+    rig.save(CORRECTED, source)
+    before = rig.path.read_bytes()
+    store = rig.panel._conversation_store()
+    cid = store.create()["conversation_id"]
+    store.update_task_fields(cid, {"constraints": ["Preserve the current fact."]})
+    if mode == "facts":
+        rig.replies = [{"indices": [1]}] * 2
+        question = OTHER_WORDING
+    else:
+        rig.replies = [{"checks": ["Check the subject."]}, {"draft": "Partial draft marker."},
+                       {"accept": True}]
+        question = "Write a fictional reminder."
+    original = chat.LocalOllama._request
+
+    def wire(model, method, route, payload=None):
+        result = original(model, method, route, payload)
+        if (method, route) == ("POST", "/api/chat"):
+            result["done_reason"] = reason if len(rig.calls) == stage else "stop"
+        return result
+
+    monkeypatch.setattr(chat.LocalOllama, "_request", wire)
+    response = rig.send(mode, question, conversation_id=cid)
+    assert response.status_code == 400
+    assert response.json["error"] == "invalid, incomplete, or tool-calling local output"
+    assert response.json["reply"] is None and response.json["success"] is False
+    assert response.json["tools_executed"] == [] and response.json["memory_written"] is False
+    assert response.json["authorization_inherited"] is False
+    assert len(rig.calls) == stage
+    assert "Partial draft marker." not in response.text
+    saved = rig.reopen()._conversation_store().get(cid)
+    assert [m["role"] for m in saved["messages"]] == ["user"]
+    assert saved["messages"][0]["content"] == question
+    assert rig.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("explicit_stop", [False, True])
+@pytest.mark.parametrize("mode", ["facts", "draft", None])
+def test_complete_and_legacy_termination_remain_usable(rig, monkeypatch, mode, explicit_stop):
+    source = rig.save(ORIGINAL)
+    rig.save(CORRECTED, source)
+    before = rig.path.read_bytes()
+    if mode == "facts":
+        rig.replies = [{"indices": [1]}] * 2
+        question = OTHER_WORDING
+        workers = 2
+    elif mode == "draft":
+        rig.replies = [{"checks": ["Check."]}, {"draft": "Complete fictional note."}, {"accept": True}]
+        question = "Write a fictional note."
+        workers = 3
+    else:
+        rig.replies = [{"answer": "Hello."}]
+        question = "Hello."
+        workers = 1
+    original = chat.LocalOllama._request
+
+    def wire(model, method, route, payload=None):
+        result = original(model, method, route, payload)
+        if (method, route) == ("POST", "/api/chat") and explicit_stop:
+            result["done_reason"] = "stop"
+        return result
+
+    monkeypatch.setattr(chat.LocalOllama, "_request", wire)
+    response = rig.send(mode, question)
+    assert response.status_code == 200, response.json
+    assert len(rig.calls) == workers and rig.path.read_bytes() == before
+    messages = rig.reopen()._conversation_store().get(response.json["conversation_id"])["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    if mode == "facts":
+        assert response.json["reply"].endswith(CORRECTED)
+        assert messages[-1]["source_references"][0]["revision"] == "2"
+    elif mode == "draft":
+        assert response.json["reply"].endswith("Complete fictional note.")
+    else:
+        assert response.json["reply"] == "Hello."
+        assert "coordination" not in response.json
+
+
+def test_ordinary_chat_explicit_token_limit_is_withheld(rig, monkeypatch):
+    rig.replies = [{"answer": "Partial ordinary reply."}]
+    original = chat.LocalOllama._request
+
+    def wire(model, method, route, payload=None):
+        result = original(model, method, route, payload)
+        if (method, route) == ("POST", "/api/chat"):
+            result["done_reason"] = "length"
+        return result
+
+    monkeypatch.setattr(chat.LocalOllama, "_request", wire)
+    response = rig.send(None, "Hello.")
+    assert response.status_code == 400 and response.json["reply"] is None
+    assert len(rig.calls) == 1
+    assert [m["role"] for m in rig.reopen()._conversation_store().get(
+        response.json["conversation_id"])["messages"]] == ["user"]

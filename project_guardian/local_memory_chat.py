@@ -1199,6 +1199,10 @@ class LocalOllama:
         text = message.get("content") if isinstance(message, dict) else None
         if (
             result.get("done") is not True
+            # Older local responses omit done_reason. When present, only a
+            # normal stop confirms completion; valid JSON alone is insufficient.
+            # This also protects ordinary chat through the shared client.
+            or ("done_reason" in result and result["done_reason"] != "stop")
             or result.get("model") != self.model
             or not isinstance(text, str)
             or not text.strip()

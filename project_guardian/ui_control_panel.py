@@ -8990,6 +8990,9 @@ class UIControlPanel:
                                 verify_review_fact_rows(rows, message, selected)
                             else:
                                 verify_selected_fact_rows(rows, selected)
+                                if result.get("kind") == "generated_local_model" and result.get("answer_sources"):
+                                    from project_guardian.local_memory_chat import verify_cited_phrase_coverage
+                                    verify_cited_phrase_coverage(rows, message, selected, result["answer_sources"])
                             yield
 
                     store.append_message(

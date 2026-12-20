@@ -566,8 +566,53 @@ def build_context_from_adapter(
     return bundle
 
 
+def _bind_review_peers(ranked, review_phrases, cited_ids, tagged_ids):
+    """Bind only already eligible facts. A label never grants recall or citation."""
+    facts = {source_id: item for _, document, source_id, _, item, _ in ranked if not document}
+    groups = {}
+    for source_id, item in facts.items():
+        text = item["highlights"][0]["text"]
+        key = (text, tuple(item.get("project_ids", ())))
+        groups[source_id] = set(review_phrases.get(key, ()))
+
+    # A previously cited approval must still belong to a retained fact.
+    if any(not groups.get(source_id) for source_id in tagged_ids):
+        raise ChatBoundaryError("A cited approval changed. Review the matching facts together.")
+
+    # A plain saved statement can answer the same question as an approved
+    # alias. Require a full leading label and a value, not a passing mention.
+    approved = set().union(*groups.values())
+    for source_id, item in facts.items():
+        text = " ".join(item["highlights"][0]["text"].casefold().split())
+        match = re.match(r"^(.+?)(?: is | are | ?[:=] ?).", text)
+        if not match:
+            continue
+        label = match.group(1)
+        for phrase in (label, label.removeprefix("the ")):
+            if phrase in approved and len(set(_context_tokens(phrase))) >= 2:
+                groups[source_id].add(phrase)
+
+    if cited_ids:
+        # Ordinary chat may have more eligible facts than prompt slots.
+        # Compare both sides once, without constructing a graph of all pairs.
+        included, omitted = set(), set()
+        for source_id, phrases in groups.items():
+            target = included if source_id in cited_ids else omitted
+            target.update(phrases)
+        if included & omitted or not cited_ids.issubset(groups):
+            raise ChatBoundaryError(
+                "Saved facts no longer support this selection. Review the matching facts together.")
+        return
+
+    for source_id, item in facts.items():
+        peers = sorted(other for other, phrases in groups.items()
+                       if other != source_id and not groups[source_id].isdisjoint(phrases))
+        if peers:
+            item["review_peer_ids"] = peers
+
+
 def _rank_context(question, query_tokens, facts, *, adapter=None, require_complete=False,
-                  cited_ids=None):
+                  cited_ids=None, tagged_ids=()):
     """Rank a detached fact snapshot. Only the initial retrieval can search documents."""
     query_set = set(query_tokens)
     # Current fact revisions and completed document chunks compete for the same
@@ -841,7 +886,6 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
     # Keep the selected source's own provenance and links; never merge identities.
     distinct = {}
     review_phrases = {}
-    duplicate_match = False
     for kind, tokens, item in sorted(
         candidates, key=lambda row: (row[0] != "fact", row[2]["source_id"], row[2]["chunk_id"])
     ):
@@ -849,8 +893,6 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         if require_complete and kind == "fact" and item.get("recall_reasons"):
             # A losing duplicate may be the only link to another answer.
             # Use those phrases for coverage only, never for citation.
-            if key in review_phrases:
-                duplicate_match = True
             review_phrases.setdefault(key, set()).update(
                 reason["matched_alias"] for reason in item["recall_reasons"]
                 if reason["type"] == "approved_semantic_tag")
@@ -859,27 +901,6 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
             item.get("recall_reasons") and not previous[2].get("recall_reasons")
         ):
             distinct[key] = (kind, tokens, item)
-    if cited_ids:
-        # Compare before fitting. A fifth answer can share an approval even
-        # when it could never fit in the model prompt. Unrelated hits are fine.
-        included, omitted = set(), set()
-        for key, phrases in review_phrases.items():
-            target = included if distinct[key][2]["source_id"] in cited_ids else omitted
-            target.update(phrases)
-        if included & omitted or not cited_ids.issubset(
-                distinct[key][2]["source_id"] for key in review_phrases):
-            raise ChatBoundaryError(
-                "Saved facts no longer support this selection. Review the matching facts together.")
-    # Each matched fact is eligible. Above the item cap review already
-    # refuses the whole set. Otherwise bind overlap to stable retained IDs
-    # before byte fitting and the existing commit-time snapshot comparison.
-    if duplicate_match and 1 < len(review_phrases) <= EVIDENCE_ITEM_CAP:
-        for key, phrases in review_phrases.items():
-            peers = sorted(distinct[other][2]["source_id"]
-                           for other, aliases in review_phrases.items()
-                           if other != key and not phrases.isdisjoint(aliases))
-            if peers:
-                distinct[key][2]["review_peer_ids"] = peers
     candidates = list(distinct.values())
 
     # Query-term rarity among retrieved candidates separates specific answers
@@ -918,6 +939,10 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         ranked.append((score, kind != "fact", str(item["source_id"]),
                        str(item["chunk_id"]), item, tokens))
     ranked.sort(key=lambda row: (-row[0], row[1], row[2], row[3]))
+    # Above the cap, complete review already refuses the entire set.
+    # Bind before byte fitting so dispatch and commit compare the same peers.
+    if cited_ids or (review_phrases and 1 < len(ranked) <= EVIDENCE_ITEM_CAP):
+        _bind_review_peers(ranked, review_phrases, cited_ids, tagged_ids)
     # Decide ambiguity from every eligible, validated, relevant current
     # source BEFORE four-slot/byte-cap selection can hide another project.
     eligible_project_ids = {
@@ -1006,14 +1031,17 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
 
 def verify_cited_phrase_coverage(facts, question, evidence, sources):
     """Recheck approved fact citations against a detached primary snapshot."""
-    cited = {source["source_id"] for source in sources}
+    from .restricted_runtime_adapter import SEMANTIC_LINKS_FIELD
+    cited = {source["source_id"] for source in sources if _FACT_ID.fullmatch(source["source_id"])}
     tagged = {row["source_id"] for row in evidence
               if row["source_id"] in cited and _FACT_ID.fullmatch(row["source_id"])
               and any(reason.get("type") == "approved_semantic_tag"
                       for reason in row.get("recall_reasons", ()))}
-    if tagged:
+    # A plain citation may have a tagged counterpart outside the prompt,
+    # including a new approval added while the model was answering.
+    if cited and (tagged or any(row.get(SEMANTIC_LINKS_FIELD) for row in facts)):
         current = _rank_context(question, _context_tokens(question), facts,
-                                require_complete=True, cited_ids=tagged)
+                                require_complete=True, cited_ids=cited, tagged_ids=tagged)
         if current.get("project_ambiguity"):
             raise ChatBoundaryError("Specify a project before using these saved facts.")
 

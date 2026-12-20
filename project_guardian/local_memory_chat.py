@@ -569,6 +569,9 @@ def build_context_from_adapter(
 def _bind_review_peers(ranked, review_phrases, cited_ids, tagged_ids):
     """Bind only already eligible facts. A label never grants recall or citation."""
     facts = {source_id: item for _, document, source_id, _, item, _ in ranked if not document}
+    if cited_ids and not review_phrases and not tagged_ids and cited_ids.issubset(facts):
+        # No matching approvals. The original citations are still eligible.
+        return
     groups = {}
     for source_id, item in facts.items():
         text = item["highlights"][0]["text"]
@@ -938,7 +941,6 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         # cannot monopolize slots when documents are demonstrably stronger.
         ranked.append((score, kind != "fact", str(item["source_id"]),
                        str(item["chunk_id"]), item, tokens))
-    ranked.sort(key=lambda row: (-row[0], row[1], row[2], row[3]))
     # Above the cap, complete review already refuses the entire set.
     # Bind before byte fitting so dispatch and commit compare the same peers.
     if cited_ids or (review_phrases and 1 < len(ranked) <= EVIDENCE_ITEM_CAP):
@@ -952,6 +954,17 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
     if len(queried_projects) > 1:
         eligible_project_ids.update(queried_projects)
 
+    ambiguous = not explicit_project and (
+        len(eligible_project_ids) > 1 or bool(unsupported_project_hints)
+    )
+    if cited_ids:
+        # All eligible sources were checked above. No new prompt is needed
+        # during citation verification or under the assistant commit lock.
+        if ambiguous:
+            raise ChatBoundaryError("Specify a project before using these saved facts.")
+        return None
+
+    ranked.sort(key=lambda row: (-row[0], row[1], row[2], row[3]))
     # Protect half of the bounded context for the strongest distinct fitted
     # evidence by relevance. Similar wording can contain a different claim.
     # Spend the remaining slots on the prior #203 redundancy penalty so
@@ -1015,9 +1028,7 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         bundle["evidence_budget"] = {"status": "incomplete", "omitted_items": budget_omitted}
     # A missing/unknown named project or conflicting approved projects must
     # not become an answer simply because the evidence budget selected one.
-    if not explicit_project and (
-        len(eligible_project_ids) > 1 or unsupported_project_hints
-    ):
+    if ambiguous:
         ambiguity = {
             "requires_clarification": True,
             "project_ids": sorted(eligible_project_ids),
@@ -1040,10 +1051,8 @@ def verify_cited_phrase_coverage(facts, question, evidence, sources):
     # A plain citation may have a tagged counterpart outside the prompt,
     # including a new approval added while the model was answering.
     if cited and (tagged or any(row.get(SEMANTIC_LINKS_FIELD) for row in facts)):
-        current = _rank_context(question, _context_tokens(question), facts,
-                                require_complete=True, cited_ids=cited, tagged_ids=tagged)
-        if current.get("project_ambiguity"):
-            raise ChatBoundaryError("Specify a project before using these saved facts.")
+        _rank_context(question, _context_tokens(question), facts,
+                      require_complete=True, cited_ids=cited, tagged_ids=tagged)
 
 
 def verify_review_fact_rows(facts, question, evidence):

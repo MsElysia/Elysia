@@ -566,6 +566,35 @@ def build_context_from_adapter(
     return bundle
 
 
+def _bind_review_peers(ranked, review_phrases):
+    """Bind only already eligible facts. A label never grants recall or citation."""
+    facts = {source_id: item for _, document, source_id, _, item, _ in ranked if not document}
+    groups = {}
+    for source_id, item in facts.items():
+        text = item["highlights"][0]["text"]
+        key = (text, tuple(item.get("project_ids", ())))
+        groups[source_id] = set(review_phrases.get(key, ()))
+
+    # A plain saved statement can answer the same question as an approved
+    # alias. Require a full leading label and a value, not a passing mention.
+    approved = set().union(*groups.values())
+    for source_id, item in facts.items():
+        text = " ".join(item["highlights"][0]["text"].casefold().split())
+        match = re.match(r"^(.+?)(?: is | are | ?[:=] ?).", text)
+        if not match:
+            continue
+        label = match.group(1)
+        for phrase in (label, label.removeprefix("the ")):
+            if phrase in approved and len(set(_context_tokens(phrase))) >= 2:
+                groups[source_id].add(phrase)
+
+    for source_id, item in facts.items():
+        peers = sorted(other for other, phrases in groups.items()
+                       if other != source_id and not groups[source_id].isdisjoint(phrases))
+        if peers:
+            item["review_peer_ids"] = peers
+
+
 def _rank_context(question, query_tokens, facts, *, adapter=None, require_complete=False):
     """Rank a detached fact snapshot. Only the initial retrieval can search documents."""
     query_set = set(query_tokens)
@@ -840,7 +869,6 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
     # Keep the selected source's own provenance and links; never merge identities.
     distinct = {}
     review_phrases = {}
-    duplicate_match = False
     for kind, tokens, item in sorted(
         candidates, key=lambda row: (row[0] != "fact", row[2]["source_id"], row[2]["chunk_id"])
     ):
@@ -848,8 +876,6 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         if require_complete and kind == "fact" and item.get("recall_reasons"):
             # A losing duplicate may be the only link to another answer.
             # Use those phrases for coverage only, never for citation.
-            if key in review_phrases:
-                duplicate_match = True
             review_phrases.setdefault(key, set()).update(
                 reason["matched_alias"] for reason in item["recall_reasons"]
                 if reason["type"] == "approved_semantic_tag")
@@ -858,16 +884,6 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
             item.get("recall_reasons") and not previous[2].get("recall_reasons")
         ):
             distinct[key] = (kind, tokens, item)
-    # Each matched fact is eligible. Above the item cap review already
-    # refuses the whole set. Otherwise bind overlap to stable retained IDs
-    # before byte fitting and the existing commit-time snapshot comparison.
-    if duplicate_match and 1 < len(review_phrases) <= EVIDENCE_ITEM_CAP:
-        for key, phrases in review_phrases.items():
-            peers = sorted(distinct[other][2]["source_id"]
-                           for other, aliases in review_phrases.items()
-                           if other != key and not phrases.isdisjoint(aliases))
-            if peers:
-                distinct[key][2]["review_peer_ids"] = peers
     candidates = list(distinct.values())
 
     # Query-term rarity among retrieved candidates separates specific answers
@@ -906,6 +922,10 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         ranked.append((score, kind != "fact", str(item["source_id"]),
                        str(item["chunk_id"]), item, tokens))
     ranked.sort(key=lambda row: (-row[0], row[1], row[2], row[3]))
+    # Above the cap, complete review already refuses the entire set.
+    # Bind before byte fitting so dispatch and commit compare the same peers.
+    if review_phrases and 1 < len(ranked) <= EVIDENCE_ITEM_CAP:
+        _bind_review_peers(ranked, review_phrases)
     # Decide ambiguity from every eligible, validated, relevant current
     # source BEFORE four-slot/byte-cap selection can hide another project.
     eligible_project_ids = {

@@ -497,3 +497,8 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## 2026-12-20 acceptance JSON copy scope
+
+- `POST /control/run-acceptance` copies `REPORTS/acceptance_last.json` into `REPORTS/acceptance_history/` only when that file resolves to a regular file inside `REPORTS/`. A symlink, chain, loop, directory, or path that resolves outside `REPORTS/` is skipped before the file is read.
+- A completed script still returns HTTP 200 `status: completed` when the JSON copy is skipped. A regular file inside `REPORTS/`, and a symlink to another regular file inside `REPORTS/`, is still copied. The nested `import os` no longer leaves the history write unfinished when a log is also present.

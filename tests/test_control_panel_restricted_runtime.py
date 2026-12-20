@@ -565,3 +565,82 @@ def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
     stale = client.post("/api/chat", json=lookup, headers=headers)
     assert stale.status_code == 400 and stale.get_json()["provider"] == "none"
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("case", ["healthy", "initial", "truncated", "missing_hash",
+                                  "bad_hash", "changed_content", "duplicate_root",
+                                  "duplicate_nested", "missing_file", "revision_bool",
+                                  "wrong_list", "record_duplicate"])
+def test_checkpoint_read_boundary_actual_routes(tmp_path, monkeypatch, case):
+    from unittest.mock import MagicMock
+    from project_guardian import local_memory_chat as chat
+    from test_checkpoint_read_integrity import GOAL, MARKER, damage, snapshot
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", "fixture-checkpoint:1")
+    monkeypatch.setenv("ELYSIA_CONTEXT_BUDGET_TOKENS", "8192")
+    config = {"contained_startup": True, "disposable_root": str(tmp_path)}
+    panel = _panel(_memory(tmp_path / "memory.json"), config=config)
+    client = panel.app.test_client()
+    headers = _auth(panel)
+    cid = client.post("/api/conversations", headers=headers, json={
+        "objective": GOAL, "completion_condition": "Count items", "constraints": ["No purchases"]
+    }).get_json()["conversation_id"]
+    store = panel._conversation_store()
+    store.update_task_fields(cid, {"next_safe_action": "Count the boxes"})
+    if case != "initial":
+        store.write_checkpoint(cid, reason="operator")
+    if case not in ("healthy", "initial"):
+        damage(store, cid, case)
+    before = snapshot(tmp_path)
+    wire = []
+    class Connection:
+        def __init__(self, host, port, timeout):
+            assert (host, port) == ("127.0.0.1", 11434)
+            self.sock = self
+        def connect(self): pass
+        def settimeout(self, seconds): pass
+        def close(self): pass
+        def request(self, method, path, body=None, headers=None):
+            wire.append((path, body))
+            if path == "/api/tags":
+                value = {"models": [{"name": "fixture-checkpoint:1"}]}
+            elif path == "/api/show":
+                value = {"model_info": {"general.architecture": "fixture"}}
+            else:
+                assert path == "/api/chat"
+                value = {"done": True, "model": "fixture-checkpoint:1", "done_reason": "stop",
+                         "message": {"content": json.dumps({"answer": "Synthetic reply."})}}
+            self.response = MagicMock()
+            self.response.status = 200
+            self.response.read.return_value = json.dumps(value).encode()
+        def getresponse(self): return self.response
+    monkeypatch.setattr(chat.http.client, "HTTPConnection", Connection)
+    panel = _panel(_memory(tmp_path / "memory.json"), config=config)
+    client = panel.app.test_client()
+    headers = _auth(panel)
+    route = "/api/conversations/" + cid
+    good = case in ("healthy", "initial")
+    responses = [client.get(route, headers=headers), client.post(route + "/resume", headers=headers),
+                 client.get(route + "/checkpoint", headers=headers),
+                 client.get(route + "/task-state", headers=headers)]
+    for response in responses:
+        data = response.get_json()
+        if good:
+            assert response.status_code == 200, data
+        else:
+            assert 400 <= response.status_code < 500, data
+            assert data["success"] is False and "checkpoint" not in data
+            assert MARKER not in json.dumps(data)
+    assert snapshot(tmp_path) == before
+    response = client.post("/api/chat", headers=headers, json={
+        "message": "Describe the fictional inventory.", "use_local_model": True, "conversation_id": cid})
+    data = response.get_json()
+    if good:
+        assert response.status_code == 200, data
+        assert [p for p, _ in wire] == ["/api/tags", "/api/show", "/api/chat"]
+        assert not data["authorization_inherited"]
+    else:
+        assert 400 <= response.status_code < 500, data
+        assert data["success"] is False and data["reply"] is None
+        assert MARKER not in json.dumps(data)
+        assert not wire
+        assert snapshot(tmp_path) == before

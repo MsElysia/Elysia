@@ -14,6 +14,7 @@ from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -963,7 +964,10 @@ class ConversationStore:
             path = self._conv_path(conversation_id)
             if not path.is_file():
                 raise ContinuityError("conversation not found")
-            data = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                data = self._read_strict_context_json(path)
+            except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+                raise ContinuityError("Conversation record unavailable or invalid") from None
             if not isinstance(data, dict) or data.get("schema") != SCHEMA_CONVERSATION:
                 raise ContinuityError("malformed conversation record")
             if data.get("conversation_id") != conversation_id:
@@ -1236,17 +1240,122 @@ class ConversationStore:
             or any(isinstance(v, dict) and v.get("stale") is True for v in projected.values()))
         return projected
 
-    def get_checkpoint(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _read_strict_context_json(path: Path) -> Any:
+        """Decode without silently choosing duplicate fields or non-finite numbers."""
+        def unique_object(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate field")
+                obj[key] = value
+            return obj
+
+        def finite_float(value):
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("non-finite number")
+            return number
+
+        def reject_constant(_value):
+            raise ValueError("non-finite number")
+
+        if not path.is_file():
+            raise ValueError("not a regular file")
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object,
+                          parse_float=finite_float, parse_constant=reject_constant)
+
+    def _context_record_unlocked(self, conversation_id: str) -> Dict[str, Any]:
+        record = self._read_strict_context_json(self._conv_path(conversation_id))
+        if (type(record) is not dict or record.get("schema") != SCHEMA_CONVERSATION
+                or record.get("conversation_id") != conversation_id
+                or type(record.get("checkpoint_revision")) is not int
+                or record["checkpoint_revision"] < 0):
+            raise ValueError("invalid conversation identity or revision")
+        return record
+
+    @staticmethod
+    def _validate_checkpoint_envelope(checkpoint: Any, conversation_id: str, revision: int) -> None:
+        """Verify the persisted v1 writer envelope and its existing content checksum.
+
+        This detects corruption, not deliberate forgery with a recomputed hash.
+        Execution-specific fields are included in the hash, not projected away.
+        Do not compare historical fields to newer same-revision conversation fields.
+        """
+        if (type(checkpoint) is not dict or checkpoint.get("schema") != SCHEMA_CHECKPOINT
+                or checkpoint.get("conversation_id") != conversation_id
+                or type(checkpoint.get("revision")) is not int
+                or checkpoint["revision"] != revision or revision <= 0):
+            raise ValueError("invalid checkpoint identity or revision")
+        text_fields = ("reason", "title", "objective", "completion_condition", "next_safe_action",
+                       "status", "created_utc")
+        if any(type(checkpoint.get(key)) is not str for key in text_fields):
+            raise ValueError("invalid checkpoint text fields")
+        # The current writer uses an aware ISO timestamp. Revision, reason and
+        # timestamp are intentionally excluded from the existing content digest.
+        when = datetime.fromisoformat(checkpoint["created_utc"].replace("Z", "+00:00"))
+        if when.tzinfo is None or not checkpoint["reason"]:
+            raise ValueError("invalid checkpoint metadata")
+
+        list_fields = ("confirmed_facts", "assumptions", "completed_work", "outstanding_steps",
+                       "unresolved_questions", "memory_refs")
+        for key in list_fields:
+            items = checkpoint.get(key)
+            # The existing host task-field merge accepts strings and reference objects.
+            if type(items) is not list or any(type(item) not in (str, dict) for item in items):
+                raise ValueError("invalid checkpoint list")
+        for key in ("constraints", "source_message_ids"):
+            items = checkpoint.get(key)
+            if type(items) is not list or any(type(item) is not str for item in items):
+                raise ValueError("invalid checkpoint string list")
+        checked_constraints(checkpoint["constraints"])
+        steps = checkpoint.get("task_steps")
+        if type(steps) is not list or any(type(step) is not dict for step in steps):
+            raise ValueError("invalid checkpoint steps")
+        # The current writer normalizes task steps before persistence. Prevent
+        # malformed rows being silently dropped or coerced in the model projection.
+        if _canonical(_normalize_task_steps(steps)) != _canonical(steps):
+            raise ValueError("invalid checkpoint step shape")
+        operator = checkpoint.get("operator_authored")
+        if (type(checkpoint.get("advancement_needs_review")) is not bool
+                or checkpoint.get("trust") != "untrusted_reconstructed_context"
+                or checkpoint.get("authorization_state") != "none"
+                or checkpoint.get("task_state_source") not in ("operator", "derived")
+                or type(operator) is not dict
+                or set(operator) != {"outstanding_steps", "next_safe_action"}
+                or any(type(value) is not bool for value in operator.values())):
+            raise ValueError("invalid checkpoint trust or task ownership")
+        if "authorization_inherited" in checkpoint and checkpoint["authorization_inherited"] is not False:
+            raise ValueError("invalid checkpoint authorization")
+        digest = checkpoint.get("content_sha256")
+        if type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise ValueError("invalid checkpoint checksum")
+        hashed = {k: v for k, v in checkpoint.items()
+                  if k not in {"created_utc", "revision", "reason", "content_sha256"}}
+        if hashlib.sha256(_canonical(hashed).encode("utf-8")).hexdigest() != digest:
+            raise ValueError("checkpoint checksum mismatch")
+
+    def _read_context_pair(self, conversation_id: str) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """Observe record and checkpoint under the same in-process read lock."""
         with self._lock:
-            path = self._checkpoint_path(conversation_id)
-            if not path.is_file():
-                return None
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or data.get("schema") != SCHEMA_CHECKPOINT:
-                raise ContinuityError("malformed checkpoint")
-            if data.get("conversation_id") != conversation_id:
-                raise ContinuityError("checkpoint identity mismatch")
-            return data
+            try:
+                record = self._context_record_unlocked(conversation_id)
+                path = self._checkpoint_path(conversation_id)
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    if record["checkpoint_revision"] != 0:
+                        raise ValueError("committed checkpoint missing")
+                    return record, None
+                checkpoint = self._read_strict_context_json(path)
+                self._validate_checkpoint_envelope(checkpoint, conversation_id, record["checkpoint_revision"])
+                return record, checkpoint
+            except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+                raise ContinuityError("Conversation checkpoint unavailable or invalid") from None
+
+    def get_checkpoint(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        """Read only a complete, consistent, checksummed committed checkpoint."""
+        return self._read_context_pair(conversation_id)[1]
 
     def update_task_fields(self, conversation_id: str, updates: Mapping[str, Any]) -> Dict[str, Any]:
         """Host-side field merge. Operator-locked next/outstanding cannot be overwritten here."""
@@ -4751,9 +4860,8 @@ class ConversationStore:
         budget = int(budget_tokens or configured_context_budget_tokens())
         reserve = DEFAULT_RESPONSE_RESERVE + DEFAULT_SYSTEM_RESERVE
         usable = max(64, budget - reserve)
-        record = self.get(conversation_id)
+        record, checkpoint = self._read_context_pair(conversation_id)
         constraints = checked_constraints(record.get("constraints"))
-        checkpoint = self.get_checkpoint(conversation_id)
         if (checkpoint is not None and checkpoint.get("revision") == record.get("checkpoint_revision")
                 and any(step.get("capability") == "compose.synthesize"
                         and step.get("status") == "pending" and step.get("execution_status") == "failed"
@@ -4777,9 +4885,9 @@ class ConversationStore:
         )
         rolled = False
         if projected > int(usable * DEFAULT_ROLLOVER_RATIO) or projected > usable:
-            checkpoint = self.write_checkpoint(conversation_id, reason="rollover")
+            self.write_checkpoint(conversation_id, reason="rollover")
             rolled = True
-            record = self.get(conversation_id)
+            record, checkpoint = self._read_context_pair(conversation_id)
             constraints = checked_constraints(record.get("constraints"))
             messages = list(record.get("messages") or [])
 

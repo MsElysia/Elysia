@@ -92,6 +92,7 @@ class MistralEngine:
             raw = raw.split("/api/")[0].rstrip("/")
         self._ollama_base = normalize_ollama_base(raw or None)
         self._ollama_health = None
+        self._ollama_health_local_only = None
         self.ollama_url = f"{self._ollama_base}/api/chat"  # legacy attr for introspection
 
     def _ollama_http_timeout(self, default: float = 48.0) -> float:
@@ -119,27 +120,44 @@ class MistralEngine:
             pass
         return t
 
-    def _ensure_ollama(self):
+    def _ensure_ollama(self, *, local_only_transport: bool = False):
         from .ollama_health import verify_ollama_runtime
 
-        if self._ollama_health is not None:
-            return self._ollama_health
-        self._ollama_health = verify_ollama_runtime(self._ollama_base, self.model)
-        return self._ollama_health
+        attr = "_ollama_health_local_only" if local_only_transport else "_ollama_health"
+        cached = getattr(self, attr, None)
+        if cached is not None:
+            return cached
+        health = verify_ollama_runtime(
+            self._ollama_base,
+            self.model,
+            local_only_transport=local_only_transport,
+        )
+        setattr(self, attr, health)
+        return health
 
-    def _post_ollama(self, chat_payload: Dict[str, Any], timeout: Optional[float] = None) -> Dict[str, Any]:
+    def _post_ollama(
+        self,
+        chat_payload: Dict[str, Any],
+        timeout: Optional[float] = None,
+        *,
+        local_only_transport: bool = False,
+    ) -> Dict[str, Any]:
         """POST to /api/chat or /api/generate based on health probe."""
-        import requests
-
-        from .ollama_health import messages_to_prompt
+        from .ollama_health import messages_to_prompt, ollama_request
 
         if timeout is None:
             timeout = self._ollama_http_timeout()
-        h = self._ensure_ollama()
+        h = self._ensure_ollama(local_only_transport=local_only_transport)
         if not h.ok:
             raise RuntimeError(h.detail)
         if not h.prefer_generate:
-            r = requests.post(h.chat_url, json=chat_payload, timeout=timeout)
+            r = ollama_request(
+                "POST",
+                h.chat_url,
+                json=chat_payload,
+                timeout=timeout,
+                local_only_transport=local_only_transport,
+            )
             r.raise_for_status()
             return r.json()
         messages = chat_payload.get("messages") or []
@@ -152,7 +170,13 @@ class MistralEngine:
         }
         if "format" in chat_payload:
             gen_body["format"] = chat_payload["format"]
-        r = requests.post(h.generate_url, json=gen_body, timeout=timeout)
+        r = ollama_request(
+            "POST",
+            h.generate_url,
+            json=gen_body,
+            timeout=timeout,
+            local_only_transport=local_only_transport,
+        )
         r.raise_for_status()
         data = r.json()
         text = (data.get("response") or "").strip()
@@ -280,6 +304,7 @@ class MistralEngine:
         context: Optional[Dict[str, Any]] = None,
         output_schema: Optional[Dict[str, Any]] = None,
         task_type: Optional[str] = None,
+        local_only_transport: bool = False,
     ) -> str:
         """Plain Ollama chat for unified LLM routing; optional task_text/context/output_schema for structured tasks."""
         from .llm.prompted_call import log_prompted_call, prepare_prompted_messages, require_prompt_profile
@@ -320,9 +345,14 @@ class MistralEngine:
             "messages": msgs,
             "options": {"temperature": temperature, "num_predict": max(int(max_tokens), 1)},
         }
-        if not self._ensure_ollama().ok:
-            raise RuntimeError(self._ollama_health.detail if self._ollama_health else "ollama_unavailable")
-        data = self._post_ollama(payload, timeout=self._ollama_http_timeout(120.0))
+        health = self._ensure_ollama(local_only_transport=local_only_transport)
+        if not health.ok:
+            raise RuntimeError(health.detail)
+        data = self._post_ollama(
+            payload,
+            timeout=self._ollama_http_timeout(120.0),
+            local_only_transport=local_only_transport,
+        )
         content = data.get("message", {}).get("content", "")
         return (content or "").strip()
 

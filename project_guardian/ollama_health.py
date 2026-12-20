@@ -3,12 +3,93 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import logging
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
+
+_OLLAMA_LOCAL_ONLY_PATHS = frozenset(("/api/tags", "/api/chat", "/api/generate"))
+
+
+def _local_only_ollama_url(url: str) -> str:
+    """Return a numeric-loopback Ollama URL or raise before transport.
+
+    Restricted autonomy reasoning must not rely on a loopback-looking hostname:
+    ``localhost`` is converted to the OS-reserved IPv4 loopback address, while all
+    other hostnames, credentials, schemes, paths, queries, and fragments are
+    rejected.  Numeric loopback plus a proxy-free session keeps the actual request
+    on the local network stack.
+    """
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme.casefold() != "http":
+            raise ValueError("local_only_scheme")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("local_only_credentials")
+        if parsed.query or parsed.fragment or parsed.path not in _OLLAMA_LOCAL_ONLY_PATHS:
+            raise ValueError("local_only_shape")
+        host = (parsed.hostname or "").strip().casefold().rstrip(".")
+        if host == "localhost":
+            address = ipaddress.ip_address("127.0.0.1")
+        else:
+            address = ipaddress.ip_address(host)
+        if not address.is_loopback:
+            raise ValueError("local_only_destination")
+        port = parsed.port
+    except (TypeError, ValueError) as exc:
+        detail = str(exc) or "local_only_destination"
+        if detail.startswith("local_only_"):
+            raise RuntimeError(detail) from exc
+        raise RuntimeError("local_only_destination") from exc
+
+    numeric_host = f"[{address.compressed}]" if address.version == 6 else address.compressed
+    netloc = f"{numeric_host}:{port}" if port is not None else numeric_host
+    return urlunsplit(("http", netloc, parsed.path, "", ""))
+
+
+def ollama_request(
+    method: str,
+    url: str,
+    *,
+    local_only_transport: bool = False,
+    **kwargs: Any,
+):
+    """Issue an Ollama request, confining restricted calls to local transport.
+
+    Ordinary callers retain the existing ``requests.get/post`` behavior.  The
+    restricted path uses a fresh session which ignores proxy environment state,
+    refuses redirects, and only accepts an explicitly admitted numeric-loopback
+    Ollama endpoint.
+    """
+    import requests
+
+    verb = str(method or "").strip().upper()
+    if not local_only_transport:
+        if verb == "GET":
+            return requests.get(url, **kwargs)
+        if verb == "POST":
+            return requests.post(url, **kwargs)
+        return requests.request(verb, url, **kwargs)
+
+    confined_url = _local_only_ollama_url(url)
+    session = requests.Session()
+    session.trust_env = False
+    try:
+        response = session.request(
+            verb,
+            confined_url,
+            allow_redirects=False,
+            **kwargs,
+        )
+    finally:
+        session.close()
+    if 300 <= int(response.status_code) < 400:
+        raise RuntimeError("local_only_redirect_refused")
+    return response
 
 
 @dataclass
@@ -89,6 +170,8 @@ def verify_ollama_runtime(
     base_url: Optional[str] = None,
     model: Optional[str] = None,
     timeout: float = 12.0,
+    *,
+    local_only_transport: bool = False,
 ) -> OllamaHealthResult:
     """
     Probe Ollama: GET /api/tags, then POST /api/chat, then POST /api/generate if chat returns 404.
@@ -132,7 +215,12 @@ def verify_ollama_runtime(
     tags_url = f"{base}/api/tags"
     tags_st: Optional[int] = None
     try:
-        tr = requests.get(tags_url, timeout=min(timeout, 8.0))
+        tr = ollama_request(
+            "GET",
+            tags_url,
+            timeout=min(timeout, 8.0),
+            local_only_transport=local_only_transport,
+        )
         tags_st = tr.status_code
     except Exception as e:
         logger.warning("[Ollama] GET /api/tags failed: %s", e)
@@ -157,7 +245,13 @@ def verify_ollama_runtime(
     chat_ok = False
     chat_err = ""
     try:
-        r = requests.post(chat_url, json=_chat_payload(m_probe), timeout=timeout)
+        r = ollama_request(
+            "POST",
+            chat_url,
+            json=_chat_payload(m_probe),
+            timeout=timeout,
+            local_only_transport=local_only_transport,
+        )
         if r.status_code == 200:
             chat_ok = True
         elif r.status_code == 404:
@@ -189,7 +283,8 @@ def verify_ollama_runtime(
     # Try /api/generate (older layouts, proxies, some custom servers)
     gen_ok = False
     try:
-        gr = requests.post(
+        gr = ollama_request(
+            "POST",
             gen_url,
             json={
                 "model": m_probe,
@@ -198,6 +293,7 @@ def verify_ollama_runtime(
                 "options": {"temperature": 0.1, "num_predict": 3},
             },
             timeout=timeout,
+            local_only_transport=local_only_transport,
         )
         if gr.status_code == 200:
             gen_ok = True

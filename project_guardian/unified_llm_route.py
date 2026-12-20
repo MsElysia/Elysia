@@ -459,6 +459,7 @@ def unified_chat_completion(
                     context=pe.get("context"),
                     output_schema=pe.get("output_schema"),
                     task_type=_log_task_type,
+                    local_only_transport=autonomy_safe,
                 ),
                 "",
             )

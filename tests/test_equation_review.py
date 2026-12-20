@@ -77,6 +77,7 @@ def test_offline_host_control(monkeypatch, capsys):
         b.main()
     result = json.loads(capsys.readouterr().out)
     assert result["model_calls"] == 0 and result["host_correct"] == result["cases"] == 10
+    assert result["host_incorrect"] == result["host_unavailable"] == 0
 
 
 def test_full_comparison_does_not_rescore_recovery_as_model_success():
@@ -88,7 +89,8 @@ def test_full_comparison_does_not_rescore_recovery_as_model_success():
     assert result["suite"] == "explicit_integer_formulas"
     assert result["suggestion"] is None
     assert len(result["matched_results"]) == 8
-    assert result["host_control"] == {phase: {"cases": 5, "correct": 5, "model_calls": 0}
+    assert result["host_control"] == {phase: {"cases": 5, "correct": 5, "incorrect": 0,
+                                              "unavailable": 0, "model_calls": 0}
                                       for phase in ("calibration", "evaluation")}
     for arm, order in b.ARMS.items():
         assert sum(result["equation_effects"][arm].values()) == 5
@@ -289,3 +291,144 @@ def test_formula_current_source_through_final_host_review(tmp_path, stage, edit)
         assert row["answer"] is row["source_id"] is row["revision"] is None
         assert row["equation_review"] == {"effect": "ineligible", "value": None}
         assert len(row["calls"]) == (1 if stage == "show" else 2)
+
+
+@pytest.mark.parametrize("entry", ["cli", "compare"])
+@pytest.mark.parametrize("edit", ["correction", "duplicate", "unrelated", "unreadable"])
+@pytest.mark.parametrize("held_out", [False, True])
+def test_direct_control_late_evidence(entry, edit, held_out, monkeypatch, capsys):
+    """Mutate the actual disposable primary immediately after real arithmetic."""
+    target = b.equation_cases(held_out)[0]
+    phase = "evaluation" if held_out else "calibration"
+    other_phase = "calibration" if held_out else "evaluation"
+    original_fixture, original_value = b.fixture, b.equation_value
+    captured, writes, calls = {}, [], []
+
+    def capture(root, case):
+        reopen, source = original_fixture(root, case)
+        if case == target:
+            captured.update(reopen=reopen, source=source, root=root)
+        return reopen, source
+
+    def calculate(label, unit, statement):
+        value = original_value(label, unit, statement)
+        if not writes and statement == target.statement:
+            assert value == target.expected
+            reopen, source = captured["reopen"], captured["source"]
+            if edit == "unreadable":
+                # Only break the disposable fixture, never a user's store.
+                (captured["root"] / "memory.json").write_text("{broken", encoding="utf-8")
+                with pytest.raises(RuntimeError):
+                    reopen().current_fact_snapshots(verify_primary=True)
+                writes.append("unreadable")
+                return value
+            store = reopen()
+            principal = next(iter(store._principals.values()))
+            path = b.runtime.API_PREFIX + "/facts"
+            if edit == "correction":
+                path += "/" + source + "/corrections"
+            saved = {"correction": ("Porch tiles [tiles] = 9 * 6" if held_out
+                                    else "Fence finish [gallons] = 9 * 2"),
+                     "duplicate": statement, "unrelated": "Orchids prefer shade."}[edit]
+            result = store.handle("POST", path, {
+                "X-Elysia-Identity": principal.identity, "X-Elysia-Token": principal.token},
+                {"statement": saved})
+            assert result.status == (200 if edit == "correction" else 201)
+            assert result.body["persistence_verified"]
+            current = reopen().current_fact_snapshots(verify_primary=True)
+            if edit == "correction":
+                assert [(f["revision"], f["statement"]) for f in current
+                        if f["fact_id"] == source] == [(3, saved)]
+            elif edit == "duplicate":
+                matching = {f["fact_id"] for f in current if f["statement"] == statement}
+                assert source in matching and len(matching) == 2
+            writes.append(result.status)
+        return value
+
+    invalidated = edit != "unrelated"
+    monkeypatch.setattr(b, "fixture", capture)
+    monkeypatch.setattr(b, "equation_value", calculate)
+    if entry == "cli":
+        monkeypatch.setattr("sys.argv", ["test", "--equations"])
+        with patch.object(b.chat.LocalOllama, "_request", side_effect=AssertionError) as transport:
+            b.main()
+        transport.assert_not_called()
+        report = json.loads(capsys.readouterr().out)
+        assert report["cases"] == 10 and report["model_calls"] == 0
+        assert report["host_correct"] == 10 - int(invalidated)
+        assert report["host_unavailable"] == int(invalidated) and report["host_incorrect"] == 0
+        assert report["host_correct"] + report["host_unavailable"] + report["host_incorrect"] == report["cases"]
+    else:
+        with patch.object(b.chat.LocalOllama, "_request", side_effect=proposal_transport(calls, [14, 14])):
+            report = b.compare(equations=True)
+        assert len(report["rows"]) == 80
+        control = report["host_control"][phase]
+        assert control["cases"] == 5 and control["model_calls"] == 0
+        assert control["correct"] == 5 - int(invalidated)
+        assert control["unavailable"] == int(invalidated) and control["incorrect"] == 0
+        assert control["correct"] + control["unavailable"] + control["incorrect"] == control["cases"]
+        assert report["host_control"][other_phase] == {"cases": 5, "correct": 5, "incorrect": 0,
+                                                       "unavailable": 0, "model_calls": 0}
+        rows = [r for r in report["rows"] if r["phase"] == phase and r["domain"] == target.domain]
+        assert len(rows) == 8
+        if invalidated:
+            assert all(r["status"] == "unavailable" and not r["calls"]
+                       and r["answer"] is None and r["source_id"] is None
+                       and r["equation_review"] == {"effect": "ineligible", "value": None} for r in rows)
+        assert len(calls) == (108 if invalidated else 120)
+        assert sum(len(r["calls"]) for r in report["rows"]) == len(calls)
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("entry", ["cli", "compare"])
+@pytest.mark.parametrize("defect", ["invalid_formula", "wrong_scoring_label"])
+def test_direct_control_distinguishes_unavailable_from_incorrect(entry, defect, monkeypatch, capsys):
+    original = b.equation_cases
+
+    def suite(held_out):
+        cases = original(held_out)
+        if not held_out:
+            return cases
+        case = cases[0]
+        changed = (replace(case, statement="Porch tiles [tiles] = 8 / 6")
+                   if defect == "invalid_formula" else replace(case, expected=49))
+        return (changed,) + cases[1:]
+
+    monkeypatch.setattr(b, "equation_cases", suite)
+    unavailable = int(defect == "invalid_formula")
+    incorrect = 1 - unavailable
+    if entry == "cli":
+        monkeypatch.setattr("sys.argv", ["test", "--equations"])
+        with patch.object(b.chat.LocalOllama, "_request", side_effect=AssertionError) as transport:
+            b.main()
+        transport.assert_not_called()
+        report = json.loads(capsys.readouterr().out)
+        assert (report["cases"], report["host_correct"], report["host_incorrect"],
+                report["host_unavailable"], report["model_calls"]) == (10, 9, incorrect, unavailable, 0)
+    else:
+        calls = []
+        with patch.object(b.chat.LocalOllama, "_request", side_effect=proposal_transport(calls, [48, 48])):
+            report = b.compare(equations=True)
+        assert report["host_control"]["calibration"] == {
+            "cases": 5, "correct": 5, "incorrect": 0, "unavailable": 0, "model_calls": 0}
+        assert report["host_control"]["evaluation"] == {
+            "cases": 5, "correct": 4, "incorrect": incorrect, "unavailable": unavailable, "model_calls": 0}
+        assert len(report["rows"]) == 80
+        assert len(calls) == 120 - (12 * unavailable)
+        target = [r for r in report["rows"] if r["phase"] == "evaluation" and r["domain"] == "construction"]
+        if unavailable:
+            assert len(target) == 8 and all(r["status"] == "unavailable" and not r["calls"] for r in target)
+        else:
+            assert all(r["equation_review"]["value"] == 48 and r["equation_review"]["correct"] is False for r in target)
+
+
+def test_verified_equation_rejects_changed_snapshot(tmp_path):
+    case = b.equation_cases(True)[0]
+    reopen, source = b.fixture(tmp_path, case)
+    rows, before = b.evidence(reopen, case, source)
+    # Explicit equality fence as defense in depth if a future evidence
+    # implementation allows a different valid revision to be returned.
+    for changed in (dict(before, revision=3), dict(before, source_id="fact_other"),
+                    dict(before, text="Porch tiles [tiles] = 9 * 6")):
+        with patch.object(b, "evidence", side_effect=[(rows, before), (rows, changed)]):
+            assert b.direct_control(reopen, case, source) == "unavailable"

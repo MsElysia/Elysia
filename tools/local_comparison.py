@@ -215,6 +215,28 @@ def evidence(reopen, case, source):
     return rows, {"source_id": source, "revision": 2, "text": case.statement}
 
 
+def verified_equation(reopen, case, source):
+    """Calculate from current evidence, then re-observe before granting credit.
+
+    This is a final verified observation, not cross-process atomicity.
+    """
+    _, before = evidence(reopen, case, source)
+    computed = equation_value(case.label, case.unit, before["text"])
+    _, after = evidence(reopen, case, source)
+    if after != before:
+        raise chat.ChatBoundaryError("unexpected or stale evidence")
+    return computed, after
+
+
+def direct_control(reopen, case, source):
+    """Zero-model control. Every planned case contributes exactly one status."""
+    try:
+        computed, _ = verified_equation(reopen, case, source)
+    except (chat.ChatBoundaryError, OSError):
+        return "unavailable"
+    return "correct" if computed == case.expected else "incorrect"
+
+
 def prompt(case, record, role):
     instruction = FORMAT
     if role != "raw":
@@ -321,11 +343,7 @@ def trial(case, reopen, source, arm, *, pair=None, equations=False):
             # The final evidence check ran after inference. Fail closed on
             # ambiguous or invalid formulas, even if the models agree.
             try:
-                _, current = evidence(reopen, case, source)
-                computed = equation_value(case.label, case.unit, current["text"])
-                # Calculation itself is not a freshness fence. Recheck after it,
-                # before publishing any selected proposal or crediting the trial.
-                _, current = evidence(reopen, case, source)
+                computed, current = verified_equation(reopen, case, source)
                 review = select_proposal(values, computed, current, case.unit)
                 review["correct"] = review["value"] == case.expected
             except (chat.ChatBoundaryError, OSError):
@@ -399,16 +417,16 @@ def compare(*, progress=False, equations=False):
         report["host_control"] = {}
     for phase, held_out in (("calibration", False), ("evaluation", True)):
         if equations:
-            report["host_control"][phase] = {"cases": 0, "correct": 0, "model_calls": 0}
+            report["host_control"][phase] = {
+                "cases": 0, "correct": 0, "incorrect": 0, "unavailable": 0, "model_calls": 0,
+            }
         for i, case in enumerate(suite(held_out)):
             with TemporaryDirectory() as directory:
                 reopen, source = fixture(Path(directory), case)
                 if equations:
-                    _, record = evidence(reopen, case, source)
-                    computed = equation_value(case.label, case.unit, record["text"])
                     control = report["host_control"][phase]
                     control["cases"] += 1
-                    control["correct"] += int(computed == case.expected)
+                    control[direct_control(reopen, case, source)] += 1
                 offset = (i + 5 * held_out) % len(arms)
                 if progress:
                     print(f"{phase}: {case.domain}", file=sys.stderr, flush=True)
@@ -463,17 +481,17 @@ def main():
         else:
             suite = equation_cases if args.equations else cases
             fixtures = suite(False) + suite(True)
-            host_correct = 0
+            host_counts = {"correct": 0, "incorrect": 0, "unavailable": 0}
             for case in fixtures:
                 with TemporaryDirectory() as directory:
                     reopen, source = fixture(Path(directory), case)
-                    _, record = evidence(reopen, case, source)
                     if args.equations:
-                        result = equation_value(case.label, case.unit, record["text"])
-                        host_correct += int(result == case.expected)
+                        host_counts[direct_control(reopen, case, source)] += 1
+                    else:
+                        evidence(reopen, case, source)
             report = {"mode": "offline fixture check", "cases": len(fixtures), "model_calls": 0}
             if args.equations:
-                report["host_correct"] = host_correct
+                report.update({"host_" + status: count for status, count in host_counts.items()})
     print(json.dumps(report, indent=2))
 
 

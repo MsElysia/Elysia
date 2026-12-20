@@ -12,7 +12,12 @@ import logging
 import signal
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
+from concurrent.futures import (
+    CancelledError,
+    ThreadPoolExecutor,
+    TimeoutError as FuturesTimeoutError,
+    as_completed,
+)
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from datetime import datetime
@@ -900,7 +905,13 @@ class UnifiedElysiaSystem:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = {executor.submit(process_chunk, c): c for c in chunks}
             for future in as_completed(futures):
-                start, end, entries, err = future.result()
+                try:
+                    start, end, entries, err = future.result()
+                except (CancelledError, PermissionError):
+                    raise
+                except Exception:
+                    errors.append("chunk_processing_failed")
+                    continue
                 if err:
                     errors.append(err)
                 if entries:

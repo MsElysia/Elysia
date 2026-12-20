@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,41 @@ _CLOUD_MODEL_LOG_OPENROUTER = "openai/gpt-3.5-turbo"
 UNIFIED_CHAT_PROMPT_TASK_TEXT = _UNIFIED_CHAT_TASK_TEXT
 CLOUD_MODEL_LOG_OPENAI = _CLOUD_MODEL_LOG_OPENAI
 CLOUD_MODEL_LOG_OPENROUTER = _CLOUD_MODEL_LOG_OPENROUTER
+
+
+def _autonomy_safe_local_endpoint_block_reason(base_url: Any) -> str:
+    """Return an admission failure for an autonomy-safe Ollama destination, else ``""``.
+
+    The ordinary chat router may use separately configured providers.  An autonomy-safe
+    call is narrower: records may only reach the existing loopback Ollama transport.
+    Endpoint syntax alone never authorizes a remote or credential-bearing destination.
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        return "local_endpoint_missing"
+    try:
+        parsed = urlsplit(base_url.strip())
+        if parsed.username is not None or parsed.password is not None:
+            return "local_endpoint_credentials"
+        host = (parsed.hostname or "").strip().casefold().rstrip(".")
+        if not host:
+            return "local_endpoint_missing"
+        is_loopback = host == "localhost"
+        if not is_loopback:
+            try:
+                is_loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_loopback = False
+        if not is_loopback:
+            return "local_endpoint_not_loopback"
+        if parsed.scheme.casefold() != "http":
+            return "local_endpoint_scheme"
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return "local_endpoint_shape"
+        # Accessing .port validates malformed/out-of-range port text.
+        _ = parsed.port
+    except (TypeError, ValueError):
+        return "local_endpoint_malformed"
+    return ""
 
 
 def _load_decider_cfg() -> Dict[str, Any]:
@@ -234,6 +271,7 @@ def unified_chat_completion(
     module_name: str,
     agent_name: Optional[str] = None,
     prompt_extra: Optional[Dict[str, Any]] = None,
+    require_autonomy_safe_reasoning: bool = False,
 ) -> Tuple[str, str, Dict[str, Any]]:
     """
     Run one chat completion with unified backend selection + optional capability preamble + usage log hook data.
@@ -251,6 +289,17 @@ def unified_chat_completion(
         module_name, agent_name, caller="unified_chat_completion", allow_legacy=False
     )
 
+    if type(require_autonomy_safe_reasoning) is not bool:
+        return "", "autonomy_safe_policy_invalid", {
+            "backend": "none",
+            "reason": "autonomy_safe_policy_invalid",
+            "latency_ms": 0.0,
+            "autonomy_reasoning_safe_required": True,
+            "autonomy_reasoning_block_reason": "policy_invalid",
+            "autonomy_reasoning_actual_backend": "none",
+        }
+    autonomy_safe = require_autonomy_safe_reasoning is True
+
     user_text = ""
     for m in reversed(messages):
         if (m.get("role") or "").lower() == "user":
@@ -258,16 +307,33 @@ def unified_chat_completion(
             break
 
     # Orchestration capability registry (ranked tools/modules for chat), not the prompt registry.
-    orch_registry = getattr(guardian, "_orchestration_registry", None) if guardian else None
+    orch_registry = (
+        None
+        if autonomy_safe
+        else (getattr(guardian, "_orchestration_registry", None) if guardian else None)
+    )
     decider_cfg = _load_decider_cfg()
     if orch_registry is not None and hasattr(orch_registry, "reset_chat_api_budget"):
         orch_registry.reset_chat_api_budget(int(decider_cfg.get("chat_max_api_calls_per_turn", 8)))
 
     t0 = time.perf_counter()
     meta: Dict[str, Any] = {"backend": "unknown", "reason": "", "latency_ms": 0.0}
+    if autonomy_safe:
+        meta.update(
+            {
+                "autonomy_reasoning_safe_required": True,
+                "autonomy_reasoning_block_reason": "",
+                "autonomy_reasoning_actual_backend": "none",
+            }
+        )
 
     # Structured prompt_extra paths must not run chat tool-first capability execute.
-    if prompt_extra is None and guardian and decider_cfg.get("chat_tool_first_capability", True):
+    if (
+        not autonomy_safe
+        and prompt_extra is None
+        and guardian
+        and decider_cfg.get("chat_tool_first_capability", True)
+    ):
         hit = try_chat_capability_execute(user_text, guardian)
         if hit:
             reply, extra = hit
@@ -282,7 +348,7 @@ def unified_chat_completion(
             return reply, "", meta
 
     msgs = list(messages)
-    if guardian and not skip_capability_preamble:
+    if not autonomy_safe and guardian and not skip_capability_preamble:
         try:
             chat_pre = bool(decider_cfg.get("chat_capability_preamble", True))
             if chat_pre:
@@ -292,7 +358,10 @@ def unified_chat_completion(
         except Exception:
             pass
 
-    primary, reason = decide_chat_llm_backend(user_text, registry=orch_registry)
+    if autonomy_safe:
+        primary, reason = "ollama", "autonomy_safe_local_ollama_only"
+    else:
+        primary, reason = decide_chat_llm_backend(user_text, registry=orch_registry)
     meta["backend"] = primary
     meta["reason"] = reason
 
@@ -305,8 +374,9 @@ def unified_chat_completion(
             seen.add(b)
 
     _add(primary)
-    for fb in ("openai", "openrouter", "ollama"):
-        _add(fb)
+    if not autonomy_safe:
+        for fb in ("openai", "openrouter", "ollama"):
+            _add(fb)
 
     task_kind = "reasoning" if len(user_text) > 600 else "simple"
     try:
@@ -315,9 +385,13 @@ def unified_chat_completion(
             openai_reasoning_long_cooldown_active,
         )
 
-        if task_kind == "reasoning" and openai_reasoning_long_cooldown_active():
+        if not autonomy_safe and task_kind == "reasoning" and openai_reasoning_long_cooldown_active():
             order = [x for x in order if x != "openai"]
-        if task_kind == "reasoning" and openai_insufficient_quota_reasoning_blocked():
+        if (
+            not autonomy_safe
+            and task_kind == "reasoning"
+            and openai_insufficient_quota_reasoning_blocked()
+        ):
             global _last_unified_quota_skip_log_ts
             had_openai = "openai" in order
             order = [x for x in order if x != "openai"]
@@ -368,6 +442,12 @@ def unified_chat_completion(
 
         m = (mistral_model or "").strip() or get_canonical_ollama_model(log_once=False)
         eng = MistralEngine(model=m)
+        if autonomy_safe:
+            block_reason = _autonomy_safe_local_endpoint_block_reason(
+                getattr(eng, "_ollama_base", None)
+            )
+            if block_reason:
+                return "", f"autonomy_safe_{block_reason}"
         try:
             return (
                 eng.complete_chat(
@@ -470,6 +550,25 @@ def unified_chat_completion(
                 meta["fallback_from"] = primary
                 meta["reason"] = f"{reason[:120]} → fallback {b}"
             break
+
+    if autonomy_safe:
+        if isinstance(reply, str) and reply.strip() and not err:
+            meta["backend"] = "ollama"
+            meta["autonomy_reasoning_actual_backend"] = "ollama"
+        else:
+            if err.startswith("autonomy_safe_"):
+                stable_error = err
+            elif err:
+                stable_error = "autonomy_safe_local_transport_failed"
+            else:
+                stable_error = "autonomy_safe_local_empty_response"
+            reply, err = "", stable_error
+            meta["backend"] = "none"
+            meta["reason"] = stable_error
+            meta["autonomy_reasoning_actual_backend"] = "none"
+            meta["autonomy_reasoning_block_reason"] = stable_error.removeprefix(
+                "autonomy_safe_"
+            )
 
     meta["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
     logger.info(

@@ -345,10 +345,10 @@ class MemoryCore:
             except Exception as e:
                 logger.debug(f"TimelineMemory logging failed: {e}")
         
-        logger.debug(f"[Guardian Memory] {timestamp}: {thought}")
+        logger.debug("[Guardian Memory] %s: entry saved", timestamp)
         # Avoid flooding console with heartbeat pulses and startup lines
         if "[Heartbeat]" not in thought:
-            print(f"[Guardian Memory] {timestamp}: {thought}")
+            print(f"[Guardian Memory] {timestamp}: entry saved")
         return receipt
         
     def recall_last(

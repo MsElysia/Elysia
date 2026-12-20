@@ -1005,11 +1005,20 @@ class ConversationStore:
                     or not isinstance(stored_excerpts, list) or len(stored_excerpts) != min(6, count)):
                 return False
             try:
-                excerpts = expand_document_reference_excerpts(ref)
                 identity = folder_fingerprint(documents_folder)
+                # A fresh grant authorizes reads, not rebinding the original
+                # source identity to a different saved reference.
+                expected_fp = args.get("folder_fingerprint")
+                expected_label = args.get("folder_label")
+                if (expected_fp and expected_fp != identity
+                        or expected_label and (Path(documents_folder).name != expected_label
+                                               or ref.get("folder_label") != expected_label)):
+                    return False
+                excerpts = expand_document_reference_excerpts(ref)
                 if (identity != ref.get("folder_fingerprint")
                         or any(not isinstance(hit, dict)
                                or hit.get("folder_fingerprint") != identity
+                               or expected_label and hit.get("folder_label") != expected_label
                                or not isinstance(hit.get("excerpt"), str)
                                or len(hit["excerpt"]) > DEFAULT_MAX_EXCERPT_CHARS + 2
                                for hit in excerpts)):
@@ -1051,6 +1060,7 @@ class ConversationStore:
                 return (result.get("ok") is True and result.get("exact_verified") is True
                         and result.get("verified_count") == len(hits)
                         and result.get("folder_fingerprint") == identity
+                        and (not expected_label or result.get("folder_label") == expected_label)
                         and meets_evidence_criteria(
                             hits, min_matches=args["min_matches"],
                             required_substring=args.get("required_substring"),

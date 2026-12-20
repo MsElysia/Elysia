@@ -496,3 +496,138 @@ def test_reopened_plan_evidence_requires_exact_rows(store, tmp_path, count, muta
             reopened.execute_verified_bound_step(cid, step_id=child,
                 expected_revision=record["checkpoint_revision"], **grants)
         assert reopened._conv_path(cid).read_bytes() == before
+
+
+@pytest.mark.parametrize("count", [2, 9])
+@pytest.mark.parametrize("binding,mutation", [
+    ("both", "transplant"), ("fingerprint", "transplant"),
+    ("label", "transplant"), ("legacy", "unchanged"),
+    ("both", "unchanged"), ("fingerprint", "unchanged"), ("label", "unchanged"),
+    ("both", "wrong_ref"), ("both", "wrong_hit"),
+])
+def test_reopened_document_binding_scope(store, tmp_path, monkeypatch, count, binding, mutation):
+    """A fresh grant does not rebind the original saved task's source identity."""
+    import copy
+    from project_guardian import local_documents_search as docs
+    from project_guardian.conversation_continuity import _compact_document_digest
+
+    a = tmp_path / "A" / "scope"
+    b = tmp_path / "B" / ("different" if binding == "label" else "scope")
+    for directory, marker in ((a, "ORIGINAL"), (b, "SUBSTITUTE")):
+        directory.mkdir(parents=True)
+        (directory / "fixture.txt").write_text("\n".join(
+            f"price: {marker} {i:02d} " + "x" * 500 for i in range(count)), encoding="utf-8")
+        (directory / "review.txt").write_text("review task", encoding="utf-8")
+    assert docs.folder_fingerprint(str(a)) != docs.folder_fingerprint(str(b))
+
+    def execute_source(directory, identity_fields):
+        goal = "Read prices then review"
+        cid = store.create(objective=goal)["conversation_id"]
+        plan = store.commit_operator_task_state(cid, expected_revision=0,
+            plan_context={"objective": goal, "constraints": []},
+            validated_steps=[{"capability": "local.documents.search", "expected_outcome": "Read prices"},
+                             {"capability": "local.documents.search", "expected_outcome": "Review", "depends_on": [0]}])
+        first, child = [s["step_id"] for s in plan["conversation"]["task_steps"]]
+        for step, query in ((first, "price"), (child, "review task")):
+            fields = identity_fields if step == first else {}
+            store.bind_operator_step(cid, step_id=step, expected_revision=store.get(cid)["checkpoint_revision"],
+                capability="local.documents.search", arguments={"query": query, **fields})
+        grants = {"authorize_documents_search": True, "authorize_record_completion": True,
+                  "documents_folder": str(directory)}
+        result = store.execute_verified_bound_step(cid, step_id=first,
+            expected_revision=store.get(cid)["checkpoint_revision"], **grants)
+        assert result["verified"]
+        return cid, first, child, result
+
+    fields = {}
+    if binding in ("both", "fingerprint"):
+        fields["folder_fingerprint"] = docs.folder_fingerprint(str(a))
+    if binding in ("both", "label"):
+        fields["folder_label"] = a.name
+    cid, first, child, result = execute_source(a, fields)
+    original = store.get(cid)
+    record = copy.deepcopy(original)
+    step = record["task_steps"][0]
+    ref = step["result_reference"]
+    if mutation == "transplant":
+        bid, _, _, _ = execute_source(b, {})
+        donor = store.get(bid)["task_steps"][0]
+        for key in ("folder_fingerprint", "folder_label", "excerpts"):
+            ref[key] = copy.deepcopy(donor["result_reference"][key])
+        if count > 6:
+            step["execution_history"][-1]["verification_tail"] = copy.deepcopy(
+                donor["execution_history"][-1]["verification_tail"])
+    elif mutation == "wrong_ref":
+        ref["folder_label"] = "incorrect"
+        if count > 6:
+            proof = step["execution_history"][-1]["verification_tail"]
+            proof[2] = _compact_document_digest([ref["folder_fingerprint"], ref["folder_label"],
+                ref["excerpts"], docs.expand_document_tail_paths(proof[0]), proof[1]])
+    elif mutation == "wrong_hit":
+        if count > 6:
+            # Compact rows inherit the reference scope: change its fingerprint
+            # and recompute the manifest to keep it internally consistent.
+            ref["folder_fingerprint"] = docs.folder_fingerprint(str(b))
+            proof = step["execution_history"][-1]["verification_tail"]
+            proof[2] = _compact_document_digest([ref["folder_fingerprint"], ref["folder_label"],
+                ref["excerpts"], docs.expand_document_tail_paths(proof[0]), proof[1]])
+        else:
+            ref["excerpts"][0]["folder_label"] = "incorrect"
+
+    assert step["arguments"] == original["task_steps"][0]["arguments"]
+    store._conv_path(cid).write_text(json.dumps(record), encoding="utf-8")
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    requested = b if mutation == "transplant" else a
+    grants = {"authorize_documents_search": True, "authorize_record_completion": True,
+              "documents_folder": str(requested)}
+    replay = {"step_id": first, "expected_revision": record["checkpoint_revision"] - 1,
+              "execution_id": result["receipt"]["execution_id"], **grants}
+
+    def snapshot():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
+    before = snapshot()
+    reads, tails = [], []
+    read, tail = docs._read_bounded, docs.reconstruct_document_tail
+    def spy_read(*args, **kwargs):
+        reads.append(args[0])
+        return read(*args, **kwargs)
+    def spy_tail(*args, **kwargs):
+        tails.append(True)
+        return tail(*args, **kwargs)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(docs, "_read_bounded", spy_read)
+        scoped.setattr(docs, "reconstruct_document_tail", spy_tail)
+        good = mutation == "unchanged"
+        current = reopened._current_evidence_checker(reopened.get(cid)["task_steps"],
+            authorize_documents_search=True, documents_folder=str(requested))
+        assert current(first) is good
+        evaluated = reopened.evaluate_bound_step(cid, step_id=first, authorize_documents_search=True,
+            documents_folder=str(requested))["evaluation"]
+        assert evaluated["receipt_verified"] is good
+        projection = reopened.chat_summaries(cid, authorize_documents_search=True, documents_folder=str(requested))
+        assert (first not in projection["stale_step_ids"]) is good
+        if not good:
+            with pytest.raises(ContinuityError, match="evidence|prerequisite"):
+                reopened.execute_verified_bound_step(cid, **replay)
+            with pytest.raises(ContinuityError, match="evidence|prerequisite"):
+                reopened.execute_verified_bound_step(cid, step_id=child,
+                    expected_revision=record["checkpoint_revision"], **grants)
+            assert reads == [] and tails == []
+        else:
+            assert reopened.execute_verified_bound_step(cid, **replay)["idempotent"]
+        assert snapshot() == before
+        reads.clear()
+        tails.clear()
+        assert not reopened.evaluate_bound_step(cid, step_id=first)["evaluation"]["receipt_verified"]
+        assert reads == [] and tails == []
+    # Restore the synthetic fixture's original genuine persisted record only;
+    # the actual program must never rewrite the corrupt evidence automatically.
+    store._conv_path(cid).write_text(json.dumps(original), encoding="utf-8")
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    assert not reopened.evaluate_bound_step(cid, step_id=first, authorize_documents_search=True,
+        documents_folder=str(b))["evaluation"]["receipt_verified"]
+    assert reopened.evaluate_bound_step(cid, step_id=first, authorize_documents_search=True,
+        documents_folder=str(a))["evaluation"]["receipt_verified"]
+    assert reopened.execute_verified_bound_step(cid, step_id=child,
+        expected_revision=original["checkpoint_revision"], authorize_documents_search=True,
+        authorize_record_completion=True, documents_folder=str(a))["verified"]

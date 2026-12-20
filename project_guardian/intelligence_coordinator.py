@@ -16,6 +16,19 @@ _DEFAULT_PAIR = ("llama3.2:3b", "qwen3:4b")
 _INVALID = "Local review returned an invalid response. No answer was accepted."
 
 
+def _check_phrase_coverage(rows, selected):
+    """Agreement on a subset cannot resolve a shared approved phrase."""
+    included, omitted = set(), set()
+    for index, row in enumerate(rows, 1):
+        phrases = included if index in selected else omitted
+        phrases.update(reason["matched_alias"] for reason in row.get("recall_reasons", ())
+                       if reason["type"] == "approved_semantic_tag")
+    if included & omitted:
+        raise chat.ChatBoundaryError(
+            "Other saved facts match the same approved phrase. "
+            "Specify a project or review the matching facts together.")
+
+
 def configured_peer(primary):
     """Pair only operator-configured tags or the known local pair."""
     peer = os.environ.get("ELYSIA_LOCAL_REVIEW_MODEL", "").strip()
@@ -174,6 +187,7 @@ def coordinate(*, mode, question, constraints, primary, authorization, adapter, 
             selections.append(_selection(result["indices"], len(rows)))
         if not selections[0] or selections[0] != selections[1]:
             raise chat.ChatBoundaryError("No agreement on sufficient saved facts. Clarify the question.")
+        _check_phrase_coverage(rows, selections[0])
         chosen = [rows[i - 1] for i in selections[0]]
         citations = [{k: row[k] for k in ("source_id", "revision", "chunk_id")} for row in chosen]
         answer = "Matching saved facts (quoted):\n" + "\n".join(

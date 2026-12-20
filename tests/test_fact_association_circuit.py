@@ -218,8 +218,10 @@ class FactAssociationCircuit(unittest.TestCase):
             self.assertEqual(response.status,200)
             return evidence
         with patch.object(self.adapter.memory,"verified_primary_snapshot",side_effect=interpose):
-            with self.assertRaises(RuntimeError):
-                self.adapter.handle("POST",call["url"],HEADERS,call["body"])
+            response = self.adapter.handle("POST",call["url"],HEADERS,call["body"])
+            self.assertEqual(response.status, 503)
+            self.assertEqual(response.body["error"], "persistence_unavailable")
+            self.assertTrue(self.adapter.memory.persistence_blocked)
         self.adapter=self.other()
         result=self.adapter.handle("POST",self.facts+"/retrieve",HEADERS,{"query":"Warehouse packaging"})
         self.assertEqual(result.status,200,result.body)

@@ -252,13 +252,29 @@ class MemoryVectorSearch:
         Returns:
             List of (memory_id, similarity_score, metadata) tuples
         """
+        if limit <= 0:
+            return []
+
         # Get query embedding
         query_embedding = self._get_embedding(query)
         
         if self.use_faiss and HAS_FAISS and HAS_NUMPY:
+            live_count = len(self.index_to_memory_id)
+            if self.index.ntotal <= 0 or live_count <= 0:
+                return []
+
+            # Flat FAISS indexes retain physically appended rows after logical
+            # replacement/removal. Include every retired row in the request so
+            # those rows cannot crowd live candidates out of the result window.
+            retired_count = max(0, self.index.ntotal - live_count)
+            search_count = min(
+                self.index.ntotal,
+                retired_count + min(limit, live_count),
+            )
+
             # Search using FAISS
             query_array = np.array([query_embedding], dtype=np.float32)
-            distances, indices = self.index.search(query_array, min(limit * 2, self.index.ntotal))
+            distances, indices = self.index.search(query_array, search_count)
             
             results = []
             for i, (distance, idx) in enumerate(zip(distances[0], indices[0])):

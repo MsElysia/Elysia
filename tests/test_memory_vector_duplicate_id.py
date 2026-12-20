@@ -1,5 +1,6 @@
 import importlib.util
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -7,24 +8,40 @@ from pathlib import Path
 import numpy as np
 
 
-def _load_memory_vector_search():
+def _load_memory_vector_search(source_path=None):
     package_name = "project_guardian"
     package_dir = Path(__file__).resolve().parents[1] / package_name
-    if package_name not in sys.modules:
-        package = types.ModuleType(package_name)
-        package.__path__ = [str(package_dir)]
-        sys.modules[package_name] = package
-
     module_name = f"{package_name}.memory_vector_search_duplicate_id_test"
-    spec = importlib.util.spec_from_file_location(
-        module_name,
-        package_dir / "memory_vector_search.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
+    package_prefix = f"{package_name}."
+    previous_modules = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == package_name or name.startswith(package_prefix)
+    }
+
+    try:
+        if package_name not in sys.modules:
+            package = types.ModuleType(package_name)
+            package.__path__ = [str(package_dir)]
+            sys.modules[package_name] = package
+
+        spec = importlib.util.spec_from_file_location(
+            module_name,
+            source_path or package_dir / "memory_vector_search.py",
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError("unable to load memory_vector_search test module")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for name in list(sys.modules):
+            if (
+                name == package_name or name.startswith(package_prefix)
+            ) and name not in previous_modules:
+                sys.modules.pop(name, None)
+        sys.modules.update(previous_modules)
 
 
 class _IndexFlatL2:
@@ -32,6 +49,7 @@ class _IndexFlatL2:
         self.dimension = dimension
         self.rows = []
         self.fail_next_add = False
+        self.search_limits = []
 
     @property
     def ntotal(self):
@@ -44,6 +62,9 @@ class _IndexFlatL2:
         self.rows.extend(np.asarray(values, dtype=np.float32))
 
     def search(self, queries, limit):
+        if limit <= 0:
+            raise AssertionError("IndexFlatL2.search requires a positive limit")
+        self.search_limits.append(limit)
         query = np.asarray(queries, dtype=np.float32)[0]
         ranked = sorted(
             (float(np.sum((row - query) ** 2)), index)
@@ -75,6 +96,34 @@ def _faiss_search(vector_module, vectors):
     )
     search._get_embedding = lambda text: vectors[text]
     return search
+
+
+def _expected_results(search, query_vector, limit, threshold):
+    ranked = []
+    query = np.asarray(query_vector, dtype=np.float32)
+    for index, memory_id in search.index_to_memory_id.items():
+        row = search.index.rows[index]
+        distance = float(np.sum((row - query) ** 2))
+        similarity = 1.0 / (1.0 + distance)
+        if similarity >= threshold:
+            ranked.append((distance, index, memory_id))
+    ranked.sort()
+    return [(memory_id, distance) for distance, _, memory_id in ranked[:limit]]
+
+
+def _project_guardian_modules():
+    return {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "project_guardian" or name.startswith("project_guardian.")
+    }
+
+
+def _replace_project_guardian_modules(replacements):
+    for name in list(sys.modules):
+        if name == "project_guardian" or name.startswith("project_guardian."):
+            sys.modules.pop(name, None)
+    sys.modules.update(replacements)
 
 
 class MemoryVectorDuplicateIdTests(unittest.TestCase):
@@ -202,6 +251,173 @@ class MemoryVectorDuplicateIdTests(unittest.TestCase):
         self.assertEqual(search.memory_texts["same-id"], replacement_text)
         results = search.search_similar(query, limit=1, threshold=1.0)
         self.assertEqual([result[0] for result in results], ["same-id"])
+
+    def test_retired_row_matrix_preserves_complete_live_ranking(self):
+        query_text = "deterministic query for retired row ranking matrix"
+        thresholds = (0.0, 0.1, 0.2, 0.5, 1.0)
+        limits = (1, 2, 10)
+        comparisons = 0
+        reverse_map_checks = 0
+
+        for retired_count in range(9):
+            for scenario in (
+                "replacement",
+                "replacement_removed",
+                "replacement_removed_readded",
+                "distinct_removed",
+            ):
+                vectors = {query_text: [0.0, 0.0]}
+                search = _faiss_search(self.vector_module, vectors)
+
+                if scenario == "distinct_removed":
+                    for number in range(retired_count):
+                        text = f"substantive retired distinct memory row number {number}"
+                        memory_id = f"retired-{number}"
+                        vectors[text] = [number / 16.0, 0.0]
+                        search.add_memory(memory_id, text)
+                        search.remove_memory(memory_id)
+                else:
+                    for number in range(retired_count):
+                        text = f"substantive retired replacement memory row number {number}"
+                        vectors[text] = [number / 16.0, 0.0]
+                        search.add_memory("A", text)
+
+                current_a = "substantive current live memory row for identifier A"
+                current_b = "substantive current live memory row for identifier B"
+                current_c = "substantive current live memory row for identifier C"
+                vectors.update(
+                    {
+                        current_a: [1.0, 0.0],
+                        current_b: [2.0, 0.0],
+                        current_c: [3.0, 0.0],
+                    }
+                )
+                search.add_memory("A", current_a)
+                search.add_memory("B", current_b)
+                search.add_memory("C", current_c)
+
+                if scenario in {"replacement_removed", "replacement_removed_readded"}:
+                    search.remove_memory("A")
+                if scenario == "replacement_removed_readded":
+                    readded_a = "substantive readded live memory row for identifier A"
+                    vectors[readded_a] = [1.0, 0.0]
+                    search.add_memory("A", readded_a)
+
+                self.assertEqual(
+                    search.index_to_memory_id,
+                    {
+                        index: memory_id
+                        for memory_id, index in search.memory_id_to_index.items()
+                    },
+                )
+                reverse_map_checks += 1
+
+                for limit in limits:
+                    for threshold in thresholds:
+                        with self.subTest(
+                            retired_count=retired_count,
+                            scenario=scenario,
+                            limit=limit,
+                            threshold=threshold,
+                        ):
+                            expected = _expected_results(
+                                search,
+                                vectors[query_text],
+                                limit,
+                                threshold,
+                            )
+                            before_calls = len(search.index.search_limits)
+                            actual = [
+                                (memory_id, metadata["distance"])
+                                for memory_id, _, metadata in search.search_similar(
+                                    query_text,
+                                    limit=limit,
+                                    threshold=threshold,
+                                )
+                            ]
+                            self.assertEqual(actual, expected)
+                            self.assertEqual(
+                                len(search.index.search_limits),
+                                before_calls + 1,
+                            )
+                            requested = search.index.search_limits[-1]
+                            self.assertGreater(requested, 0)
+                            self.assertLessEqual(requested, search.index.ntotal)
+                            self.assertEqual(len({item[0] for item in actual}), len(actual))
+                            comparisons += 1
+
+        self.assertEqual(comparisons, 540)
+        self.assertEqual(reverse_map_checks, 36)
+
+    def test_empty_and_removed_only_faiss_indexes_do_not_search_with_zero_k(self):
+        query = "substantive query for empty and removed only indexes"
+        text = "substantive memory row removed before the query executes"
+        search = _faiss_search(
+            self.vector_module,
+            {query: [0.0, 0.0], text: [1.0, 0.0]},
+        )
+
+        for limit in (1, 2, 10):
+            self.assertEqual(search.search_similar(query, limit=limit), [])
+        self.assertEqual(search.index.search_limits, [])
+
+        search.add_memory("removed-id", text)
+        search.remove_memory("removed-id")
+        for limit in (1, 2, 10):
+            self.assertEqual(search.search_similar(query, limit=limit), [])
+        self.assertEqual(search.index.search_limits, [])
+
+    def test_loader_restores_absent_package_across_repeated_loads(self):
+        previous = _project_guardian_modules()
+        try:
+            _replace_project_guardian_modules({})
+            first = _load_memory_vector_search()
+            second = _load_memory_vector_search()
+            self.assertIsNot(first, second)
+            self.assertEqual(_project_guardian_modules(), {})
+        finally:
+            _replace_project_guardian_modules(previous)
+
+    def test_loader_restores_existing_package_and_children(self):
+        previous = _project_guardian_modules()
+        package = types.ModuleType("project_guardian")
+        package.__path__ = [str(Path(__file__).resolve().parents[1] / "project_guardian")]
+        sentinel = types.ModuleType("project_guardian.sentinel")
+        try:
+            _replace_project_guardian_modules(
+                {"project_guardian": package, "project_guardian.sentinel": sentinel}
+            )
+            loaded = _load_memory_vector_search()
+            self.assertTrue(hasattr(loaded, "MemoryVectorSearch"))
+            self.assertIs(sys.modules["project_guardian"], package)
+            self.assertIs(sys.modules["project_guardian.sentinel"], sentinel)
+            self.assertEqual(
+                set(_project_guardian_modules()),
+                {"project_guardian", "project_guardian.sentinel"},
+            )
+        finally:
+            _replace_project_guardian_modules(previous)
+
+    def test_loader_restores_module_state_when_execution_fails(self):
+        previous = _project_guardian_modules()
+        bad_path = None
+        try:
+            _replace_project_guardian_modules({})
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".py",
+                encoding="utf-8",
+                delete=False,
+            ) as handle:
+                handle.write("this is not valid python !")
+                bad_path = Path(handle.name)
+            with self.assertRaises(SyntaxError):
+                _load_memory_vector_search(bad_path)
+            self.assertEqual(_project_guardian_modules(), {})
+        finally:
+            if bad_path is not None:
+                bad_path.unlink(missing_ok=True)
+            _replace_project_guardian_modules(previous)
 
 
 if __name__ == "__main__":

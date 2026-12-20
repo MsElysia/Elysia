@@ -27,6 +27,61 @@ _NOISE_PATTERNS = (
 )
 _COMPILED = [re.compile(p, re.I | re.DOTALL) for p in _NOISE_PATTERNS]
 
+_AFFIRMATIVE_ISSUE = re.compile(
+    r"\b(?:error|fail(?:ed|ure)?|exception|critical|traceback|unsafe|blocked)\b",
+    re.I,
+)
+_NEGATED_ISSUE_PREFIX = re.compile(
+    r"\b(?:no|not|never|without|zero|0)\s+(?:[a-z0-9_-]+\s+){0,5}$",
+    re.I,
+)
+_ROUTINE_ISSUE_SUFFIX = re.compile(
+    r"^\s*(?:(?:alerts?|checks?|events?|conditions?|count)\s*)?"
+    r"(?:(?:[:=]\s*)?0\b|[-\s]?free\b|(?:passed|clear|healthy|ok)\b|"
+    r"(?:was\s+)?(?:not|never)\s+(?:detected|observed|recorded|present)\b)",
+    re.I,
+)
+_SUBSTANTIVE_USER_ACTION = re.compile(
+    r"\b(?:user|conversation|owner|operator|customer|human)\b.{0,120}\b"
+    r"(?:asked|requested|said|selected|chose|prefers?|changed|corrected|decided|"
+    r"approved|denied|rejected|revoked|granted|reported|provided|confirmed|"
+    r"wants?|needs?|instructed|restored|deleted|saved)\b",
+    re.I | re.DOTALL,
+)
+_AFFIRMATIVE_DECISION = re.compile(
+    r"\b(?:approved|denied|rejected|revoked|granted|committed|applied)\b",
+    re.I,
+)
+_ROUTINE_DECISION_SUFFIX = re.compile(
+    r"^\s*(?:configuration\s+(?:(?:is|remains)\s+)?unchanged|"
+    r"session\s+(?:healthy|active)|checks?\s+(?:passed|clear))\b",
+    re.I | re.DOTALL,
+)
+
+
+def _noise_has_affirmative_importance(text: str) -> bool:
+    """Distinguish real events inside telemetry from negated/routine status words."""
+    low = text.casefold()
+    for match in _AFFIRMATIVE_ISSUE.finditer(low):
+        prefix = low[max(0, match.start() - 48) : match.start()]
+        suffix = low[match.end() : match.end() + 48]
+        if _NEGATED_ISSUE_PREFIX.search(prefix):
+            continue
+        if _ROUTINE_ISSUE_SUFFIX.search(suffix):
+            continue
+        return True
+    if _SUBSTANTIVE_USER_ACTION.search(low):
+        return True
+    for match in _AFFIRMATIVE_DECISION.finditer(low):
+        prefix = low[max(0, match.start() - 48) : match.start()]
+        suffix = low[match.end() : match.end() + 48]
+        if _NEGATED_ISSUE_PREFIX.search(prefix):
+            continue
+        if _ROUTINE_DECISION_SUFFIX.search(suffix):
+            continue
+        return True
+    return False
+
 
 def is_low_value_memory_text(text: Optional[str], *, min_chars_for_substantive: int = 24) -> bool:
     if text is None:
@@ -46,18 +101,12 @@ def is_low_value_memory_text(text: Optional[str], *, min_chars_for_substantive: 
         "initialized",
     ):
         return True
-    # A telemetry word does not make the whole record disposable.  Keep the
-    # existing importance contract authoritative for substantive failures,
-    # safety decisions, and user/conversation records that happen to mention
-    # a heartbeat or poll.  Exact trivial controls above remain filtered.
-    if thought_indicates_important_memory(s):
-        return False
     low = s.lower()
     if "heartbeat" in low or "pulse cycle" in low or "telemetry pulse" in low:
-        return True
+        return not _noise_has_affirmative_importance(s)
     for rx in _COMPILED:
         if rx.search(s):
-            return True
+            return not _noise_has_affirmative_importance(s)
     return False
 
 

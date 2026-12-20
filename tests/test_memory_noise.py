@@ -14,6 +14,45 @@ assert _SPEC is not None and _SPEC.loader is not None
 memory_noise = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(memory_noise)
 
+_MEANINGFUL_CASES = (
+    "Heartbeat failure: backup verification failed",
+    "Status poll error: user conversation could not be restored",
+    "Polling blocked for conversation recovery",
+    "Telemetry pulse critical exception during memory mutation",
+    "Heartbeat healthy; backup verification failed",
+    "Status poll complete: user selected the blue finish",
+    "Pulse cycle complete: owner approved deletion of the stale draft",
+    "Heartbeat: no error detected; conversation says customer chose cedar",
+)
+
+_ROUTINE_CASES = (
+    "Heartbeat OK: user session active",
+    "Status poll complete: conversation count=4",
+    "Polling complete: no error detected",
+    "Heartbeat complete, no failures observed",
+    "Telemetry pulse: no exception recorded",
+    "[Startup] heartbeat initialized successfully",
+    "Keepalive: user session healthy",
+    "Pulse cycle complete: governance checks passed",
+    "Heartbeat: zero critical alerts",
+    "Heartbeat: approved configuration unchanged",
+    "Heartbeat: no mutation pending",
+    "Heartbeat: not blocked",
+    "  HEARTBEAT: USER SESSION ACTIVE  ",
+    "Heartbeat: no failed checks",
+    "Heartbeat: error count=0",
+    "Heartbeat OK",
+    "status poll complete",
+    "polling cycle complete",
+    "telemetry pulse",
+    "pulse cycle complete",
+    "keepalive received",
+    "ping",
+    "pong",
+    "ready",
+    "Heartbeat failureless cycle complete",
+)
+
 
 def _load_memory_core():
     """Load the actual caller without executing project_guardian.__init__."""
@@ -55,14 +94,7 @@ def _vector_admission_would_be_skipped(text: str) -> bool:
 
 class MemoryNoiseTests(unittest.TestCase):
     def test_important_records_override_telemetry_terms(self) -> None:
-        cases = (
-            "Heartbeat failure: backup verification failed",
-            "Status poll error: user conversation could not be restored",
-            "Polling blocked for conversation recovery",
-            "Telemetry pulse critical exception during memory mutation",
-        )
-
-        for text in cases:
+        for text in _MEANINGFUL_CASES:
             with self.subTest(text=text):
                 self.assertTrue(memory_noise.thought_indicates_important_memory(text))
                 self.assertFalse(
@@ -73,17 +105,12 @@ class MemoryNoiseTests(unittest.TestCase):
                 self.assertFalse(memory_noise.is_embedding_entirely_skipped(text))
 
     def test_actual_caller_gates_keep_important_low_priority_records(self) -> None:
-        cases = (
-            "Heartbeat failure: backup verification failed",
-            "Status poll error: user conversation could not be restored",
-        )
-
-        for text in cases:
+        for text in _MEANINGFUL_CASES:
             with self.subTest(text=text):
                 self.assertFalse(_low_priority_write_would_be_skipped(text))
                 self.assertFalse(_vector_admission_would_be_skipped(text))
 
-    def test_memory_core_keeps_and_indexes_important_telemetry_record(self) -> None:
+    def test_memory_core_matches_all_33_acceptance_cases_and_reopens(self) -> None:
         memory_core = _load_memory_core()
 
         class VectorRecorder:
@@ -104,29 +131,68 @@ class MemoryNoiseTests(unittest.TestCase):
             core._vector_index_built = True
             core._vector_embed_batch_every = 1
 
-            important = "Heartbeat failure: backup verification failed"
-            core.remember(important, category="monitoring", priority=0.25)
-            core.remember("Heartbeat OK", category="monitoring", priority=0.25)
+            for text in _MEANINGFUL_CASES + _ROUTINE_CASES:
+                core.remember(text, category="monitoring", priority=0.25)
 
-            self.assertEqual([entry["thought"] for entry in core.memory_log], [important])
-            self.assertEqual([item[1] for item in recorder.added], [important])
+            self.assertEqual(
+                [entry["thought"] for entry in core.memory_log],
+                list(_MEANINGFUL_CASES),
+            )
+            self.assertEqual(
+                [item[1] for item in recorder.added], list(_MEANINGFUL_CASES)
+            )
+            reopened = memory_core(
+                filepath=str(Path(temp_dir) / "memory.json"),
+                enable_timeline_logging=False,
+            )
+            self.assertEqual(
+                [entry["thought"] for entry in reopened.memory_log],
+                list(_MEANINGFUL_CASES),
+            )
+
+    def test_high_priority_routine_record_persists_without_vector_admission(self) -> None:
+        memory_core = _load_memory_core()
+
+        class VectorRecorder:
+            def __init__(self) -> None:
+                self.added: list[tuple[str, str, dict]] = []
+
+            def add_memory(self, memory_id: str, text: str, metadata: dict) -> None:
+                self.added.append((memory_id, text, metadata))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            core = memory_core(
+                filepath=str(Path(temp_dir) / "memory.json"),
+                enable_timeline_logging=False,
+            )
+            recorder = VectorRecorder()
+            core.vector_search = recorder
+            core._embeddings_enabled = True
+            core._vector_index_built = True
+            core._vector_embed_batch_every = 1
+
+            routine = "Heartbeat OK: user session active"
+            meaningful = "Heartbeat healthy; backup verification failed"
+            core.remember(routine, category="monitoring", priority=0.8)
+            core.remember(meaningful, category="monitoring", priority=0.8)
+
+            self.assertEqual(
+                [entry["thought"] for entry in core.memory_log],
+                [routine, meaningful],
+            )
+            self.assertEqual([item[1] for item in recorder.added], [meaningful])
+            reopened = memory_core(
+                filepath=str(Path(temp_dir) / "memory.json"),
+                enable_timeline_logging=False,
+            )
+            self.assertEqual(
+                [entry["thought"] for entry in reopened.memory_log],
+                [routine, meaningful],
+            )
 
     def test_routine_telemetry_and_trivial_fragments_remain_filtered(self) -> None:
-        cases = (
-            "Heartbeat OK",
-            "status poll complete",
-            "polling cycle complete",
-            "telemetry pulse",
-            "pulse cycle complete",
-            "keepalive received",
-            "ping",
-            "pong",
-            "ok",
-        )
-
-        for text in cases:
+        for text in _ROUTINE_CASES + ("ok",):
             with self.subTest(text=text):
-                self.assertFalse(memory_noise.thought_indicates_important_memory(text))
                 self.assertTrue(
                     memory_noise.is_low_value_memory_text(
                         text, min_chars_for_substantive=22
@@ -140,6 +206,26 @@ class MemoryNoiseTests(unittest.TestCase):
         self.assertFalse(memory_noise.thought_indicates_important_memory(text))
         self.assertTrue(memory_noise.is_low_value_memory_text(text))
         self.assertTrue(_vector_admission_would_be_skipped(text))
+
+    def test_negation_word_boundaries_and_mixed_clauses(self) -> None:
+        routine = (
+            "Heartbeat error-free and healthy",
+            "Heartbeat: backup never failed",
+            "Heartbeat: error was not detected",
+            "Heartbeat failureless cycle complete",
+        )
+        meaningful = (
+            "Heartbeat: no error detected; backup failed validation",
+            "Heartbeat: user asked to keep the old estimate",
+            "Heartbeat: configuration approved for deletion",
+        )
+
+        for text in routine:
+            with self.subTest(text=text):
+                self.assertTrue(memory_noise.is_low_value_memory_text(text))
+        for text in meaningful:
+            with self.subTest(text=text):
+                self.assertFalse(memory_noise.is_low_value_memory_text(text))
 
     def test_ordinary_substantive_text_and_existing_markers_are_preserved(self) -> None:
         cases = (

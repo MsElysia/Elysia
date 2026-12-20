@@ -68,6 +68,55 @@ class Case:
     statement: str
     unit: str
     expected: int
+    label: str = ""
+
+
+def equation_cases(held_out):
+    """Separate, explicit formulas. No equation inferred from the prose suite."""
+    data = (
+        ("construction", "Porch tiles", "tiles", "8 * 6", 48),
+        ("business", "Warehouse inventory", "boxes", "71 - 13", 58),
+        ("research", "Eligible samples", "samples", "60 - 9", 51),
+        ("math", "Combined area", "m2", "3 * 7 + 14", 35),
+        ("household", "Weekly chores", "hours", "2 * (5 - 2)", 6),
+    ) if held_out else (
+        ("construction", "Fence finish", "gallons", "7 * 2", 14),
+        ("business", "Invoice subtotal", "dollars", "4 * 7", 28),
+        ("research", "Unique responses", "responses", "35 - 4", 31),
+        ("math", "Rectangle area", "m2", "7 * 6", 42),
+        ("household", "Breakfast muffins", "muffins", "7 - 3", 4),
+    )
+    return tuple(Case(domain, f"Calculate {label} in {unit} using the saved formula.",
+                      f"{label} [{unit}] = {expr}", unit, expected, label)
+                 for domain, label, unit, expr, expected in data)
+
+
+def equation_value(label, unit, statement):
+    """Only a bounded integer formula from the verified record can be used."""
+    prefix = f"{label} [{unit}] = "
+    expr = statement[len(prefix):]
+    if (not label or not statement.startswith(prefix) or "**" in expr
+            or not re.fullmatch(r"[0-9 +*()-]{1,120}", expr)):
+        raise chat.ChatBoundaryError("Unsupported saved formula.")
+    try:
+        return int(chat.calculate_local(expr))
+    except ValueError:
+        raise chat.ChatBoundaryError("Invalid saved formula.") from None
+
+
+def select_proposal(values, computed, record, unit):
+    """Only select an existing validated proposal. No scoring labels here."""
+    selected = next((v for v in values if type(v) is int and v == computed), None)
+    if selected is None:
+        return {"effect": "withheld", "value": None}
+    if len(values) == 1:
+        effect = "single_verified"
+    elif values[0] != computed:
+        effect = "recovered"
+    else:
+        effect = "confirmed" if values[1] == computed else "retained"
+    return {"effect": effect, "value": selected, "unit": unit,
+            "source_id": record["source_id"], "revision": record["revision"]}
 
 
 def cases(held_out):
@@ -169,7 +218,7 @@ def parse(text, case, source):
     return result["value"]
 
 
-def trial(case, reopen, source, arm, *, pair=None):
+def trial(case, reopen, source, arm, *, pair=None, equations=False):
     started = monotonic()
     order = ARMS[arm]
     limit = 512 // len(order)
@@ -228,7 +277,7 @@ def trial(case, reopen, source, arm, *, pair=None):
     budget_verified = (len(measurements) == len(order)
                        and all(m["output_tokens"] is not None
                                and 0 < m["output_tokens"] <= m["limit"] for m in measurements))
-    return {"domain": case.domain, "arm": arm, "status": outcome,
+    row = {"domain": case.domain, "arm": arm, "status": outcome,
             "seconds": round(monotonic() - started, 3), "calls": measurements,
             "output_budget_verified": budget_verified,
             "passes": ["invalid" if v is None else "correct" if v == case.expected else "wrong"
@@ -238,11 +287,27 @@ def trial(case, reopen, source, arm, *, pair=None):
             "revision": 2 if outcome == "correct" else None,
             "answer": f"{values[0]} {case.unit}" if outcome == "correct" else None}
 
+    if equations:
+        review = {"effect": "ineligible", "value": None}
+        if comparable(row) and outcome in ("correct", "wrong", "disagree"):
+            # The final evidence check ran after inference. Fail closed on
+            # ambiguous or invalid formulas, even if the models agree.
+            try:
+                _, current = evidence(reopen, case, source)
+                computed = equation_value(case.label, case.unit, current["text"])
+                review = select_proposal(values, computed, current, case.unit)
+                review["correct"] = review["value"] == case.expected
+            except (chat.ChatBoundaryError, OSError):
+                pass
+        row["equation_review"] = review
+        row["seconds"] = round(monotonic() - started, 3)
+    return row
 
-def recommendation(records):
+
+def recommendation(records, *, suite=cases):
     """Calibration-only suggestion. Never change production routing."""
     records = [r for r in records if r.get("phase") == "calibration"]
-    domains = Counter(c.domain for c in cases(False))
+    domains = Counter(c.domain for c in suite(False))
     totals = Counter(row["arm"] for row in records if row["status"] == "correct")
     eligible = []
     for arm in ARMS:
@@ -268,7 +333,7 @@ def review_effect(row):
     return {"correct": "correct_kept", "wrong": "same_error"}.get(row["status"], row["status"])
 
 
-def matched_results(rows):
+def matched_results(rows, *, suite=cases):
     """Join by held-out case, never by rotating execution order."""
     lookup = {(r["domain"], r["arm"]): r for r in rows}
     results = []
@@ -279,7 +344,7 @@ def matched_results(rows):
     ):
         for control in controls:
             counts = Counter()
-            for case in cases(True):
+            for case in suite(True):
                 left, right = (lookup[case.domain, name] for name in (candidate, control))
                 if not comparable(left) or not comparable(right):
                     counts["unverified"] += 1
@@ -293,33 +358,39 @@ def matched_results(rows):
     return results
 
 
-def compare(*, progress=False):
+def compare(*, progress=False, equations=False):
+    suite = equation_cases if equations else cases
     pair = ModelPair()
     pair.verify()
     report = {"models": MODELS, "max_output_tokens_per_arm": 512, "rows": []}
     arms = list(ARMS)
     for phase, held_out in (("calibration", False), ("evaluation", True)):
-        for i, case in enumerate(cases(held_out)):
+        for i, case in enumerate(suite(held_out)):
             with TemporaryDirectory() as directory:
                 reopen, source = fixture(Path(directory), case)
                 offset = (i + 5 * held_out) % len(arms)
                 if progress:
                     print(f"{phase}: {case.domain}", file=sys.stderr, flush=True)
                 for arm in arms[offset:] + arms[:offset]:
-                    row = trial(case, reopen, source, arm, pair=pair)
+                    row = trial(case, reopen, source, arm, pair=pair, equations=equations)
                     report["rows"].append(dict(row, phase=phase))
         pair.verify()
         if not held_out:
-            report["suggestion"] = recommendation(report["rows"])
+            report["suggestion"] = recommendation(report["rows"], suite=suite)
     report["model_digests"] = pair.digests
     evaluated = [r for r in report["rows"] if r["phase"] == "evaluation"]
     report["scores"] = {a: dict(Counter(r["status"] for r in evaluated if r["arm"] == a))
                         for a in arms}
     report["all_trials_comparable"] = all(comparable(r) for r in report["rows"])
-    report["matched_results"] = matched_results(evaluated)
+    report["matched_results"] = matched_results(evaluated, suite=suite)
     report["review_effects"] = {
         a: dict(Counter(review_effect(r) for r in evaluated if r["arm"] == a))
         for a in arms if len(ARMS[a]) == 2}
+    if equations:
+        report["suite"] = "explicit_integer_formulas"
+        report["equation_effects"] = {
+            a: dict(Counter(r["equation_review"]["effect"] for r in evaluated if r["arm"] == a))
+            for a in arms}
     report["costs"] = {}
     for arm in arms:
         rows = [r for r in evaluated if r["arm"] == arm]
@@ -339,19 +410,29 @@ def compare(*, progress=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-installed-local-models", action="store_true")
+    parser.add_argument("--equations", action="store_true",
+                        help="Use the separate explicit integer formula fixtures")
     args = parser.parse_args()
     with redirect_stdout(io.StringIO()):
         if args.run_installed_local_models:
             try:
-                report = compare(progress=True)
+                report = compare(progress=True, equations=args.equations)
             except InventoryError as exc:
                 raise SystemExit(f"Comparison stopped. {exc}") from None
         else:
-            for case in cases(False) + cases(True):
+            suite = equation_cases if args.equations else cases
+            fixtures = suite(False) + suite(True)
+            host_correct = 0
+            for case in fixtures:
                 with TemporaryDirectory() as directory:
                     reopen, source = fixture(Path(directory), case)
-                    evidence(reopen, case, source)
-            report = {"mode": "offline fixture check", "cases": 10, "model_calls": 0}
+                    _, record = evidence(reopen, case, source)
+                    if args.equations:
+                        result = equation_value(case.label, case.unit, record["text"])
+                        host_correct += int(result == case.expected)
+            report = {"mode": "offline fixture check", "cases": len(fixtures), "model_calls": 0}
+            if args.equations:
+                report["host_correct"] = host_correct
     print(json.dumps(report, indent=2))
 
 

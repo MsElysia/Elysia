@@ -100,3 +100,52 @@ def test_project_scope_and_mid_review_correction(rig):
     response = rig.send("facts", specific)
     assert response.status_code == 503 and response.json["reply"] is None
     assert len(rig.calls) == 1
+
+
+def save_choices(rig):
+    for value in (VALUE, "Vermilion red."):
+        result = rig.client.post("/api/restricted/v1/facts", headers=rig.headers,
+                                 json=dict(payload(), statement=value))
+        assert result.status_code == 201
+
+
+@pytest.mark.parametrize("question", [QUESTION, "Which boathouse door color?"])
+@pytest.mark.parametrize("index", [1, 2])
+def test_agreement_cannot_hide_another_fact_under_same_phrase(rig, question, index):
+    save_choices(rig)
+    rig.replies = [{"indices": [index]}] * 2
+    response = rig.send("facts", question)
+    assert len(rig.calls) == 2
+    assert all(len(body["records"]) == 2 for _, body in rig.calls)
+    assert response.status_code == 400
+    assert "same approved phrase" in response.json["error"]
+    assert response.json["reply"] is None and not response.json.get("answer_sources")
+    assert VALUE not in response.text and "Vermilion" not in response.text
+    cid = response.json["conversation_id"]
+    messages = rig.reopen()._conversation_store().get(cid)["messages"]
+    assert [row["role"] for row in messages] == ["user"]
+
+
+def test_complete_joint_selection_can_quote_both_sources(rig):
+    save_choices(rig)
+    rig.replies = [{"indices": [1, 2]}] * 2
+    response = rig.send("facts", QUESTION)
+    assert response.status_code == 200, response.json
+    assert VALUE in response.json["reply"] and "Vermilion" in response.json["reply"]
+    assert len(response.json["answer_sources"]) == 2
+
+
+def test_distinct_phrase_can_still_be_omitted(rig):
+    for alias, value in [(ALIAS, VALUE), ("boathouse door hardware", "Brushed brass.")]:
+        result = rig.client.post("/api/restricted/v1/facts", headers=rig.headers,
+                                 json=dict(payload(alias), statement=value))
+        assert result.status_code == 201
+    question = "Which boathouse door color goes with the boathouse door hardware?"
+    bundle = build_context_from_adapter(rig.reopen()._restricted_adapter(), question, rig.headers)
+    assert len(bundle["evidence"]) == 2
+    index, = [i for i, row in enumerate(bundle["evidence"], 1)
+              if row["highlights"][0]["text"] == VALUE]
+    rig.replies = [{"indices": [index]}] * 2
+    response = rig.send("facts", question)
+    assert response.status_code == 200, response.json
+    assert VALUE in response.json["reply"] and "Brushed brass." not in response.json["reply"]

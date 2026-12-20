@@ -15,6 +15,8 @@ For example, correct a synthetic saved fact from “The depot door finish is oil
 
 Agreement means the same sources were selected. It does not establish real-world truth, resolve contradictions in the underlying data or prove that an answer is complete. The draft reviewer also authored its checklist. It does not independently verify factual claims. Use the existing plan workflow for executable task planning. No performance-based routing, remote communication or change to permissions is introduced.
 
+If two current facts match the same approved phrase, selecting just one can hide a different answer. The host checks the matched phrases after both reviewers agree. If any phrase appears in both the selected and omitted records, Elysia withholds the reply. This conservative rule can also withhold compatible details. Both records can still be quoted together. The check does not detect contradictions expressed under different phrases or certify either statement as true.
+
 Fact review has room for up to four distinct matching records. If more qualify or the full text cannot fit, narrow the question, for example by naming the project or a specific item. Ordinary chat still uses the best matches. If matching facts change during review, retry the question to check the new evidence. Elysia does not automatically repeat a review.
 
 ## Host behavior

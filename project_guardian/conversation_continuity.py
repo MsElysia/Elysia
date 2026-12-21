@@ -788,11 +788,46 @@ def _admit_json_destination(path: Path) -> Path:
     return path
 
 
+def _decode_strict_json(text: str) -> Any:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("nonfinite JSON number")
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("nonfinite JSON number")
+        return number
+
+    return json.loads(text, object_pairs_hook=unique_object,
+                      parse_constant=reject_constant, parse_float=finite_float)
+
+
+def _serialize_strict_json(payload: Mapping[str, Any]) -> str:
+    """Validate the actual serialized representation before opening a destination."""
+    try:
+        data = json.dumps(payload, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+        # Detect key coercion/collision, lossy Python-only values and any
+        # representation the strict durable reader would reject.
+        if _decode_strict_json(data) != payload:
+            raise ValueError("JSON round-trip mismatch")
+        return data
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise ContinuityError("invalid conversation JSON payload") from None
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    data = _serialize_strict_json(payload)
     path = _admit_json_destination(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    data = json.dumps(payload, indent=2, ensure_ascii=True) + "\n"
     tmp.write_text(data, encoding="utf-8")
     # Windows-friendly replace
     os.replace(str(tmp), str(path))
@@ -838,23 +873,56 @@ class ConversationStore:
             # Preflight every shared destination and existing conversation
             # before creating even the index or the derived outcome store.
             self._admit_layout()
-            self.root.mkdir(parents=True, exist_ok=True)
             index = self._index_path()
+            self._require_initial_metadata(index)
+            self.root.mkdir(parents=True, exist_ok=True)
             if not index.exists():
                 _atomic_write_json(
                     index,
                     {"schema": "elysia.conversation-index.v1", "conversations": []},
                 )
-        # Optional durable composition outcome feedback (not personal memory).
-        if self.outcome_store is None:
-            try:
-                from project_guardian.composition_outcome_feedback import (
-                    OutcomeFeedbackStore,
-                )
+            # Optional durable composition outcome feedback (not personal memory).
+            # Initialize only after the existing-footprint check, under the
+            # same store lock as index creation.
+            if self.outcome_store is None:
+                try:
+                    from project_guardian.composition_outcome_feedback import (
+                        OutcomeFeedbackStore,
+                    )
+                    self.outcome_store = OutcomeFeedbackStore(outcome_root)
+                except Exception:
+                    self.outcome_store = None
 
-                self.outcome_store = OutcomeFeedbackStore(outcome_root)
-            except Exception:
-                self.outcome_store = None
+    def _require_initial_metadata(self, index: Path) -> None:
+        """Never interpret missing metadata of an existing store as empty."""
+        try:
+            existing = self.root.is_dir() and any(
+                re.fullmatch(r"conv_[a-f0-9]{16}", child.name)
+                or child.name == "index.json.tmp"
+                for child in self.root.iterdir()
+            )
+            if existing and not index.is_file():
+                raise ContinuityError("Conversation index missing; explicit reconciliation required")
+            if self._outcome_root is None:
+                return
+            primary = self._outcome_root / "store.json"
+            backup = self._outcome_root / "store.json.bak"
+            if primary.is_file() or backup.is_file():
+                return
+            # An index with existing rows also signals a prior store even
+            # when the corresponding conversation directory is missing.
+            if not existing and index.is_file():
+                rows = _decode_strict_json(index.read_text(encoding="utf-8"))
+                existing = (not isinstance(rows, dict)
+                            or rows.get("schema") != "elysia.conversation-index.v1"
+                            or not isinstance(rows.get("conversations"), list)
+                            or bool(rows["conversations"]))
+            if existing or (self._outcome_root / "store.json.tmp").exists():
+                raise ContinuityError("Conversation outcome metadata missing; explicit reconciliation required")
+        except ContinuityError:
+            raise
+        except (OSError, ValueError, OverflowError, RecursionError):
+            raise ContinuityError("Conversation metadata unavailable; explicit reconciliation required") from None
 
     def _index_path(self) -> Path:
         return _admit_json_destination(self.root / "index.json")
@@ -1656,6 +1724,14 @@ class ConversationStore:
             raise ContinuityError("validated replan must not inherit authorization")
         if not isinstance(evaluation, Mapping) or evaluation.get("met") is True:
             raise ContinuityError("replan requires unmet step evaluation")
+
+        category = evaluation.get("category")
+        if category is not None and not isinstance(category, str):
+            raise ContinuityError("invalid replan evaluation category")
+        # Reject non-JSON data even in nested plan/evaluation extensions before
+        # computing a derived plan or reaching any persistence path.
+        _serialize_strict_json(validated_plan)
+        _serialize_strict_json(evaluation)
 
         rows = _plan_rows(validated_plan.get("steps"), include_notes=True)
         outstanding = [row[0] for row in rows]
@@ -4547,6 +4623,9 @@ class ConversationStore:
     ) -> Dict[str, Any]:
         conversation_id = record["conversation_id"]
         cpath = self._checkpoint_path(conversation_id)
+        _serialize_strict_json(record)
+        if extra_checkpoint_fields is not None:
+            _serialize_strict_json(extra_checkpoint_fields)
         checkpoint = self._build_checkpoint(record, reason=reason)
         checkpoint["task_state_source"] = "operator"
         checkpoint["operator_authored"] = {
@@ -4569,6 +4648,11 @@ class ConversationStore:
             _canonical(content_for_hash).encode("utf-8")
         ).hexdigest()
         self._fit_checkpoint_unlocked(record, checkpoint)
+        record["checkpoint_revision"] = checkpoint["revision"]
+        record["updated_utc"] = _utc_now()
+        # Check both final payloads before the checkpoint-first commit.
+        _serialize_strict_json(checkpoint)
+        _serialize_strict_json(record)
         try:
             _atomic_write_json(cpath, checkpoint)
         except Exception:
@@ -4597,8 +4681,6 @@ class ConversationStore:
                 _atomic_write_json(cpath, previous)
             raise ContinuityError("task steps readback failed")
 
-        record["checkpoint_revision"] = checkpoint["revision"]
-        record["updated_utc"] = _utc_now()
         try:
             _atomic_write_json(self._conv_path(conversation_id), record)
             self._upsert_index(record)
@@ -4726,6 +4808,12 @@ class ConversationStore:
                 and previous.get("content_sha256") == checkpoint.get("content_sha256")
             ):
                 return previous
+            record["checkpoint_revision"] = checkpoint["revision"]
+            record["updated_utc"] = _utc_now()
+            if reason == "rollover":
+                record["last_rollover_utc"] = record["updated_utc"]
+            _serialize_strict_json(checkpoint)
+            _serialize_strict_json(record)
             try:
                 _atomic_write_json(cpath, checkpoint)
             except Exception:
@@ -4741,10 +4829,6 @@ class ConversationStore:
                 if previous is not None:
                     _atomic_write_json(cpath, previous)
                 raise ContinuityError("checkpoint readback mismatch")
-            record["checkpoint_revision"] = checkpoint["revision"]
-            record["updated_utc"] = _utc_now()
-            if reason == "rollover":
-                record["last_rollover_utc"] = record["updated_utc"]
             _atomic_write_json(self._conv_path(conversation_id), record)
             self._upsert_index(record)
             return checkpoint
@@ -5023,30 +5107,8 @@ class ConversationStore:
         if not path.is_file():
             raise ContinuityError("conversation not found")
 
-        def unique_object(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise ValueError("duplicate JSON key")
-                result[key] = value
-            return result
-
-        def reject_constant(_value):
-            raise ValueError("nonfinite JSON number")
-
-        def finite_float(value):
-            number = float(value)
-            if not math.isfinite(number):
-                raise ValueError("nonfinite JSON number")
-            return number
-
         try:
-            data = json.loads(
-                path.read_text(encoding="utf-8"),
-                object_pairs_hook=unique_object,
-                parse_constant=reject_constant,
-                parse_float=finite_float,
-            )
+            data = _decode_strict_json(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, OverflowError, RecursionError):
             # Decoder/read exceptions can contain filesystem paths or raw
             # record details; do not expose them at the caller boundary.

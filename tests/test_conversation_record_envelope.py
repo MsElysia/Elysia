@@ -159,3 +159,177 @@ def test_contained_routes_refuse_corrupt_record_before_mutation_or_model(tmp_pat
         assert response.get_json()["success"] is False
         assert not model_calls
         assert snapshot(tmp_path) == before
+
+
+def footprint(root):
+    return {p.relative_to(root).as_posix(): ("dir",) if p.is_dir() else ("file", p.read_bytes())
+            for p in root.rglob("*")}
+
+
+@pytest.fixture
+def panel_session(tmp_path, monkeypatch):
+    from project_guardian.contained_startup import build_contained_startup_config
+    from project_guardian.local_memory_chat import LocalOllama, LOCAL_MODEL_ENV
+    from test_control_panel_restricted_runtime import _auth, _memory, _panel
+    root = tmp_path / "contained"
+    config = build_contained_startup_config(root)
+    panel = _panel(_memory(Path(config["memory_filepath"])), config=config)
+    client = panel.app.test_client()
+    auth = _auth(panel)
+    monkeypatch.setenv(LOCAL_MODEL_ENV, "synthetic-local")
+    calls = []
+    def forbidden(*args, **kwargs):
+        calls.append(True)
+        raise AssertionError("model transport forbidden")
+    monkeypatch.setattr(LocalOllama, "_request", forbidden)
+    monkeypatch.setattr(LocalOllama, "generate", forbidden)
+    created = client.post("/api/conversations", headers=auth, json={"objective": "Synthetic goal"})
+    assert created.status_code == 201
+    cid = created.get_json()["conversation_id"]
+    return root, panel, client, auth, cid, calls
+
+
+def plan():
+    return {"ok": True, "objective": "Synthetic goal", "steps": [
+        {"capability": "calculator.labor", "expected_outcome": "Calculate synthetic amount"}]}
+
+
+@pytest.mark.parametrize("raw", ["1e309", "-1e309", "NaN", "Infinity", "-Infinity", "1", "true", "[]", "{}"])
+def test_replan_http_category_refused_before_write(panel_session, raw):
+    root, panel, client, auth, cid, calls = panel_session
+    before = footprint(root)
+    body = json.dumps({"conversation_id": cid, "expected_revision": 0, "validated": plan(),
+                       "evaluation": {"met": False, "category": "PLACEHOLDER"}}).replace('"PLACEHOLDER"', raw)
+    reply = client.post("/api/composition/apply-replan", headers=auth, data=body, content_type="application/json")
+    assert reply.status_code == 400 and reply.get_json()["success"] is False
+    assert footprint(root) == before and not calls
+    assert client.get("/api/conversations/" + cid, headers=auth).status_code == 200
+    assert panel._conversation_store().get(cid)["checkpoint_revision"] == 0
+
+
+@pytest.mark.parametrize("category", ["verification_failed", None, "absent"])
+def test_replan_healthy_category_and_reopen(panel_session, category):
+    root, panel, client, auth, cid, calls = panel_session
+    evaluation = {"met": False}
+    if category != "absent":
+        evaluation["category"] = category
+    reply = client.post("/api/composition/apply-replan", headers=auth,
+                        json={"conversation_id": cid, "expected_revision": 0,
+                              "validated": plan(), "evaluation": evaluation})
+    assert reply.status_code == 200 and reply.get_json()["saved"] is True
+    assert client.get("/api/conversations/" + cid, headers=auth).status_code == 200
+    store = panel._conversation_store()
+    assert store.get(cid)["adaptive_replan"]["latest_failure_category"] == evaluation.get("category")
+    assert store.get_checkpoint(cid)["adaptive_replan"] == store.get(cid)["adaptive_replan"]
+    assert not calls
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"),
+                                  {"a": {1: "one", "1": "duplicate"}}, {"a": {5: "coerced"}},
+                                  {"a": object()}, {"a": (1, 2)}])
+def test_direct_replan_nested_nonroundtrippable_refusal(tmp_path, bad):
+    store = ConversationStore(resolve_conversation_root(tmp_path))
+    cid = store.create(objective="Synthetic goal")["conversation_id"]
+    before = footprint(tmp_path)
+    proposed = dict(plan(), selected_next_capability={"nested": [bad]})
+    with pytest.raises(ContinuityError):
+        store.apply_validated_replan(cid, expected_revision=0, validated_plan=proposed,
+                                     evaluation={"met": False, "category": "verification_failed"})
+    assert footprint(tmp_path) == before
+
+
+@pytest.mark.parametrize("missing", ["index", "outcome", "both"])
+@pytest.mark.parametrize("damaged", [True, False])
+def test_incomplete_metadata_refuses_actual_routes_and_constructor(panel_session, missing, damaged):
+    root, panel, client, auth, cid, calls = panel_session
+    store = panel._conversation_store()
+    if damaged:
+        store._conv_path(cid).write_bytes(b'{"schema":')
+    if missing in ("index", "both"):
+        store._index_path().unlink()
+    if missing in ("outcome", "both"):
+        store.outcome_store.path.unlink()
+        assert not store.outcome_store.path.with_suffix(".json.bak").exists()
+    before = footprint(root)
+    uri = "/api/conversations/" + cid
+    for method, path, data in [
+        ("get", uri, None), ("patch", uri, {"title": "Synthetic change"}),
+        ("post", uri + "/task-state", {"expected_revision": 0, "outstanding_steps": ["Synthetic step"]}),
+        ("post", uri + "/checkpoint", {}),
+        ("post", "/api/chat", {"message": "Synthetic note", "conversation_id": cid, "use_local_model": True}),
+    ]:
+        kwargs = {"headers": auth}
+        if data is not None:
+            kwargs["json"] = data
+        result = getattr(client, method)(path, **kwargs)
+        assert 400 <= result.status_code < 500 and result.get_json()["success"] is False
+        assert "reconciliation" in result.get_json()["error"]
+        assert footprint(root) == before and not calls
+    with pytest.raises(ContinuityError, match="reconciliation"):
+        ConversationStore(resolve_conversation_root(root))
+    assert footprint(root) == before
+
+
+def test_fresh_store_backup_and_custom_outcome_policy(tmp_path):
+    root = resolve_conversation_root(tmp_path / "fresh")
+    store = ConversationStore(root)
+    assert store.list_conversations() == []
+    cid = store.create(objective="Synthetic goal")["conversation_id"]
+    feedback = store.outcome_store.path
+    backup = feedback.with_suffix(".json.bak")
+    feedback.rename(backup)
+    before = footprint(tmp_path)
+    reopened = ConversationStore(root)
+    assert reopened.get(cid)["conversation_id"] == cid
+    assert footprint(tmp_path) == before and not feedback.exists()
+    # Supplied outcome store must not initialize or require default feedback.
+    backup.unlink()
+    marker = object()
+    before = footprint(tmp_path)
+    custom = ConversationStore(root, outcome_store=marker)
+    assert custom.outcome_store is marker and custom.get(cid)["conversation_id"] == cid
+    assert footprint(tmp_path) == before
+
+
+@pytest.mark.parametrize("which", ["record", "checkpoint"])
+def test_operator_pair_preflight_refuses_invalid_final_payload(tmp_path, monkeypatch, which):
+    store = ConversationStore(resolve_conversation_root(tmp_path))
+    cid = store.create(objective="Synthetic goal")["conversation_id"]
+    store.write_checkpoint(cid, reason="operator")
+    before = footprint(tmp_path)
+    original = store._fit_checkpoint_unlocked
+    def inject(record, checkpoint):
+        original(record, checkpoint)
+        (record if which == "record" else checkpoint)["synthetic_extension"] = {"bad": float("inf")}
+    monkeypatch.setattr(store, "_fit_checkpoint_unlocked", inject)
+    with pytest.raises(ContinuityError):
+        store.commit_operator_task_state(cid, expected_revision=1, outstanding_steps=["Synthetic step"])
+    assert footprint(tmp_path) == before
+
+
+@pytest.mark.parametrize("kind", ["duplicate-escaped", "-1e309", "identity", "deep-duplicate"])
+def test_corrupt_record_extended_routes_no_transport(panel_session, kind):
+    root, panel, client, auth, cid, calls = panel_session
+    store = panel._conversation_store()
+    rec = store.get(cid)
+    other = store.create(objective="Synthetic other")
+    if kind == "deep-duplicate":
+        raw = (json.dumps(rec)[:-1] + ',"extra":{"a":[{"nested":{"d":1,"d":2}}]}}').encode()
+    else:
+        raw = corrupt(rec, other, kind)
+    store._conv_path(cid).write_bytes(raw)
+    before = footprint(root)
+    uri = "/api/conversations/" + cid
+    step = "step_0123456789ab"
+    step_uri = uri + "/task-steps/" + step
+    for route, data in [
+        (uri + "/resume", {}), (step_uri + "/complete", {"expected_revision": 0}),
+        (step_uri + "/reopen", {"expected_revision": 0}),
+        (step_uri + "/bind", {"expected_revision": 0, "capability": "calculator.labor", "arguments": {}}),
+        (step_uri + "/execute", {"expected_revision": 0, "authorize_calculator": True}),
+        ("/api/composition/propose-replan", {"conversation_id": cid, "step_id": step}),
+        (step_uri + "/execute", {"expected_revision": 0, "authorize_compose_synthesize": True}),
+    ]:
+        result = client.post(route, headers=auth, json=data)
+        assert 400 <= result.status_code < 500 and result.get_json()["success"] is False
+        assert footprint(root) == before and not calls

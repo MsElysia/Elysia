@@ -648,6 +648,21 @@ CONTROL_PANEL_TEMPLATE = """
                                         <button type="button" onclick="rankCapabilitiesForGoal()">Show recommendations</button>
                                         <button type="button" onclick="applyValidatedPlanToTaskState()">Apply validated steps to task state</button>
                                     </div>
+                                    <div style="margin-bottom: 8px;">
+                                        <button type="button" id="plan-review-preview-run" onclick="proposeCapabilityPlan(false, true)">Preview review prompts (no extra calls)</button>
+                                        <button type="button" id="plan-review-run" onclick="proposeCapabilityPlan(true, true)">Propose and review locally</button>
+                                        <label for="plan-review-checker">Checker</label>
+                                        <select id="plan-review-checker"><option value="">Configured planner (same model)</option></select>
+                                        <button type="button" id="plan-review-list" onclick="loadPlanCheckers()">List installed models</button>
+                                        <div id="plan-review-result" style="white-space: pre-wrap; font-size: 12px;"></div>
+                                        <details id="plan-review-preview" hidden>
+                                            <summary>Inspect both local review prompts</summary>
+                                            <label for="plan-order-prompt">Sequencing prompt</label>
+                                            <textarea id="plan-order-prompt" readonly rows="5" style="width:100%"></textarea>
+                                            <label for="plan-check-prompt">Verification prompt</label>
+                                            <textarea id="plan-check-prompt" readonly rows="5" style="width:100%"></textarea>
+                                        </details>
+                                    </div>
                                     <div id="plan-ranking-view" style="font-size: 12px; margin-bottom: 8px; white-space: pre-wrap;"></div>
                                     <div id="plan-validated-view" style="font-size: 12px; margin-bottom: 8px; max-height: 220px; overflow: auto; white-space: pre-wrap; background: #0f172a; padding: 8px; border-radius: 6px;"></div>
                                     <p style="font-size: 12px; margin: 6px 0;">Selected step for evaluate/replan: <code id="plan-selected-step">none</code></p>
@@ -3513,7 +3528,92 @@ CONTROL_PANEL_TEMPLATE = """
             if (el) el.textContent = msg || '';
         };
 
-        window._discardPlan = function() {
+        window._checkerRequestGeneration = 0;
+        window._reviewRequest = null;
+        window._clearPlanReview = function(keepChecker) {
+            ++window._checkerRequestGeneration;
+            window._reviewRequest = null;
+            var preview = document.getElementById('plan-review-preview');
+            if (preview) { preview.hidden = true; preview.open = false; }
+            ['plan-order-prompt', 'plan-check-prompt'].forEach(function(id) {
+                var el = document.getElementById(id);
+                if (el) el.value = '';
+            });
+            var result = document.getElementById('plan-review-result');
+            if (result) result.textContent = '';
+            ['plan-review-run', 'plan-review-preview-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                var el = document.getElementById(id);
+                if (el) el.disabled = false;
+            });
+            var select = document.getElementById('plan-review-checker');
+            if (!keepChecker && select) {
+                if (select.options) select.options.length = 1;
+                select.value = '';
+            }
+        };
+        window.loadPlanCheckers = function() {
+            if (window._reviewRequest || window._chatNavigationPending) return;
+            var token = ++window._checkerRequestGeneration;
+            var generation = window._taskStateLoadGeneration;
+            var recommendation = window._recommendationGeneration;
+            var id = window._currentTaskConversation();
+            var goal = (document.getElementById('plan-goal-input') || {}).value;
+            var snap = window._taskStateSnapshot;
+            var revision = (document.getElementById('task-state-expected-revision') || {}).value;
+            var current = function() {
+                return token === window._checkerRequestGeneration && !window._chatNavigationPending &&
+                    generation === window._taskStateLoadGeneration && recommendation === window._recommendationGeneration &&
+                    id === window._currentTaskConversation() && snap === window._taskStateSnapshot &&
+                    revision === (document.getElementById('task-state-expected-revision') || {}).value &&
+                    goal === (document.getElementById('plan-goal-input') || {}).value;
+            };
+            var select = document.getElementById('plan-review-checker');
+            var button = document.getElementById('plan-review-list');
+            if (!select || !select.options) return;
+            select.options.length = 1;
+            select.value = '';
+            if (button) button.disabled = true;
+            containedWorkflowFetch('/api/local-model/capabilities')
+                .then(function(r) { return r.json(); })
+                .then(function(data) {
+                    if (!current()) return;
+                    var model = data.local_model || {};
+                    if (!data.ok || !Array.isArray(model.installed_models)) return;
+                    Array.from(new Set(model.installed_models)).forEach(function(name) {
+                        if (typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/.test(name) &&
+                            name.indexOf('://') === -1 && !/cloud/i.test(name)) {
+                            select.add(new Option(name, name));
+                        }
+                    });
+                })
+                .catch(function() {})
+                .finally(function() { if (current() && button) button.disabled = false; });
+        };
+        window._displayPlanReview = function(data) {
+            var result = document.getElementById('plan-review-result');
+            var preview = document.getElementById('plan-review-preview');
+            var drafts = data.review_previews;
+            if (preview && drafts && drafts.sequencing && drafts.verification) {
+                document.getElementById('plan-order-prompt').value = drafts.sequencing.text;
+                document.getElementById('plan-check-prompt').value = drafts.verification.text;
+                preview.hidden = false;
+            }
+            if (!result || !data.review_status) return;
+            var lines = ['Advisory only. Review status: ' + data.review_status + '; additional calls: ' + data.review_calls];
+            var review = data.local_review;
+            if (review) {
+                if (review.same_model_name) lines.push('Same model repeated; not independent model confirmation.');
+                else lines.push('Different names may share weights; independent verification is not established.');
+                ['sequencing', 'verification'].forEach(function(role) {
+                    var entry = review[role];
+                    if (entry) lines.push(role + ': ' + entry.status + (entry.advice ? ' — ' + entry.advice : ''));
+                });
+            }
+            result.textContent = lines.join('\\n');
+        };
+
+        window._discardPlan = function(keepChecker) {
+            window._clearPlanReview(keepChecker === true);
             window._planOwner = null;
             window._planValidated = null;
             window._invalidateRecommendation();
@@ -3535,6 +3635,8 @@ CONTROL_PANEL_TEMPLATE = """
             return snap && snap.generation === owner.generation && snap.conversationId === owner.id &&
                 Number.isSafeInteger(owner.revision) && owner.revision >= 0 &&
                 snap.revision === owner.revision && snap.completionCondition === owner.completionCondition &&
+                (owner.constraints === undefined || owner.constraints === JSON.stringify(snap.constraints || [])) &&
+                (owner.objective === undefined || owner.objective === snap.objective) &&
                 String(owner.revision) === (document.getElementById('task-state-expected-revision') || {}).value;
         };
 
@@ -3547,7 +3649,9 @@ CONTROL_PANEL_TEMPLATE = """
             window._planStatus('Selected step ' + (window._selectedPlanStepId || 'none') + ' for evaluate/replan.');
         };
 
-        window.proposeCapabilityPlan = function() {
+        window.proposeCapabilityPlan = function(runReview, previewReview) {
+            if (window._reviewRequest) return;
+            var checker = (document.getElementById('plan-review-checker') || {}).value;
             var goalEl = document.getElementById('plan-goal-input');
             var objEl = document.getElementById('task-state-objective');
             var goal = ((goalEl && goalEl.value) || (objEl && objEl.textContent) || '').trim();
@@ -3557,13 +3661,15 @@ CONTROL_PANEL_TEMPLATE = """
                 window._planStatus('Enter a goal before proposing a plan.');
                 return;
             }
-            window._discardPlan();
+            window._discardPlan(true);
             var previewGeneration = window._recommendationGeneration;
             var snapshot = window._taskStateSnapshot;
             var owner = window._planOwner = {
                 id: window._currentTaskConversation(), goal: goal, generation: window._taskStateLoadGeneration,
                 revision: snapshot && snapshot.revision,
-                completionCondition: snapshot && snapshot.completionCondition
+                completionCondition: snapshot && snapshot.completionCondition,
+                objective: snapshot && snapshot.objective,
+                constraints: snapshot && JSON.stringify(snapshot.constraints || [])
             };
             var current = function() {
                 return previewGeneration === window._recommendationGeneration && window._planIsCurrent(owner);
@@ -3576,7 +3682,23 @@ CONTROL_PANEL_TEMPLATE = """
             if (owner.id) {
                 body.conversation_id = owner.id;
                 body.constraints = snapshot.constraints || [];
+                if (runReview === true || previewReview === true) {
+                    body.expected_revision = owner.revision;
+                    body.completion_condition = owner.completionCondition;
+                }
             }
+            if (runReview === true) {
+                body.run_local_reviews = true;
+                if (checker) body.checker_model = checker;
+            }
+            if (runReview === true || previewReview === true) {
+                window._reviewRequest = owner;
+                ['plan-review-run', 'plan-review-preview-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                    var el = document.getElementById(id);
+                    if (el) el.disabled = true;
+                });
+            }
+            if (previewReview === true) body.preview_review_prompts = true;
             window._planStatus('Proposing plan via local model (not an execution grant)...');
             if (view) view.textContent = 'Working...';
             containedWorkflowFetch('/api/composition/propose', {
@@ -3595,6 +3717,7 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     window._planValidated = data.validated || null;
+                    window._displayPlanReview(data);
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
                     lines.push('Executable: ' + String((data.validated || {}).executable === true));
@@ -3632,6 +3755,14 @@ CONTROL_PANEL_TEMPLATE = """
                 })
                 .catch(function(err) {
                     if (current()) window._planStatus('Propose failed: ' + err);
+                })
+                .finally(function() {
+                    if (window._reviewRequest !== owner) return;
+                    window._reviewRequest = null;
+                    ['plan-review-run', 'plan-review-preview-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                        var el = document.getElementById(id);
+                        if (el) el.disabled = false;
+                    });
                 });
         };
 
@@ -6041,6 +6172,8 @@ class UIControlPanel:
             if denial is not None:
                 return denial
             data = request.get_json(silent=True) or {}
+            if type(data) is not dict:
+                return jsonify({"success": False, "error": "invalid_plan_request"}), 400
             goal = str(data.get("goal") or "").strip()
             if not goal:
                 return jsonify({"success": False, "error": "goal required"}), 400
@@ -6058,15 +6191,64 @@ class UIControlPanel:
                 configured_local_model_name,
             )
 
+            import json
+            from contextlib import contextmanager
+            from project_guardian.local_plan_review import PlanReviewStale, review_local_plan
+            from project_guardian.prompts.plan_review import plan_review_previews
+
+            review_flags = ("run_local_reviews", "preview_review_prompts")
+            checker = data.get("checker_model")
+            run_review = data.get("run_local_reviews") is True
+            preview_review = data.get("preview_review_prompts") is True
+            opted_in = run_review or preview_review
+            attempts = []
+            planner = None
+
+            def planner_calls():
+                return int(planner is not None and planner.last_generation_attempted)
+
+            def rejected(error, status=400):
+                return jsonify({"success": False, "error": error,
+                                "review_status": "invalid_options" if status == 400 else "unavailable",
+                                "review_calls": len(attempts), "planner_calls": planner_calls(),
+                                "authorization_granted": False}), status
+            def stale():
+                body = {"success": False, "error": "plan_task_state_stale",
+                        "authorization_granted": False}
+                if opted_in:
+                    body.update(review_status="stale", review_calls=len(attempts),
+                                planner_calls=planner_calls())
+                return jsonify(body), 409
+
+            if opted_in and (type(data.get("goal")) is not str
+                    or ("conversation_id" in data and (
+                        type(data["conversation_id"]) is not str or not data["conversation_id"]))):
+                return rejected("invalid_plan_review_options")
+
+            record = checkpoint = store = None
+            cid = None
             try:
                 goal = checked_plan_goal(goal)
                 constraints = checked_plan_constraints(data.get("constraints"))
                 if data.get("conversation_id"):
                     from project_guardian.conversation_continuity import ContinuityError
                     try:
-                        record = self._conversation_store().get(str(data["conversation_id"]))
+                        cid = str(data["conversation_id"])
+                        store = self._conversation_store()
+                        if opted_in:
+                            with store._lock:
+                                record, checkpoint = store._observe_plan_review_unlocked(cid)
+                        else:
+                            # Keep ordinary proposal's existing record-only path.
+                            record = store.get(cid)
                     except ContinuityError as exc:
+                        if opted_in:
+                            return stale()
                         return jsonify({"success": False, "error": str(exc)}), 400
+                    except (ValueError, OSError, RecursionError):
+                        if opted_in:
+                            return stale()
+                        raise
                     if (record.get("objective") or "").strip() != goal:
                         raise CompositionError("Goal must match the active conversation objective; start a new conversation for a different goal.")
                     stored_constraints = checked_plan_constraints(record.get("constraints"))
@@ -6075,38 +6257,92 @@ class UIControlPanel:
                     constraints = stored_constraints
             except CompositionError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 400
-            # Independent review/preview is not integrated into this route.
-            # Never silently downgrade an explicit opt-in to an ordinary plan
-            # or let a caller-selected checker imply an additional model call.
-            review_flags = ("run_local_reviews", "preview_review_prompts")
-            checker = data.get("checker_model")
             if (any(name in data and type(data[name]) is not bool for name in review_flags)
-                    or (checker is not None and not isinstance(checker, str))):
-                return jsonify({
-                    "success": False,
-                    "error": "invalid_plan_review_options",
-                    "detail": "Review flags must be booleans and checker_model must be a string or null.",
-                    "review_status": "invalid_options",
-                    "review_calls": 0,
-                    "authorization_granted": False,
-                }), 400
-            if any(data.get(name) is True for name in review_flags) or (checker and checker.strip()):
-                return jsonify({
-                    "success": False,
-                    "error": "local_plan_review_unsupported",
-                    "detail": "Independent local plan review and review prompt previews are not available. "
-                              "Retry without review options for an ordinary single-model proposal.",
-                    "review_status": "unsupported",
-                    "review_calls": 0,
-                    "authorization_granted": False,
-                }), 400
+                    or (checker is not None and (type(checker) is not str or not run_review
+                                                 or not checker.strip() or "://" in checker))):
+                return rejected("invalid_plan_review_options")
+
+            if opted_in and cid is not None:
+                revision = data.get("expected_revision")
+                if (type(data.get("goal")) is not str
+                        or type(data.get("constraints")) is not list
+                        or type(revision) is not int or revision < 0
+                        or revision != record["checkpoint_revision"]
+                        or type(data.get("completion_condition")) is not str
+                        or data["completion_condition"] != record["completion_condition"]):
+                    return stale()
+
+            @contextmanager
+            def task_guard():
+                if not opted_in or cid is None:
+                    yield
+                    return
+                with store._lock:
+                    try:
+                        disk_record, disk_checkpoint = store._observe_plan_review_unlocked(cid)
+                        # JSON equality is typed: unlike Python mapping equality,
+                        # it does not alias True/1 or 1.0/1 in observed snapshots.
+                        current = (
+                            json.dumps(disk_record, sort_keys=True) == json.dumps(record, sort_keys=True)
+                            and json.dumps(disk_checkpoint, sort_keys=True) == json.dumps(checkpoint, sort_keys=True)
+                        )
+                    except (ValueError, OSError, RecursionError, TypeError):
+                        current = False
+                    if not current:
+                        raise PlanReviewStale("task state changed")
+                    yield
+
+            def check_catalog(_models):
+                with task_guard():
+                    pass
+
+            # Re-read under the same guard used for generation sends, before
+            # checker metadata or planning. Do not hold the lock over HTTP.
+            if opted_in:
+                try:
+                    with task_guard():
+                        pass
+                except PlanReviewStale:
+                    return stale()
+
             capabilities = list_composable_capabilities()
             model_name = configured_local_model_name()
             if not model_name:
+                if opted_in:
+                    return rejected("local_model_not_configured", 503)
                 return jsonify({
                     "success": False,
                     "error": "local_model_not_configured",
                 }), 503
+            if checker is not None:
+                try:
+                    target = LocalOllama(checker)
+                except ValueError:
+                    return rejected("invalid_plan_review_options")
+                try:
+                    with task_guard():
+                        pass
+                    installed = target.installed_models()
+                    with task_guard():
+                        pass
+                    if checker not in installed:
+                        return rejected("local_checker_not_installed")
+                    info = target._request("POST", "/api/show", {"model": checker})
+                    with task_guard():
+                        pass
+                    if (info.get("remote_model") or info.get("remote_host")
+                            or type(info.get("model_info")) is not dict
+                            or not info["model_info"].get("general.architecture")):
+                        return rejected("local_checker_not_verified")
+                except PlanReviewStale:
+                    return stale()
+                except Exception:
+                    try:
+                        with task_guard():
+                            pass
+                    except PlanReviewStale:
+                        return stale()
+                    return rejected("local_checker_unavailable", 503)
             outcome_store = None
             task_class = (
                 str(data["task_class"]).strip()[:80]
@@ -6147,25 +6383,53 @@ class UIControlPanel:
                     + "\n"
                 )
             try:
-                raw = LocalOllama(model_name).generate(
+                with task_guard():
+                    pass
+                planner = LocalOllama(model_name)
+                if opted_in:
+                    planner.generation_guard = task_guard
+                    planner.catalog_guard = check_catalog
+                raw = planner.generate(
                     [{"role": "user", "content": prompt}],
                     json_mode=True,
                 )
+                with task_guard():
+                    pass
+            except PlanReviewStale:
+                return stale()
             except Exception as exc:
+                if opted_in:
+                    try:
+                        with task_guard():
+                            pass
+                    except PlanReviewStale:
+                        return stale()
+                if opted_in:
+                    return rejected("model_generate_failed", 503)
                 logger.error("Composition propose failed: %s", exc)
                 return jsonify({
                     "success": False,
                     "error": "model_generate_failed",
                     "detail": str(exc)[:200],
                 }), 503
+            def plan_failure(body):
+                try:
+                    with task_guard():
+                        if opted_in:
+                            body.update(review_status="unavailable", review_calls=0,
+                                        planner_calls=planner_calls(), authorization_granted=False)
+                        return jsonify(body), 422
+                except PlanReviewStale:
+                    return stale()
+
             proposed = parse_model_plan_json(raw)
             if proposed is None:
-                return jsonify({
+                return plan_failure({
                     "success": False,
                     "error": "unparseable_plan",
                     "raw_excerpt": (raw or "")[:400],
                     "note": "Model output is not trusted until validated.",
-                }), 422
+                })
             try:
                 validated = validate_proposed_plan(
                     proposed,
@@ -6177,14 +6441,14 @@ class UIControlPanel:
                     constraints=constraints,
                 )
             except CompositionError as exc:
-                return jsonify({
+                return plan_failure({
                     "success": False,
                     "error": "plan_validation_failed",
                     "detail": str(exc),
                     "proposed": proposed,
                     "note": "Model proposals are not trusted until validated.",
-                }), 422
-            return jsonify({
+                })
+            result = {
                 "success": True,
                 "goal": goal,
                 "proposed": proposed,
@@ -6202,7 +6466,22 @@ class UIControlPanel:
                     "Each step still requires request-scoped authorization. "
                     "Outcome history cannot authorize tools."
                 ),
-            })
+            }
+            try:
+                if run_review:
+                    result.update(review_local_plan(proposed, validated, model_name, checker or model_name,
+                                                    guard=task_guard, attempts=attempts))
+                    result.update(review_status=result["local_review"]["status"], review_calls=len(attempts))
+                elif preview_review:
+                    drafts = plan_review_previews(proposed, validated)
+                    result.update(review_previews=drafts, review_status="preview" if drafts else "unsupported",
+                                  review_calls=0)
+                with task_guard():
+                    if opted_in:
+                        result["planner_calls"] = planner_calls()
+                    return jsonify(result)
+            except PlanReviewStale:
+                return stale()
 
         @self.app.route('/api/composition/evaluate-step', methods=['POST'])
         def api_composition_evaluate_step():

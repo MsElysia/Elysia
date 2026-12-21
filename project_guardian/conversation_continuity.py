@@ -1394,6 +1394,34 @@ class ConversationStore:
         data = _decode_checkpoint_json(path.read_text(encoding="utf-8"))
         return self._admit_checkpoint(data, conversation_id)
 
+    def _observe_plan_review_unlocked(self, conversation_id: str):
+        """Read a bound review snapshot under the caller's existing store lock.
+
+        Unlike record-only recovery, a positive revision requires a strictly
+        admitted checkpoint. A missing file is legitimate only at revision zero.
+        """
+        record = self._load_unlocked(conversation_id)
+        revision = record.get("checkpoint_revision")
+        if (type(revision) is not int or revision < 0
+                or type(record.get("objective")) is not str
+                or type(record.get("completion_condition")) is not str
+                or type(record.get("constraints")) is not list
+                or any(type(item) is not str for item in record["constraints"])):
+            raise ContinuityError("plan task state unavailable")
+        path = self._checkpoint_path(conversation_id)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if revision == 0:
+                return record, None
+            raise ContinuityError("plan task state unavailable")
+        checkpoint = self._get_checkpoint_unlocked(conversation_id)
+        if (revision == 0 or checkpoint is None
+                or type(checkpoint.get("revision")) is not int
+                or checkpoint["revision"] != revision):
+            raise ContinuityError("plan task state unavailable")
+        return record, checkpoint
+
     @staticmethod
     def _admit_checkpoint(data: Any, conversation_id: str) -> Dict[str, Any]:
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_CHECKPOINT:

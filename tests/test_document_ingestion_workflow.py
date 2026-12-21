@@ -1197,3 +1197,171 @@ def test_association_transport_refusal_controls(tmp_path, monkeypatch, variant):
     assert response.status_code == (401 if variant == 'unauthorized-file' else 400)
     assert not response.get_json()['success'] and 'document' not in response.get_json()
     assert not calls and snapshot(tmp_path) == before
+
+
+# The transport decoder must reject ambiguity before the existing importer
+# sees a dict: the authoritative association cannot be repaired by retagging.
+_APPROVAL_DECODE_ERROR = 'Malformed document approval JSON'
+
+
+def _ambiguous_approval(raw, key, order):
+    good = json.dumps(_doc_approval(raw))
+    original = {
+        'preview_sha256': hashlib.sha256(raw).hexdigest(),
+        'links': [_DOC_LINK],
+        **_DOC_LINK,
+    }[key]
+    competing = {
+        'preview_sha256': '0' * 64,
+        'links': [{'concept': '#private_synthetic_marker', 'aliases': ['other phrase'],
+                   'state': 'selected_existing'}],
+        'concept': '#private_synthetic_marker',
+        'aliases': ['private synthetic marker'],
+        'state': 'candidate_proposed',
+    }[key]
+    member = json.dumps(key) + ': ' + json.dumps(original)
+    assert good.count(member) == 1
+    escaped_key = '"\\u%04x%s"' % (ord(key[0]), key[1:])
+    if order == 'identical':
+        replacement = member + ', ' + member
+    elif order == 'escaped':
+        replacement = escaped_key + ': ' + json.dumps(competing) + ', ' + member
+    else:
+        alternative = json.dumps(key) + ': ' + json.dumps(competing)
+        replacement = (alternative + ', ' + member if order == 'conflict-first'
+                       else member + ', ' + alternative)
+    return good.replace(member, replacement, 1)
+
+
+def _reject_approval_decode(panel, tmp_path, monkeypatch, raw, fields, *, expected=_APPROVAL_DECODE_ERROR):
+    from test_conversation_store_containment import snapshot
+    before = snapshot(tmp_path)
+    calls = []
+    def observed(label, fn):
+        def invoke(*args, **kwargs):
+            calls.append(label)
+            return fn(*args, **kwargs)
+        return invoke
+    with monkeypatch.context() as m:
+        m.setattr(panel, '_runtime_memory_core', observed('runtime', panel._runtime_memory_core))
+        for method in ('__init__', 'import_bytes', '_extract_upload'):
+            m.setattr(DocumentLibrary, method, observed(method, getattr(DocumentLibrary, method)))
+        result = _reviewed_upload(panel, raw, 'private-synthetic-marker.txt', fields)
+    assert result.status_code == 400, result.get_json()
+    assert result.get_json() == {'success': False, 'error': expected}
+    for secret in (hashlib.sha256(raw).hexdigest(), raw.decode(), 'private-synthetic-marker',
+                   'private synthetic marker', 'private_synthetic_marker', str(tmp_path)):
+        assert secret not in result.get_data(as_text=True)
+    assert not calls
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize('existing', [False, True], ids=['fresh', 'existing-other-source'])
+@pytest.mark.parametrize('key', ['preview_sha256', 'links', 'concept', 'aliases', 'state'])
+@pytest.mark.parametrize('order', ['conflict-first', 'conflict-last', 'identical', 'escaped'])
+def test_approval_duplicate_json_keys_refused_before_acquisition(tmp_path, monkeypatch, existing, key, order):
+    from test_conversation_store_containment import snapshot
+    path = tmp_path / 'memory.json'
+    panel = _panel(_memory(path), config={'contained_startup': True})
+    raw = _DOC_TEXT.encode()
+    if existing:
+        ordinary = _reviewed_upload(panel, _OTHER_RAW, 'other.txt')
+        assert ordinary.status_code == 200
+        other_receipt = ordinary.get_json()['document']
+    preview = panel.app.test_client().post('/api/documents/preview', headers=_auth(panel),
+                                          data={'file': (io.BytesIO(raw), 'decision.txt')})
+    assert preview.status_code == 200
+    sha = preview.get_json()['preview']['sha256']
+    assert sha == hashlib.sha256(raw).hexdigest()
+    ambiguous = _ambiguous_approval(raw, key, order)
+    if order != 'conflict-last':
+        assert json.loads(ambiguous) == _doc_approval(raw)  # exact original last-wins defect
+    _reject_approval_decode(panel, tmp_path, monkeypatch, raw,
+                            [(_REVIEWED_FIELD, sha), (_DOC_FIELD, ambiguous)])
+    # A rejected first request must not consume the source. The same proper
+    # approval succeeds after a fresh panel and is authoritative on reopen.
+    reopened = _panel(_memory(path), config={'contained_startup': True})
+    library = DocumentLibrary(reopened._runtime_memory_core())
+    receipts = library.receipts()
+    assert {r['source_id'] for r in receipts} == ({other_receipt['source_id']} if existing else set())
+    assert not list(library.root.glob('doc_' + sha + '*'))
+    _assert_both_queries_empty(reopened)
+    proper = [(_REVIEWED_FIELD, sha), (_DOC_FIELD, json.dumps(_doc_approval(raw)))]
+    res = _reviewed_upload(reopened, raw, 'decision.txt', proper)
+    assert res.status_code == 200, res.get_json()
+    receipt = res.get_json()['document']
+    _assert_approved_receipt(receipt, raw)
+    after = _panel(_memory(path), config={'contained_startup': True})
+    persisted_lib = DocumentLibrary(after._runtime_memory_core())
+    persisted = {r['source_id']: r for r in persisted_lib.receipts()}
+    assert len(persisted) == (2 if existing else 1)
+    assert persisted[receipt['source_id']][_DOC_FIELD] == receipt[_DOC_FIELD]
+    assert (persisted_lib.root / receipt['managed_copy']).read_bytes() == raw
+    if existing:
+        assert persisted[other_receipt['source_id']]['sha256'] == other_receipt['sha256']
+        assert _DOC_FIELD not in persisted[other_receipt['source_id']]
+    _assert_doc_row(build_context_from_adapter(after._restricted_adapter(), _DOC_ALIAS_QUERY, {}),
+                    raw, 'decision.txt', approved=True)
+    stable = snapshot(tmp_path)
+    assert _reviewed_upload(after, raw, 'decision.txt', proper).status_code == 400
+    assert snapshot(tmp_path) == stable
+
+
+@pytest.mark.parametrize('fault', ['discarded-object', 'discarded-array', 'nested-extra',
+                                   'truncated', 'trailing-data', 'empty', 'whitespace',
+                                   'bad-control', 'null', 'array', 'scalar', 'nan', 'infinity',
+                                   'negative-infinity', 'too-deep', 'multiple-form'])
+def test_approval_malformed_json_and_form_values_refused_before_acquisition(tmp_path, monkeypatch, fault):
+    panel = _panel(_memory(tmp_path / 'memory.json'), config={'contained_startup': True})
+    raw = _DOC_TEXT.encode()
+    good = json.dumps(_doc_approval(raw))
+    values = {
+        'discarded-object': '{"links":{"private_synthetic_marker":1,"private_synthetic_marker":2},' + good[1:],
+        'discarded-array': '{"links":[[{"private_synthetic_marker":1,"private_synthetic_marker":2}]],' + good[1:],
+        'nested-extra': '{"extra":[{"private_synthetic_marker":1,"private_synthetic_marker":2}],' + good[1:],
+        'truncated': good[:-1],
+        'trailing-data': good + ' private synthetic marker',
+        'empty': '', 'whitespace': ' \r\n ', 'bad-control': '{"private synthetic marker":"\x00"}',
+        'null': 'null', 'array': '[]', 'scalar': '"private synthetic marker"',
+        'nan': '{"links":NaN,"preview_sha256":"' + hashlib.sha256(raw).hexdigest() + '"}',
+        'infinity': '{"links":Infinity,"preview_sha256":"' + hashlib.sha256(raw).hexdigest() + '"}',
+        'negative-infinity': '{"links":-Infinity,"preview_sha256":"' + hashlib.sha256(raw).hexdigest() + '"}',
+        'too-deep': '[' * 1500 + '0' + ']' * 1500,
+        'multiple-form': good,
+    }
+    fields = [(_REVIEWED_FIELD, hashlib.sha256(raw).hexdigest()), (_DOC_FIELD, values[fault])]
+    if fault == 'multiple-form':
+        fields.append((_DOC_FIELD, good))
+    expected = 'Exactly one document approval is allowed' if fault == 'multiple-form' else _APPROVAL_DECODE_ERROR
+    _reject_approval_decode(panel, tmp_path, monkeypatch, raw, fields, expected=expected)
+
+
+@pytest.mark.parametrize('reviewed', [True, False], ids=['reviewed', 'legacy'])
+def test_approval_unique_escaped_json_keys_and_values_preserved(tmp_path, reviewed):
+    path = tmp_path / 'memory.json'
+    panel = _panel(_memory(path), config={'contained_startup': True})
+    raw = _DOC_TEXT.encode()
+    good = json.dumps(_doc_approval(raw))
+    # Unique literal escaped keys and values are equivalent, not ambiguity.
+    encoded = good.replace('"preview_sha256"', r'"\u0070review_sha256"').replace(
+        '"aliases"', r'"\u0061liases"').replace('"coating"', r'"co\u0061ting"')
+    assert encoded != good and json.loads(encoded) == _doc_approval(raw)
+    fields = [(_DOC_FIELD, encoded)]
+    if reviewed:
+        fields.append((_REVIEWED_FIELD, hashlib.sha256(raw).hexdigest()))
+    response = _reviewed_upload(panel, raw, 'decision.txt', fields)
+    assert response.status_code == 200, response.get_json()
+    receipt = response.get_json()['document']
+    _assert_approved_receipt(receipt, raw)
+    reopened = _panel(_memory(path), config={'contained_startup': True})
+    library = DocumentLibrary(reopened._runtime_memory_core())
+    assert library.receipts()[0][_DOC_FIELD] == receipt[_DOC_FIELD]
+    _assert_doc_row(build_context_from_adapter(reopened._restricted_adapter(), _DOC_ALIAS_QUERY, {}),
+                    raw, 'decision.txt', approved=True)
+
+
+def test_legacy_ambiguous_approval_refused_before_acquisition(tmp_path, monkeypatch):
+    panel = _panel(_memory(tmp_path / 'memory.json'), config={'contained_startup': True})
+    raw = _DOC_TEXT.encode()
+    _reject_approval_decode(panel, tmp_path, monkeypatch, raw,
+                            [(_DOC_FIELD, _ambiguous_approval(raw, 'aliases', 'identical'))])

@@ -5972,15 +5972,28 @@ class UIControlPanel:
                     raw = upload.stream.read(MAX_BYTES + 1)
                     if reviewed and digest(raw) != reviewed[0]:
                         raise ImportFailure('Upload does not match reviewed preview')
-                    library = DocumentLibrary(self._runtime_memory_core())
                     if approvals:
                         if len(approvals) != 1:
                             raise ImportFailure('Exactly one document approval is allowed')
                         try:
                             import json
-                            approval = json.loads(approvals[0])
-                        except (ValueError, TypeError) as exc:
+                            from project_guardian.local_memory_chat import _unique_json_object
+
+                            def reject_constant(_value):
+                                raise ValueError('Invalid JSON constant')
+
+                            # Decode the submitted approval once, rejecting competing
+                            # members at every object depth before acquiring memory.
+                            approval = json.loads(
+                                approvals[0], object_pairs_hook=_unique_json_object,
+                                parse_constant=reject_constant,
+                            )
+                            if type(approval) is not dict:
+                                raise ValueError('Expected JSON object')
+                        except (ValueError, TypeError, RecursionError) as exc:
                             raise ImportFailure('Malformed document approval JSON') from exc
+                    library = DocumentLibrary(self._runtime_memory_core())
+                    if approvals:
                         receipt = library.import_bytes(
                             upload.filename, raw, approval=approval,
                             approving_actor=_DASHBOARD_OPERATOR_IDENTITY,

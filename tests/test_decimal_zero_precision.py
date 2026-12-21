@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import importlib
 import importlib.util
 import sys
 import tempfile
@@ -9,6 +10,7 @@ from pathlib import Path
 
 
 _MODULE_NAME = "structured_field_decimal_zero_test"
+_MISSING = object()
 _SOURCE = (
     Path(__file__).resolve().parents[1]
     / "project_guardian"
@@ -29,11 +31,11 @@ def _load_source(source=_SOURCE, module_name=_MODULE_NAME):
 def _local_memory_chat_stub():
     package_name = "project_guardian"
     child_name = "project_guardian.local_memory_chat"
-    previous_package = sys.modules.get(package_name)
-    previous_child = sys.modules.get(child_name)
-    created_package = previous_package is None
-    package = previous_package or types.ModuleType(package_name)
-    if created_package:
+    previous_package = sys.modules.get(package_name, _MISSING)
+    previous_child = sys.modules.get(child_name, _MISSING)
+    replace_package = previous_package is _MISSING or previous_package is None
+    package = types.ModuleType(package_name) if replace_package else previous_package
+    if replace_package:
         package.__path__ = []
         sys.modules[package_name] = package
     had_attribute = hasattr(package, "local_memory_chat")
@@ -45,7 +47,7 @@ def _local_memory_chat_stub():
     try:
         yield
     finally:
-        if previous_child is None:
+        if previous_child is _MISSING:
             sys.modules.pop(child_name, None)
         else:
             sys.modules[child_name] = previous_child
@@ -56,8 +58,10 @@ def _local_memory_chat_stub():
                 del package.local_memory_chat
             except AttributeError:
                 pass
-        if created_package:
+        if previous_package is _MISSING:
             sys.modules.pop(package_name, None)
+        else:
+            sys.modules[package_name] = previous_package
 
 
 class DecimalZeroPrecisionTests(unittest.TestCase):
@@ -259,6 +263,147 @@ class DecimalZeroPrecisionTests(unittest.TestCase):
             with self.assertRaises(SyntaxError):
                 _load_source(invalid, failure_name)
             self.assertIs(sys.modules.get(failure_name), failure_before)
+
+    def test_stub_restores_all_registry_and_parent_attribute_states(self):
+        package_name = "project_guardian"
+        child_name = "project_guardian.local_memory_chat"
+        outer_package = sys.modules.get(package_name, _MISSING)
+        outer_child = sys.modules.get(child_name, _MISSING)
+
+        def install_registry(name, state, module_name):
+            if state == "absent":
+                sys.modules.pop(name, None)
+                return _MISSING
+            if state == "none":
+                sys.modules[name] = None
+                return None
+            module = types.ModuleType(module_name)
+            sys.modules[name] = module
+            return module
+
+        cases = []
+        for parent_state in ("absent", "none"):
+            for child_state in ("absent", "none", "module"):
+                for raises in (False, True):
+                    cases.append((parent_state, child_state, "unavailable", raises))
+        for child_state in ("absent", "none", "module"):
+            for attribute_state in ("absent", "none", "object"):
+                for raises in (False, True):
+                    cases.append(("module", child_state, attribute_state, raises))
+
+        try:
+            for parent_state, child_state, attribute_state, raises in cases:
+                with self.subTest(
+                    parent=parent_state,
+                    child=child_state,
+                    attribute=attribute_state,
+                    raises=raises,
+                ):
+                    parent = install_registry(
+                        package_name,
+                        parent_state,
+                        package_name,
+                    )
+                    if isinstance(parent, types.ModuleType):
+                        parent.__path__ = []
+                        if attribute_state == "none":
+                            parent.local_memory_chat = None
+                        elif attribute_state == "object":
+                            parent.local_memory_chat = object()
+                    child = install_registry(child_name, child_state, child_name)
+                    parent_present = package_name in sys.modules
+                    child_present = child_name in sys.modules
+                    attribute_present = (
+                        isinstance(parent, types.ModuleType)
+                        and hasattr(parent, "local_memory_chat")
+                    )
+                    attribute = (
+                        parent.local_memory_chat if attribute_present else _MISSING
+                    )
+
+                    try:
+                        with _local_memory_chat_stub():
+                            self.assertIsInstance(
+                                sys.modules[package_name],
+                                types.ModuleType,
+                            )
+                            self.assertIsInstance(
+                                sys.modules[child_name],
+                                types.ModuleType,
+                            )
+                            if raises:
+                                raise RuntimeError("synthetic body failure")
+                    except RuntimeError:
+                        if not raises:
+                            raise
+
+                    self.assertEqual(package_name in sys.modules, parent_present)
+                    if parent_present:
+                        self.assertIs(sys.modules[package_name], parent)
+                    self.assertEqual(child_name in sys.modules, child_present)
+                    if child_present:
+                        self.assertIs(sys.modules[child_name], child)
+                    if isinstance(parent, types.ModuleType):
+                        self.assertEqual(
+                            hasattr(parent, "local_memory_chat"),
+                            attribute_present,
+                        )
+                        if attribute_present:
+                            self.assertIs(parent.local_memory_chat, attribute)
+        finally:
+            if outer_package is _MISSING:
+                sys.modules.pop(package_name, None)
+            else:
+                sys.modules[package_name] = outer_package
+            if outer_child is _MISSING:
+                sys.modules.pop(child_name, None)
+            else:
+                sys.modules[child_name] = outer_child
+
+        self.assertEqual(len(cases), 30)
+
+    def test_stub_nesting_and_none_import_block_survive(self):
+        package_name = "project_guardian"
+        child_name = "project_guardian.local_memory_chat"
+        outer_package = sys.modules.get(package_name, _MISSING)
+        outer_child = sys.modules.get(child_name, _MISSING)
+        try:
+            package = types.ModuleType(package_name)
+            package.__path__ = []
+            initial_attribute = object()
+            initial_child = types.ModuleType(child_name)
+            package.local_memory_chat = initial_attribute
+            sys.modules[package_name] = package
+            sys.modules[child_name] = initial_child
+
+            with _local_memory_chat_stub():
+                outer_stub = sys.modules[child_name]
+                self.assertIs(package.local_memory_chat, outer_stub)
+                with _local_memory_chat_stub():
+                    self.assertIsNot(sys.modules[child_name], outer_stub)
+                self.assertIs(sys.modules[child_name], outer_stub)
+                self.assertIs(package.local_memory_chat, outer_stub)
+            self.assertIs(sys.modules[child_name], initial_child)
+            self.assertIs(package.local_memory_chat, initial_attribute)
+
+            package.local_memory_chat = None
+            sys.modules[child_name] = None
+            with _local_memory_chat_stub():
+                pass
+            self.assertIn(child_name, sys.modules)
+            self.assertIsNone(sys.modules[child_name])
+            self.assertIsNone(package.local_memory_chat)
+            with self.assertRaises(ModuleNotFoundError):
+                importlib.import_module(child_name)
+        finally:
+            if outer_package is _MISSING:
+                sys.modules.pop(package_name, None)
+            else:
+                sys.modules[package_name] = outer_package
+            if outer_child is _MISSING:
+                sys.modules.pop(child_name, None)
+            else:
+                sys.modules[child_name] = outer_child
 
 
 if __name__ == "__main__":

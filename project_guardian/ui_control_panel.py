@@ -8817,6 +8817,7 @@ class UIControlPanel:
         # None is the opt-out for modes without an objective in their prompt.
         # An empty string is still an ordinary chat objective to guard.
         expected_objective = None
+        expected_task_progress = None
         safe_update = {}
 
         def constraint_conflict(exc):
@@ -8935,6 +8936,7 @@ class UIControlPanel:
                 )
                 expected_constraints = tuple(assembled["constraints"])
                 expected_objective = assembled["objective"]
+                expected_task_progress = assembled["_expected_task_progress"]
                 history_fact_refs = assembled["history_fact_refs"]
                 from contextlib import contextmanager, ExitStack
 
@@ -8943,6 +8945,7 @@ class UIControlPanel:
                     with store.chat_constraint_guard(
                         active_conversation_id, expected_constraints,
                         expected_objective=expected_objective,
+                        expected_task_progress=expected_task_progress,
                     ):
                         verify_history_fact_refs(current_facts, history_fact_refs)
                         yield
@@ -9058,7 +9061,8 @@ class UIControlPanel:
             if store is not None and active_conversation_id:
                 try:
                     store.append_message(active_conversation_id, role="user", content=message,
-                                         expected_objective=expected_objective)
+                                         expected_objective=expected_objective,
+                                         expected_task_progress=expected_task_progress)
                 except ConstraintConflict as conflict:
                     return constraint_conflict(conflict)
                 except ContinuityError:
@@ -9094,7 +9098,8 @@ class UIControlPanel:
             try:
                 saved_user = store.append_message(
                     active_conversation_id, role="user", content=message,
-                    expected_constraints=expected_constraints, expected_objective=expected_objective)
+                    expected_constraints=expected_constraints, expected_objective=expected_objective,
+                    expected_task_progress=expected_task_progress)
                 if expected_objective == "":
                     # The guarded first user append can initialize an empty
                     # objective. Carry only its returned value, never a new
@@ -9140,6 +9145,7 @@ class UIControlPanel:
                         source_references=result.get("answer_sources") or [],
                         expected_constraints=expected_constraints,
                         expected_objective=expected_objective,
+                        expected_task_progress=expected_task_progress,
                         commit_guard=evidence_commit_guard if requires_evidence_commit else None,
                     )
             except ConstraintConflict as exc:

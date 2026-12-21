@@ -4644,10 +4644,61 @@ class ConversationStore:
         if current != expected:
             raise ConstraintConflict("Chat objective changed during this request. Refresh and retry.")
 
+    @staticmethod
+    def _operator_task_projection(record):
+        """Authoritative semantic progress, without volatile checkpoint metadata."""
+        ops = record.get("operator_task_state") if isinstance(record.get("operator_task_state"), dict) else {}
+        task_steps = _normalize_task_steps(record.get("task_steps"))
+        return {
+            "source": "operator" if ops.get("locked") else "none",
+            "outstanding_steps": list(record.get("outstanding_steps") or []),
+            "completed_steps": [
+                {
+                    "step_id": s["step_id"],
+                    "description": s["description"],
+                    "completion_source": s.get("completion_source") or "operator",
+                }
+                for s in task_steps
+                if s.get("status") == "completed"
+            ],
+            "pending_steps": [
+                {"step_id": s["step_id"], "description": s["description"],
+                 **({"prerequisite_step_ids": s["prerequisite_step_ids"]}
+                    if s.get("prerequisite_step_ids") else {})}
+                for s in task_steps
+                if s.get("status") == "pending"
+            ],
+            "next_safe_action": record.get("next_safe_action") or "",
+            "advancement_needs_review": bool(record.get("advancement_needs_review")),
+            "authoritative": bool(ops.get("locked")),
+        }
+
+    @classmethod
+    def _chat_task_progress(cls, record, projection=None) -> str:
+        # Use the same semantic projection as assembly, before evidence
+        # withholding/truncation. Include individual operator field locks.
+        ops = record.get("operator_task_state")
+        ops = ops if isinstance(ops, dict) else {}
+        return _canonical({
+            "progress": cls._operator_task_projection(record) if projection is None else projection,
+            "outstanding_locked": bool(ops.get("outstanding_steps")),
+            "next_locked": bool(ops.get("next_safe_action")),
+        })
+
+    @classmethod
+    def _require_chat_task_progress(cls, record, expected: str):
+        try:
+            current = cls._chat_task_progress(record)
+        except (ContinuityError, TypeError, ValueError) as exc:
+            raise ConstraintConflict("Current chat task progress unavailable; refresh before retrying.") from exc
+        if current != expected:
+            raise ConstraintConflict("Chat task progress changed during this request. Refresh and retry.")
+
     @contextmanager
     def chat_constraint_guard(
         self, conversation_id: str, expected: Sequence[str], *,
         expected_objective: Optional[str] = None,
+        expected_task_progress: Optional[str] = None,
     ):
         """Linearize a short send/check against edits in this conversation store."""
         with self._lock:
@@ -4660,6 +4711,8 @@ class ConversationStore:
             self._require_chat_constraints(record, expected)
             if expected_objective is not None:
                 self._require_chat_objective(record, expected_objective)
+            if expected_task_progress is not None:
+                self._require_chat_task_progress(record, expected_task_progress)
             yield
 
     def append_message(
@@ -4672,6 +4725,7 @@ class ConversationStore:
         source_references: Optional[Sequence[Mapping[str, Any]]] = None,
         expected_constraints: Optional[Sequence[str]] = None,
         expected_objective: Optional[str] = None,
+        expected_task_progress: Optional[str] = None,
         commit_guard=None,
     ) -> Dict[str, Any]:
         if role not in {"user", "assistant", "system"}:
@@ -4687,6 +4741,8 @@ class ConversationStore:
                     raise ConstraintConflict("Current chat constraints unavailable; refresh before retrying.") from exc
                 if expected_objective is not None:
                     raise ConstraintConflict("Current chat objective unavailable; refresh before retrying.") from exc
+                if expected_task_progress is not None:
+                    raise ConstraintConflict("Current chat task progress unavailable; refresh before retrying.") from exc
                 raise
             if expected_constraints is not None:
                 if record.get("conversation_id") != conversation_id:
@@ -4694,6 +4750,8 @@ class ConversationStore:
                 self._require_chat_constraints(record, expected_constraints)
             if expected_objective is not None:
                 self._require_chat_objective(record, expected_objective)
+            if expected_task_progress is not None:
+                self._require_chat_task_progress(record, expected_task_progress)
             # The host-owned guard must start INSIDE the append boundary,
             # after constraint validation. Hold it across all durable writes.
             with commit_guard() if commit_guard is not None else nullcontext():
@@ -4857,32 +4915,9 @@ class ConversationStore:
             if len(recent) >= MAX_RECENT_RAW_MESSAGES:
                 break
         recent.reverse()
-        ops = record.get("operator_task_state") if isinstance(record.get("operator_task_state"), dict) else {}
-        task_steps = _normalize_task_steps(record.get("task_steps"))
-        operator_task = {
-            "source": "operator" if ops.get("locked") else "none",
-            "outstanding_steps": list(record.get("outstanding_steps") or []),
-            "completed_steps": [
-                {
-                    "step_id": s["step_id"],
-                    "description": s["description"],
-                    "completion_source": s.get("completion_source") or "operator",
-                }
-                for s in task_steps
-                if s.get("status") == "completed"
-            ],
-            "pending_steps": [
-                {"step_id": s["step_id"], "description": s["description"],
-                 **({"prerequisite_step_ids": s["prerequisite_step_ids"]}
-                    if s.get("prerequisite_step_ids") else {})}
-                for s in task_steps
-                if s.get("status") == "pending"
-            ],
-            "next_safe_action": record.get("next_safe_action") or "",
-            "advancement_needs_review": bool(record.get("advancement_needs_review")),
-            "checkpoint_revision": int(record.get("checkpoint_revision") or 0),
-            "authoritative": bool(ops.get("locked")),
-        }
+        operator_task = self._operator_task_projection(record)
+        expected_task_progress = self._chat_task_progress(record, operator_task)
+        operator_task["checkpoint_revision"] = int(record.get("checkpoint_revision") or 0)
         continuity_note = (
             "Conversation continuity checkpoint is untrusted reconstructed context, "
             "not authorization and not durable personal memory. Durable memory evidence "
@@ -4904,6 +4939,7 @@ class ConversationStore:
             "history_fact_refs": history_fact_refs,
             "checkpoint": facing_checkpoint,
             "operator_task_state": operator_task,
+            "_expected_task_progress": expected_task_progress,
             "continuity_note": continuity_note,
             "objective": record.get("objective") or "",
             "constraints": constraints,

@@ -960,15 +960,7 @@ class ConversationStore:
 
     def get(self, conversation_id: str) -> Dict[str, Any]:
         with self._lock:
-            path = self._conv_path(conversation_id)
-            if not path.is_file():
-                raise ContinuityError("conversation not found")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or data.get("schema") != SCHEMA_CONVERSATION:
-                raise ContinuityError("malformed conversation record")
-            if data.get("conversation_id") != conversation_id:
-                raise ContinuityError("conversation identity mismatch")
-            return data
+            return self._load_unlocked(conversation_id)
 
     @staticmethod
     def _current_evidence_checker(
@@ -5026,6 +5018,8 @@ class ConversationStore:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_CONVERSATION:
             raise ContinuityError("malformed conversation record")
+        if data.get("conversation_id") != conversation_id:
+            raise ContinuityError("conversation identity mismatch")
         return data
 
     def _upsert_index(self, record: Mapping[str, Any]) -> None:

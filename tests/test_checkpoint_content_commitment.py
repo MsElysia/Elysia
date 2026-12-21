@@ -158,3 +158,112 @@ def test_real_calculator_execution_and_receipt_retry(initialized,monkeypatch):
     assert res.status_code==200,res.get_json()
     assert res.get_json()["verified"] and len(calls)==1
     assert store.get_checkpoint(a)["content_sha256"]==saved["checkpoint"]["content_sha256"]
+
+
+def _synthesis_failure_seed(store, cid):
+    """Real deterministic calculator evidence followed by a strict bound draft."""
+    saved=store.commit_operator_task_state(cid,expected_revision=0,
+        outstanding_steps=["Calculate workshop amount","Summarize workshop amount"])
+    calc,synth=[s["step_id"] for s in saved["conversation"]["task_steps"]]
+    bound=store.bind_operator_step(cid,step_id=calc,expected_revision=1,
+        capability="calculator.labor",arguments=ARGS)
+    done=store.execute_verified_bound_step(cid,step_id=calc,
+        expected_revision=bound["checkpoint"]["revision"],
+        authorize_calculator=True,authorize_record_completion=True)
+    bound=store.bind_operator_step(cid,step_id=synth,
+        expected_revision=done["checkpoint"]["revision"],
+        capability="compose.synthesize",arguments={"evidence_step_ids":[calc],
+            "banner":"WORKING DRAFT","required_phrases":["field notes: reviewed"]})
+    return calc,synth,bound["conversation"]
+
+
+@pytest.mark.parametrize("via_route",[False,True],ids=["direct","authenticated-route"])
+@pytest.mark.parametrize("fault",["same-hash","different-valid-hash","healthy"],
+                         ids=["same-hash","different-valid-hash","healthy-control"])
+def test_failed_synthesis_checkpoint_readback_truthful(initialized,tmp_path,monkeypatch,via_route,fault):
+    from pathlib import Path
+    from test_synthesis_recovery import ScriptedModel
+    from test_control_panel_restricted_runtime import _panel,_memory
+    from project_guardian.conversation_continuity import ConversationStore
+    from test_conversation_identity_gate import build_contained_startup_config
+
+    panel,store,a,b=initialized
+    calc,synth,before=_synthesis_failure_seed(store,a)
+    path=store._checkpoint_path(a)
+    previous=path.read_bytes()
+    other=store._conv_path(b).read_bytes()
+    index=store._index_path().read_bytes()
+    feedback=store.outcome_store.path.read_bytes()
+    model=ScriptedModel('{"draft":"bad"}','{"draft":"still bad"}')
+    real=cc.os.replace
+    faults=[]
+    def replace(source,destination,*args,**kwargs):
+        result=real(source,destination,*args,**kwargs)
+        if Path(destination)==path and not faults and fault!="healthy":
+            faults.append(True)
+            damaged=json.loads(path.read_bytes())
+            damaged["objective"]=MARKER
+            if fault=="different-valid-hash":
+                fields={k:v for k,v in damaged.items() if k not in
+                    {"created_utc","revision","reason","content_sha256"}}
+                damaged["content_sha256"]=hashlib.sha256(cc._canonical(fields).encode()).hexdigest()
+            path.write_text(json.dumps(damaged),encoding="utf-8")
+        return result
+    monkeypatch.setattr(cc.os,"replace",replace)
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL","fixture-synthesis:1")
+    monkeypatch.setattr(chat,"LocalOllama",lambda *args,**kwargs:model)
+    eid="exec_000000000000c011"
+    rev=before["checkpoint_revision"]
+    request={"expected_revision":rev,"execution_id":eid,"authorize_compose_synthesize":True,
+             "authorize_record_completion":True}
+    url=f"/api/conversations/{a}/task-steps/{synth}/execute"
+    if via_route:
+        response=panel.app.test_client().post(url,headers=_auth(panel),json=request)
+        assert response.status_code==400
+        payload=response.get_json()
+        flags=(payload["failure_recorded"],payload["checkpoint_saved"],payload["index_saved"])
+        assert payload["executed"] is True and payload["saved"] is True and not payload["verified"]
+        assert MARKER not in response.get_data(as_text=True)
+    else:
+        with pytest.raises(cc.SynthesisAttemptError) as result:
+            store.execute_verified_bound_step(a,step_id=synth,expected_revision=rev,
+                execution_id=eid,authorize_compose_synthesize=True,authorize_record_completion=True,
+                draft_model=model)
+        flags=(result.value.recorded,result.value.checkpoint_saved,result.value.index_saved)
+        assert result.value.attempts==2 and MARKER not in str(result.value)
+    assert flags==((True,True,True) if fault=="healthy" else (True,False,False))
+    assert len(model.calls)==2 and store._conv_path(b).read_bytes()==other
+    if fault!="healthy":
+        assert faults==[True]
+        assert path.read_bytes()==previous
+        assert store._index_path().read_bytes()==index
+        assert store.outcome_store.path.read_bytes()==feedback
+    else:
+        assert not faults and path.read_bytes()!=previous
+        assert store.outcome_store.path.read_bytes()!=feedback
+    reopened=ConversationStore(store.root)
+    recorded=reopened.get(a)
+    step=next(s for s in recorded["task_steps"] if s["step_id"]==synth)
+    assert step["status"]=="pending" and step["execution_status"]=="failed"
+    assert step["result_reference"]["execution_id"]==eid
+    assert recorded["checkpoint_revision"]==rev
+    assert recorded["task_steps"][0]==before["task_steps"][0]
+    # Exact checkpoint is verified; current failure comes from authoritative record.
+    cp=reopened.get_checkpoint(a)
+    assert cp["objective"]==before["objective"]
+    resumed=reopened.assemble_model_context(a,"Resume safely",budget_tokens=8192)
+    assert next(s for s in resumed["checkpoint"]["task_steps"] if s["step_id"]==synth)["execution_status"]=="failed"
+    # Re-open actual HTTP UI: checkpoint is still valid, failure remains recorded.
+    fresh=_panel(_memory(tmp_path/"contained"/"memory.json"),
+                 config=build_contained_startup_config(tmp_path/"contained"))
+    detail=fresh.app.test_client().get(f"/api/conversations/{a}",headers=_auth(fresh))
+    assert detail.status_code==200 and not detail.get_json().get("checkpoint_unavailable")
+    assert MARKER not in detail.get_data(as_text=True)
+    saved=detail.get_json()["conversation"]
+    assert next(s for s in saved["task_steps"] if s["step_id"]==synth)["execution_status"]=="failed"
+    protected=snapshot(tmp_path)
+    # Retry same execution id: no additional model call, data or feedback.
+    retry=fresh.app.test_client().post(url,headers=_auth(fresh),json=request)
+    assert retry.status_code==400 and len(model.calls)==2
+    assert "execution_id already failed" in retry.get_json()["error"]
+    assert snapshot(tmp_path)==protected

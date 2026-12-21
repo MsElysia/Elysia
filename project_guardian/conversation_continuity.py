@@ -4605,6 +4605,11 @@ class ConversationStore:
                 if preparation_error is not None:
                     raise preparation_error
                 _atomic_write_json(cpath, checkpoint)
+                # A schema-only write readback is not proof that the recovery
+                # checkpoint contains the expected failure state. Keep the
+                # already-written authoritative record if verification fails;
+                # restore the verified predecessor exactly as for normal edits.
+                self._verify_checkpoint_readback_unlocked(cpath, checkpoint, previous or None)
             except Exception as exc:
                 raise SynthesisAttemptError(
                     "failure saved in conversation; recovery checkpoint could not be refreshed",

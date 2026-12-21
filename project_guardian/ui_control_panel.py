@@ -1317,9 +1317,14 @@ CONTROL_PANEL_TEMPLATE = """
                 const spinner = document.getElementById('loading-spinner');
                 if (spinner) spinner.style.display = 'none';
                 const statusTextEl = document.getElementById('status-text');
-                if (statusTextEl) statusTextEl.textContent = 'Connecting...';
                 const indicator = document.getElementById('status-indicator');
-                if (indicator) indicator.className = 'status-indicator status-connected';
+                // A contained connection is unknown until an authenticated status arrives.
+                // A delayed DOMContentLoaded must not overwrite an already accepted poll.
+                if (!CONTAINED_DASHBOARD || !initialized) {
+                    if (statusTextEl) statusTextEl.textContent = 'Connecting...';
+                    if (indicator) indicator.className = CONTAINED_DASHBOARD ?
+                        'status-indicator' : 'status-indicator status-connected';
+                }
                 if (!socket) {
                     addLog(CONTAINED_DASHBOARD ? 'Contained dashboard: HTTP polling only' : 'Socket.IO CDN not loaded - using HTTP polling only', CONTAINED_DASHBOARD ? 'info' : 'warning');
                 }
@@ -1389,6 +1394,89 @@ CONTROL_PANEL_TEMPLATE = """
             }
         }, 4000);
 
+        // The contained status route returns a full authenticated snapshot.
+        // An anonymous readiness reply, error envelope or malformed object is
+        // not evidence that the dashboard is connected or the system running.
+        function validContainedStatus(data) {
+            const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+            const numbers = (value, keys) => keys.every(key =>
+                !(key in value) || Number.isFinite(value[key]));
+            const booleans = (value, keys) => keys.every(key =>
+                !(key in value) || typeof value[key] === 'boolean');
+            const counts = (value, keys) => value === undefined ||
+                (object(value) && numbers(value, keys));
+            return object(data) && data.detail_level !== 'minimal' &&
+                !('error' in data) && data.ok !== false && data.success !== false &&
+                object(data.system) && !('error' in data.system) && !data.system.timeout &&
+                typeof data.system.initialized === 'boolean' && typeof data.system.running === 'boolean' &&
+                numbers(data.system, ['uptime']) &&
+                counts(data.system.tasks, ['active_tasks']) &&
+                counts(data.system.operational_stats, ['total_tasks_processed']) &&
+                object(data.loop) && typeof data.loop.running === 'boolean' &&
+                typeof data.loop.paused === 'boolean' && numbers(data.loop, ['queue_size']) &&
+                object(data.memory) && numbers(data.memory, ['total_entries', 'total_memories']) &&
+                booleans(data.memory, ['vector_memory_enabled', 'vector_enabled']) &&
+                object(data.security) && numbers(data.security, ['recent_violations', 'pending_reviews']) &&
+                booleans(data.security, ['policy_loaded']);
+        }
+
+        function showContainedStatusUnavailable() {
+            const status = document.getElementById('status-text');
+            if (status) status.textContent = 'Status unavailable — metrics unknown';
+            const indicator = document.getElementById('status-indicator');
+            if (indicator) indicator.className = 'status-indicator';
+            // Do not display a previous running loop or stale metric as current.
+            for (const id of ['uptime', 'active-tasks', 'loop-status', 'queue-size',
+                              'total-memories', 'vector-enabled', 'violations',
+                              'pending-reviews', 'policy-loaded']) {
+                const el = document.getElementById(id);
+                if (el) el.textContent = '-';
+            }
+        }
+
+        function pollContainedStatus() {
+            const controller = new AbortController();
+            const deadline = performance.now() + 5000;
+            let finished = false;
+            function finish(data) {
+                if (finished) return;
+                finished = true;
+                clearTimeout(timeout);
+                try {
+                    // The elapsed-time check also fences a completion queued
+                    // before a delayed timer callback (e.g. a suspended tab).
+                    if (performance.now() >= deadline || !validContainedStatus(data)) {
+                        controller.abort();
+                        showContainedStatusUnavailable();
+                    } else {
+                        updateDashboard(data);
+                    }
+                } catch (err) {
+                    controller.abort();
+                    showContainedStatusUnavailable();
+                } finally {
+                    // Schedule only after settlement or invalidation. Abort
+                    // owns the transport; late promises lose all UI authority.
+                    updateInterval = setTimeout(pollContainedStatus, 2000);
+                }
+            }
+            const timeout = setTimeout(function() { finish(null); }, 5000);
+            Promise.resolve().then(function() {
+                if (finished) return null;
+                return dashboardTelemetryFetch('/api/status', {
+                    method: 'GET', headers: {'Accept': 'application/json'},
+                    signal: controller.signal, cache: 'no-store'
+                });
+            })
+                .then(function(response) {
+                    if (finished) return null;
+                    if (!response.ok) throw new Error('Status HTTP ' + response.status);
+                    return response.json();
+                })
+                .then(finish)
+                .catch(function() { finish(null); });
+        }
+
         function startUpdates() {
             // Prevent multiple initializations
             if (initialized) {
@@ -1412,6 +1500,11 @@ CONTROL_PANEL_TEMPLATE = """
                 indicator.className = 'status-indicator';
             }
             
+            if (CONTAINED_DASHBOARD) {
+                pollContainedStatus();
+                return;
+            }
+
             // A slow response is not proof that the runtime is connected.
             let timeoutId = setTimeout(function() {
                 if (statusTextEl && (statusTextEl.textContent === 'Initializing...' || statusTextEl.textContent === 'Connecting...')) {

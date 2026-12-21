@@ -132,7 +132,7 @@ def test_rendered_telemetry_uses_existing_credentials_and_effective_status(tmp_p
     assert re.search(r'<button[^>]*onclick="suggestNextAction\(\)"[^>]*disabled', html)
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
     assert "(!CONTAINED_DASHBOARD && typeof io" in script
-    assert script.count("dashboardTelemetryFetch('/api/status'") == 2
+    assert script.count("dashboardTelemetryFetch('/api/status'") == 3
     assert "fetch('/api/status'" not in script
     functions = []
     for name in ("restrictedHeaders", "restrictedReady", "dashboardTelemetryFetch", "containedLegacyUnavailable"):
@@ -177,3 +177,290 @@ function fetch(url, options) {
 })().catch(err => { console.error(err); process.exitCode = 1; });
 """, encoding="utf-8")
     subprocess.run([node, str(source)], check=True)
+
+
+# The full rendered script runs against controlled time/fetch, not a copied poll.
+_STATUS_POLL_HARNESS = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), vm = require('node:vm');
+const {script, status, scenario, identity, token} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const elements = {}, listeners = {}, requests = [], timers = new Map();
+let now = 0, nextId = 0;
+function element(id) {
+    return elements[id] ||= {
+        textContent: '-', className: '', style: {}, addEventListener() {},
+        appendChild() {}, removeChild() {}, classList: {add(){}, remove(){}, toggle(){}}
+    };
+}
+element('status-text').textContent = 'Initializing...';
+element('status-indicator').className = 'status-indicator';
+const document = {
+    getElementById: element, body: {setAttribute() {}}, querySelectorAll: () => [],
+    addEventListener(name, fn) { listeners[name] = fn; },
+    createElement: () => element('synthetic-log')
+};
+function schedule(fn, delay, interval = false) {
+    const id = ++nextId;
+    timers.set(id, {fn, at: now + delay, interval: interval ? delay : 0});
+    return id;
+}
+function clear(id) { timers.delete(id); }
+const flush = () => new Promise(setImmediate);
+async function advance(ms) {
+    const end = now + ms;
+    for (;;) {
+        const due = [...timers].filter(([, t]) => t.at <= end).sort((a,b) => a[1].at-b[1].at || a[0]-b[0])[0];
+        if (!due) break;
+        const [id, t] = due;
+        now = Math.max(now, t.at);
+        if (t.interval) t.at += t.interval;
+        else timers.delete(id);
+        t.fn();
+        await flush();
+    }
+    now = end;
+    await flush();
+}
+function deferred() {
+    let resolve, reject;
+    const promise = new Promise((a,b) => {resolve=a; reject=b;});
+    return {promise, resolve, reject};
+}
+function fetch(url, options) {
+    assert.ok(url.startsWith('/'), 'same origin only');
+    if (url !== '/api/status') return Promise.resolve({ok: true, json: async () => ({configured:false})});
+    assert.equal(options.method, 'GET');
+    assert.equal(options.headers['X-Elysia-Identity'], identity);
+    assert.equal(options.headers['X-Elysia-Token'], token);
+    assert.ok(options.signal);
+    if (scenario === 'startup-timeout') assert.equal(options.cache, 'no-store');
+    const response = deferred(), body = deferred();
+    requests.push({response, body, signal: options.signal});
+    // Intentionally permit late settlements after abort to test ownership.
+    return response.promise;
+}
+function payload(uptime, running=true, paused=false) {
+    const value = JSON.parse(JSON.stringify(status));
+    Object.assign(value.system, {running, initialized:running, uptime});
+    Object.assign(value.loop, {running, paused, queue_size:uptime});
+    return value;
+}
+function headers(i, code=200) {
+    requests[i].response.resolve({ok:code===200, status:code, statusText:'synthetic', json:()=>requests[i].body.promise});
+}
+async function success(i, value) { headers(i); requests[i].body.resolve(value); await flush(); }
+async function reject(i) { requests[i].response.reject(new Error('synthetic transport failure')); await flush(); }
+function neutral() {
+    assert.equal(element('status-indicator').className, 'status-indicator');
+    assert.match(element('status-text').textContent, /unavailable|stale|Waiting|Connecting/i);
+}
+function running(uptime) {
+    assert.equal(element('status-indicator').className, 'status-indicator status-running');
+    assert.equal(element('status-text').textContent, 'Running');
+    assert.equal(element('uptime').textContent, uptime+'s');
+}
+const window = {location:{href:'http://localhost/'}};
+const context = vm.createContext({
+    window, document, fetch, AbortController, performance: {now:()=>now},
+    localStorage:{getItem:()=>null}, console, setTimeout:(f,d)=>schedule(f,d),
+    clearTimeout:clear, setInterval:(f,d)=>schedule(f,d,true), clearInterval:clear,
+});
+vm.runInContext(script, context);
+window.refreshDocumentLibrary = () => {};
+window.refreshConversations = () => {};
+async function main() {
+    if (scenario === 'delayed-dom') {
+        await advance(2000);
+        assert.equal(requests.length, 1);
+        await success(0, payload(8));
+        running(8);
+        listeners.DOMContentLoaded();
+        running(8);
+        await advance(100);
+        assert.equal(requests.length, 1);
+        return;
+    }
+    if (scenario === 'missing-auth') {
+        vm.runInContext("RESTRICTED_TOKEN = ''", context);
+        listeners.DOMContentLoaded();
+        await advance(100);
+        neutral();
+        assert.equal(requests.length, 0);
+        vm.runInContext("RESTRICTED_TOKEN = " + JSON.stringify(token), context);
+        await advance(2000);
+        await success(0, payload(9));
+        running(9);
+        return;
+    }
+    listeners.DOMContentLoaded();
+    if (scenario === 'startup') neutral();
+    await advance(100);
+    assert.equal(requests.length, 1);
+    if (scenario === 'startup') {
+        await advance(2000);
+        neutral();
+        assert.equal(requests.length, 1);
+        await success(0, payload(7));
+        running(7);
+        return;
+    }
+    if (scenario.startsWith('reorder')) {
+        await advance(2000);
+        // BASE overlaps; HEAD instead expires the old request before rescheduling.
+        if (requests.length === 1) {
+            await advance(3000);
+            neutral();
+            assert.equal(requests[0].signal.aborted, true);
+            await advance(2000);
+        }
+        assert.equal(requests.length, 2);
+        if (scenario === 'reorder-failure') {
+            await reject(1);
+            await success(0, payload(11));
+            neutral();
+            assert.notEqual(element('uptime').textContent, '11s');
+        } else {
+            await success(1, payload(22));
+            if (scenario === 'reorder-success') await success(0, payload(11));
+            else await reject(0);
+            running(22);
+        }
+        return;
+    }
+    if (scenario === 'startup-timeout') {
+        await advance(5000);
+        neutral();
+        assert.equal(requests[0].signal.aborted, true);
+        await advance(2000);
+        await success(1, payload(30));
+        running(30);
+        return;
+    }
+    if (scenario === 'delayed-deadline') {
+        headers(0);
+        await flush();
+        // Simulate a timer callback delayed by event-loop suspension: body
+        // settles after the monotonic deadline before the timer is dispatched.
+        now += 5001;
+        requests[0].body.resolve(payload(99));
+        await flush();
+        neutral();
+        assert.equal(requests[0].signal.aborted, true);
+        assert.notEqual(element('uptime').textContent, '99s');
+        await advance(2000);
+        await success(1, payload(34));
+        running(34);
+        return;
+    }
+    if (scenario === 'body-timeout') {
+        headers(0);
+        await flush();
+        await advance(5000);
+        assert.equal(requests[0].signal.aborted, true, 'deadline covers body');
+        neutral();
+        await advance(2000);
+        await success(1, payload(33));
+        requests[0].body.resolve(payload(11));
+        await flush();
+        running(33);
+        return;
+    }
+    await success(0, payload(10));
+    running(10);
+    await advance(2000);
+    assert.equal(requests.length, 2);
+    if (scenario === 'periodic-error') await reject(1);
+    else if (scenario === 'auth-error') { headers(1, 401); await flush(); }
+    else if (scenario === 'malformed-json') { headers(1); requests[1].body.reject(new SyntaxError('bad JSON')); await flush(); }
+    else if (scenario === 'invalid-object') await success(1, {});
+    else if (scenario === 'invalid-array') await success(1, []);
+    else if (scenario === 'invalid-null') await success(1, null);
+    else if (scenario === 'invalid-nested') {
+        const value = payload(99);
+        value.loop.running = 'false';
+        await success(1, value);
+    } else if (scenario === 'invalid-metric') {
+        const value = payload(99);
+        value.memory.total_entries = 'unknown';
+        await success(1, value);
+    } else if (scenario === 'nonfinite-metric') {
+        const value = payload(99);
+        value.system.uptime = Infinity;
+        await success(1, value);
+    } else if (scenario === 'error-envelope') {
+        const value = payload(99);
+        value.success = false;
+        await success(1, value);
+    } else if (scenario === 'server-timeout') {
+        const value = payload(99);
+        value.system.timeout = true;
+        await success(1, value);
+    }
+    else if (scenario === 'server-error') {
+        const value = payload(99);
+        value.system.error = 'synthetic server fault';
+        await success(1, value);
+    } else if (scenario === 'minimal') await success(1, {ok:true, detail_level:'minimal', system:{initialized:true,running:true}});
+    else if (scenario === 'repeated-timeouts') {
+        vm.runInContext('startUpdates(); startUpdates();', context);
+        for (let i=1;i<=4;i++) {
+            await advance(5000);
+            assert.equal(requests[i].signal.aborted, true);
+            neutral();
+            await advance(2000);
+            assert.equal(requests.length, i+2);
+        }
+        await success(5, payload(45));
+        running(45);
+        for (let i=1;i<=4;i++) await success(i, payload(88));
+        running(45);
+        // One perpetual document refresh plus one status scheduling timer at rest.
+        assert.equal(timers.size, 2);
+        return;
+    } else throw new Error(scenario);
+    neutral();
+    assert.ok(['-', '10s'].includes(element('uptime').textContent));
+    assert.notEqual(element('uptime').textContent, '99s');
+    assert.equal(element('loop-status').textContent, '-');
+    await advance(2000);
+    await success(2, payload(40, true, true));
+    assert.equal(element('status-text').textContent, 'Paused');
+    assert.equal(element('status-indicator').className, 'status-indicator status-paused');
+    await advance(2000);
+    await success(3, payload(41, false));
+    assert.equal(element('loop-status').textContent, 'stopped');
+    await advance(2000);
+    await success(4, payload(42));
+    running(42);
+}
+main().catch(err => { console.error(err, 'requests:', requests.length, 'time:',now,
+    'status:',element('status-text').textContent, 'indicator:',element('status-indicator').className,
+    'uptime:',element('uptime').textContent); process.exitCode=1; });
+"""
+
+
+@pytest.mark.parametrize("scenario", [
+    "startup", "reorder-failure", "reorder-success", "reorder-rejection",
+    "body-timeout", "periodic-error", "auth-error", "malformed-json",
+    "invalid-object", "invalid-array", "server-error", "minimal", "repeated-timeouts",
+    "startup-timeout", "delayed-deadline", "delayed-dom", "missing-auth",
+    "invalid-null", "invalid-nested", "error-envelope", "server-timeout",
+    "invalid-metric", "nonfinite-metric",
+])
+def test_rendered_contained_status_poll_freshness(scenario):
+    import json
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required to exercise rendered status polling")
+    panel = _panel(None, config={"contained_startup": True})
+    client = panel.app.test_client()
+    auth = _auth(panel)
+    html = client.get("/", headers=auth).get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    status = client.get("/api/status", headers=auth).get_json()
+    result = subprocess.run(
+        [node, "-e", _STATUS_POLL_HARNESS], input=json.dumps({
+            "script": script, "status": status, "scenario": scenario,
+            "identity": auth["X-Elysia-Identity"], "token": auth["X-Elysia-Token"],
+        }), capture_output=True, text=True, encoding="utf-8", timeout=15)
+    assert result.returncode == 0, result.stderr

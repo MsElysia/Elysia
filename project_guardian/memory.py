@@ -682,7 +682,11 @@ class MemoryCore:
             self._admit_primary_paths()
         except Exception:
             if fd is not None:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    # Close may already have released the descriptor; never retry.
+                    logger.warning("MemoryCore process lock close failed")
             self.persistence_blocked = True
             self.last_load_error = (
                 "MemoryCore primary lock unavailable; explicit reload required"
@@ -691,6 +695,7 @@ class MemoryCore:
         try:
             yield
         finally:
+            unlock_failed = False
             try:
                 if acquired:
                     if windows:
@@ -699,9 +704,23 @@ class MemoryCore:
                     else:
                         fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
+                unlock_failed = True
                 logger.warning("MemoryCore process lock release failed")
             finally:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    # A reported close error does not prove the descriptor is
+                    # still open. Never retry or mask a consumer exception or
+                    # a confirmed primary commit with a cleanup failure.
+                    logger.warning("MemoryCore process lock close failed")
+                    if unlock_failed:
+                        # Neither release operation was confirmed. Preserve
+                        # the committed receipt, but fence future operations.
+                        self.persistence_blocked = True
+                        self.last_load_error = (
+                            "MemoryCore process lock release unconfirmed; explicit reload required"
+                        )
 
     def _current_primary_digest(self) -> Optional[bytes]:
         """Hash exact primary bytes, distinguishing missing from unreadable."""
@@ -857,7 +876,12 @@ class MemoryCore:
                     raise RuntimeError("MemoryCore persistence blocked: repair/reload original history first")
                 self._assert_primary_unchanged()
                 directory = os.path.dirname(os.path.abspath(self.filepath)) or "."
-                os.makedirs(directory, exist_ok=True)
+                try:
+                    os.makedirs(directory, exist_ok=True)
+                except Exception:
+                    # Setup precedes the existing three staged-write attempts.
+                    # No primary mutation has occurred; preserve refusal/rollback.
+                    raise RuntimeError("MemoryCore durable save failed: directory setup") from None
                 for attempt in range(3):
                     tmp_path = None
                     try:

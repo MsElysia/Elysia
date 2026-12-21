@@ -278,3 +278,237 @@ def test_actual_restricted_fact_failure_then_recovery(fixture, monkeypatch, caps
     assert_private(capsys, caplog, extra=response.get_data(as_text=True), operation="Save failed after retries")
     result = client.post(API_PREFIX + "/facts", headers=_auth(panel), json={"statement": FACT})
     assert result.status_code == 201 and result.get_json()["persistence_verified"]
+
+
+def assert_all_logs_private(capsys, caplog, extra=""):
+    # Include formatted upper-layer Flask exception records, not only MemoryCore.
+    formatter = logging.Formatter("%(levelname)s %(message)s")
+    rendered = "\n".join(formatter.format(record) for record in caplog.records)
+    assert_private(capsys, caplog, extra=rendered + extra)
+
+
+def inject_save_setup_failure(patch, path):
+    real_mkdir = os.makedirs
+    calls = []
+    def mkdir(name, *args, **kwargs):
+        if os.path.normcase(os.path.abspath(name)) == os.path.normcase(str(path.parent)):
+            calls.append(name)
+            if len(calls) == 2:
+                raise PermissionError(13, ERR, str(path))
+        return real_mkdir(name, *args, **kwargs)
+    patch.setattr(os, "makedirs", mkdir)
+    return calls
+
+
+def inject_sidecar_close_failure(patch, path, *, fail_unlock=False, fail_acquisition=False):
+    real_open, real_close = os.open, os.close
+    locked_fds = set()
+    closed = []
+    def track_open(name, *args, **kwargs):
+        fd = real_open(name, *args, **kwargs)
+        if os.path.normcase(str(name)) == os.path.normcase(str(path) + ".memorycore.lock"):
+            locked_fds.add(fd)
+        return fd
+    def close(fd):
+        if fd not in locked_fds:
+            return real_close(fd)
+        # Real close first: never retry an uncertain close, even if errno is EIO.
+        locked_fds.remove(fd)
+        real_close(fd)
+        closed.append(fd)
+        raise OSError(5, ERR, str(path) + ".memorycore.lock")
+    patch.setattr(os, "open", track_open)
+    patch.setattr(os, "close", close)
+    if fail_unlock or fail_acquisition:
+        if os.name == "nt":
+            pytest.skip("POSIX flock injection")
+        import fcntl
+        real_flock = fcntl.flock
+        def flock(fd, operation):
+            if fd in locked_fds and ((fail_unlock and operation == fcntl.LOCK_UN) or
+                                      (fail_acquisition and operation & fcntl.LOCK_EX)):
+                raise OSError(5, ERR, str(path))
+            return real_flock(fd, operation)
+        patch.setattr(fcntl, "flock", flock)
+    return closed
+
+
+def test_second_mkdir_setup_failure_is_safe_and_rolls_back(fixture, monkeypatch, capsys, caplog):
+    path, core = fixture
+    before, cache = path.read_bytes(), core.dump_all()
+    with monkeypatch.context() as patch:
+        calls = inject_save_setup_failure(patch, path)
+        with pytest.raises(RuntimeError, match="durable save failed") as err:
+            core.remember(FACT, priority=1.0)
+    assert len(calls) == 2 and path.read_bytes() == before and core.dump_all() == cache
+    assert not core.persistence_blocked
+    assert_all_logs_private(capsys, caplog, "".join(traceback.format_exception(err.type, err.value, err.tb)))
+    core.remember("Healthy setup retry", priority=1.0)
+    assert core.dump_all() == MemoryCore(str(path), enable_timeline_logging=False).dump_all()
+
+
+def test_close_after_unlock_preserves_exact_commit(fixture, monkeypatch, capsys, caplog):
+    path, core = fixture
+    with monkeypatch.context() as patch:
+        closed = inject_sidecar_close_failure(patch, path)
+        receipt = core._remember_with_receipt(FACT, "fact", 1.0, {"id": ID})
+    assert len(closed) == 1 and not core.persistence_blocked
+    assert json.loads(path.read_text()) == core.dump_all()
+    assert core.dump_all()[-1] == receipt
+    assert_all_logs_private(capsys, caplog)
+    assert core.verified_primary_snapshot()[0][-1] == receipt
+
+
+@pytest.mark.parametrize("fault", ["setup", "close"])
+def test_real_fact_endpoint_setup_and_close(fixture, monkeypatch, capsys, caplog, fault):
+    from project_guardian.restricted_runtime_adapter import API_PREFIX
+    from test_control_panel_restricted_runtime import _panel, _auth
+    path, core = fixture
+    before, cache = path.read_bytes(), core.dump_all()
+    panel = _panel(core, config={"contained_startup": True, "memory_filepath": str(path)})
+    client = panel.app.test_client()
+    with monkeypatch.context() as patch:
+        calls = (inject_save_setup_failure(patch, path) if fault == "setup" else
+                 inject_sidecar_close_failure(patch, path))
+        response = client.post(API_PREFIX + "/facts", headers=_auth(panel), json={"statement": "Synthetic authorized new fact"})
+    assert calls
+    # Successful authorized response includes the existing store identity;
+    # diagnostic privacy is not a change to the public success payload.
+    assert_all_logs_private(capsys, caplog, response.get_data(as_text=True) if fault == "setup" else "")
+    if fault == "setup":
+        assert response.status_code >= 400 and path.read_bytes() == before and core.dump_all() == cache
+        response = client.post(API_PREFIX + "/facts", headers=_auth(panel), json={"statement": "Synthetic authorized new fact"})
+    assert response.status_code == 201 and response.get_json()["persistence_verified"]
+    assert core.dump_all() == json.loads(path.read_text())
+    assert len(core.dump_all()) == len(cache) + 1
+
+
+def test_failed_acquisition_and_close_remains_blocked(fixture, monkeypatch, capsys, caplog):
+    path, core = fixture
+    before, cache = path.read_bytes(), core.dump_all()
+    with monkeypatch.context() as patch:
+        closed = inject_sidecar_close_failure(patch, path, fail_acquisition=True)
+        with pytest.raises(RuntimeError, match="lock unavailable") as err:
+            core.remember(FACT, priority=1.0)
+    assert len(closed) == 1 and core.persistence_blocked
+    assert path.read_bytes() == before and core.memory_log == cache
+    assert_all_logs_private(capsys, caplog, json.dumps(core.get_memory_state()) +
+                            "".join(traceback.format_exception(err.type, err.value, err.tb)))
+    core.load()
+    assert not core.persistence_blocked and core.dump_all() == cache
+
+
+def test_uncertain_unlock_and_close_preserve_commit_but_block(fixture, monkeypatch, capsys, caplog):
+    path, core = fixture
+    with monkeypatch.context() as patch:
+        closed = inject_sidecar_close_failure(patch, path, fail_unlock=True)
+        receipt = core._remember_with_receipt(FACT, "fact", 1.0, {"id": ID})
+    assert len(closed) == 1 and core.persistence_blocked
+    assert core.memory_log[-1] == json.loads(path.read_text())[-1] == receipt
+    state = core.get_memory_state()
+    assert not state["memory_count_authoritative"] and "reload" in state["last_load_error"]
+    assert_all_logs_private(capsys, caplog, json.dumps(state))
+    with pytest.raises(RuntimeError, match="persistence blocked"):
+        core.remember("Must not write while uncertain", priority=1.0)
+    core.load()
+    assert not core.persistence_blocked and core.dump_all()[-1] == receipt
+
+
+def test_close_failure_does_not_mask_consumer_exception(fixture, monkeypatch, capsys, caplog):
+    path, core = fixture
+    consumer = ValueError("ordinary consumer failure")
+    with monkeypatch.context() as patch:
+        closed = inject_sidecar_close_failure(patch, path)
+        with pytest.raises(ValueError) as err:
+            with core.verified_primary_guard():
+                raise consumer
+    assert err.value is consumer and len(closed) == 1
+    assert_all_logs_private(capsys, caplog)
+
+
+def test_temp_creation_refusal_three_attempts(fixture, monkeypatch, capsys, caplog):
+    import tempfile
+    path, core = fixture
+    before, cache = path.read_bytes(), core.dump_all()
+    calls = []
+    error = private_failure()
+    def failed_temp(*args, **kwargs):
+        calls.append(1)
+        raise error
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "mkstemp", failed_temp)
+        with pytest.raises(RuntimeError, match="durable save failed") as err:
+            core.remember(FACT, priority=1.0)
+    assert len(calls) == 3 and error.formatted == 0
+    assert path.read_bytes() == before and core.dump_all() == cache
+    assert_all_logs_private(capsys, caplog, "".join(traceback.format_exception(err.type, err.value, err.tb)))
+    core.remember("Healthy temp creation retry", priority=1.0)
+    assert core.dump_all() == MemoryCore(str(path), enable_timeline_logging=False).dump_all()
+
+
+def test_real_lock_contention_timeout_and_reload(fixture, capsys, caplog):
+    if os.name == "nt":
+        pytest.skip("POSIX real flock contention")
+    import fcntl
+    path, core = fixture
+    before = path.read_bytes()
+    core._primary_lock_timeout_seconds = 0.04
+    with open(str(path) + ".memorycore.lock", "r+b") as competing:
+        fcntl.flock(competing.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(RuntimeError, match="lock unavailable") as err:
+                core.remember(FACT, priority=1.0)
+        finally:
+            fcntl.flock(competing.fileno(), fcntl.LOCK_UN)
+    assert path.read_bytes() == before and core.persistence_blocked
+    assert_all_logs_private(capsys, caplog, json.dumps(core.get_memory_state()) +
+                            "".join(traceback.format_exception(err.type, err.value, err.tb)))
+    core.load()
+    assert not core.persistence_blocked and core.dump_all() == json.loads(before)
+
+
+def test_snapshot_post_replace_readback_failure_blocks_until_reload(fixture, monkeypatch, capsys, caplog):
+    path, core = fixture
+    cache = core.dump_all()
+    replacement = [{"thought": "Synthetic replacement", "priority": 1.0}]
+    real_replace, real_digest = os.replace, core._current_primary_digest
+    replaced = []
+    def replace(*args, **kwargs):
+        real_replace(*args, **kwargs)
+        replaced.append(True)
+    def digest():
+        if replaced:
+            raise PermissionError(13, ERR, str(path))
+        return real_digest()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", replace)
+        patch.setattr(core, "_current_primary_digest", digest)
+        with pytest.raises(RuntimeError, match="persistence blocked") as err:
+            core.restore_records(replacement)
+    assert len(replaced) == 1 and json.loads(path.read_text()) == replacement
+    assert core.memory_log == cache and core.persistence_blocked
+    assert_all_logs_private(capsys, caplog, json.dumps(core.get_memory_state()) +
+                            "".join(traceback.format_exception(err.type, err.value, err.tb)))
+    core.load()
+    assert not core.persistence_blocked and core.dump_all() == replacement
+
+
+def test_actual_fact_correction_refusal_then_retry(fixture, monkeypatch, capsys, caplog):
+    from project_guardian.restricted_runtime_adapter import API_PREFIX
+    from test_control_panel_restricted_runtime import _panel, _auth
+    path, core = fixture
+    panel = _panel(core, config={"contained_startup": True, "memory_filepath": str(path)})
+    client = panel.app.test_client()
+    saved = client.post(API_PREFIX + "/facts", headers=_auth(panel), json={"statement": "Synthetic original fact"})
+    assert saved.status_code == 201
+    endpoint = API_PREFIX + "/facts/" + saved.get_json()["fact"]["fact_id"] + "/corrections"
+    before, cache = path.read_bytes(), core.dump_all()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail(PermissionError(13, ERR, str(path))))
+        refused = client.post(endpoint, headers=_auth(panel), json={"statement": "Synthetic corrected fact"})
+    assert refused.status_code >= 400 and path.read_bytes() == before and core.dump_all() == cache
+    assert_all_logs_private(capsys, caplog, refused.get_data(as_text=True))
+    corrected = client.post(endpoint, headers=_auth(panel), json={"statement": "Synthetic corrected fact"})
+    assert corrected.status_code == 200 and corrected.get_json()["persistence_verified"]
+    assert corrected.get_json()["fact"]["revision"] == 2
+    assert core.dump_all() == MemoryCore(str(path), enable_timeline_logging=False).dump_all()

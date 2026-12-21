@@ -355,10 +355,12 @@ class OutcomeFeedbackStore:
         min_attempts: Optional[int] = None,
         min_task_instances: Optional[int] = None,
         max_observations_per_instance: Optional[int] = None,
+        initialize_missing: bool = True,
     ) -> None:
         self.path = _admit_outcome_destination(Path(root) / "store.json")
         self.root = self.path.parent
-        self.root.mkdir(parents=True, exist_ok=True)
+        if initialize_missing:
+            self.root.mkdir(parents=True, exist_ok=True)
         self.min_attempts = max(
             1,
             int(
@@ -388,7 +390,9 @@ class OutcomeFeedbackStore:
         self._lock = threading.Lock()
         # A surviving backup means this is not a fresh store. Do not silently
         # replace missing primary evidence with an apparently clean empty store.
-        if not self.path.exists() and not self.path.with_suffix(self.path.suffix + ".bak").exists():
+        if (initialize_missing and not self.path.exists()
+                and not self.path.with_suffix(self.path.suffix + ".bak").exists()
+                and not self.path.with_suffix(self.path.suffix + ".tmp").exists()):
             self._write_store(self._empty_store())
 
     def _empty_store(self) -> Dict[str, Any]:
@@ -574,7 +578,7 @@ class OutcomeFeedbackStore:
                 "authorization_granted": False,
             }
 
-    def ingest_receipt(
+    def _build_receipt_entry(
         self,
         receipt: Mapping[str, Any],
         *,
@@ -587,7 +591,7 @@ class OutcomeFeedbackStore:
         conversation: Optional[Mapping[str, Any]] = None,
         require_host_path: bool = False,
     ) -> Dict[str, Any]:
-        """Ingest a host execution receipt. Rejects fabricated / model-only claims."""
+        """Build the common host receipt credit without reading or writing storage."""
         if not isinstance(receipt, Mapping):
             raise OutcomeFeedbackError("receipt must be an object")
         # Absolute rejection of authority claims in untrusted payloads.
@@ -733,6 +737,28 @@ class OutcomeFeedbackStore:
             if generation is not None:
                 entry["generation"] = generation
 
+        return entry
+
+    def ingest_receipt(
+        self,
+        receipt: Mapping[str, Any],
+        *,
+        step: Optional[Mapping[str, Any]] = None,
+        evaluation: Optional[Mapping[str, Any]] = None,
+        conversation_id: Optional[str] = None,
+        duration_ms: Optional[int] = None,
+        task_class: Optional[str] = None,
+        strategy_context: Optional[Mapping[str, Any]] = None,
+        conversation: Optional[Mapping[str, Any]] = None,
+        require_host_path: bool = False,
+    ) -> Dict[str, Any]:
+        """Ingest a host execution receipt. Rejects fabricated / model-only claims."""
+        entry = self._build_receipt_entry(
+            receipt, step=step, evaluation=evaluation, conversation_id=conversation_id,
+            duration_ms=duration_ms, task_class=task_class, strategy_context=strategy_context,
+            conversation=conversation, require_host_path=require_host_path,
+        )
+        receipt_id, capability = entry["receipt_id"], entry["capability"]
         with self._lock:
             store = self._load()
             entries = [
@@ -767,6 +793,107 @@ class OutcomeFeedbackStore:
                 "entry": entry,
                 "authorization_granted": False,
             }
+
+    def reconcile_committed_synthesis_credit(
+        self, *, receipt: Mapping[str, Any], step: Mapping[str, Any],
+        conversation: Mapping[str, Any], conversation_id: str, allow_missing: bool,
+        initial: bool = False,
+    ) -> tuple[str, bool]:
+        """Reconcile an already validated immediate host receipt, under store lock.
+
+        The conversation caller holds its shared root lock and validates the
+        journal, record, checkpoint and index. This method never repairs
+        corruption; recovery never evicts unrelated observations to establish
+        absence. Initial execution retains the ordinary bounded history cap.
+        """
+        def exact(a, b):
+            return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(
+                b, sort_keys=True, allow_nan=False)
+
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise OutcomeFeedbackError("ambiguous outcome evidence")
+                result[key] = value
+            return result
+
+        def utc(value):
+            try:
+                stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                return stamp.tzinfo is not None and stamp.utcoffset() == timezone.utc.utcoffset(stamp)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return False
+
+        def read(path):
+            raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+            if (not isinstance(raw, dict) or raw.get("schema") != SCHEMA
+                    or "recovery_note" in raw
+                    or not _retained_outcome_identities_intact(raw.get("entries"))
+                    or len({e["entry_id"] for e in raw["entries"]}) != len(raw["entries"])
+                    or not utc(raw.get("created_utc")) or not utc(raw.get("updated_utc"))):
+                raise OutcomeFeedbackError("unavailable outcome evidence")
+            # Reject nonfinite values without normalizing or rewriting evidence.
+            exact(raw, raw)
+            return raw
+
+        try:
+            cap = "compose.synthesize"
+            if (receipt.get("capability") != cap or receipt.get("verified") is not True
+                    or receipt.get("generation") is None or receipt.get("outcome", {}).get("success") is not True):
+                return "unavailable", False
+            entry = self._build_receipt_entry(
+                {**receipt, "host_execution_path": True}, step=step,
+                evaluation={"met": True, "category": "verified_success"},
+                conversation_id=conversation_id, conversation=conversation,
+                require_host_path=True,
+            )
+            if (entry["success"] is not True or entry["strategy_context"]["context_complete"] is not True):
+                return "unavailable", False
+
+            def matches(candidate):
+                return (isinstance(candidate, dict) and utc(candidate.get("created_utc"))
+                        and exact({k: v for k, v in candidate.items() if k != "created_utc"},
+                                  {k: v for k, v in entry.items() if k != "created_utc"}))
+
+            with self._lock:
+                path = _admit_outcome_destination(self.path)
+                tmp = path.with_suffix(path.suffix + ".tmp")
+                backup = path.with_suffix(path.suffix + ".bak")
+                original = read(path)
+                retained = [e for e in original["entries"] if e["receipt_id"] == entry["receipt_id"]
+                            or e["entry_id"] == entry["entry_id"]]
+                if retained:
+                    return ("recorded" if len(retained) == 1 and matches(retained[0])
+                            and not tmp.exists() else "unavailable"), False
+                if not allow_missing or (not initial and len(original["entries"]) >= MAX_ENTRIES):
+                    return "unavailable", False
+                if tmp.exists():
+                    # Only an exact interrupted append, with intact original
+                    # primary/backup, may replace the writer's temporary file.
+                    pending = read(tmp)
+                    if (not backup.is_file() or backup.read_bytes() != path.read_bytes()
+                            or len(pending["entries"]) != len(original["entries"]) + 1
+                            or not matches(pending["entries"][-1])
+                            or not exact(pending["entries"][:-1], original["entries"])
+                            or not exact({k: v for k, v in pending.items() if k not in ("entries", "updated_utc")},
+                                         {k: v for k, v in original.items() if k not in ("entries", "updated_utc")})):
+                        return "unavailable", False
+                    payload = pending
+                else:
+                    # Initial execution retains the established bounded
+                    # history policy. Recovery never evicts an unrelated row.
+                    payload = {**original, "entries": [*original["entries"], entry][-MAX_ENTRIES:],
+                               "updated_utc": _utc_now()}
+                try:
+                    _atomic_write_json(path, payload)
+                except Exception:
+                    return "pending", False
+                if tmp.exists() or not exact(read(path), payload):
+                    return "unavailable", False
+                return "recorded", True
+        except Exception:
+            return "unavailable", False
 
     def _independent_observations(
         self, entries: Sequence[Mapping[str, Any]]

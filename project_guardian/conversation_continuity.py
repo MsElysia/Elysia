@@ -890,7 +890,7 @@ class ConversationStore:
             self._admit_layout()
             self.root.mkdir(parents=True, exist_ok=True)
             index = self._index_path()
-            if not index.exists():
+            if not index.exists() and not self._has_synthesis_pending_unlocked():
                 _atomic_write_json(
                     index,
                     {"schema": "elysia.conversation-index.v1", "conversations": []},
@@ -902,9 +902,33 @@ class ConversationStore:
                     OutcomeFeedbackStore,
                 )
 
-                self.outcome_store = OutcomeFeedbackStore(outcome_root)
+                # A retained synthesis journal proves this is not fresh
+                # feedback storage, even if primary and backup both vanished.
+                # Never manufacture an empty identity set on restart.
+                with self._lock:
+                    outcome_path = outcome_root / "store.json"
+                    initialize_missing = not (
+                        not outcome_path.exists() and not outcome_path.with_suffix(".json.bak").exists()
+                        and self._has_synthesis_pending_unlocked())
+                    self.outcome_store = OutcomeFeedbackStore(
+                        outcome_root, initialize_missing=initialize_missing)
             except Exception:
                 self.outcome_store = None
+
+    def _has_synthesis_pending_unlocked(self) -> bool:
+        """Existing synthesis evidence forbids initializing missing stores."""
+        for directory in self.root.iterdir():
+            if not re.fullmatch(r"conv_[a-f0-9]{16}", directory.name):
+                continue
+            for pending in directory.glob("exec_*.pending.json"):
+                try:
+                    marker = _decode_checkpoint_json(pending.read_text(encoding="utf-8"))
+                    if (isinstance(marker, dict) and marker.get("capability") == "compose.synthesize"
+                            and marker.get("phase") in ("ADMITTED", "VERIFIED_RECEIPT")):
+                        return True
+                except (OSError, ValueError):
+                    continue
+        return False
 
     def _index_path(self) -> Path:
         return _admit_json_destination(self.root / "index.json")
@@ -2448,6 +2472,8 @@ class ConversationStore:
                     if authorize_compose_synthesize is not True or authorize_record_completion is not True:
                         raise ContinuityError("compose.synthesize not authorized for this request")
                     self._validate_synthesis_replay(
+                        conversation_id, clean, existing, step_id, execution_id, expected_revision + 1)
+                    feedback["outcome_feedback_status"] = self._reconcile_synthesis_feedback_unlocked(
                         conversation_id, clean, existing, step_id, execution_id, expected_revision + 1)
                 return {
                     "conversation": clean,
@@ -4096,6 +4122,10 @@ class ConversationStore:
                 result["outcome_feedback_status"] = self._reconcile_calculator_feedback_unlocked(
                     conversation_id, record, result["checkpoint"], step_id, execution_id, next_rev,
                 )
+            elif capability == CAPABILITY_SYNTHESIZE:
+                result["outcome_feedback_status"] = self._reconcile_synthesis_feedback_unlocked(
+                    conversation_id, record, result["checkpoint"], step_id, execution_id, next_rev,
+                    initial=True)
             else:
                 # Ensure every success receipt carries host outcome metadata for feedback.
                 if not isinstance(receipt.get("outcome"), dict):
@@ -4115,10 +4145,6 @@ class ConversationStore:
                         "reason": "host-verified execution with durable receipt",
                     },
                 )
-
-            if capability == CAPABILITY_SYNTHESIZE:
-                self._retire_synthesis_journal_unlocked(
-                    pending_path, pending_payload, generation, success=True)
 
             result.update(
                 {
@@ -4382,6 +4408,116 @@ class ConversationStore:
         except Exception:
             # Never sacrifice the recovery fence to best-effort cleanup.
             pass
+
+    def _reconcile_synthesis_feedback_unlocked(
+        self, cid: str, record: Mapping[str, Any], checkpoint: Mapping[str, Any],
+        step_id: str, execution_id: str, revision: int, *, initial: bool = False,
+    ) -> str:
+        """Recover only feedback of an immediate fully committed synthesis."""
+        try:
+            from project_guardian.capability_composition import (
+                DOMAIN_TEMPLATES, resolve_upstream_evidence, verify_synthesize_output,
+            )
+            from project_guardian.composition_outcome_feedback import _synthesis_generation
+
+            self._validate_synthesis_replay(cid, record, checkpoint, step_id, execution_id, revision)
+            self._verify_synthesis_persistence_unlocked(record, step_id, execution_id, success=True)
+            for path in (self._conv_path(cid), self._checkpoint_path(cid), self._index_path()):
+                if path.with_suffix(".json.tmp").exists():
+                    return "unavailable"
+            # Exact committed index, record and checkpoint: no permissive
+            # duplicate decode, split commit, or independent context rewrite.
+            index_path = self._index_path()
+            if (_canonical(_decode_checkpoint_json(index_path.read_text(encoding="utf-8")))
+                    != _canonical(self._prepare_index_unlocked(record))
+                    or self._checkpoint_path(cid).read_text(encoding="utf-8") != _json_write_text(checkpoint)
+                    or record.get("completion_condition") != checkpoint.get("completion_condition")
+                    or record.get("objective") != checkpoint.get("objective")
+                    or _canonical(record.get("task_steps")) != _canonical(checkpoint.get("task_steps"))):
+                return "unavailable"
+            receipt = checkpoint["last_execution_receipt"]
+            step = next(s for s in record["task_steps"] if s["step_id"] == step_id)
+            _require_prerequisites(_normalize_task_steps(record["task_steps"]), step)
+            args = _normalize_compose_synthesize_arguments(step.get("arguments") or {})
+            tmpl = DOMAIN_TEMPLATES.get(args.get("domain_template") or "", {})
+            mode = str(args.get("mode") or tmpl.get("draft_mode") or "summary")
+            banner = str(args.get("banner") or tmpl.get("banner") or
+                         "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY")
+            draft = record["estimate_draft"]
+            evidence = [resolve_upstream_evidence(record["task_steps"], sid)
+                        for sid in args["evidence_step_ids"]]
+            amounts = []
+            if args.get("aggregate_step_id"):
+                agg = resolve_upstream_evidence(record["task_steps"], args["aggregate_step_id"])
+                if agg["capability"] not in ("compose.aggregate_usd", "estimate.assemble"):
+                    return "unavailable"
+                subtotal = agg["amount_usd"] or agg["result"]
+                if subtotal:
+                    amounts.append(str(subtotal))
+                amounts.extend(str(v) for v in (agg["components"] or {}).values())
+            amounts.extend(str(ev["amount_usd"]) for ev in evidence if ev["amount_usd"])
+            verify_synthesize_output(draft["text"], banner=banner, required_amounts=amounts,
+                                     required_phrases=args.get("required_phrases") or [])
+            generation = _synthesis_generation(receipt.get("generation"), success=True)
+            if generation is None:
+                return "unavailable"
+            history = next(h for h in step["execution_history"] if h.get("execution_id") == execution_id)
+            completed = checkpoint.get("last_completed_step")
+            ref = step["result_reference"]
+            outcome = receipt.get("outcome")
+            stamp = receipt.get("created_utc")
+            if (set(receipt) != {"execution_id", "step_id", "capability", "verified",
+                                 "draft_sha256", "char_count", "mode", "checkpoint_revision",
+                                 "created_utc", "verification_rule", "generation", "outcome"}
+                    or _canonical(args) != _canonical(step.get("arguments"))
+                    or draft.get("schema") != "elysia.compose-synthesis.v1" or draft.get("approved") is not False
+                    or draft.get("banner") != banner or receipt.get("mode") != mode
+                    or type(receipt.get("char_count")) is not int
+                    or receipt["char_count"] != len(draft["text"])
+                    or ref.get("result") != "synthesize_verified" or ref.get("result_type") != "composed_synthesis"
+                    or history.get("result") != "synthesize_verified"
+                    or any(_canonical(item.get("generation")) != _canonical(generation)
+                           for item in (receipt, draft, ref, history))
+                    or not isinstance(stamp, str) or stamp != history.get("created_utc")
+                    or stamp != draft.get("updated_utc") or stamp != step.get("completed_utc")
+                    or completed != {"step_id": step_id, "description": step["description"],
+                                     "completion_source": "operator_verified_execution", "completed_utc": stamp}
+                    or not isinstance(outcome, dict)
+                    or set(outcome) != {"capability", "task_class", "success", "failure_category",
+                                        "recovery", "created_utc"}
+                    or outcome.get("capability") != "compose.synthesize"
+                    or outcome.get("task_class") != str(args.get("domain_template") or mode or "compose")
+                    or outcome.get("success") is not True or outcome.get("failure_category") is not None
+                    or outcome.get("recovery") != (
+                        "host_grounded_summary" if generation["source"] == "host_fallback" else None)):
+                return "unavailable"
+            pending_path = _admit_json_destination(self._conv_dir(cid) / f"{execution_id}.pending.json")
+            expected = {
+                "schema": "elysia.execution-pending.v1", "phase": "VERIFIED_RECEIPT",
+                "conversation_id": cid, "execution_id": execution_id, "step_id": step_id,
+                "expected_revision": revision - 1, "capability": "compose.synthesize",
+                "binding_sha256": hashlib.sha256(_canonical(args).encode("utf-8")).hexdigest(),
+                "authorization_state": "request_only_not_persisted", "receipt": receipt,
+            }
+            present = pending_path.exists()
+            if present or pending_path.with_suffix(".json.tmp").exists():
+                self._require_synthesis_journal_unlocked(pending_path, expected)
+            if self.outcome_store is None:
+                return "unavailable"
+            status, inserted = self.outcome_store.reconcile_committed_synthesis_credit(
+                receipt=receipt, step=step, conversation=record, conversation_id=cid,
+                allow_missing=present, initial=initial)
+            if inserted and status == "recorded":
+                # Already-recorded replays are strictly read-only; retire only
+                # after this call's exact successful publication/readback.
+                try:
+                    self._require_synthesis_journal_unlocked(pending_path, expected)
+                    pending_path.unlink()
+                except Exception:
+                    pass
+            return status
+        except Exception:
+            return "unavailable"
 
     @staticmethod
     def _validate_synthesis_replay(

@@ -631,30 +631,56 @@ def test_synthesis_pending_residue_survives_revision_change_and_explicit_fresh_i
     assert journal.read_bytes() == b"synthetic malformed admission"
 
 
-def test_synthesis_success_outcome_write_fault_keeps_verified_marker_and_replays(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fault", ["before-write", "replace"])
+def test_synthesis_committed_feedback_recovery_exact_id(tmp_path, monkeypatch, fault):
+    from project_guardian import composition_outcome_feedback as feedback
     from test_conversation_store_containment import snapshot
     store, cid, _, sid, before, _ = _prepared(tmp_path)
     journal = _synthesis_journal(store, cid)
     outcome = store.outcome_store.path
     old = outcome.read_bytes()
+    original_write = feedback._atomic_write_json
     replace = continuity.os.replace
     model = ScriptedModel(_valid_draft())
-    def replace_feedback(src, dst):
+    def fail_write(path, value):
+        if Path(path) == outcome:
+            raise OSError("synthetic feedback before write")
+        return original_write(path, value)
+    def fail_replace(src, dst):
         if Path(dst) == outcome:
-            raise OSError("synthetic feedback failure")
+            raise OSError("synthetic feedback replace")
         return replace(src, dst)
     with monkeypatch.context() as m:
-        m.setattr(continuity.os, "replace", replace_feedback)
+        if fault == "before-write":
+            m.setattr(feedback, "_atomic_write_json", fail_write)
+        else:
+            m.setattr(continuity.os, "replace", fail_replace)
         done = _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
     assert done["verified"] and len(model.calls) == 1
     assert outcome.read_bytes() == old
     marker = json.loads(journal.read_text())
     assert marker["phase"] == "VERIFIED_RECEIPT" and marker["receipt"] == done["receipt"]
+    paths = (store._conv_path(cid), store._checkpoint_path(cid), store._index_path())
+    stable = {p: p.read_bytes() for p in paths}
     reboot = ConversationStore(resolve_conversation_root(tmp_path))
-    stable = snapshot(tmp_path)
     replay = _execute(reboot, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
-    assert replay["idempotent"] and not replay["executed"] and replay["receipt"] == done["receipt"]
-    assert len(model.calls) == 1 and snapshot(tmp_path) == stable
+    assert replay["idempotent"] and not replay["executed"] and not replay["advanced"]
+    assert replay["receipt"] == done["receipt"] and len(model.calls) == 1
+    assert all(p.read_bytes() == value for p, value in stable.items())
+    entries = reboot.outcome_store.read_receipt_entries(SYNTHESIS_ADMISSION_ID)
+    assert len(entries) == 1, f"credit count after committed replay={len(entries)}, model calls={len(model.calls)}"
+    assert replay["outcome_feedback_status"] == "recorded"
+    assert not journal.exists()
+    assert not outcome.with_suffix(".json.tmp").exists()
+    assert entries[0]["generation"] == done["receipt"]["generation"]
+    assert entries[0]["strategy_success"] is True and entries[0]["counts_toward_reliability"] is True
+    assert json.loads(outcome.read_text())["entries"][:-1] == json.loads(old)["entries"]
+    final = snapshot(tmp_path)
+    for host in (reboot, ConversationStore(resolve_conversation_root(tmp_path))):
+        again = _execute(host, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+        assert again["outcome_feedback_status"] == "recorded" and again["receipt"] == done["receipt"]
+        assert not again["executed"] and not again["advanced"]
+        assert snapshot(tmp_path) == final and len(model.calls) == 1
 
 
 def test_synthesis_complete_recorded_failure_retires_marker_and_allows_fresh_id(tmp_path):
@@ -672,3 +698,237 @@ def test_synthesis_complete_recorded_failure_retires_marker_and_allows_fresh_id(
     assert len(model.calls) == 2
     done = _execute(reopened, cid, sid, failed, model, execution_id="exec_000000000000d0a2")
     assert done["verified"] and len(model.calls) == 3
+
+
+def _interrupted_feedback(tmp_path, monkeypatch, *, planned=False, replies=None, replace_fault=True):
+    from project_guardian import composition_outcome_feedback as feedback
+    store, cid, _, sid, before, other = _prepared(tmp_path, planned=planned)
+    outcome = store.outcome_store.path
+    original = outcome.read_bytes()
+    model = ScriptedModel(*(replies or [_valid_draft()]))
+    write = feedback._atomic_write_json
+    replace = continuity.os.replace
+    def fail_write(path, value):
+        if Path(path) == outcome:
+            raise OSError("synthetic before write")
+        return write(path, value)
+    def fail_replace(src, dst):
+        if Path(dst) == outcome:
+            raise OSError("synthetic replace fault")
+        return replace(src, dst)
+    with monkeypatch.context() as m:
+        if replace_fault:
+            m.setattr(continuity.os, "replace", fail_replace)
+        else:
+            m.setattr(feedback, "_atomic_write_json", fail_write)
+        done = _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert done["verified"] and done["outcome_feedback_status"] == "pending"
+    assert outcome.read_bytes() == original
+    assert _synthesis_journal(store, cid).is_file()
+    return store, cid, sid, before, model, done, other
+
+
+@pytest.mark.parametrize("kind", ["model", "retry", "fallback-rejected", "fallback-outage"])
+@pytest.mark.parametrize("planned", [False, True])
+def test_committed_synthesis_recovery_preserves_strategy_context(tmp_path, monkeypatch, kind, planned):
+    from test_conversation_store_containment import snapshot
+    responses = {
+        "model": [_valid_draft()],
+        "retry": ['{"draft":"bad"}', _valid_draft()],
+        "fallback-rejected": ['{"draft":"bad"}'] * 2,
+        "fallback-outage": [RuntimeError("synthetic outage")] * 2,
+    }[kind]
+    store, cid, sid, before, model, done, other = _interrupted_feedback(
+        tmp_path, monkeypatch, planned=planned, replies=responses)
+    outcome = store.outcome_store.path
+    pending = json.loads(outcome.with_suffix(".json.tmp").read_text())
+    original_entry = pending["entries"][-1]
+    stable = {p: p.read_bytes() for p in (store._conv_path(cid), store._checkpoint_path(cid),
+                                          store._index_path(), store._conv_path(other["conversation_id"]))}
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    replay = _execute(reopened, cid, sid, before, None, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert replay["outcome_feedback_status"] == "recorded" and replay["receipt"] == done["receipt"]
+    assert not replay["executed"] and not replay["advanced"] and len(model.calls) == len(responses)
+    assert all(p.read_bytes() == value for p, value in stable.items())
+    assert json.loads(outcome.read_text()) == pending
+    entries = reopened.outcome_store.read_receipt_entries(SYNTHESIS_ADMISSION_ID)
+    assert entries == [original_entry]
+    assert original_entry["strategy_success"] is (kind in {"model", "retry"})
+    assert original_entry["counts_toward_reliability"] is (kind != "fallback-outage")
+    assert original_entry["strategy_context"]["completion_condition"] == before["completion_condition"]
+    assert original_entry["comparison_key"] == build_strategy_context(
+        "compose.synthesize", step=replay["conversation"]["task_steps"][-1],
+        conversation=replay["conversation"], completion_condition_met=True)["comparison_key"]
+    final = snapshot(tmp_path)
+    assert _execute(ConversationStore(resolve_conversation_root(tmp_path)), cid, sid, before,
+                    None, execution_id=SYNTHESIS_ADMISSION_ID)["outcome_feedback_status"] == "recorded"
+    assert snapshot(tmp_path) == final
+
+
+@pytest.mark.parametrize("damage", [
+    "missing-journal", "legacy-journal", "binding", "journal-temp", "journal-receipt",
+    "index-temp", "index-row", "record-temp", "checkpoint-temp", "context",
+    "bad-primary", "duplicate-key", "identity-gap", "bad-temp", "foreign-temp",
+    "foreign-scope", "wrong-generation", "wrong-context", "wrong-comparison",
+    "wrong-strategy", "wrong-recovery", "wrong-success", "duplicate-credit",
+])
+def test_committed_synthesis_feedback_damaged_proof_never_writes(tmp_path, monkeypatch, damage):
+    from project_guardian import composition_outcome_feedback as feedback
+    from test_conversation_store_containment import snapshot
+    store, cid, sid, before, model, done, other = _interrupted_feedback(tmp_path, monkeypatch)
+    journal = _synthesis_journal(store, cid)
+    outcome = store.outcome_store.path
+    temp = outcome.with_suffix(".json.tmp")
+    if damage == "missing-journal":
+        journal.unlink()
+    elif damage == "legacy-journal":
+        journal.write_text(json.dumps({"schema": "elysia.execution-pending.v1",
+                                       "receipt": done["receipt"], "step_id": sid}))
+    elif damage in {"binding", "journal-receipt"}:
+        marker = json.loads(journal.read_text())
+        if damage == "binding":
+            marker["binding_sha256"] = "0" * 64
+        else:
+            marker["receipt"]["generation"]["model_attempts"] = 2
+        journal.write_text(continuity._json_write_text(marker))
+    elif damage in {"journal-temp", "index-temp", "record-temp", "checkpoint-temp"}:
+        path = {"journal-temp": journal, "index-temp": store._index_path(),
+                "record-temp": store._conv_path(cid), "checkpoint-temp": store._checkpoint_path(cid)}[damage]
+        path.with_suffix(".json.tmp").write_text("uncertain residue")
+    elif damage == "index-row":
+        index = json.loads(store._index_path().read_text())
+        index["conversations"][0]["checkpoint_revision"] -= 1
+        store._index_path().write_text(continuity._json_write_text(index))
+    elif damage == "context":
+        path = store._conv_path(cid)
+        rec = json.loads(path.read_text())
+        rec["completion_condition"] = "Changed comparison context"
+        path.write_text(continuity._json_write_text(rec))
+    elif damage == "bad-primary":
+        outcome.write_text("corrupt")
+    elif damage == "duplicate-key":
+        outcome.write_text(outcome.read_text().replace('"entries":', '"entries": [], "entries":', 1))
+    elif damage == "identity-gap":
+        raw = json.loads(outcome.read_text())
+        raw["recovery_note"] = "missing identities"
+        outcome.write_text(continuity._json_write_text(raw))
+    elif damage == "bad-temp":
+        temp.write_text("unreadable pending data")
+    elif damage == "foreign-temp":
+        raw = json.loads(temp.read_text())
+        raw["entries"][0]["duration_ms"] = 555
+        temp.write_text(continuity._json_write_text(raw))
+    else:
+        raw = json.loads(temp.read_text())
+        entry = raw["entries"][-1]
+        if damage == "foreign-scope":
+            entry["task_instance_id"] = other["conversation_id"]
+        elif damage == "wrong-generation":
+            entry["generation"] = {"source": "local_model", "model_attempts": 2,
+                                   "model_failures": ["output_rejected"]}
+        elif damage == "wrong-context":
+            entry["strategy_context"]["completion_condition"] = "Other criterion"
+        elif damage == "wrong-comparison":
+            entry["task_class"] = "other_class"
+            entry["comparison_key"] = "ck_other"
+            entry["entry_id"] = feedback._entry_id(entry["receipt_id"], entry["capability"],
+                                                    entry["task_class"], True, entry["comparison_key"])
+        elif damage == "wrong-strategy":
+            entry["strategy_success"] = False
+        elif damage == "wrong-recovery":
+            entry["recovery"] = "host_grounded_summary"
+        elif damage == "wrong-success":
+            entry["success"] = False
+            entry["entry_id"] = feedback._entry_id(entry["receipt_id"], entry["capability"],
+                                                    entry["task_class"], False, entry["comparison_key"])
+        elif damage == "duplicate-credit":
+            raw["entries"].append(copy.deepcopy(entry))
+        outcome.write_text(continuity._json_write_text(raw))
+        temp.unlink()
+    stable = snapshot(tmp_path)
+    reboot = ConversationStore(resolve_conversation_root(tmp_path))
+    replay = _execute(reboot, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert replay["idempotent"] and not replay["executed"] and not replay["advanced"]
+    assert replay["outcome_feedback_status"] == "unavailable"
+    assert snapshot(tmp_path) == stable and len(model.calls) == 1
+
+
+def test_committed_synthesis_feedback_repeated_failure_and_fresh_grants(tmp_path, monkeypatch):
+    from project_guardian import composition_outcome_feedback as feedback
+    from test_conversation_store_containment import snapshot
+    store, cid, sid, before, model, done, _ = _interrupted_feedback(
+        tmp_path, monkeypatch, replace_fault=False, planned=True)
+    journal = _synthesis_journal(store, cid)
+    stable = snapshot(tmp_path)
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    for synth, record in ((False, True), (True, False)):
+        with pytest.raises(ContinuityError, match="not authorized"):
+            reopened.execute_verified_bound_step(
+                cid, step_id=sid, expected_revision=before["checkpoint_revision"],
+                execution_id=SYNTHESIS_ADMISSION_ID, draft_model=model,
+                authorize_compose_synthesize=synth, authorize_record_completion=record)
+        assert snapshot(tmp_path) == stable
+    original = feedback._atomic_write_json
+    def repeat_failure(path, value):
+        if Path(path) == store.outcome_store.path:
+            raise OSError("synthetic repeated write fault")
+        return original(path, value)
+    with monkeypatch.context() as m:
+        m.setattr(feedback, "_atomic_write_json", repeat_failure)
+        retry = _execute(reopened, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert retry["outcome_feedback_status"] == "pending" and snapshot(tmp_path) == stable
+    assert journal.is_file() and len(model.calls) == 1
+    final = _execute(ConversationStore(resolve_conversation_root(tmp_path)), cid, sid, before,
+                     None, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert final["outcome_feedback_status"] == "recorded" and not journal.exists()
+
+
+def test_committed_synthesis_feedback_readback_mismatch_retains_journal(tmp_path, monkeypatch):
+    from project_guardian import composition_outcome_feedback as feedback
+    from test_conversation_store_containment import snapshot
+    store, cid, sid, before, model, done, _ = _interrupted_feedback(
+        tmp_path, monkeypatch, replace_fault=False)
+    original = feedback._atomic_write_json
+    def corrupt_readback(path, value):
+        original(path, value)
+        if Path(path) == store.outcome_store.path:
+            raw = json.loads(path.read_text())
+            raw["entries"][-1]["strategy_success"] = False
+            path.write_text(continuity._json_write_text(raw))
+    with monkeypatch.context() as m:
+        m.setattr(feedback, "_atomic_write_json", corrupt_readback)
+        replay = _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert replay["outcome_feedback_status"] == "unavailable"
+    assert _synthesis_journal(store, cid).is_file()
+    stable = snapshot(tmp_path)
+    retry = _execute(ConversationStore(resolve_conversation_root(tmp_path)), cid, sid, before,
+                     None, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert retry["outcome_feedback_status"] == "unavailable"
+    assert snapshot(tmp_path) == stable and len(model.calls) == 1
+
+
+@pytest.mark.parametrize("residue", [False, True])
+def test_committed_synthesis_missing_primary_is_not_reinitialized(tmp_path, monkeypatch, residue):
+    from test_conversation_store_containment import snapshot
+    store, cid, sid, before, model, done, _ = _interrupted_feedback(
+        tmp_path, monkeypatch, replace_fault=residue)
+    outcome = store.outcome_store.path
+    outcome.unlink()
+    outcome.with_suffix(".json.bak").unlink(missing_ok=True)
+    stable = snapshot(tmp_path)
+    reboot = ConversationStore(resolve_conversation_root(tmp_path))
+    reply = _execute(reboot, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert reply["outcome_feedback_status"] == "unavailable" and not reply["executed"]
+    assert not outcome.exists() and snapshot(tmp_path) == stable and len(model.calls) == 1
+
+
+def test_committed_synthesis_missing_index_does_not_repair_split_state(tmp_path, monkeypatch):
+    from test_conversation_store_containment import snapshot
+    store, cid, sid, before, model, done, _ = _interrupted_feedback(tmp_path, monkeypatch)
+    index = store._index_path()
+    index.unlink()
+    stable = snapshot(tmp_path)
+    reboot = ConversationStore(resolve_conversation_root(tmp_path))
+    reply = _execute(reboot, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert reply["outcome_feedback_status"] == "unavailable" and not reply["executed"]
+    assert not index.exists() and snapshot(tmp_path) == stable

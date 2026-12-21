@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 # Reinforces the same contract as legacy inline prompt; injected via build_prompt_bundle output_schema.
@@ -84,4 +85,14 @@ def parse_condensed_memory_json(reply: str) -> Tuple[Optional[List[Any]], Option
         return None, "Response not a list"
     if duplicate_key:
         return None, "Ambiguous JSON object"
+    for item in arr:
+        if not isinstance(item, dict) or "priority" not in item:
+            continue
+        try:
+            priority = float(item["priority"])
+        except (TypeError, ValueError):
+            # Preserve the caller's established conversion-failure path.
+            continue
+        if not math.isfinite(priority):
+            return None, "Invalid priority value"
     return arr, None

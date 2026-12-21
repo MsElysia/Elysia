@@ -2465,6 +2465,21 @@ class ConversationStore:
             capability = target.get("capability")
             if capability not in SUPPORTED_STEP_CAPABILITIES:
                 raise ContinuityError("step has no supported capability binding")
+            # Committed receipt replay and historical feedback-only recovery
+            # returned above. Fresh work must not overwrite unresolved evidence
+            # of a previous execution, even when its journal cannot be decoded.
+            pending_path = _admit_json_destination(
+                self._conv_dir(conversation_id) / f"{execution_id}.pending.json"
+            )
+            for artifact in (pending_path, pending_path.with_suffix(".json.tmp")):
+                try:
+                    artifact.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise ContinuityError("Unsafe or unavailable conversation storage path") from exc
+                raise ContinuityError("unresolved pending execution state; execution refused")
+
             if "planned_capability" in target:
                 grants = {
                     "calculator.labor": authorize_calculator,

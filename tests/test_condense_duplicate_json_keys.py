@@ -116,6 +116,22 @@ def _duplicate_reply(marker="private-marker"):
     )
 
 
+_MALFORMED_DUPLICATE_REPLIES = (
+    '[{"thought":"a","thought":"b"}] trailing',
+    '```json\n[{"thought":"a","thought":"b"}] trailing\n```',
+    '[{"thought":"a","thought":"b"},]',
+    '[{"thought":"a","thought":"b"}',
+    '[{"thought":"a","thought":"b"}] {"extra":1}',
+    '[{"thought":"a","thought":"b"}]x',
+    '[{"thought":"a","thought":"b"}]\nnot-json',
+)
+
+_NONLIST_DUPLICATE_REPLIES = (
+    '{"thought":"a","thought":"b"}',
+    '{"nested":{"unknown":1,"unknown":2}}',
+)
+
+
 class CondenseDuplicateJsonKeyTests(unittest.TestCase):
     def setUp(self):
         self.entries = [
@@ -181,6 +197,21 @@ class CondenseDuplicateJsonKeyTests(unittest.TestCase):
             (None, "empty_reply"),
         )
 
+    def test_parser_defers_duplicate_error_until_syntax_and_list_validation(self):
+        for raw in _MALFORMED_DUPLICATE_REPLIES:
+            with self.subTest(kind="malformed", raw=raw):
+                self.assertEqual(
+                    _HELPERS.parse_condensed_memory_json(raw),
+                    (None, "JSON parse failed"),
+                )
+
+        for raw in _NONLIST_DUPLICATE_REPLIES:
+            with self.subTest(kind="nonlist", raw=raw):
+                self.assertEqual(
+                    _HELPERS.parse_condensed_memory_json(raw),
+                    (None, "Response not a list"),
+                )
+
     def test_actual_caller_preserves_ambiguous_chunk_and_valid_neighbors(self):
         result, system, _ = self._run(
             {
@@ -243,6 +274,45 @@ class CondenseDuplicateJsonKeyTests(unittest.TestCase):
             )
         self.assertIs(system.guardian.memory.memory_log, original_log)
         self.assertEqual(system.guardian.memory.save_count, 0)
+
+    def test_malformed_duplicate_json_retries_for_each_chunk_serial_and_parallel(self):
+        for raw in _MALFORMED_DUPLICATE_REPLIES:
+            for failed_start in (0, 2, 4):
+                for max_workers in (1, 3):
+                    with self.subTest(
+                        raw=raw,
+                        failed_start=failed_start,
+                        max_workers=max_workers,
+                    ):
+                        replies = {
+                            start: (
+                                [raw, _valid_reply(f"summary-{start}")]
+                                if start == failed_start
+                                else [_valid_reply(f"summary-{start}")]
+                            )
+                            for start in (0, 2, 4)
+                        }
+                        result, system, _ = self._run(
+                            replies,
+                            max_workers=max_workers,
+                        )
+
+                        self.assertTrue(result)
+                        self.assertEqual(system.calls.count(failed_start), 2)
+                        self.assertEqual(system.guardian.memory.save_count, 1)
+                        self.assertEqual(
+                            [
+                                entry["thought"]
+                                for entry in system.guardian.memory.memory_log
+                            ],
+                            [
+                                "summary-0",
+                                "summary-2",
+                                "summary-4",
+                                "item-6",
+                                "item-7",
+                            ],
+                        )
 
     def test_actual_caller_does_not_disturb_import_sentinels(self):
         package_name = "project_guardian"

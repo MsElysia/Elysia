@@ -2,7 +2,11 @@
 # Review Queue for TrustMatrix "review" decisions
 # Durable, append-only queue for review requests
 
+import errno
 import json
+import stat
+import time
+from contextlib import contextmanager
 import uuid
 import os
 from datetime import datetime
@@ -82,6 +86,8 @@ class ReviewQueue:
     - If reconsideration is needed, create a new request_id
     """
     
+    _lock_timeout_seconds = 5.0
+
     def __init__(self, queue_file: Optional[Path] = None, memory: Optional[Any] = None):
         """
         Initialize review queue.
@@ -104,6 +110,98 @@ class ReviewQueue:
             return admit_runtime_storage_path(self.queue_file, directory=False)
         except ContainedStartupError as exc:
             raise ReviewQueueStorageUnavailable("Review queue storage unavailable") from exc
+
+    @staticmethod
+    def _lock_path(primary: Path) -> Path:
+        return primary.with_name(primary.name + ".review.lock")
+
+    def _admit_lock(self, primary: Path) -> Path:
+        try:
+            return admit_runtime_storage_path(self._lock_path(primary), directory=False)
+        except ContainedStartupError as exc:
+            raise ReviewQueueStorageUnavailable("Review queue lock storage unavailable") from exc
+
+    @staticmethod
+    def _lock_fd(fd: int, *, windows: bool) -> None:
+        if windows:
+            import msvcrt
+            # Windows permits locking a byte range beyond EOF, including a
+            # newly created empty sidecar. No pre-lock initialization race.
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @staticmethod
+    def _unlock_fd(fd: int, *, windows: bool) -> None:
+        if windows:
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+    @staticmethod
+    def _check_lock_identity(fd: int, path: Path) -> None:
+        opened, named = os.fstat(fd), path.lstat()
+        if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(named.st_mode)
+                or opened.st_nlink != 1 or named.st_nlink != 1
+                or getattr(named, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
+            raise ReviewQueueStorageUnavailable("Review queue lock storage unavailable")
+
+    @contextmanager
+    def _transaction(self):
+        """Serialize cooperating writers through read/check/fsync append.
+
+        Keep the stable per-primary sidecar after close; deleting it could
+        split cooperating writers across distinct lock inodes. This is not
+        protection against hostile/noncooperating filesystem writers or a
+        transaction spanning the review queue and authority map.
+        """
+        fd = None
+        ready = False
+        windows = os.name == "nt"
+        try:
+            primary = self._admit_storage()
+            lock = self._admit_lock(primary)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock, flags, 0o600)
+            self._check_lock_identity(fd, lock)
+            deadline = time.monotonic() + self._lock_timeout_seconds
+            while True:
+                try:
+                    self._lock_fd(fd, windows=windows)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise ReviewQueueStorageUnavailable("Review queue transaction lock timed out") from exc
+                    time.sleep(0.025)
+            self._check_lock_identity(fd, lock)
+            self._admit_lock(self._admit_storage())
+            ready = True
+        except ReviewQueueStorageUnavailable:
+            raise
+        except (OSError, ImportError) as exc:
+            raise ReviewQueueStorageUnavailable("Review queue transaction lock unavailable") from exc
+        finally:
+            if not ready and fd is not None:
+                os.close(fd)
+        try:
+            yield
+        finally:
+            try:
+                self._unlock_fd(fd, windows=windows)
+            except OSError:
+                # Closing the OS handle releases its lock even if explicit
+                # unlock fails; do not falsely report an acknowledged append lost.
+                pass
+            finally:
+                os.close(fd)
 
     def enqueue(self, component: str, action: str, context: Dict[str, Any]) -> str:
         """
@@ -128,13 +226,15 @@ class ReviewQueue:
             status="pending"
         )
         
-        self._append(request)
+        with self._transaction():
+            self._append(request)
         return request_id
 
     def _append(self, request: ReviewRequest) -> None:
         """Append a complete newline-delimited event and flush it to storage.
 
-        Single-writer contract. Never concatenate onto a torn tail or rewrite
+        Caller holds the per-primary transaction lock. Never concatenate onto
+        a torn tail or rewrite
         previous audit rows; such a tail requires explicit reconciliation.
         """
         payload = (json.dumps(request.to_dict(), allow_nan=False) + "\n").encode("utf-8")
@@ -230,25 +330,22 @@ class ReviewQueue:
         if (status not in ("approved", "denied") or not isinstance(approver, str)
                 or not approver.strip() or not isinstance(notes, str)):
             return False
-        request = self.get_request(request_id)
-        if not request:
-            return False
-        
-        # Enforce monotonic transitions: pending → approved/denied only
-        # Once approved or denied, status cannot be changed (prevents audit trail ambiguity)
-        # If reconsideration is needed, create a new request_id instead
-        if request.status in ["approved", "denied"]:
-            # Already finalized - cannot change
-            # Log the attempt for audit trail (if memory available)
-            if self.memory:
-                self.memory.remember(
-                    f"[ReviewQueue] Attempted status reversal for {request_id}: {request.status} → {status} (rejected - monotonic policy)",
-                    category="governance",
-                    priority=0.7
-                )
-            return False
-        
-        updated = replace(request, status=status, approver=approver, notes=notes,
-                          updated_at=datetime.utcnow().isoformat())
-        self._append(updated)
-        return True
+        with self._transaction():
+            request = self.get_request(request_id)
+            if not request:
+                return False
+            if request.status == "pending":
+                updated = replace(request, status=status, approver=approver, notes=notes,
+                                  updated_at=datetime.utcnow().isoformat())
+                self._append(updated)
+                return True
+            # Capture the terminal decision under the lock, but do not invoke
+            # unrelated memory writes while holding the queue transaction.
+            previous_status = request.status
+        if self.memory:
+            self.memory.remember(
+                f"[ReviewQueue] Attempted status reversal for {request_id}: {previous_status} → {status} (rejected - monotonic policy)",
+                category="governance",
+                priority=0.7
+            )
+        return False

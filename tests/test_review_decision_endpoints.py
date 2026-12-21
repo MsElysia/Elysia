@@ -228,3 +228,88 @@ def test_http_form_provenance(endpoints, decision, encoding, fields, expected):
         assert final.approver == record.approver == expected
         assert final.notes == record.notes == "reviewed"
         assert record.approved is (decision == "approve")
+
+
+@pytest.mark.parametrize("first_decision,second_decision", [
+    ("approve", "deny"), ("deny", "approve"), ("approve", "approve"),
+])
+def test_concurrent_routes_one_terminal_and_matching_authority(endpoints, monkeypatch, first_decision, second_decision):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import FunctionType
+    queue, store, routes = endpoints
+    second_queue, second_store = ReviewQueue(queue.queue_file), ApprovalStore(store.store_file)
+    context = {"synthetic": 1}
+    key = queue.enqueue("component", "action", context)
+    prefix = queue.queue_file.read_bytes()
+    other_scope = dict(routes, review_queue=second_queue, approval_store=second_store)
+    original_route = routes[second_decision + "_review"]
+    second_route = FunctionType(original_route.__code__, other_scope, original_route.__name__,
+                                original_route.__defaults__, original_route.__closure__)
+    first_ready, second_ready, first_read, second_read, first_done = (Event() for _ in range(5))
+    a_update, b_update = queue.update_status, second_queue.update_status
+    a_get, b_get = queue.get_request, second_queue.get_request
+
+    def in_a(*args, **kwargs):
+        first_ready.set()
+        assert second_ready.wait(5)
+        return a_update(*args, **kwargs)
+    def in_b(*args, **kwargs):
+        second_ready.set()
+        assert first_read.wait(5)
+        return b_update(*args, **kwargs)
+    def read_a(key):
+        result = a_get(key)
+        if first_ready.is_set():
+            first_read.set()
+            second_read.wait(.3)
+        return result
+    def read_b(key):
+        result = b_get(key)
+        if second_ready.is_set():
+            second_read.set()
+            assert first_done.wait(5)
+        return result
+    monkeypatch.setattr(queue, "update_status", in_a)
+    monkeypatch.setattr(second_queue, "update_status", in_b)
+    monkeypatch.setattr(queue, "get_request", read_a)
+    monkeypatch.setattr(second_queue, "get_request", read_b)
+
+    def call(route, actor):
+        try:
+            return asyncio.run(route(key, notes=actor, approver=actor)).status_code
+        except HTTPException as exc:
+            return exc.status_code
+        finally:
+            if actor == "first":
+                first_done.set()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(call, routes[first_decision + "_review"], "first")
+        b = pool.submit(call, second_route, "second")
+        assert a.result(10) == 200
+        assert b.result(10) == 409
+    reopened = ReviewQueue(queue.queue_file)
+    row = reopened.list_requests()[0]
+    auth = ApprovalStore(store.store_file).get_approval(key)
+    assert row.status == ("approved" if first_decision == "approve" else "denied")
+    assert auth.approved is (first_decision == "approve")
+    assert (row.approver, row.notes, auth.approver, auth.notes) == ("first",) * 4
+    assert queue.queue_file.read_bytes().startswith(prefix)
+    assert len(queue.queue_file.read_bytes().splitlines()) == 2
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_route_queue_lock_timeout_has_no_authority_and_retry_succeeds(endpoints, decision):
+    queue, store, routes = endpoints
+    key = queue.enqueue("component", "action", {"synthetic": 1})
+    before = snapshot(queue, store)
+    queue._lock_timeout_seconds = .05
+    holder = ReviewQueue(queue.queue_file)
+    with holder._transaction():
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(routes[decision + "_review"](key, notes="", approver="reviewer"))
+        assert error.value.status_code == 503
+        assert snapshot(queue, store) == before
+    assert asyncio.run(routes[decision + "_review"](key, notes="", approver="reviewer")).status_code == 200
+    assert store.get_approval(key).approved is (decision == "approve")
+    assert len(queue.queue_file.read_bytes().splitlines()) == 2

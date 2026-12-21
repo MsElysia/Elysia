@@ -537,3 +537,317 @@ def test_partial_write_preserves_prefix_and_never_reports_approval(tmp_path):
     assert reopened.list_pending() == []
     assert reopened.update_status(request_id, "denied") is False
     assert path.read_bytes() == torn
+
+
+@pytest.mark.parametrize("first_status,second_status,same_id", [
+    ("denied", "approved", True), ("approved", "denied", True),
+    ("approved", "approved", True), ("denied", "denied", True),
+    ("denied", "approved", False),
+])
+def test_concurrent_terminal_transaction(tmp_path, monkeypatch, first_status, second_status, same_id):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    path = tmp_path / "queue.jsonl"
+    a, b = ReviewQueue(path), ReviewQueue(path)
+    key = a.enqueue("component", "action", {"synthetic": 1})
+    other = key if same_id else a.enqueue("component", "action", {"synthetic": 2})
+    prefix = path.read_bytes()
+    a_read, b_enter, b_read, a_done = (Event() for _ in range(4))
+    original_a, original_b = a.get_request, b.get_request
+
+    def read_a(key):
+        result = original_a(key)
+        a_read.set()
+        assert b_enter.wait(5)
+        b_read.wait(.3)
+        return result
+
+    def read_b(key):
+        result = original_b(key)
+        b_read.set()
+        assert a_done.wait(5)
+        return result
+
+    monkeypatch.setattr(a, "get_request", read_a)
+    monkeypatch.setattr(b, "get_request", read_b)
+    def writer_a():
+        try:
+            return a.update_status(key, first_status, "first", "one")
+        finally:
+            a_done.set()
+    def writer_b():
+        assert a_read.wait(5)
+        b_enter.set()
+        return b.update_status(other, second_status, "second", "two")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.submit(writer_a), pool.submit(writer_b)
+        assert first.result(10) is True
+        assert second.result(10) is (not same_id)
+    restored = ReviewQueue(path)
+    row = restored.get_request(key)
+    assert (row.status, row.approver, row.notes, row.context) == (first_status, "first", "one", {"synthetic": 1})
+    assert row.updated_at
+    assert len(restored.list_requests()) == (1 if same_id else 2)
+    assert path.read_bytes().startswith(prefix)
+    assert len(path.read_bytes().splitlines()) == (2 if same_id else 4)
+    if not same_id:
+        assert restored.get_request(other).status == second_status
+
+
+@pytest.mark.parametrize("first_status,second_status", [("denied", "approved"), ("approved", "denied"), ("denied", "denied")])
+def test_process_terminal_transaction(tmp_path, first_status, second_status):
+    import subprocess
+    import sys
+    path = tmp_path / "queue.jsonl"
+    owner = ReviewQueue(path)
+    key = owner.enqueue("component", "action", {"synthetic": 1})
+    prefix = path.read_bytes()
+    script = """
+import sys, types, time, pathlib
+p = types.ModuleType("project_guardian")
+p.__path__ = [str(pathlib.Path.cwd() / "project_guardian")]
+sys.modules["project_guardian"] = p
+from project_guardian.review_queue import ReviewQueue
+root, role, key, status = pathlib.Path(sys.argv[1]), *sys.argv[2:]
+q = ReviewQueue(root / "queue.jsonl")
+original = q.get_request
+def wait(name, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not (root / name).exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    return (root / name).exists()
+def read(key):
+    result = original(key)
+    (root / (role + "-read")).touch()
+    if role == "a":
+        assert wait("b-enter")
+        wait("b-read", .4)
+    else:
+        assert wait("a-done")
+    return result
+q.get_request = read
+if role == "a":
+    try:
+        result = q.update_status(key, status, role, role)
+    finally:
+        (root / "a-done").touch()
+else:
+    assert wait("a-read")
+    (root / "b-enter").touch()
+    result = q.update_status(key, status, role, role)
+print("accepted", result)
+"""
+    cwd = Path(__file__).resolve().parents[1]
+    procs = []
+    try:
+        for role, status in (("a", first_status), ("b", second_status)):
+            procs.append(subprocess.Popen([sys.executable, "-c", script, str(tmp_path), role, key, status],
+                                          cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        outputs = [p.communicate(timeout=12) for p in procs]
+        assert all(p.returncode == 0 for p in procs), outputs
+        assert "accepted True" in outputs[0][0]
+        assert "accepted False" in outputs[1][0]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+    row = ReviewQueue(path).list_requests()[0]
+    assert (row.status, row.approver, row.notes) == (first_status, "a", "a")
+    assert path.read_bytes().startswith(prefix) and len(path.read_bytes().splitlines()) == 2
+
+
+def test_many_concurrent_enqueue_and_decide(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    path = tmp_path / "queue.jsonl"
+    def work(i):
+        q = ReviewQueue(path)
+        key = q.enqueue("component", "action", {"index": i, "payload": "x" * 8192})
+        status = "approved" if i % 2 else "denied"
+        assert q.update_status(key, status, str(i), "synthetic")
+        return key, status, i
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(work, range(48)))
+    reopened = ReviewQueue(path)
+    actual = {r.request_id: r for r in reopened.list_requests()}
+    assert len(actual) == len(results) == 48
+    assert len(path.read_bytes().splitlines()) == 96
+    for key, status, i in results:
+        assert (actual[key].status, actual[key].approver, actual[key].context["index"]) == (status, str(i), i)
+
+
+def test_lock_timeout_independent_queue_and_recovery(tmp_path):
+    from project_guardian.review_queue import ReviewQueueStorageUnavailable
+    path = tmp_path / "queue.jsonl"
+    a, b = ReviewQueue(path), ReviewQueue(path)
+    key = a.enqueue("component", "action", {})
+    before = path.read_bytes()
+    b._lock_timeout_seconds = .05
+    with a._transaction():
+        with pytest.raises(ReviewQueueStorageUnavailable, match="timed out"):
+            b.update_status(key, "approved")
+        with pytest.raises(ReviewQueueStorageUnavailable, match="timed out"):
+            b.enqueue("component", "action", {})
+        other = ReviewQueue(tmp_path / "other.jsonl")
+        assert other.enqueue("component", "action", {})
+        assert path.read_bytes() == before
+    lock = a._lock_path(path)
+    identity = lock.stat().st_ino
+    assert b.update_status(key, "denied")
+    assert lock.stat().st_ino == identity
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory"])
+def test_unsafe_review_lock_refused(tmp_path, kind):
+    from project_guardian.review_queue import ReviewQueueStorageUnavailable
+    path = tmp_path / "queue.jsonl"
+    q = ReviewQueue(path)
+    key = q.enqueue("component", "action", {})
+    before = path.read_bytes()
+    lock = q._lock_path(path)
+    lock.unlink()  # isolated fixture, no live writers
+    target = tmp_path / "target"
+    target.write_bytes(b"untouched")
+    try:
+        if kind == "symlink":
+            lock.symlink_to(target)
+        elif kind == "hardlink":
+            os.link(target, lock)
+        else:
+            lock.mkdir()
+    except OSError:
+        pytest.skip("fixture links unavailable")
+    for action in (lambda: q.update_status(key, "approved"), lambda: q.enqueue("component", "action", {})):
+        with pytest.raises(ReviewQueueStorageUnavailable):
+            action()
+    assert path.read_bytes() == before and target.read_bytes() == b"untouched"
+
+
+def test_killed_queue_lock_holder_releases_os_lock(tmp_path):
+    import sys
+    import subprocess
+    import time
+    path = tmp_path / "queue.jsonl"
+    q = ReviewQueue(path)
+    key = q.enqueue("component", "action", {})
+    lock = q._lock_path(path)
+    original = lock.stat().st_ino
+    script = """
+import sys, types, pathlib, time
+p = types.ModuleType("project_guardian")
+p.__path__ = [str(pathlib.Path.cwd() / "project_guardian")]
+sys.modules["project_guardian"] = p
+from project_guardian.review_queue import ReviewQueue
+q = ReviewQueue(pathlib.Path(sys.argv[1]))
+with q._transaction():
+    pathlib.Path(sys.argv[2]).touch()
+    time.sleep(60)
+"""
+    marker = tmp_path / "held"
+    p = subprocess.Popen([sys.executable, "-c", script, str(path), str(marker)],
+                         cwd=Path(__file__).resolve().parents[1])
+    try:
+        deadline = time.monotonic() + 5
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert marker.exists() and p.poll() is None
+    finally:
+        p.kill()
+        p.wait(timeout=5)
+    assert q.update_status(key, "approved") is True
+    assert lock.stat().st_ino == original
+
+
+def test_lock_fault_releases_handle_and_audit_is_outside_transaction(tmp_path, monkeypatch):
+    from project_guardian.review_queue import ReviewQueueStorageUnavailable
+    path = tmp_path / "queue.jsonl"
+    q, other = ReviewQueue(path), ReviewQueue(path)
+    key = q.enqueue("component", "action", {})
+    before = path.read_bytes()
+    with monkeypatch.context() as m:
+        def fault(*args, **kwargs):
+            raise OSError("fixture lock fault")
+        m.setattr(q, "_check_lock_identity", fault)
+        with pytest.raises(ReviewQueueStorageUnavailable):
+            q.update_status(key, "approved")
+    assert path.read_bytes() == before
+    assert other.update_status(key, "denied")
+    class Audit:
+        def remember(self, *args, **kwargs):
+            other._lock_timeout_seconds = .05
+            with other._transaction():
+                assert "rejected - monotonic policy" in args[0]
+    q.memory = Audit()
+    assert q.update_status(key, "approved") is False
+
+
+def test_windows_queue_lock_protocol_synthetic(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    calls = []
+    fd = os.open(tmp_path / "synthetic", os.O_CREAT | os.O_RDWR)
+    try:
+        def locking(fd, command, size):
+            calls.append((os.lseek(fd, 0, os.SEEK_CUR), command, size))
+        monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=locking, LK_NBLCK=1, LK_UNLCK=2))
+        os.lseek(fd, 20, os.SEEK_SET)
+        ReviewQueue._lock_fd(fd, windows=True)
+        os.lseek(fd, 20, os.SEEK_SET)
+        ReviewQueue._unlock_fd(fd, windows=True)
+        assert calls == [(0, 1, 1), (0, 2, 1)]
+    finally:
+        os.close(fd)
+
+
+def test_flush_fault_never_acknowledges_and_releases_queue_lock(tmp_path, monkeypatch):
+    path = tmp_path / "queue.jsonl"
+    q = ReviewQueue(path)
+    key = q.enqueue("component", "action", {})
+    before = path.read_bytes()
+    normal_open = open
+    class FlushFault:
+        def __init__(self, stream):
+            self.stream = stream
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.stream.close()
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+        def flush(self):
+            raise OSError("synthetic flush failure")
+    def faulty_open(filename, mode, *args, **kwargs):
+        stream = normal_open(filename, mode, *args, **kwargs)
+        return FlushFault(stream) if mode == "a+b" else stream
+    with monkeypatch.context() as m:
+        m.setattr("project_guardian.review_queue.open", faulty_open, raising=False)
+        with pytest.raises(OSError, match="synthetic flush failure"):
+            q.update_status(key, "approved")
+    assert path.read_bytes().startswith(before)
+    reopened = ReviewQueue(path)
+    # close may have flushed the terminal row despite the reported error.
+    assert reopened.get_request(key).status == "approved"
+    assert reopened.update_status(key, "denied") is False
+    assert reopened.enqueue("component", "action", {})
+
+
+def test_synthetic_reparse_lock_refused_before_append(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+    from project_guardian.review_queue import ReviewQueueStorageUnavailable
+    path = tmp_path / "queue.jsonl"
+    q = ReviewQueue(path)
+    key = q.enqueue("component", "action", {})
+    before = path.read_bytes()
+    lock = q._lock_path(path)
+    original = Path.lstat
+    def flagged(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        if self == lock:
+            return SimpleNamespace(st_mode=result.st_mode, st_nlink=result.st_nlink,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return result
+    monkeypatch.setattr(Path, "lstat", flagged)
+    with pytest.raises(ReviewQueueStorageUnavailable):
+        q.update_status(key, "approved")
+    assert path.read_bytes() == before

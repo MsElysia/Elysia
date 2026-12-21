@@ -90,7 +90,7 @@ def parse_condensed_memory_json(reply: str) -> Tuple[Optional[List[Any]], Option
             continue
         try:
             priority = float(item["priority"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             # Preserve the caller's established conversion-failure path.
             continue
         if not math.isfinite(priority):

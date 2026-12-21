@@ -29,6 +29,10 @@ _INVALID_PRIORITIES = (
     '" inf "',
     '"-INF"',
 )
+_HUGE_PRIORITIES = (
+    "9" * 400,
+    "-" + ("9" * 400),
+)
 
 
 def _load_helpers():
@@ -205,6 +209,39 @@ class CondenseNonfinitePriorityTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertTrue(math.isnan(value[0]["metadata"]["priority"]))
 
+    def test_parser_preserves_unconvertible_huge_integer_contract(self):
+        for priority in _HUGE_PRIORITIES:
+            with self.subTest(priority_sign=priority[0]):
+                raw = _invalid_reply(priority)
+                value, error = _HELPERS.parse_condensed_memory_json(raw)
+                self.assertIsNone(error)
+                self.assertEqual(value[0]["priority"], int(priority))
+
+                mixed_finite = (
+                    '[{"thought":"finite","category":"c","priority":0.25},'
+                    + raw[1:]
+                )
+                value, error = _HELPERS.parse_condensed_memory_json(mixed_finite)
+                self.assertIsNone(error)
+                self.assertEqual(value[0]["priority"], 0.25)
+                self.assertEqual(value[1]["priority"], int(priority))
+
+    def test_parser_rejects_nonfinite_regardless_of_unconvertible_item_order(self):
+        for priority in _HUGE_PRIORITIES:
+            huge = (
+                '{"thought":"huge","category":"c","priority":'
+                + priority
+                + "}"
+            )
+            nonfinite = '{"thought":"bad","category":"c","priority":NaN}'
+            for items in ((huge, nonfinite), (nonfinite, huge)):
+                with self.subTest(priority_sign=priority[0], order=items[0][:25]):
+                    value, error = _HELPERS.parse_condensed_memory_json(
+                        "[" + ",".join(items) + "]"
+                    )
+                    self.assertIsNone(value)
+                    self.assertEqual(error, "Invalid priority value")
+
     def test_actual_caller_preserves_each_invalid_chunk_serial_and_parallel(self):
         for priority in _INVALID_PRIORITIES:
             for failed_start in (0, 2, 4):
@@ -313,6 +350,164 @@ class CondenseNonfinitePriorityTests(unittest.TestCase):
             ["item-0", "item-1", "summary-2", "summary-4", "item-6", "item-7"],
         )
         self.assertEqual(system.guardian.memory.save_count, 1)
+
+    def test_huge_integer_keeps_existing_no_retry_caller_failure_path(self):
+        for priority in _HUGE_PRIORITIES:
+            for failed_start in (0, 2, 4):
+                for invalid_item in (0, 1):
+                    for max_workers in (1, 3):
+                        with self.subTest(
+                            priority_sign=priority[0],
+                            failed_start=failed_start,
+                            invalid_item=invalid_item,
+                            max_workers=max_workers,
+                        ):
+                            replies = {
+                                start: [
+                                    _invalid_reply(priority, invalid_item)
+                                    if start == failed_start
+                                    else _valid_reply(f"summary-{start}")
+                                ]
+                                for start in (0, 2, 4)
+                            }
+                            result, system, _ = self._run(
+                                replies,
+                                max_workers=max_workers,
+                            )
+
+                            expected = []
+                            for start in (0, 2, 4):
+                                if start == failed_start:
+                                    expected.extend(
+                                        [f"item-{start}", f"item-{start + 1}"]
+                                    )
+                                else:
+                                    expected.append(f"summary-{start}")
+                            expected.extend(["item-6", "item-7"])
+
+                            self.assertTrue(result)
+                            self.assertEqual(
+                                [
+                                    entry["thought"]
+                                    for entry in system.guardian.memory.memory_log
+                                ],
+                                expected,
+                            )
+                            self.assertEqual(system.calls.count(failed_start), 1)
+                            self.assertCountEqual(system.calls, [0, 2, 4])
+                            self.assertEqual(system.guardian.memory.save_count, 1)
+
+    def test_actual_caller_rejects_nonfinite_beside_huge_integer_in_any_order(self):
+        for priority in _HUGE_PRIORITIES:
+            huge = (
+                '{"thought":"private-huge","category":"c","priority":'
+                + priority
+                + "}"
+            )
+            nonfinite = (
+                '{"thought":"private-nonfinite","category":"c","priority":NaN}'
+            )
+            for reversed_order in (False, True):
+                items = (nonfinite, huge) if reversed_order else (huge, nonfinite)
+                invalid = "[" + ",".join(items) + "]"
+                for failed_start in (0, 2, 4):
+                    for max_workers in (1, 3):
+                        with self.subTest(
+                            priority_sign=priority[0],
+                            reversed_order=reversed_order,
+                            failed_start=failed_start,
+                            max_workers=max_workers,
+                        ):
+                            replies = {
+                                start: [
+                                    invalid
+                                    if start == failed_start
+                                    else _valid_reply(f"summary-{start}")
+                                ]
+                                for start in (0, 2, 4)
+                            }
+                            result, system, _ = self._run(
+                                replies,
+                                max_workers=max_workers,
+                            )
+
+                            expected = []
+                            for start in (0, 2, 4):
+                                if start == failed_start:
+                                    expected.extend(
+                                        [f"item-{start}", f"item-{start + 1}"]
+                                    )
+                                else:
+                                    expected.append(f"summary-{start}")
+                            expected.extend(["item-6", "item-7"])
+
+                            self.assertTrue(result)
+                            self.assertEqual(
+                                [
+                                    entry["thought"]
+                                    for entry in system.guardian.memory.memory_log
+                                ],
+                                expected,
+                            )
+                            self.assertEqual(system.calls.count(failed_start), 1)
+                            self.assertEqual(system.guardian.memory.save_count, 1)
+
+    def test_all_huge_integer_chunks_leave_original_list_unsaved(self):
+        for priority in _HUGE_PRIORITIES:
+            for max_workers in (1, 3):
+                with self.subTest(
+                    priority_sign=priority[0],
+                    max_workers=max_workers,
+                ):
+                    replies = {
+                        start: [_invalid_reply(priority)] for start in (0, 2, 4)
+                    }
+                    result, system, original_log = self._run(
+                        replies,
+                        max_workers=max_workers,
+                    )
+
+                    self.assertFalse(result)
+                    self.assertIs(system.guardian.memory.memory_log, original_log)
+                    self.assertEqual(system.guardian.memory.memory_log, self.entries)
+                    self.assertEqual(system.guardian.memory.save_count, 0)
+                    self.assertCountEqual(system.calls, [0, 2, 4])
+
+    def test_all_mixed_huge_nonfinite_chunks_are_private_and_unsaved(self):
+        for priority in _HUGE_PRIORITIES:
+            huge = (
+                '{"thought":"private-huge","category":"c","priority":'
+                + priority
+                + "}"
+            )
+            nonfinite = (
+                '{"thought":"private-nonfinite","category":"c","priority":NaN}'
+            )
+            for reversed_order in (False, True):
+                items = (nonfinite, huge) if reversed_order else (huge, nonfinite)
+                invalid = "[" + ",".join(items) + "]"
+                for max_workers in (1, 3):
+                    with self.subTest(
+                        priority_sign=priority[0],
+                        reversed_order=reversed_order,
+                        max_workers=max_workers,
+                    ):
+                        replies = {start: [invalid] for start in (0, 2, 4)}
+                        with self.assertLogs(__name__, level="WARNING") as captured:
+                            result, system, original_log = self._run(
+                                replies,
+                                max_workers=max_workers,
+                            )
+
+                        self.assertFalse(result)
+                        self.assertIs(system.guardian.memory.memory_log, original_log)
+                        self.assertEqual(system.guardian.memory.memory_log, self.entries)
+                        self.assertEqual(system.guardian.memory.save_count, 0)
+                        self.assertCountEqual(system.calls, [0, 2, 4])
+                        joined = "\n".join(captured.output)
+                        self.assertIn("Invalid priority value", joined)
+                        self.assertNotIn("private-huge", joined)
+                        self.assertNotIn("private-nonfinite", joined)
 
     def test_malformed_nonfinite_retries_but_duplicate_nonfinite_does_not(self):
         malformed = '[{"thought":"bad","category":"c","priority":NaN}] trailing'

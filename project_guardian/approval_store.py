@@ -2,9 +2,13 @@
 # Approval Store for review request approvals
 # File-backed JSON map: request_id -> approval record
 
+import errno
 import json
 import os
 import re
+import stat
+import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Optional, TYPE_CHECKING
@@ -57,6 +61,8 @@ class ApprovalStore:
     Maps request_id to approval records.
     """
     
+    _lock_timeout_seconds = 5.0
+
     def __init__(self, store_file: Optional[Path] = None):
         """
         Initialize approval store.
@@ -77,10 +83,102 @@ class ApprovalStore:
         try:
             primary = admit_runtime_storage_path(self.store_file, directory=False)
             if write:
+                # Keep legacy sidecar admission; new temp name includes the
+                # full primary name so distinct suffixes cannot collide.
                 admit_runtime_storage_path(primary.with_suffix(".tmp"), directory=False)
+                admit_runtime_storage_path(self._temp_path(primary), directory=False)
+                admit_runtime_storage_path(self._lock_path(primary), directory=False)
             return primary
         except ContainedStartupError as exc:
             raise ApprovalHistoryUnavailable("Approval storage unavailable") from exc
+
+    @staticmethod
+    def _temp_path(primary: Path) -> Path:
+        return primary.with_name(primary.name + ".approval.tmp")
+
+    @staticmethod
+    def _lock_path(primary: Path) -> Path:
+        return primary.with_name(primary.name + ".approval.lock")
+
+    @staticmethod
+    def _lock_fd(fd: int, *, windows: bool) -> None:
+        if windows:
+            import msvcrt
+            # Windows permits locking a byte range beyond EOF, including a
+            # newly created empty sidecar. No pre-lock initialization race.
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @staticmethod
+    def _unlock_fd(fd: int, *, windows: bool) -> None:
+        if windows:
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+    @staticmethod
+    def _check_lock_identity(fd: int, path: Path) -> None:
+        opened, named = os.fstat(fd), path.lstat()
+        if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(named.st_mode)
+                or opened.st_nlink != 1 or named.st_nlink != 1
+                or getattr(named, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)):
+            raise ApprovalHistoryUnavailable("Approval lock storage unavailable")
+
+    @contextmanager
+    def _transaction(self):
+        """Serialize cooperating writers through load/check/atomic replace.
+
+        Keep the stable per-primary sidecar after close; deleting it could
+        split cooperating writers across distinct lock inodes. This is not
+        protection against hostile/noncooperating filesystem writers or a
+        transaction spanning the review queue and authority map.
+        """
+        fd = None
+        ready = False
+        windows = os.name == "nt"
+        try:
+            primary = self._admit_storage(write=True)
+            lock = self._lock_path(primary)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock, flags, 0o600)
+            self._check_lock_identity(fd, lock)
+            deadline = time.monotonic() + self._lock_timeout_seconds
+            while True:
+                try:
+                    self._lock_fd(fd, windows=windows)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise ApprovalHistoryUnavailable("Approval transaction lock timed out") from exc
+                    time.sleep(0.025)
+            self._check_lock_identity(fd, lock)
+            self._admit_storage(write=True)
+            ready = True
+        except (OSError, ImportError) as exc:
+            raise ApprovalHistoryUnavailable("Approval transaction lock unavailable") from exc
+        finally:
+            if not ready and fd is not None:
+                os.close(fd)
+        try:
+            yield
+        finally:
+            try:
+                self._unlock_fd(fd, windows=windows)
+            except OSError:
+                # Closing the OS handle releases its lock even if explicit
+                # unlock fails; do not falsely report a committed write lost.
+                pass
+            finally:
+                os.close(fd)
 
     @staticmethod
     def _validate_store(store: Any) -> None:
@@ -131,12 +229,11 @@ class ApprovalStore:
         Atomic write pattern: write to .tmp file, then os.replace() to target.
         This ensures no partial files on crash.
         
-        Note: Single-writer assumption - no file locking implemented.
-        For multi-writer scenarios, add file locking (e.g., fcntl on Unix, msvcrt on Windows).
+        Caller must hold the per-primary transaction lock.
         """
         self._validate_store(store)
         primary = self._admit_storage(write=True)
-        tmp_file = primary.with_suffix('.tmp')
+        tmp_file = self._temp_path(primary)
         
         # Write to temporary file
         with open(tmp_file, 'w', encoding='utf-8') as f:
@@ -171,27 +268,28 @@ class ApprovalStore:
         Returns:
             True if approved, False if already exists
         """
-        store = self._load_store()
-        
-        if request_id in store:
-            # Already exists
-            return False
-        
-        context_hash = self._hash_context(context or {})
-        
-        record = ApprovalRecord(
-            request_id=request_id,
-            approved=True,
-            timestamp=datetime.utcnow().isoformat(),
-            approver=approver,
-            notes=notes,
-            context_hash=context_hash
-        )
-        
-        store[request_id] = record.to_dict()
-        self._save_store(store)
-        
-        return True
+        with self._transaction():
+            store = self._load_store()
+
+            if request_id in store:
+                # Already exists
+                return False
+
+            context_hash = self._hash_context(context or {})
+
+            record = ApprovalRecord(
+                request_id=request_id,
+                approved=True,
+                timestamp=datetime.utcnow().isoformat(),
+                approver=approver,
+                notes=notes,
+                context_hash=context_hash
+            )
+
+            store[request_id] = record.to_dict()
+            self._save_store(store)
+
+            return True
     
     def deny(
         self,
@@ -210,24 +308,25 @@ class ApprovalStore:
         Returns:
             True if denied, False if already exists
         """
-        store = self._load_store()
-        
-        if request_id in store:
-            return False
-        
-        record = ApprovalRecord(
-            request_id=request_id,
-            approved=False,
-            timestamp=datetime.utcnow().isoformat(),
-            approver=approver,
-            notes=notes,
-            context_hash=""  # No context hash for denials
-        )
-        
-        store[request_id] = record.to_dict()
-        self._save_store(store)
-        
-        return True
+        with self._transaction():
+            store = self._load_store()
+
+            if request_id in store:
+                return False
+
+            record = ApprovalRecord(
+                request_id=request_id,
+                approved=False,
+                timestamp=datetime.utcnow().isoformat(),
+                approver=approver,
+                notes=notes,
+                context_hash=""  # No context hash for denials
+            )
+
+            store[request_id] = record.to_dict()
+            self._save_store(store)
+
+            return True
     
     def is_approved(self, request_id: str, context: Optional[Dict[str, Any]] = None) -> bool:
         """

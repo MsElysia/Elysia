@@ -327,3 +327,264 @@ class TestApprovalStoreEdgeCases:
             # Verify is_approved with context fails (no context hash stored)
             assert store.is_approved("test-123", context={"target": "example.com"}) is False, \
                 "Approval without context should not match any context"
+
+
+@pytest.mark.parametrize("same_id,first_denies", [(False, False), (True, False), (True, True)])
+def test_cooperating_threads_preserve_first_decision(tmp_path, monkeypatch, same_id, first_denies):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    path = tmp_path / "approval.json"
+    first, second = ApprovalStore(path), ApprovalStore(path)
+    first_loaded, second_entered, second_loaded, first_done = (Event() for _ in range(4))
+    a_load, b_load = first._load_store, second._load_store
+
+    def read_a():
+        result = a_load()
+        first_loaded.set()
+        assert second_entered.wait(5)
+        # BASE: both writers read empty before first saves. HEAD: the
+        # second cannot load until the first releases its transaction.
+        second_loaded.wait(0.25)
+        return result
+
+    def read_b():
+        result = b_load()
+        second_loaded.set()
+        assert first_done.wait(5)
+        return result
+
+    monkeypatch.setattr(first, "_load_store", read_a)
+    monkeypatch.setattr(second, "_load_store", read_b)
+    key = "A" if same_id else "B"
+    context = {"synthetic": 1}
+    def writer_a():
+        try:
+            if first_denies:
+                return first.deny("A", approver="first", notes="one")
+            return first.approve("A", approver="first", notes="one", context=context)
+        finally:
+            first_done.set()
+    def writer_b():
+        assert first_loaded.wait(5)
+        second_entered.set()
+        if first_denies:
+            return second.approve(key, approver="second", notes="two", context=context)
+        return second.deny(key, approver="second", notes="two")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(writer_a)
+        b = pool.submit(writer_b)
+        assert a.result(timeout=10) is True
+        assert b.result(timeout=10) is (not same_id)
+    reopened = ApprovalStore(path)
+    record = reopened.get_approval("A")
+    assert record.approved is (not first_denies)
+    assert (record.approver, record.notes) == ("first", "one")
+    assert record.context_hash == ("" if first_denies else first._hash_context(context))
+    if not same_id:
+        denied = reopened.get_approval("B")
+        assert denied.approved is False and denied.context_hash == ""
+        assert (denied.approver, denied.notes) == ("second", "two")
+
+
+@pytest.mark.parametrize("same_id", [False, True])
+def test_cooperating_processes_preserve_acknowledged_decisions(tmp_path, same_id):
+    import subprocess
+    import sys
+
+    script = """
+import sys, types, time, pathlib
+p = types.ModuleType("project_guardian")
+p.__path__ = [str(pathlib.Path.cwd() / "project_guardian")]
+sys.modules["project_guardian"] = p
+from project_guardian.approval_store import ApprovalStore
+root, role, key = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+store = ApprovalStore(root / "map.json")
+original = store._load_store
+def wait(name, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not (root / name).exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    return (root / name).exists()
+def load():
+    rows = original()
+    (root / (role + "-loaded")).touch()
+    if role == "a":
+        assert wait("b-entered")
+        wait("b-loaded", .4)
+    else:
+        assert wait("a-done")
+    return rows
+store._load_store = load
+if role == "a":
+    try:
+        result = store.deny("A", approver="first", notes="denied")
+    finally:
+        (root / "a-done").touch()
+else:
+    assert wait("a-loaded")
+    (root / "b-entered").touch()
+    result = store.approve(key, context={"synthetic": 2}, approver="second", notes="approved")
+print("accepted", result)
+"""
+    cwd = Path(__file__).resolve().parents[1]
+    a = subprocess.Popen([sys.executable, "-c", script, str(tmp_path), "a", "A"],
+                         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    b = None
+    try:
+        b = subprocess.Popen([sys.executable, "-c", script, str(tmp_path), "b", "A" if same_id else "B"],
+                             cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        ao, ae = a.communicate(timeout=12)
+        bo, be = b.communicate(timeout=12)
+        assert (a.returncode, b.returncode) == (0, 0), (ae, be)
+        assert "accepted True" in ao
+        assert ("accepted False" if same_id else "accepted True") in bo
+    finally:
+        for proc in (a, b):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    reopened = ApprovalStore(tmp_path / "map.json")
+    assert not reopened.get_approval("A").approved
+    assert reopened.get_approval("A").approver == "first"
+    if not same_id:
+        assert reopened.is_approved("B", {"synthetic": 2})
+
+
+def test_transaction_timeout_and_recovery(tmp_path):
+    from project_guardian.approval_store import ApprovalHistoryUnavailable
+    first = ApprovalStore(tmp_path / "map.json")
+    second = ApprovalStore(first.store_file)
+    assert first.deny("kept")
+    before = first.store_file.read_bytes()
+    second._lock_timeout_seconds = .05
+    with first._transaction():
+        with pytest.raises(ApprovalHistoryUnavailable, match="timed out"):
+            second.approve("new")
+        assert first.store_file.read_bytes() == before
+        assert second.get_approval("kept").approved is False
+    assert second.approve("new", context={"synthetic": 1})
+    assert first.is_approved("new", {"synthetic": 1})
+    assert first._lock_path(first.store_file).is_file()
+
+
+def test_atomic_replace_failure_and_reader_observes_complete_map(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    store = ApprovalStore(tmp_path / "map.json")
+    assert store.deny("kept")
+    before = store.store_file.read_bytes()
+    actual_replace = os.replace
+    entered, proceed = Event(), Event()
+    def fail_replace(src, dst):
+        entered.set()
+        assert proceed.wait(5)
+        raise OSError("synthetic replace failure")
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", fail_replace)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(store.approve, "new")
+            try:
+                assert entered.wait(5)
+                reader = ApprovalStore(store.store_file)
+                assert reader.get_approval("kept").approved is False
+                assert reader.get_approval("new") is None
+                assert store.store_file.read_bytes() == before
+            finally:
+                proceed.set()
+            with pytest.raises(OSError, match="synthetic replace failure"):
+                pending.result(timeout=5)
+    assert os.replace is actual_replace
+    assert store.store_file.read_bytes() == before
+    assert ApprovalStore(store.store_file).approve("new")
+    assert store.get_approval("kept").approved is False
+    assert store.get_approval("new").approved is True
+
+
+def test_independent_stores_same_stem_different_suffix(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    a, b = ApprovalStore(tmp_path / "map.json"), ApprovalStore(tmp_path / "map.data")
+    sync = Barrier(2)
+    for instance in (a, b):
+        save = instance._save_store
+        def simultaneous_save(rows, original=save):
+            sync.wait(timeout=5)
+            return original(rows)
+        monkeypatch.setattr(instance, "_save_store", simultaneous_save)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(a.approve, "A")
+        fb = pool.submit(b.deny, "B")
+        assert fa.result(timeout=8) and fb.result(timeout=8)
+    assert set(a._load_store()) == {"A"}
+    assert set(b._load_store()) == {"B"}
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory"])
+def test_unsafe_lock_sidecar_refused_before_authority_write(tmp_path, kind):
+    from project_guardian.approval_store import ApprovalHistoryUnavailable
+    from project_guardian.review_queue import ReviewQueue
+    store = ApprovalStore(tmp_path / "map.json")
+    assert store.deny("kept")
+    before = store.store_file.read_bytes()
+    sidecar = store._lock_path(store.store_file)
+    sidecar.unlink()  # disposable fixture only, no active writers
+    other = tmp_path / "unrelated"
+    other.write_bytes(b"sentinel")
+    if kind == "directory":
+        sidecar.mkdir()
+    else:
+        try:
+            if kind == "hardlink":
+                os.link(other, sidecar)
+            else:
+                sidecar.symlink_to(other)
+        except OSError as exc:
+            pytest.skip(f"link fixture unavailable: {exc}")
+    queue = ReviewQueue(tmp_path / "queue.jsonl")
+    key = queue.enqueue("Synthetic", "draft_review", {})
+    queue_before = queue.queue_file.read_bytes()
+    for action in (lambda: store.approve("new"), lambda: store.deny("new"),
+                   lambda: store.get_approval(key, review_queue=queue)):
+        with pytest.raises(ApprovalHistoryUnavailable):
+            action()
+    assert store.store_file.read_bytes() == before
+    assert queue.queue_file.read_bytes() == queue_before
+    assert other.read_bytes() == b"sentinel"
+
+
+def test_windows_byte_range_protocol_synthetic(tmp_path, monkeypatch):
+    import sys
+    import types
+    calls = []
+    fd = os.open(tmp_path / "lock-fixture", os.O_CREAT | os.O_RDWR, 0o600)
+    fake = types.SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2,
+        locking=lambda f, mode, n: calls.append((mode, n, os.lseek(f, 0, os.SEEK_CUR))))
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    try:
+        os.lseek(fd, 5, os.SEEK_SET)
+        ApprovalStore._lock_fd(fd, windows=True)
+        os.lseek(fd, 7, os.SEEK_SET)
+        ApprovalStore._unlock_fd(fd, windows=True)
+        assert calls == [(1, 1, 0), (2, 1, 0)]
+    finally:
+        os.close(fd)
+
+
+# Use the exact existing extracted route harness, not an imitation.
+from test_review_decision_endpoints import endpoints
+
+
+@pytest.mark.parametrize("decision", ["approve", "deny"])
+def test_route_refuses_unsafe_lock_before_terminal_queue_append(endpoints, decision):
+    import asyncio
+    from fastapi import HTTPException
+    queue, store, routes = endpoints
+    key = queue.enqueue("Synthetic", "draft_review", {})
+    before = queue.queue_file.read_bytes()
+    store._lock_path(store.store_file).mkdir()
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(routes[decision + "_review"](key, approver="reviewer", notes="synthetic"))
+    assert error.value.status_code == 503
+    assert queue.queue_file.read_bytes() == before
+    assert not store.store_file.exists()

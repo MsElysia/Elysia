@@ -39,6 +39,10 @@ class ContinuityError(ValueError):
     pass
 
 
+class CheckpointCommitmentError(ContinuityError):
+    """Decoded checkpoint identity is valid but writer content is unverified."""
+
+
 class IndexPreparationError(ContinuityError):
     """The prospective conversation index could not be prepared without writes."""
 
@@ -103,6 +107,13 @@ def _utc_now() -> str:
 
 def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+
+
+def _checkpoint_content_sha256(checkpoint: Mapping[str, Any]) -> str:
+    """The existing writer commitment; mutable metadata is deliberately excluded."""
+    fields = {k: v for k, v in checkpoint.items()
+              if k not in {"created_utc", "revision", "reason", "content_sha256"}}
+    return hashlib.sha256(_canonical(fields).encode("utf-8")).hexdigest()
 
 
 def _compact_document_digest(value: Any) -> str:
@@ -1357,15 +1368,37 @@ class ConversationStore:
         if not path.is_file():
             return None
         data = json.loads(path.read_text(encoding="utf-8"))
-        return self._admit_checkpoint_identity(data, conversation_id)
+        return self._admit_checkpoint(data, conversation_id)
 
     @staticmethod
-    def _admit_checkpoint_identity(data: Any, conversation_id: str) -> Dict[str, Any]:
+    def _admit_checkpoint(data: Any, conversation_id: str) -> Dict[str, Any]:
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_CHECKPOINT:
             raise ContinuityError("malformed checkpoint")
         if data.get("conversation_id") != conversation_id:
             raise ContinuityError("checkpoint identity mismatch")
-        return data
+        # Legacy/unverified content is not a usable predecessor. Keep identity
+        # errors distinct so only the explicit record-only readers can degrade.
+        stored = data.get("content_sha256")
+        try:
+            if isinstance(stored, str) and stored == _checkpoint_content_sha256(data):
+                return data
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            pass
+        raise CheckpointCommitmentError("checkpoint content commitment mismatch")
+
+    def _verify_checkpoint_readback_unlocked(
+        self, path: Path, checkpoint: Mapping[str, Any], previous: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        try:
+            loaded = self._admit_checkpoint(
+                json.loads(path.read_text(encoding="utf-8")), checkpoint["conversation_id"])
+            if loaded["content_sha256"] == checkpoint["content_sha256"]:
+                return loaded
+        except (OSError, ValueError, RecursionError):
+            pass
+        if previous is not None:
+            _atomic_write_json(path, previous)
+        raise ContinuityError("checkpoint readback mismatch")
 
     def _load_prior_checkpoint_unlocked(
         self, conversation_id: str, path: Path,
@@ -1378,7 +1411,7 @@ class ConversationStore:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
-        return self._admit_checkpoint_identity(data, conversation_id)
+        return self._admit_checkpoint(data, conversation_id)
 
     def update_task_fields(
         self, conversation_id: str, updates: Mapping[str, Any], *,
@@ -4184,10 +4217,8 @@ class ConversationStore:
             raise ContinuityError(invalid)
         step = steps[0]
         ref = step.get("result_reference")
-        hashed = {k: v for k, v in checkpoint.items()
-                  if k not in {"created_utc", "revision", "reason", "content_sha256"}}
         digest = hashlib.sha256(draft["text"].encode("utf-8")).hexdigest()
-        if (hashlib.sha256(_canonical(hashed).encode("utf-8")).hexdigest() != checkpoint.get("content_sha256")
+        if (_checkpoint_content_sha256(checkpoint) != checkpoint.get("content_sha256")
                 or not isinstance(ref, dict) or ref.get("stale") is not False
                 or receipt.get("step_id") != step_id or receipt.get("verified") is not True
                 or receipt.get("verification_rule") != "synthesize_postcheck"
@@ -4226,9 +4257,7 @@ class ConversationStore:
                 or type(record.get("checkpoint_revision")) is not int
                 or record["checkpoint_revision"] != revision):
             raise ContinuityError(invalid)
-        hashed = {k: v for k, v in checkpoint.items()
-                  if k not in {"created_utc", "revision", "reason", "content_sha256"}}
-        if hashlib.sha256(_canonical(hashed).encode("utf-8")).hexdigest() != checkpoint.get("content_sha256"):
+        if _checkpoint_content_sha256(checkpoint) != checkpoint.get("content_sha256"):
             raise ContinuityError(invalid)
         steps = [s for s in _normalize_task_steps(record.get("task_steps")) if s["step_id"] == step_id]
         saved_steps = [s for s in _normalize_task_steps(checkpoint.get("task_steps")) if s["step_id"] == step_id]
@@ -4546,7 +4575,7 @@ class ConversationStore:
             # proofs on a separate in-memory copy. If ordinary content cannot
             # fit, the authoritative failure record still saves untrimmed.
             try:
-                previous = (self._admit_checkpoint_identity(
+                previous = (self._admit_checkpoint(
                     json.loads(cpath.read_text(encoding="utf-8")), conversation_id)
                     if cpath.is_file() else {})
                 fitted_record = deepcopy(record)
@@ -4563,10 +4592,7 @@ class ConversationStore:
                     **self._build_checkpoint(fitted_record, reason=reason),
                     "revision": revision,
                 }
-                checkpoint["content_sha256"] = hashlib.sha256(_canonical({
-                    k: v for k, v in checkpoint.items()
-                    if k not in {"created_utc", "revision", "reason", "content_sha256"}
-                }).encode("utf-8")).hexdigest()
+                checkpoint["content_sha256"] = _checkpoint_content_sha256(checkpoint)
                 self._fit_checkpoint_unlocked(fitted_record, checkpoint)
                 record["task_steps"] = fitted_record["task_steps"]
             except Exception as exc:
@@ -4645,11 +4671,7 @@ class ConversationStore:
             if len(_canonical(checkpoint).encode("utf-8")) <= MAX_CHECKPOINT_BYTES:
                 if _normalize_task_steps(record.get("task_steps")) != checkpoint["task_steps"]:
                     raise ContinuityError("calculator history checkpoint mismatch")
-                fields = {k: v for k, v in checkpoint.items()
-                          if k not in {"created_utc", "revision", "reason", "content_sha256"}}
-                checkpoint["content_sha256"] = hashlib.sha256(
-                    _canonical(fields).encode("utf-8")
-                ).hexdigest()
+                checkpoint["content_sha256"] = _checkpoint_content_sha256(checkpoint)
                 return
         # Even removing every optional extension could not fit ordinary data.
         raise ContinuityError("checkpoint too large; continuity cannot be preserved reliably")
@@ -4679,14 +4701,7 @@ class ConversationStore:
         if extra_checkpoint_fields:
             for key, value in extra_checkpoint_fields.items():
                 checkpoint[key] = value
-        content_for_hash = {
-            k: v
-            for k, v in checkpoint.items()
-            if k not in {"created_utc", "revision", "reason", "content_sha256"}
-        }
-        checkpoint["content_sha256"] = hashlib.sha256(
-            _canonical(content_for_hash).encode("utf-8")
-        ).hexdigest()
+        checkpoint["content_sha256"] = _checkpoint_content_sha256(checkpoint)
         self._fit_checkpoint_unlocked(record, checkpoint)
         record["checkpoint_revision"] = checkpoint["revision"]
         record["updated_utc"] = _utc_now()
@@ -4702,11 +4717,7 @@ class ConversationStore:
                     "checkpoint persistence failed; previous checkpoint retained"
                 )
             raise ContinuityError("checkpoint persistence failed")
-        loaded = json.loads(cpath.read_text(encoding="utf-8"))
-        if loaded.get("content_sha256") != checkpoint.get("content_sha256"):
-            if previous is not None:
-                _atomic_write_json(cpath, previous)
-            raise ContinuityError("checkpoint readback mismatch")
+        loaded = self._verify_checkpoint_readback_unlocked(cpath, checkpoint, previous)
         if loaded.get("next_safe_action") != record.get("next_safe_action"):
             if previous is not None:
                 _atomic_write_json(cpath, previous)
@@ -4968,12 +4979,7 @@ class ConversationStore:
                         "checkpoint persistence failed; previous checkpoint retained"
                     )
                 raise ContinuityError("checkpoint persistence failed")
-            # Verify readback identity
-            loaded = json.loads(cpath.read_text(encoding="utf-8"))
-            if loaded.get("content_sha256") != checkpoint.get("content_sha256"):
-                if previous is not None:
-                    _atomic_write_json(cpath, previous)
-                raise ContinuityError("checkpoint readback mismatch")
+            self._verify_checkpoint_readback_unlocked(cpath, checkpoint, previous)
             _atomic_write_json(self._conv_path(conversation_id), record)
             _atomic_write_json(self._index_path(), index)
             return checkpoint
@@ -5141,9 +5147,7 @@ class ConversationStore:
                 "next_safe_action": bool(ops.get("next_safe_action")),
             },
         }
-        # Hash without mutable timestamp for idempotency of content.
-        content_for_hash = {k: v for k, v in body.items() if k not in {"created_utc", "revision", "reason"}}
-        body["content_sha256"] = hashlib.sha256(_canonical(content_for_hash).encode("utf-8")).hexdigest()
+        body["content_sha256"] = _checkpoint_content_sha256(body)
         return body
 
     def _model_facing_checkpoint(self, checkpoint: Mapping[str, Any]) -> Dict[str, Any]:

@@ -6678,17 +6678,23 @@ class UIControlPanel:
             denial = self._contained_workflow_admission_failure()
             if denial is not None:
                 return denial
-            from project_guardian.conversation_continuity import ContinuityError
+            from project_guardian.conversation_continuity import ContinuityError, CheckpointCommitmentError
 
             try:
                 store = self._conversation_store()
                 if request.method == "GET":
                     record = store.get(conversation_id)
-                    checkpoint = store.get_checkpoint(conversation_id)
+                    checkpoint_unavailable = False
+                    try:
+                        checkpoint = store.get_checkpoint(conversation_id)
+                    except CheckpointCommitmentError:
+                        checkpoint = None
+                        checkpoint_unavailable = True
                     return jsonify({
                         "success": True,
                         "conversation": record,
                         "checkpoint": checkpoint,
+                        **({"checkpoint_unavailable": True} if checkpoint_unavailable else {}),
                         **store.plan_readiness(record),
                         "calculator_learning_feedback": store.calculator_learning_feedback(conversation_id, record, checkpoint),
                         "authorization_inherited": False,
@@ -6723,15 +6729,20 @@ class UIControlPanel:
             denial = self._contained_workflow_admission_failure()
             if denial is not None:
                 return denial
-            from project_guardian.conversation_continuity import ContinuityError
+            from project_guardian.conversation_continuity import ContinuityError, CheckpointCommitmentError
 
             try:
                 store = self._conversation_store()
                 record = store.get(conversation_id)
-                checkpoint = store.get_checkpoint(conversation_id)
+                checkpoint_unavailable = False
+                try:
+                    checkpoint = store.get_checkpoint(conversation_id)
+                except CheckpointCommitmentError:
+                    checkpoint = None
+                    checkpoint_unavailable = True
             except ContinuityError as exc:
                 return jsonify({"success": False, "error": str(exc)}), 404
-            missing = []
+            missing = ["checkpoint_content_commitment"] if checkpoint_unavailable else []
             from project_guardian.runtime_activity import record as record_event
             record_event('Conversation resumed')
             # A failed draft can be saved before a secondary checkpoint write
@@ -6760,6 +6771,7 @@ class UIControlPanel:
                 "next_safe_action": next_step or "",
                 "outstanding_steps": outstanding,
                 "checkpoint": checkpoint,
+                **({"checkpoint_unavailable": True} if checkpoint_unavailable else {}),
                 "message_count": len(record.get("messages") or []),
                 "authorization_inherited": False,
                 "authorization_note": "Resume never inherits calculator or tool authorization.",

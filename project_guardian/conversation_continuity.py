@@ -1246,11 +1246,28 @@ class ConversationStore:
             if not path.is_file():
                 return None
             data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or data.get("schema") != SCHEMA_CHECKPOINT:
-                raise ContinuityError("malformed checkpoint")
-            if data.get("conversation_id") != conversation_id:
-                raise ContinuityError("checkpoint identity mismatch")
-            return data
+            return self._admit_checkpoint_identity(data, conversation_id)
+
+    @staticmethod
+    def _admit_checkpoint_identity(data: Any, conversation_id: str) -> Dict[str, Any]:
+        if not isinstance(data, dict) or data.get("schema") != SCHEMA_CHECKPOINT:
+            raise ContinuityError("malformed checkpoint")
+        if data.get("conversation_id") != conversation_id:
+            raise ContinuityError("checkpoint identity mismatch")
+        return data
+
+    def _load_prior_checkpoint_unlocked(
+        self, conversation_id: str, path: Path,
+    ) -> Optional[Dict[str, Any]]:
+        # Preserve the historical absent/unreadable recovery convention,
+        # but never treat a successfully decoded foreign record as absent.
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return self._admit_checkpoint_identity(data, conversation_id)
 
     def update_task_fields(self, conversation_id: str, updates: Mapping[str, Any]) -> Dict[str, Any]:
         """Host-side field merge. Operator-locked next/outstanding cannot be overwritten here."""
@@ -1455,13 +1472,8 @@ class ConversationStore:
         with self._lock:
             record = self._load_unlocked(conversation_id)
             current_rev = int(record.get("checkpoint_revision") or 0)
-            existing = None
-            cpath = self._checkpoint_path(conversation_id)
-            if cpath.is_file():
-                try:
-                    existing = json.loads(cpath.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    existing = None
+            existing = self._load_prior_checkpoint_unlocked(
+                conversation_id, self._checkpoint_path(conversation_id))
 
             # Check the live record under the shared lock, even for a retry.
             # PATCH can change requirements without advancing the checkpoint.
@@ -1662,13 +1674,8 @@ class ConversationStore:
         with self._lock:
             record = self._load_unlocked(conversation_id)
             current_rev = int(record.get("checkpoint_revision") or 0)
-            existing = None
-            cpath = self._checkpoint_path(conversation_id)
-            if cpath.is_file():
-                try:
-                    existing = json.loads(cpath.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    existing = None
+            existing = self._load_prior_checkpoint_unlocked(
+                conversation_id, self._checkpoint_path(conversation_id))
 
             original_objective = checked_objective(record.get("objective") or "")
             plan_objective = checked_objective(str(validated_plan.get("objective") or ""))
@@ -1847,13 +1854,8 @@ class ConversationStore:
         with self._lock:
             record = self._load_unlocked(conversation_id)
             current_rev = int(record.get("checkpoint_revision") or 0)
-            existing = None
-            cpath = self._checkpoint_path(conversation_id)
-            if cpath.is_file():
-                try:
-                    existing = json.loads(cpath.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    existing = None
+            existing = self._load_prior_checkpoint_unlocked(
+                conversation_id, self._checkpoint_path(conversation_id))
 
             # Idempotent retry: same step already completed at expected_revision+1.
             if current_rev == expected_revision + 1 and isinstance(existing, dict):
@@ -4016,13 +4018,8 @@ class ConversationStore:
     ) -> tuple[Dict[str, Any], Optional[Dict[str, Any]], int]:
         record = self._load_unlocked(conversation_id)
         current_rev = int(record.get("checkpoint_revision") or 0)
-        existing = None
-        cpath = self._checkpoint_path(conversation_id)
-        if cpath.is_file():
-            try:
-                existing = json.loads(cpath.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                existing = None
+        existing = self._load_prior_checkpoint_unlocked(
+            conversation_id, self._checkpoint_path(conversation_id))
         if current_rev == expected_revision + 1 and isinstance(existing, dict):
             if (
                 int(existing.get("revision") or 0) == expected_revision + 1
@@ -4429,7 +4426,9 @@ class ConversationStore:
             # proofs on a separate in-memory copy. If ordinary content cannot
             # fit, the authoritative failure record still saves untrimmed.
             try:
-                previous = json.loads(cpath.read_text(encoding="utf-8")) if cpath.is_file() else {}
+                previous = (self._admit_checkpoint_identity(
+                    json.loads(cpath.read_text(encoding="utf-8")), conversation_id)
+                    if cpath.is_file() else {})
                 fitted_record = deepcopy(record)
                 revision = int(record.get("checkpoint_revision") or 0)
                 # A failure does not advance the operator revision. Preserve the
@@ -4709,13 +4708,8 @@ class ConversationStore:
         """Build and atomically persist a continuity checkpoint with readback."""
         with self._lock:
             record = self._load_unlocked(conversation_id)
-            previous = None
             cpath = self._checkpoint_path(conversation_id)
-            if cpath.is_file():
-                try:
-                    previous = json.loads(cpath.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    previous = None
+            previous = self._load_prior_checkpoint_unlocked(conversation_id, cpath)
             checkpoint = self._build_checkpoint(record, reason=reason)
             self._fit_checkpoint_unlocked(record, checkpoint)
             # Idempotent: identical content keeps prior revision without duplicating progress.

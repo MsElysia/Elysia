@@ -8702,7 +8702,7 @@ class UIControlPanel:
         """Memory-bounded local Ollama chat; tools only with host checkbox authorization."""
         import secrets
 
-        from project_guardian.conversation_continuity import ConstraintConflict, ContinuityError
+        from project_guardian.conversation_continuity import ConstraintConflict, ContinuityError, IndexPreparationError
         from project_guardian.local_memory_chat import (
             LOCAL_MODEL_ENV,
             ChatBoundaryError,
@@ -8913,6 +8913,8 @@ class UIControlPanel:
                 # within the existing privacy-preserving chat error boundary.
                 store.update_task_fields(
                     active_conversation_id, safe_update, require_chat_checkpoint_admission=True)
+            elif conversation_id:
+                store.require_writable_index(active_conversation_id, check_chat_objective=not coordination)
             model = LocalOllama(model_name)
             document_proofs = {}  # Host-only; never included in the model envelope.
             if coordination:
@@ -9174,6 +9176,14 @@ class UIControlPanel:
                         exc, "Local reply evidence unavailable at commit; retry."),
                     "provider": "local-ollama", "memory_written": False,
                     "tools_executed": [], "conversation_id": active_conversation_id,
+                    "authorization_inherited": False,
+                }), 503
+            except IndexPreparationError as exc:
+                return jsonify({
+                    "success": False, "reply": None, "error": safe_chat_failure_detail(
+                        exc, "Conversation history could not be saved. Retry after checking local storage."),
+                    "conversation_id": active_conversation_id, "conversation_saved": False,
+                    "provider": "local-ollama", "memory_written": False,
                     "authorization_inherited": False,
                 }), 503
             except Exception:

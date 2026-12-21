@@ -39,6 +39,10 @@ class ContinuityError(ValueError):
     pass
 
 
+class IndexPreparationError(ContinuityError):
+    """The prospective conversation index could not be prepared without writes."""
+
+
 class ConstraintConflict(RuntimeError):
     """Current durable constraints no longer match this chat attempt."""
 
@@ -787,11 +791,16 @@ def _admit_json_destination(path: Path) -> Path:
     return path
 
 
+def _json_write_text(payload: Mapping[str, Any]) -> str:
+    # Keep the historical writer policy (including permissive numeric values).
+    return json.dumps(payload, indent=2, ensure_ascii=True) + "\n"
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path = _admit_json_destination(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    data = json.dumps(payload, indent=2, ensure_ascii=True) + "\n"
+    data = _json_write_text(payload)
     tmp.write_text(data, encoding="utf-8")
     # Windows-friendly replace
     os.replace(str(tmp), str(path))
@@ -953,9 +962,10 @@ class ConversationStore:
         }
         with self._lock:
             d = self._conv_dir(conversation_id)
+            index = self._prepare_normal_write_unlocked(record)
             d.mkdir(parents=True, exist_ok=True)
             _atomic_write_json(self._conv_path(conversation_id), record)
-            self._upsert_index(record)
+            _atomic_write_json(self._index_path(), index)
         return record
 
     def get(self, conversation_id: str) -> Dict[str, Any]:
@@ -1425,8 +1435,9 @@ class ConversationStore:
             updates_dict = dict(updates)
             updates_dict.pop("task_steps", None)
             record["updated_utc"] = _utc_now()
+            index = self._prepare_normal_write_unlocked(record)
             _atomic_write_json(self._conv_path(conversation_id), record)
-            self._upsert_index(record)
+            _atomic_write_json(self._index_path(), index)
             return record
 
     @staticmethod
@@ -3884,6 +3895,7 @@ class ConversationStore:
                     previous=existing if isinstance(existing, dict) else None,
                     reason="operator_verified_execution",
                     require_outstanding=None,
+                    execution_already_performed=True,
                     extra_checkpoint_fields={
                         "last_completed_step": {
                             "step_id": step_id,
@@ -4644,6 +4656,7 @@ class ConversationStore:
         reason: str,
         require_outstanding: Optional[List[str]],
         extra_checkpoint_fields: Optional[Mapping[str, Any]] = None,
+        execution_already_performed: bool = False,
     ) -> Dict[str, Any]:
         conversation_id = record["conversation_id"]
         cpath = self._checkpoint_path(conversation_id)
@@ -4669,6 +4682,12 @@ class ConversationStore:
             _canonical(content_for_hash).encode("utf-8")
         ).hexdigest()
         self._fit_checkpoint_unlocked(record, checkpoint)
+        record["checkpoint_revision"] = checkpoint["revision"]
+        record["updated_utc"] = _utc_now()
+        # Execution has already happened and its pending receipt is durable.
+        # Preserve the existing checkpoint/record-first recovery semantics;
+        # a broken derivative index must not prevent saving truthful results.
+        index = None if execution_already_performed else self._prepare_normal_write_unlocked(record, checkpoint)
         try:
             _atomic_write_json(cpath, checkpoint)
         except Exception:
@@ -4697,11 +4716,12 @@ class ConversationStore:
                 _atomic_write_json(cpath, previous)
             raise ContinuityError("task steps readback failed")
 
-        record["checkpoint_revision"] = checkpoint["revision"]
-        record["updated_utc"] = _utc_now()
         try:
             _atomic_write_json(self._conv_path(conversation_id), record)
-            self._upsert_index(record)
+            if execution_already_performed:
+                self._upsert_index(record)
+            else:
+                _atomic_write_json(self._index_path(), index)
         except Exception:
             raise ContinuityError(
                 "checkpoint saved but conversation record write failed; retry with same edit"
@@ -4880,18 +4900,22 @@ class ConversationStore:
                         for row in list(source_references)[:6] if isinstance(row, Mapping)
                     ]
                 messages.append(msg)
-                if len(messages) > MAX_MESSAGES_RETAINED:
-                    # Keep original earlier messages in a side archive file, do not destroy.
-                    archive = self._conv_dir(conversation_id) / "messages_archive.jsonl"
-                    overflow = messages[:-MAX_MESSAGES_RETAINED]
-                    with archive.open("a", encoding="utf-8") as fh:
-                        for row in overflow:
-                            fh.write(json.dumps(row, ensure_ascii=True) + "\n")
-                    messages = messages[-MAX_MESSAGES_RETAINED:]
-                record["messages"] = messages
+                overflow = messages[:-MAX_MESSAGES_RETAINED]
+                record["messages"] = messages[-MAX_MESSAGES_RETAINED:]
                 record["updated_utc"] = _utc_now()
+                # Prepare every overflow row before opening the append-only file.
+                # An index refusal must not create or duplicate archive entries.
+                try:
+                    archive_text = "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in overflow)
+                except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+                    raise ContinuityError("conversation archive could not be prepared") from exc
+                index = self._prepare_normal_write_unlocked(record)
+                if overflow:
+                    archive = self._conv_dir(conversation_id) / "messages_archive.jsonl"
+                    with archive.open("a", encoding="utf-8") as fh:
+                        fh.write(archive_text)
                 _atomic_write_json(self._conv_path(conversation_id), record)
-                self._upsert_index(record)
+                _atomic_write_json(self._index_path(), index)
                 return record
 
     def write_checkpoint(
@@ -4915,6 +4939,11 @@ class ConversationStore:
                 and previous.get("content_sha256") == checkpoint.get("content_sha256")
             ):
                 return previous
+            record["checkpoint_revision"] = checkpoint["revision"]
+            record["updated_utc"] = _utc_now()
+            if reason == "rollover":
+                record["last_rollover_utc"] = record["updated_utc"]
+            index = self._prepare_normal_write_unlocked(record, checkpoint)
             try:
                 _atomic_write_json(cpath, checkpoint)
             except Exception:
@@ -4930,12 +4959,8 @@ class ConversationStore:
                 if previous is not None:
                     _atomic_write_json(cpath, previous)
                 raise ContinuityError("checkpoint readback mismatch")
-            record["checkpoint_revision"] = checkpoint["revision"]
-            record["updated_utc"] = _utc_now()
-            if reason == "rollover":
-                record["last_rollover_utc"] = record["updated_utc"]
             _atomic_write_json(self._conv_path(conversation_id), record)
-            self._upsert_index(record)
+            _atomic_write_json(self._index_path(), index)
             return checkpoint
 
     def assemble_model_context(
@@ -5190,27 +5215,64 @@ class ConversationStore:
             raise ContinuityError("conversation identity mismatch")
         return data
 
-    def _upsert_index(self, record: Mapping[str, Any]) -> None:
-        index_path = self._index_path()
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-        rows = [r for r in (index.get("conversations") or []) if isinstance(r, dict)]
-        rows = [r for r in rows if r.get("conversation_id") != record.get("conversation_id")]
-        rows.insert(
-            0,
-            {
-                "conversation_id": record.get("conversation_id"),
+    def _prepare_normal_write_unlocked(self, record, checkpoint=None):
+        """Validate deterministic payload construction before any normal write.
+
+        The payloads are detached from disk and held under the shared root lock.
+        Reuse the writer's encoding, not a stricter reader/envelope policy.
+        This is not rollback for subsequent filesystem errors.
+        """
+        try:
+            _json_write_text(record)
+            if checkpoint is not None:
+                _json_write_text(checkpoint)
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            raise ContinuityError("conversation payload could not be prepared") from exc
+        return self._prepare_index_unlocked(record)
+
+    def require_writable_index(self, conversation_id, *, check_chat_objective=False):
+        """Reject a known deterministic index failure before chat inference.
+
+        Append still prepares independently under its own lock at commit.
+        """
+        with self._lock:
+            record = self._load_unlocked(conversation_id)
+            if check_chat_objective:
+                # Preserve the ordinary-chat objective conflict before projecting
+                # a malformed goal into a prospective index row.
+                self._require_chat_objective(record, record.get("objective", ""))
+            self._prepare_index_unlocked(record)
+
+    def _prepare_index_unlocked(self, record: Mapping[str, Any]) -> Dict[str, Any]:
+        """Read and prepare the prospective index without changing storage."""
+        try:
+            index = json.loads(self._index_path().read_text(encoding="utf-8"))
+            # Retain the existing legacy filtering and 100-row limit. Preserve
+            # additional metadata on the index and matching/other retained rows.
+            rows = [r for r in (index.get("conversations") or []) if isinstance(r, dict)]
+            cid = record.get("conversation_id")
+            prior_row = next((r for r in rows if r.get("conversation_id") == cid), {})
+            rows = [r for r in rows if r.get("conversation_id") != cid]
+            rows.insert(0, {
+                **prior_row,
+                "conversation_id": cid,
                 "title": record.get("title"),
                 "objective": (record.get("objective") or "")[:120],
                 "status": record.get("status"),
                 "updated_utc": record.get("updated_utc"),
                 "checkpoint_revision": record.get("checkpoint_revision") or 0,
-            },
-        )
-        index = {
-            "schema": "elysia.conversation-index.v1",
-            "conversations": rows[:100],
-        }
-        _atomic_write_json(index_path, index)
+            })
+            prepared = {**index, "schema": "elysia.conversation-index.v1", "conversations": rows[:100]}
+            _json_write_text(prepared)
+            return prepared
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+            # Do not surface decoder contents, filesystem paths or raw metadata.
+            raise IndexPreparationError("conversation index unavailable for update") from exc
+
+    def _upsert_index(self, record: Mapping[str, Any]) -> None:
+        # Recovery paths intentionally retain record-first writes after execution.
+        index = self._prepare_index_unlocked(record)
+        _atomic_write_json(self._index_path(), index)
 
 
 def resolve_conversation_root(disposable_root: Path | str) -> Path:

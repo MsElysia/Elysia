@@ -1242,11 +1242,14 @@ class ConversationStore:
 
     def get_checkpoint(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
-            path = self._checkpoint_path(conversation_id)
-            if not path.is_file():
-                return None
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return self._admit_checkpoint_identity(data, conversation_id)
+            return self._get_checkpoint_unlocked(conversation_id)
+
+    def _get_checkpoint_unlocked(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        path = self._checkpoint_path(conversation_id)
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return self._admit_checkpoint_identity(data, conversation_id)
 
     @staticmethod
     def _admit_checkpoint_identity(data: Any, conversation_id: str) -> Dict[str, Any]:
@@ -1269,10 +1272,17 @@ class ConversationStore:
             return None
         return self._admit_checkpoint_identity(data, conversation_id)
 
-    def update_task_fields(self, conversation_id: str, updates: Mapping[str, Any]) -> Dict[str, Any]:
+    def update_task_fields(
+        self, conversation_id: str, updates: Mapping[str, Any], *,
+        require_chat_checkpoint_admission: bool = False,
+    ) -> Dict[str, Any]:
         """Host-side field merge. Operator-locked next/outstanding cannot be overwritten here."""
         with self._lock:
             record = self._load_unlocked(conversation_id)
+            if require_chat_checkpoint_admission:
+                # Chat will read this checkpoint as continuity context. Admit it
+                # under the same lock before merging or persisting chat fields.
+                self._get_checkpoint_unlocked(conversation_id)
             ops = record.get("operator_task_state") if isinstance(record.get("operator_task_state"), dict) else {}
             for key in (
                 "objective",

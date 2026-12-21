@@ -8814,6 +8814,7 @@ class UIControlPanel:
         active_conversation_id = None
         store = None
         expected_constraints = None
+        safe_update = {}
 
         def constraint_conflict(exc):
             return jsonify({
@@ -8880,7 +8881,7 @@ class UIControlPanel:
                     # Do not write an echoed list back over a concurrent
                     # explicit correction after the snapshot check.
                     safe_update.pop("constraints", None)
-                if safe_update:
+                if safe_update and not conversation_id:
                     store.update_task_fields(active_conversation_id, safe_update)
         except ContinuityError as exc:
             return jsonify({
@@ -8894,6 +8895,12 @@ class UIControlPanel:
             }), 400
 
         try:
+            if conversation_id and safe_update:
+                # Strict checkpoint admission happens in the same store lock
+                # as the existing-conversation chat update. Keep read failures
+                # within the existing privacy-preserving chat error boundary.
+                store.update_task_fields(
+                    active_conversation_id, safe_update, require_chat_checkpoint_admission=True)
             model = LocalOllama(model_name)
             document_proofs = {}  # Host-only; never included in the model envelope.
             if coordination:

@@ -888,47 +888,89 @@ class ConversationStore:
             # Preflight every shared destination and existing conversation
             # before creating even the index or the derived outcome store.
             self._admit_layout()
-            self.root.mkdir(parents=True, exist_ok=True)
             index = self._index_path()
-            if not index.exists() and not self._has_synthesis_pending_unlocked():
-                _atomic_write_json(
-                    index,
-                    {"schema": "elysia.conversation-index.v1", "conversations": []},
-                )
-        # Optional durable composition outcome feedback (not personal memory).
-        if self.outcome_store is None:
-            try:
-                from project_guardian.composition_outcome_feedback import (
-                    OutcomeFeedbackStore,
-                )
+            outcome_path = outcome_root / "store.json"
 
-                # A retained synthesis journal proves this is not fresh
-                # feedback storage, even if primary and backup both vanished.
-                # Never manufacture an empty identity set on restart.
-                with self._lock:
-                    outcome_path = outcome_root / "store.json"
-                    initialize_missing = not (
-                        not outcome_path.exists() and not outcome_path.with_suffix(".json.bak").exists()
-                        and self._has_synthesis_pending_unlocked())
+            def missing(path: Path) -> bool:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    return True
+                except OSError as exc:
+                    raise ContinuityError("Cannot inspect storage initialization state") from exc
+                return False
+
+            index_missing = missing(index)
+            outcome_missing = self.outcome_store is None and all(
+                missing(path) for path in (
+                    outcome_path, outcome_path.with_suffix(".json.bak"),
+                    outcome_path.with_suffix(".json.tmp")))
+            # Decide both destinations before either initialization write.
+            blocked = (index_missing or outcome_missing) and self._has_synthesis_pending_unlocked()
+            if not blocked:
+                self.root.mkdir(parents=True, exist_ok=True)
+                if index_missing:
+                    _atomic_write_json(
+                        index,
+                        {"schema": "elysia.conversation-index.v1", "conversations": []},
+                    )
+            # Optional durable composition outcome feedback (not personal memory).
+            if self.outcome_store is None:
+                try:
+                    from project_guardian.composition_outcome_feedback import OutcomeFeedbackStore
                     self.outcome_store = OutcomeFeedbackStore(
-                        outcome_root, initialize_missing=initialize_missing)
-            except Exception:
-                self.outcome_store = None
+                        outcome_root, initialize_missing=not blocked)
+                except Exception:
+                    self.outcome_store = None
 
     def _has_synthesis_pending_unlocked(self) -> bool:
-        """Existing synthesis evidence forbids initializing missing stores."""
-        for directory in self.root.iterdir():
-            if not re.fullmatch(r"conv_[a-f0-9]{16}", directory.name):
-                continue
-            for pending in directory.glob("exec_*.pending.json"):
-                try:
-                    marker = _decode_checkpoint_json(pending.read_text(encoding="utf-8"))
-                    if (isinstance(marker, dict) and marker.get("capability") == "compose.synthesize"
-                            and marker.get("phase") in ("ADMITTED", "VERIFIED_RECEIPT")):
-                        return True
-                except (OSError, ValueError):
+        """Fence missing stores on any journal not proven legacy non-synthesis."""
+        try:
+            self.root.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ContinuityError("Cannot inspect pending execution evidence") from exc
+        try:
+            for directory in self.root.iterdir():
+                if not re.fullmatch(r"conv_[a-f0-9]{16}", directory.name):
                     continue
-        return False
+                directory = self._admit_conv_directory(directory.name)
+                for pending in directory.iterdir():
+                    if not pending.name.endswith((".pending.json", ".pending.json.tmp")):
+                        continue
+                    match = re.fullmatch(r"(exec_[a-f0-9]{16})\.pending\.json", pending.name)
+                    if not match:
+                        # Temporary or unclassified evidence is never absence.
+                        return True
+                    try:
+                        marker = _decode_checkpoint_json(
+                            _admit_storage_path(pending).read_text(encoding="utf-8"))
+                    except (OSError, ValueError, ContinuityError):
+                        return True
+                    if (not isinstance(marker, dict)
+                            or set(marker) != {"schema", "receipt", "step_id", "expected_revision"}
+                            or marker["schema"] != "elysia.execution-pending.v1"):
+                        return True
+                    receipt = marker["receipt"]
+                    step_id = marker["step_id"]
+                    revision = marker["expected_revision"]
+                    if (not isinstance(receipt, dict)
+                            or not isinstance(step_id, str)
+                            or not re.fullmatch(r"step_[a-f0-9]{12}", step_id)
+                            or type(revision) is not int or revision < 0
+                            or receipt.get("execution_id") != match.group(1)
+                            or receipt.get("step_id") != step_id
+                            or receipt.get("verified") is not True
+                            or type(receipt.get("checkpoint_revision")) is not int
+                            or receipt["checkpoint_revision"] != revision + 1
+                            or not isinstance(receipt.get("capability"), str)
+                            or receipt["capability"] not in SUPPORTED_STEP_CAPABILITIES
+                            or receipt["capability"] == "compose.synthesize"):
+                        return True
+            return False
+        except OSError as exc:
+            raise ContinuityError("Cannot inspect pending execution evidence") from exc
 
     def _index_path(self) -> Path:
         return _admit_json_destination(self.root / "index.json")

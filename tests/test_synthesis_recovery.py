@@ -932,3 +932,161 @@ def test_committed_synthesis_missing_index_does_not_repair_split_state(tmp_path,
     reply = _execute(reboot, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
     assert reply["outcome_feedback_status"] == "unavailable" and not reply["executed"]
     assert not index.exists() and snapshot(tmp_path) == stable
+
+
+@pytest.mark.parametrize("damage", ["duplicate-phase", "truncated", "temp-only"])
+@pytest.mark.parametrize("missing", ["index", "outcome", "both"])
+def test_uncertain_pending_fences_missing_store_initialization(tmp_path, monkeypatch, damage, missing):
+    from project_guardian import composition_outcome_feedback as feedback
+    from test_conversation_store_containment import snapshot
+    store, cid, sid, before, model, done, _ = _interrupted_feedback(
+        tmp_path, monkeypatch, planned=True, replace_fault=False)
+    journal = _synthesis_journal(store, cid)
+    assert json.loads(journal.read_text())["phase"] == "VERIFIED_RECEIPT"
+    if damage == "duplicate-phase":
+        journal.write_text(journal.read_text().replace(
+            '"phase": "VERIFIED_RECEIPT"', '"phase": "VERIFIED_RECEIPT", "phase": "VERIFIED_RECEIPT"'))
+    elif damage == "truncated":
+        journal.write_bytes(journal.read_bytes()[:-20])
+    else:
+        journal.rename(journal.with_suffix(".json.tmp"))
+    if missing in ("index", "both"):
+        store._index_path().unlink()
+    if missing in ("outcome", "both"):
+        outcome = store.outcome_store.path
+        outcome.unlink()
+        outcome.with_suffix(".json.bak").unlink(missing_ok=True)
+        assert not outcome.with_suffix(".json.tmp").exists()
+    stable = snapshot(tmp_path)
+    feedback_calls = []
+    original = feedback.OutcomeFeedbackStore._build_receipt_entry
+
+    def observe(*args, **kwargs):
+        feedback_calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(feedback.OutcomeFeedbackStore, "_build_receipt_entry", observe)
+    reboot = ConversationStore(resolve_conversation_root(tmp_path))
+    assert snapshot(tmp_path) == stable
+    try:
+        reply = _execute(reboot, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+        assert reply["outcome_feedback_status"] == "unavailable"
+        assert not reply["executed"] and not reply["advanced"]
+    except ContinuityError:
+        pass
+    assert snapshot(tmp_path) == stable
+    assert len(model.calls) == 1 and not feedback_calls
+
+
+def test_uncertain_pending_corrupt_backup_control(tmp_path, monkeypatch):
+    from test_conversation_store_containment import snapshot
+    store, cid, sid, before, model, _, _ = _interrupted_feedback(
+        tmp_path, monkeypatch, planned=True, replace_fault=True)
+    outcome = store.outcome_store.path
+    assert outcome.with_suffix(".json.tmp").exists()
+    outcome.with_suffix(".json.bak").write_text("corrupt backup")
+    stable = snapshot(tmp_path)
+    reboot = ConversationStore(resolve_conversation_root(tmp_path))
+    reply = _execute(reboot, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert reply["outcome_feedback_status"] == "unavailable" and not reply["executed"]
+    assert snapshot(tmp_path) == stable and len(model.calls) == 1
+
+
+@pytest.mark.parametrize("residue", ["unclassified", "primary-and-temp", "other-conversation",
+                                     "unreadable", "scan-error", "unsafe"])
+def test_uncertain_pending_preflight_across_conversations(tmp_path, monkeypatch, residue):
+    from test_conversation_store_containment import snapshot
+    store, cid, sid, before, model, _, other = _interrupted_feedback(
+        tmp_path, monkeypatch, planned=True, replace_fault=False)
+    journal = _synthesis_journal(store, cid)
+    other_dir = store._conv_dir(other["conversation_id"])
+    if residue == "unclassified":
+        journal.write_text('{"schema":"unknown"}')
+    elif residue == "primary-and-temp":
+        journal.with_suffix(".json.tmp").write_text("malformed")
+    elif residue == "other-conversation":
+        journal.rename(other_dir / journal.name)
+    elif residue == "unsafe":
+        journal.rename(other_dir / journal.name)
+        try:
+            journal.symlink_to(other_dir / journal.name)
+        except OSError:
+            pytest.skip("symlink creation unavailable")
+    store._index_path().unlink()
+    outcome = store.outcome_store.path
+    outcome.unlink()
+    outcome.with_suffix(".json.bak").unlink(missing_ok=True)
+    outcome.parent.rmdir()
+    stable = snapshot(tmp_path)
+    with monkeypatch.context() as m:
+        if residue == "unreadable":
+            read_text = Path.read_text
+            def fail_read(path, *args, **kwargs):
+                if path == journal:
+                    raise PermissionError("synthetic unreadable journal")
+                return read_text(path, *args, **kwargs)
+            m.setattr(Path, "read_text", fail_read)
+        if residue == "scan-error":
+            iterdir = Path.iterdir
+            scans = []
+            def fail_scan(path):
+                if path == store.root:
+                    scans.append(True)
+                    if len(scans) == 2:
+                        raise OSError("synthetic scan failure after layout preflight")
+                return iterdir(path)
+            m.setattr(Path, "iterdir", fail_scan)
+        try:
+            reboot = ConversationStore(resolve_conversation_root(tmp_path))
+            reply = _execute(reboot, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+            assert reply["outcome_feedback_status"] == "unavailable" and not reply["executed"]
+        except ContinuityError:
+            pass
+    assert snapshot(tmp_path) == stable and len(model.calls) == 1
+
+
+@pytest.mark.parametrize("kind", ["clean", "legacy", "wrong-id", "wrong-step", "wrong-revision",
+                                  "unknown-capability", "legacy-temp"])
+def test_pending_initialization_only_clean_or_recognized_legacy(tmp_path, monkeypatch, kind):
+    from test_conversation_store_containment import snapshot
+    root = resolve_conversation_root(tmp_path)
+    if kind == "clean":
+        store = ConversationStore(root)
+        assert store._index_path().is_file() and store.outcome_store.path.is_file()
+        return
+    captured = []
+    original = continuity._atomic_write_json
+    def remember(path, value):
+        if value.get("schema") == "elysia.execution-pending.v1":
+            captured.append(copy.deepcopy(value))
+        return original(path, value)
+    with monkeypatch.context() as m:
+        m.setattr(continuity, "_atomic_write_json", remember)
+        store, cid, source, sid, before, _ = _prepared(tmp_path, planned=True)
+    assert len(captured) == 1
+    marker = captured[0]
+    receipt = marker["receipt"]
+    assert receipt["capability"] == "calculator.labor" and receipt["verified"]
+    journal = store._conv_dir(cid) / (receipt["execution_id"] + ".pending.json")
+    if kind == "wrong-id":
+        receipt["execution_id"] = "exec_0000000000000000"
+    elif kind == "wrong-step":
+        receipt["step_id"] = "step_000000000000"
+    elif kind == "wrong-revision":
+        marker["expected_revision"] += 1
+    elif kind == "unknown-capability":
+        receipt["capability"] = "unknown"
+    elif kind == "legacy-temp":
+        journal = journal.with_suffix(".json.tmp")
+    journal.write_text(continuity._json_write_text(marker))
+    store._index_path().unlink()
+    outcome = store.outcome_store.path
+    outcome.unlink()
+    outcome.with_suffix(".json.bak").unlink(missing_ok=True)
+    stable = snapshot(tmp_path)
+    reboot = ConversationStore(root)
+    if kind == "legacy":
+        assert reboot._index_path().is_file() and reboot.outcome_store.path.is_file()
+        assert journal.read_bytes() == stable[str(journal.relative_to(tmp_path))][1]
+    else:
+        assert snapshot(tmp_path) == stable

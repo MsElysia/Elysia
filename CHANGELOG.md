@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## Product workflow: status acceptance JSON scope
+
+- `GET /api/status` reads `REPORTS/acceptance_last.json` only when that path resolves to a regular file inside `REPORTS/`.
+- An outside symlink, directory, dangling symlink, chain, or loop leaves `last_acceptance`, `acceptance_status`, and `acceptance_exit_code` empty.
+- A regular in-directory JSON, and a symlink to another regular JSON inside `REPORTS/`, is still reported.

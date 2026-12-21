@@ -503,6 +503,19 @@ def _resolve_report_output_dir(requested: Optional[Any] = None) -> str:
     return str(target)
 
 
+def _acceptance_json_inside_reports(acceptance_json: Path) -> Optional[Path]:
+    """Return the resolved JSON path when it is a regular file inside REPORTS/."""
+    try:
+        reports_dir = (project_root / "REPORTS").resolve()
+        resolved = acceptance_json.resolve()
+        resolved.relative_to(reports_dir)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if not resolved.is_file():
+        return None
+    return resolved
+
+
 def _assess_eai_dry_run(
     data: Dict[str, Any],
     framework: Optional[EAISafetyFramework] = None,
@@ -1112,15 +1125,16 @@ async def api_status():
     control_info = _read_control_md()
     pending_reviews = review_queue.list_pending()
     
-    # Read acceptance artifact
+    # Read acceptance artifact only when it stays inside REPORTS/
     acceptance_json = project_root / "REPORTS" / "acceptance_last.json"
     last_acceptance = None
     acceptance_status = None
     acceptance_exit_code = None
-    
-    if acceptance_json.exists():
+    resolved_json = _acceptance_json_inside_reports(acceptance_json)
+
+    if resolved_json is not None:
         try:
-            with open(acceptance_json, 'r', encoding='utf-8') as f:
+            with open(resolved_json, 'r', encoding='utf-8') as f:
                 data = json.load(f)
                 last_acceptance = data.get('timestamp')
                 acceptance_status = data.get('status', 'unknown')

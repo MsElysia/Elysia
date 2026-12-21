@@ -498,6 +498,7 @@ class DocumentLibrary:
     def __init__(self, memory):
         self.memory = memory
         self.root = Path(memory.filepath).absolute().parent / 'documents'
+        self._verified_source_proofs = {}
 
     def receipts(self):
         self.memory.load_if_needed()
@@ -558,7 +559,7 @@ class DocumentLibrary:
 
         return self._journal_receipt(source, saved)
 
-    def _journal_receipt(self, source, saved):
+    def _journal_receipt(self, source, saved, *, proof_rows=None):
         inconsistent = 'Saved document receipt inconsistent; recovery needed'
         latest = None
         managed_names = {source + ext for ext in SUPPORTED}
@@ -601,7 +602,18 @@ class DocumentLibrary:
                   or meta['attempt'] != latest['attempt']):
                 raise ImportFailure(inconsistent)
             latest = meta
+            if proof_rows is not None:
+                proof_rows.append({'thought': thought, 'metadata': meta})
         return latest
+
+    def _journal_identity(self, source, saved):
+        """Bind the complete validated source journal, including retry provenance."""
+        rows = []
+        receipt = self._journal_receipt(source, saved, proof_rows=rows)
+        if not receipt or receipt['status'] != 'completed':
+            raise ImportFailure('Saved document journal unavailable; recovery needed')
+        return receipt, digest(json.dumps(rows, sort_keys=True, separators=(',', ':'),
+                                          ensure_ascii=True, allow_nan=False).encode('utf-8'))
 
     def _validate_receipt(self, meta, thought, progress, source, error):
         """Validate producer identity and state fields, not extracted chunk content."""
@@ -1043,7 +1055,7 @@ class DocumentLibrary:
             raise ImportFailure('Managed original changed')
         return raw
 
-    def verify_supplied_sources(self, selected, saved):
+    def verify_supplied_sources(self, selected, saved, source_proofs):
         """Observe final imported-document evidence against a guarded primary view.
 
         The caller owns the existing primary guard. Do not acquire _LOCK or
@@ -1071,8 +1083,8 @@ class DocumentLibrary:
                 raise ImportFailure(error)
             seen.add(chunk)
             if source not in receipts:
-                receipt = self._journal_receipt(source, saved)
-                if not receipt or receipt['status'] != 'completed':
+                receipt, proof = self._journal_identity(source, saved)
+                if not source_proofs or source_proofs.get(source) != proof:
                     raise ImportFailure(error)
                 receipts[source] = receipt
             number = int(chunk.rsplit(':', 1)[1])
@@ -1177,16 +1189,24 @@ class DocumentLibrary:
             matches.append(row)
         # Recheck after potentially slow extraction. Never use the writer
         # guard on a read, since it can change persistence state.
+        proofs = {}
         try:
             for source in {m['source_id'] for m in matches}:
                 self._read_original(completed[source])
+                # Derive from the exact saved view used for initial passage
+                # verification, never from a later lookup or a model field.
+                receipt, proof = self._journal_identity(source, saved)
+                if receipt != completed[source]:
+                    raise ImportFailure('Saved document journal changed')
+                proofs[source] = proof
             if self.memory._current_primary_digest() != generation:
                 matches = []
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, RecursionError):
             matches = []
         if exhausted is not None:
             # Only expose partial results after the same final integrity checks.
             raise SearchBudgetExceeded(exhausted, matches)
+        self._verified_source_proofs = proofs if matches else {}
         return matches
 
     def search(self, query, limit=6, *, context_distinct=False):
@@ -1198,6 +1218,7 @@ class DocumentLibrary:
         """
         # Import holds the same lock through durable receipt publication.
         with _LOCK:
+            self._verified_source_proofs = {}
             return self._search(query, limit, context_distinct=context_distinct)
 
     def _search(self, query, limit, *, context_distinct):

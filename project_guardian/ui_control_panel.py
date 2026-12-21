@@ -8895,6 +8895,7 @@ class UIControlPanel:
 
         try:
             model = LocalOllama(model_name)
+            document_proofs = {}  # Host-only; never included in the model envelope.
             if coordination:
                 from contextlib import contextmanager, ExitStack
                 from project_guardian.intelligence_coordinator import coordinate
@@ -8913,7 +8914,8 @@ class UIControlPanel:
                     primary=model, authorization=authorization, adapter=adapter, headers=headers,
                 )
             else:
-                bundle = build_context_from_adapter(adapter, message, headers)
+                bundle = build_context_from_adapter(adapter, message, headers,
+                                                    document_proofs=document_proofs)
                 current_facts = lambda: adapter.current_fact_snapshots(verify_primary=True)
                 assembled = store.assemble_model_context(
                     active_conversation_id,
@@ -9015,7 +9017,8 @@ class UIControlPanel:
                 )
             # Observe the authoritative primary again after inference, against
             # the final fitted evidence, before publishing/persisting the reply.
-            verify_selected_evidence(adapter, result.get("evidence_supplied") or [])
+            verify_selected_evidence(adapter, result.get("evidence_supplied") or [],
+                                     document_proofs=document_proofs)
             with model.generation_guard():
                 pass
         except ConstraintConflict as exc:
@@ -9103,7 +9106,7 @@ class UIControlPanel:
                                     from project_guardian.local_memory_chat import verify_cited_phrase_coverage
                                     verify_cited_phrase_coverage(rows, message, selected, result["answer_sources"])
                             if documents:
-                                verify_selected_document_rows(adapter, entries, documents)
+                                verify_selected_document_rows(adapter, entries, documents, document_proofs)
                             yield
 
                     store.append_message(

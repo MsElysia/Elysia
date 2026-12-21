@@ -529,18 +529,18 @@ def selected_document_evidence(evidence):
             or (isinstance(row.get("source_id"), str) and row["source_id"].startswith("doc_"))]
 
 
-def verify_selected_document_rows(adapter, entries, documents):
+def verify_selected_document_rows(adapter, entries, documents, document_proofs):
     """Reuse the existing managed-source admission without a second lock or extraction."""
     from project_guardian.document_ingestion import DocumentLibrary
     try:
-        DocumentLibrary(adapter.memory).verify_supplied_sources(documents, entries)
+        DocumentLibrary(adapter.memory).verify_supplied_sources(documents, entries, document_proofs)
     except Exception:
         raise ChatBoundaryError(
             "Imported document evidence unavailable; retry with current sources."
         ) from None
 
 
-def verify_selected_evidence(adapter, evidence):
+def verify_selected_evidence(adapter, evidence, *, document_proofs=None):
     """Observe final supplied facts/documents together when documents are present."""
     documents = selected_document_evidence(evidence)
     if not documents:
@@ -549,7 +549,7 @@ def verify_selected_evidence(adapter, evidence):
     try:
         with adapter.verified_fact_snapshot_guard(include_entries=True) as (rows, entries):
             verify_selected_fact_rows(rows, evidence)
-            verify_selected_document_rows(adapter, entries, documents)
+            verify_selected_document_rows(adapter, entries, documents, document_proofs)
     except ChatBoundaryError:
         raise
     except Exception:
@@ -576,6 +576,7 @@ def verify_selected_fact_rows(rows, evidence):
 
 def build_context_from_adapter(
     adapter: Any, question: str, headers: Mapping[str, str], *, require_complete: bool = False,
+    document_proofs=None,
 ) -> Dict[str, Any]:
     """Bounded read-only context from the pilot's RestrictedRuntimeAdapter / MemoryCore.
 
@@ -590,8 +591,16 @@ def build_context_from_adapter(
     query_tokens = _context_tokens(question)
     if not query_tokens:
         raise ChatBoundaryError("query has no content words")
+    if document_proofs is not None:
+        document_proofs.clear()
     bundle = _rank_context(question, query_tokens, _verified_fact_rows(adapter),
-                           adapter=adapter, require_complete=require_complete)
+                           adapter=adapter, require_complete=require_complete,
+                           document_proofs=document_proofs)
+    if document_proofs is not None:
+        supplied = {row["source_id"] for row in selected_document_evidence(bundle["evidence"])}
+        for source in tuple(document_proofs):
+            if source not in supplied:
+                del document_proofs[source]
     if bundle["evidence"]:
         from project_guardian.capability_awareness import record_capability_success
 
@@ -650,7 +659,7 @@ def _bind_review_peers(ranked, review_phrases, cited_ids, tagged_ids):
 
 
 def _rank_context(question, query_tokens, facts, *, adapter=None, require_complete=False,
-                  cited_ids=None, tagged_ids=()):
+                  cited_ids=None, tagged_ids=(), document_proofs=None):
     """Rank a detached fact snapshot. Only the initial retrieval can search documents."""
     query_set = set(query_tokens)
     # Current fact revisions and completed document chunks compete for the same
@@ -877,6 +886,9 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
         library = DocumentLibrary(adapter.memory)
         try:
             document_rows = library.search(question, context_distinct=True)
+            if document_proofs is not None:
+                # Host-only out parameter, not part of the context bundle.
+                document_proofs.update(library._verified_source_proofs)
         except SearchBudgetExceeded as exc:
             # Do not let a partial search masquerade as complete evidence or
             # allow the model to infer absence. The existing chat error path

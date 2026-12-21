@@ -887,7 +887,20 @@ class UnifiedElysiaSystem:
             for i, item in enumerate(arr):
                 if not isinstance(item, dict):
                     continue
-                thought = item.get("thought") or item.get("content") or str(item)
+                thought_value = item.get("thought")
+                content_value = item.get("content")
+                thought_missing_or_blank = "thought" not in item or (
+                    isinstance(thought_value, str) and not thought_value.strip()
+                )
+                content_missing_or_blank = "content" not in item or (
+                    isinstance(content_value, str) and not content_value.strip()
+                )
+                if thought_missing_or_blank and content_missing_or_blank:
+                    return start, end, None, "Invalid condensed memory text"
+                if isinstance(thought_value, str) and not thought_value.strip():
+                    thought = content_value
+                else:
+                    thought = thought_value or content_value or str(item)
                 category = item.get("category", "consensus")
                 priority = float(item.get("priority", 0.5))
                 priority = max(0.0, min(1.0, priority))

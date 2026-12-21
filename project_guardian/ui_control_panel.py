@@ -8814,6 +8814,9 @@ class UIControlPanel:
         active_conversation_id = None
         store = None
         expected_constraints = None
+        # None is the opt-out for modes without an objective in their prompt.
+        # An empty string is still an ordinary chat objective to guard.
+        expected_objective = None
         safe_update = {}
 
         def constraint_conflict(exc):
@@ -8931,12 +8934,16 @@ class UIControlPanel:
                     current_facts=current_facts,
                 )
                 expected_constraints = tuple(assembled["constraints"])
+                expected_objective = assembled["objective"]
                 history_fact_refs = assembled["history_fact_refs"]
                 from contextlib import contextmanager, ExitStack
 
                 @contextmanager
                 def generation_guard():
-                    with store.chat_constraint_guard(active_conversation_id, expected_constraints):
+                    with store.chat_constraint_guard(
+                        active_conversation_id, expected_constraints,
+                        expected_objective=expected_objective,
+                    ):
                         verify_history_fact_refs(current_facts, history_fact_refs)
                         yield
 
@@ -9002,7 +9009,7 @@ class UIControlPanel:
                     }
                 continuity_payload = {
                     "note": assembled.get("continuity_note"),
-                    "objective": assembled.get("objective"),
+                    "objective": expected_objective,
                     "constraints": assembled["constraints"],
                     "next_safe_action": assembled.get("next_safe_action"),
                     "outstanding_steps": assembled.get("outstanding_steps"),
@@ -9050,7 +9057,10 @@ class UIControlPanel:
                 status = 403
             if store is not None and active_conversation_id:
                 try:
-                    store.append_message(active_conversation_id, role="user", content=message)
+                    store.append_message(active_conversation_id, role="user", content=message,
+                                         expected_objective=expected_objective)
+                except ConstraintConflict as conflict:
+                    return constraint_conflict(conflict)
                 except ContinuityError:
                     pass
             return jsonify({
@@ -9082,8 +9092,14 @@ class UIControlPanel:
             requires_evidence_commit = bool(documents or history_fact_refs or any(
                 str(row.get("source_id", "")).startswith("fact_") for row in selected))
             try:
-                store.append_message(active_conversation_id, role="user", content=message,
-                                     expected_constraints=expected_constraints)
+                saved_user = store.append_message(
+                    active_conversation_id, role="user", content=message,
+                    expected_constraints=expected_constraints, expected_objective=expected_objective)
+                if expected_objective == "":
+                    # The guarded first user append can initialize an empty
+                    # objective. Carry only its returned value, never a new
+                    # read that could adopt a competing operator's edit.
+                    expected_objective = saved_user["objective"]
                 if result.get("answer"):
                     @contextmanager
                     def evidence_commit_guard():
@@ -9123,6 +9139,7 @@ class UIControlPanel:
                         content=str(result.get("answer")),
                         source_references=result.get("answer_sources") or [],
                         expected_constraints=expected_constraints,
+                        expected_objective=expected_objective,
                         commit_guard=evidence_commit_guard if requires_evidence_commit else None,
                     )
             except ConstraintConflict as exc:

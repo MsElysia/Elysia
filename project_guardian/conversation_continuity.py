@@ -4630,8 +4630,25 @@ class ConversationStore:
         if current != list(expected):
             raise ConstraintConflict("Chat constraints changed during this request. Refresh and retry.")
 
+    @staticmethod
+    def _require_chat_objective(record, expected: str):
+        # A legacy absent objective means the empty goal; an explicitly
+        # malformed value is not an empty goal. Compare the exact prompt value.
+        current = record.get("objective", "")
+        if not isinstance(current, str) or not isinstance(expected, str):
+            raise ConstraintConflict("Current chat objective is invalid; refresh before retrying.")
+        try:
+            checked_objective(current)
+        except ContinuityError as exc:
+            raise ConstraintConflict("Current chat objective is invalid; refresh before retrying.") from exc
+        if current != expected:
+            raise ConstraintConflict("Chat objective changed during this request. Refresh and retry.")
+
     @contextmanager
-    def chat_constraint_guard(self, conversation_id: str, expected: Sequence[str]):
+    def chat_constraint_guard(
+        self, conversation_id: str, expected: Sequence[str], *,
+        expected_objective: Optional[str] = None,
+    ):
         """Linearize a short send/check against edits in this conversation store."""
         with self._lock:
             try:
@@ -4641,6 +4658,8 @@ class ConversationStore:
             if record.get("conversation_id") != conversation_id:
                 raise ConstraintConflict("Current conversation identity changed; refresh before retrying.")
             self._require_chat_constraints(record, expected)
+            if expected_objective is not None:
+                self._require_chat_objective(record, expected_objective)
             yield
 
     def append_message(
@@ -4652,6 +4671,7 @@ class ConversationStore:
         kind: str = "chat",
         source_references: Optional[Sequence[Mapping[str, Any]]] = None,
         expected_constraints: Optional[Sequence[str]] = None,
+        expected_objective: Optional[str] = None,
         commit_guard=None,
     ) -> Dict[str, Any]:
         if role not in {"user", "assistant", "system"}:
@@ -4665,11 +4685,15 @@ class ConversationStore:
             except (ContinuityError, ValueError, OSError) as exc:
                 if expected_constraints is not None:
                     raise ConstraintConflict("Current chat constraints unavailable; refresh before retrying.") from exc
+                if expected_objective is not None:
+                    raise ConstraintConflict("Current chat objective unavailable; refresh before retrying.") from exc
                 raise
             if expected_constraints is not None:
                 if record.get("conversation_id") != conversation_id:
                     raise ConstraintConflict("Current conversation identity changed; refresh before retrying.")
                 self._require_chat_constraints(record, expected_constraints)
+            if expected_objective is not None:
+                self._require_chat_objective(record, expected_objective)
             # The host-owned guard must start INSIDE the append boundary,
             # after constraint validation. Hold it across all durable writes.
             with commit_guard() if commit_guard is not None else nullcontext():

@@ -3577,3 +3577,44 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## Product workflow: GET /api/status acceptance JSON scope
+
+**Status:** COMPLETED on this branch. Not integrated to `main`.
+
+**Goal:** Stop `GET /api/status` from reporting last-acceptance fields from a JSON file that resolves outside `REPORTS/`.
+
+**Base:** `722d8e4fe85d7e42ac34066c2d651849d15e734c` (`main`)
+
+**Implementation commit:** `c4fe4d59457af49b7599732e59c2cc59712eef40`
+
+**Branch:** `cursor/product-workflow-queue-automation-0677`
+
+**Files Changed:**
+- `project_guardian/ui/app.py` - Read `REPORTS/acceptance_last.json` only when it resolves to a regular file inside `REPORTS/`
+- `tests/test_ui_status_acceptance_json.py` - TestClient and live uvicorn coverage with fictional JSON
+- `CHANGELOG.md` - Record the status JSON scope change
+- `REPORTS/AGENT_REPORT.md` - This entry
+
+**Acceptance:**
+- `GET /api/status` returns HTTP 200
+- Outside symlink, directory, dangling symlink, chain, or loop leaves `last_acceptance`, `acceptance_status`, and `acceptance_exit_code` empty
+- The outside fictional JSON is not opened for reporting
+- A regular in-directory JSON, and a symlink to another regular JSON inside `REPORTS/`, still fills those fields
+
+**Commands Run:**
+- Before: live uvicorn `GET /api/status` with `REPORTS/acceptance_last.json` as a symlink to an outside JSON returned HTTP 200 `acceptance_status: pass`, `acceptance_exit_code: 0`
+- After: `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_status_acceptance_json.py -v --tb=short` — 2 passed
+- After: live uvicorn returned HTTP 200 with empty acceptance fields for the outside symlink, then `fail` / `3` for an in-directory JSON
+
+**Remaining limitations:**
+- `GET /` still reads `REPORTS/acceptance_last.json` without this containment check. The HTML route currently returns HTTP 500 `TypeError: unhashable type: 'dict'` on Starlette 1.7.0
+- `POST /control/run-acceptance` on this `main` checkout still copies an outside `acceptance_last.json` into history. That skip stays on `origin/cursor/product-workflow-engineering-automation-b256` (`3183bff`, handoff `9fc6840`)
+- The checked-in `REPORTS/acceptance_last.json` starts with a UTF-8 BOM, so `json.load` still leaves the status fields empty
+- `python -m uvicorn project_guardian.ui.app:app` still fails because `project_guardian.module_activity` is absent
+- Did not edit `project_guardian/ui_control_panel.py`. Draft PRs #235, #253, and #282 still own that panel area
+- A branch commit is not integrated product readiness
+
+**Next action:** Skip reading `REPORTS/acceptance_last.json` in `GET /` when that file resolves outside `REPORTS/`, or parse a UTF-8 BOM so the real last-acceptance artifact can appear on `GET /api/status`. Re-check dashboard ownership before editing `project_guardian/ui_control_panel.py`.

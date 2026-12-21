@@ -36,6 +36,175 @@ class ChatBoundaryError(ValueError):
     pass
 
 
+# Fixed, audited chat validation and refusal messages. An exception's type
+# alone does not make arbitrary dependency text safe to publish or record.
+# Keep the allowlist exact (no prefix matching of path/record-bearing details).
+_PUBLIC_CHAT_FAILURES = frozenset({
+    'A cited approval changed. Review the matching facts together.',
+    'Both names refer to the same model. Select a different reviewer.',
+    'Cannot inspect conversation storage layout',
+    'Chat constraints changed during this request. Refresh and retry.',
+    'Chat objective changed during this request. Refresh and retry.',
+    'Chat task progress changed during this request. Refresh and retry.',
+    'Could not verify the selected facts. Narrow the question.',
+    'Current chat constraints are invalid; refresh before retrying.',
+    'Current chat constraints unavailable; refresh before retrying.',
+    'Current chat objective is invalid; refresh before retrying.',
+    'Current chat objective unavailable; refresh before retrying.',
+    'Current chat task progress unavailable; refresh before retrying.',
+    'Current conversation identity changed; refresh before retrying.',
+    'Document retrieval unavailable for this turn. Document search incomplete: verification work limit reached. Narrow the query and retry; additional matching evidence may exist.',
+    'Durable fact evidence unavailable: a selected fact changed during the request. Retry with current memory.',
+    'Durable fact evidence unavailable; retry after checking memory storage.',
+    'Durable fact history unavailable at reply commit; retry with current memory.',
+    'Durable fact history unavailable: a cited fact changed during the request. Retry with current memory.',
+    'Each value must be finite and no larger than 1 trillion.',
+    'Empty review request.',
+    'Expression is too complex.',
+    'Fact review unavailable because matching facts changed. Retry with current memory.',
+    'Full current facts unavailable. Narrow the question.',
+    'Imported document evidence unavailable at reply commit; retry with current sources.',
+    'Imported document evidence unavailable; retry with current sources.',
+    'Invalid arithmetic or division by zero.',
+    'Invalid local review request.',
+    'Local model configuration changed. Retry the question.',
+    'Local model identity unavailable.',
+    'Local model inventory unavailable.',
+    'Local models changed. Retry the question.',
+    'Local review returned an invalid response. No answer was accepted.',
+    'Local reviewer unavailable. Check that both models are installed.',
+    'No agreement on sufficient saved facts. Clarify the question.',
+    'Nonzero values must be at least 0.000000000001 in magnitude.',
+    'Only numbers, parentheses and + - * / are allowed.',
+    'Operator constraints must be non-empty strings.',
+    'Other saved facts match the same approved phrase. Specify a project or review the matching facts together.',
+    'Provide at most 12 operator constraints as a list.',
+    'Saved facts no longer support this selection. Review the matching facts together.',
+    'Second local model unavailable. Configure a distinct reviewer.',
+    'Shorten each operator constraint to 400 characters or fewer.',
+    'Shorten the goal to 800 characters or fewer.',
+    'Specify a project before using these saved facts.',
+    'Specify the project before checking saved facts.',
+    'The second model did not accept the draft. Review the request and constraints.',
+    'This check needs complete saved facts only. Narrow the question or use ordinary chat.',
+    'Unsafe or unavailable conversation storage path',
+    'Use an arithmetic expression of 1 to 120 characters.',
+    'calculator history checkpoint mismatch',
+    'calculator failed',
+    'calculator requires a current retrieved rate source',
+    'checkpoint identity mismatch',
+    'checkpoint persistence failed',
+    'checkpoint persistence failed; previous checkpoint retained',
+    'checkpoint readback mismatch',
+    'checkpoint saved but conversation record write failed; retry with same edit',
+    'checkpoint too large; continuity cannot be preserved reliably',
+    'checkpoint/conversation readback failed',
+    'context adapter destination unavailable',
+    'conversation identity mismatch',
+    'conversation not found',
+    'could not locate token anchor in source',
+    'could not map casefold match to source',
+    'could not resolve folder path',
+    'could not verify match against source',
+    'cycle in composition dependency graph',
+    'document search not authorized for this request',
+    'document search failed',
+    'document search requires a host-authorized folder',
+    'disposable_root required for conversation continuity',
+    'duplicate step_id in dependency graph',
+    'excerpt failed source row verification',
+    'explicit installed model name required',
+    'folder contains protected system directories; select a narrower folder',
+    'folder does not exist or is not a directory',
+    'folder must be an absolute path',
+    'folder path is required',
+    'invalid calculator inputs',
+    'invalid calculator quantity',
+    'invalid context bundle',
+    'invalid continuity context',
+    'invalid conversation id',
+    'invalid document folder',
+    'invalid document search inputs',
+    'invalid folder path',
+    'invalid generated answer',
+    'invalid local endpoint',
+    'invalid local generation limit',
+    'invalid message content',
+    'invalid message role',
+    'invalid model context envelope',
+    'invalid model proposal',
+    'invalid model proposal fields',
+    'invalid question',
+    'invalid saved plan prerequisites',
+    'invalid, incomplete, or tool-calling local output',
+    'literal IPv4 loopback HTTP endpoint required',
+    'local model did not return a valid answer or tool proposal',
+    'local model request deadline exceeded',
+    'local model response too large',
+    'local model unavailable',
+    'local model unavailable or malformed response',
+    'malformed checkpoint',
+    'malformed conversation record',
+    'malformed local model response',
+    'malformed manual authorization',
+    'malformed model catalog',
+    'manual authorization required: calculator.execute',
+    'manual authorization required: documents.search',
+    'manual authorization required: local.chat',
+    'manual authorization required: local.review',
+    'manual authorization required: memory.read',
+    'matched source span exceeds excerpt limit',
+    'memory must establish one unambiguous USD hourly rate',
+    'missing plan prerequisite',
+    'operator next action readback failed',
+    'operator outstanding steps readback failed',
+    'path traversal rejected',
+    'prompt too large',
+    'protected system directories are not permitted',
+    'query has no content words',
+    'query is required',
+    'query too long',
+    'question must contain 1 to 800 characters',
+    'remote context disclosure denied: no contained per-provider authority',
+    'reparse/symlink roots are not permitted',
+    'restricted adapter cannot expose current facts',
+    'result path escaped authorized root',
+    'selected capability has no execution binding',
+    'selected capability unavailable',
+    'selected local model is not installed',
+    'selected model is not verifiably local',
+    'source became a reparse point; refusing certification',
+    'source changed between retrieval and verification; refusing stale result',
+    'source exceeds file limit during verification',
+    'strict local model required',
+    'task steps readback failed',
+    'unknown context destination',
+})
+
+
+def safe_chat_failure_detail(exc: BaseException, fallback: str) -> str:
+    # Never render __str__, repr, args containing objects, or chained causes.
+    args = exc.args
+    detail = args[0] if len(args) == 1 and type(args[0]) is str else ""
+    if detail in _PUBLIC_CHAT_FAILURES or re.fullmatch(r"local model HTTP error: [1-5][0-9]{2}", detail):
+        return detail
+    return fallback
+
+
+def chat_boundary_failure(exc: ChatBoundaryError) -> tuple[int, str]:
+    # Preserve the existing status categories even when the diagnostic is not
+    # recognized. Unknown content is used only for category selection.
+    args = exc.args
+    detail = args[0].casefold() if len(args) == 1 and type(args[0]) is str else ""
+    if "authorization" in detail:
+        status, fallback = 403, "local model authorization required"
+    elif "unavailable" in detail or "not installed" in detail:
+        status, fallback = 503, "local model unavailable"
+    else:
+        status, fallback = 400, "local model request failed"
+    return status, safe_chat_failure_detail(exc, fallback)
+
+
 def canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 
@@ -893,7 +1062,10 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
             # Do not let a partial search masquerade as complete evidence or
             # allow the model to infer absence. The existing chat error path
             # reports the actionable failure without calling a model.
-            raise ChatBoundaryError('Document retrieval unavailable for this turn. ' + str(exc)) from exc
+            raise ChatBoundaryError(
+                'Document retrieval unavailable for this turn. Document search incomplete: verification work limit reached. '
+                'Narrow the query and retry; additional matching evidence may exist.'
+            ) from exc
         for row in document_rows:
             # Also check at the final boundary: upstream candidates are untrusted.
             if not is_context_document(row):
@@ -1961,7 +2133,7 @@ def converse_bundle(
         record_capability_failure(
             "intelligence.ollama.chat",
             verification_method="local_ollama_generate",
-            reason=str(exc),
+            reason=chat_boundary_failure(exc)[1],
         )
         raise
     proposal = _parse_proposal(output)
@@ -2068,9 +2240,9 @@ def converse_bundle(
                 record_capability_failure(
                     "tools.local.documents.search",
                     verification_method="literal_local_document_search",
-                    reason=str(exc),
+                    reason=safe_chat_failure_detail(exc, "document search failed"),
                 )
-                raise ChatBoundaryError(str(exc)) from exc
+                raise ChatBoundaryError(safe_chat_failure_detail(exc, "document search failed")) from exc
             executed = [
                 {
                     "name": name,
@@ -2226,7 +2398,7 @@ def converse_bundle(
                     verification_method="deterministic_calculate_local",
                     reason="arithmetic failed",
                 )
-                raise ChatBoundaryError(str(exc)) from exc
+                raise ChatBoundaryError(safe_chat_failure_detail(exc, "calculator failed")) from exc
             executed = [
                 {
                     "name": name,

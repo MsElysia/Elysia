@@ -7285,11 +7285,11 @@ class UIControlPanel:
         def api_chat():
             """Chat. Contained sessions read durable restricted facts; optional local Ollama path."""
             contained = self._contained_startup_active()
-            if contained:
-                denial = self._contained_data_admission_failure()
-                if denial is not None:
-                    return denial
             try:
+                if contained:
+                    denial = self._contained_data_admission_failure()
+                    if denial is not None:
+                        return denial
                 data = request.get_json() or {}
                 message = (data.get('message') or '').strip()
                 if not message:
@@ -7341,8 +7341,8 @@ class UIControlPanel:
                         )
                     try:
                         adapter = self._restricted_adapter()
-                    except Exception as exc:
-                        logger.error("Contained chat could not attach restricted runtime: %s", exc)
+                    except Exception:
+                        logger.error("Contained chat could not attach restricted runtime")
                         return jsonify({
                             "success": False,
                             "error": "restricted runtime is not attached",
@@ -7410,6 +7410,10 @@ class UIControlPanel:
                     return jsonify({"success": True, "reply": reply or "(no reply)", "error": None})
                 return jsonify({"error": "No chat backend available (unified system or ask_ai)"}), 400
             except Exception as e:
+                if contained:
+                    logger.error("Contained chat failed")
+                    return jsonify({"success": False, "error": "contained chat failed",
+                                    "reply": None, "provider": "none"}), 500
                 logger.error(f"Chat error: {e}", exc_info=True)
                 return jsonify({"error": str(e)}), 500
 
@@ -8702,6 +8706,8 @@ class UIControlPanel:
         from project_guardian.local_memory_chat import (
             LOCAL_MODEL_ENV,
             ChatBoundaryError,
+            safe_chat_failure_detail,
+            chat_boundary_failure,
             LocalOllama,
             ManualAuthorization,
             build_context_from_adapter,
@@ -8772,8 +8778,8 @@ class UIControlPanel:
 
         try:
             adapter = self._restricted_adapter()
-        except Exception as exc:
-            logger.error("Local model chat could not attach restricted runtime: %s", exc)
+        except Exception:
+            logger.error("Local model chat could not attach restricted runtime")
             return jsonify({
                 "success": False,
                 "error": "restricted runtime is not attached",
@@ -8822,7 +8828,8 @@ class UIControlPanel:
 
         def constraint_conflict(exc):
             return jsonify({
-                "success": False, "error": str(exc), "reply": None,
+                "success": False, "error": safe_chat_failure_detail(
+                    exc, "Chat state changed during this request. Refresh and retry."), "reply": None,
                 "provider": "local-ollama", "memory_written": False,
                 "conversation_id": active_conversation_id,
                 "authorization_inherited": False,
@@ -8890,7 +8897,7 @@ class UIControlPanel:
         except ContinuityError as exc:
             return jsonify({
                 "success": False,
-                "error": str(exc),
+                "error": safe_chat_failure_detail(exc, "conversation continuity unavailable"),
                 "reply": None,
                 "provider": "local-ollama",
                 "memory_written": False,
@@ -9043,7 +9050,7 @@ class UIControlPanel:
         except ContinuityError as exc:
             return jsonify({
                 "success": False,
-                "error": str(exc),
+                "error": safe_chat_failure_detail(exc, "conversation continuity unavailable"),
                 "reply": None,
                 "provider": "local-ollama",
                 "memory_written": False,
@@ -9052,12 +9059,9 @@ class UIControlPanel:
                 "authorization_inherited": False,
             }), 400
         except ChatBoundaryError as exc:
-            detail = str(exc)
+            status, detail = chat_boundary_failure(exc)
             from project_guardian.runtime_activity import record as record_event
             record_event('Local model request failed')
-            status = 503 if "unavailable" in detail.casefold() or "not installed" in detail.casefold() else 400
-            if "authorization" in detail.casefold():
-                status = 403
             if store is not None and active_conversation_id:
                 try:
                     store.append_message(active_conversation_id, role="user", content=message,
@@ -9077,8 +9081,8 @@ class UIControlPanel:
                 "conversation_id": active_conversation_id,
                 "authorization_inherited": False,
             }), status
-        except Exception as exc:
-            logger.error("Local model chat failed: %s", exc, exc_info=True)
+        except Exception:
+            logger.error("Local model chat failed")
             return jsonify({
                 "success": False,
                 "error": "local model chat failed",
@@ -9152,7 +9156,8 @@ class UIControlPanel:
                 return constraint_conflict(exc)
             except ChatBoundaryError as exc:
                 return jsonify({
-                    "success": False, "reply": None, "error": str(exc),
+                    "success": False, "reply": None, "error": safe_chat_failure_detail(
+                        exc, "Local reply evidence unavailable at commit; retry."),
                     "provider": "local-ollama", "memory_written": False,
                     "tools_executed": [], "conversation_id": active_conversation_id,
                     "authorization_inherited": False,

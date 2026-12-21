@@ -7292,32 +7292,41 @@ class UIControlPanel:
                         return denial
                 if contained:
                     # Authentication above precedes even parsing the request.
-                    # Use Flask's existing JSON decoder; never expose its raw errors.
                     if not request.is_json:
                         return jsonify({"success": False, "reply": None,
                                         "error": "chat requires a JSON request body"}), 415
+
+                    # Use the existing JSON provider, with numeric admission
+                    # during this one decode. A later duplicate key must not
+                    # erase an invalid constant or overflow before validation.
+                    # Ordinary valid duplicate keys retain last-value semantics.
+                    from math import isfinite
+
+                    class NonfiniteChatNumber(ValueError):
+                        pass
+
+                    def reject_constant(raw):
+                        raise NonfiniteChatNumber()
+
+                    def finite_float(raw):
+                        number = float(raw)
+                        if not isfinite(number):
+                            raise NonfiniteChatNumber()
+                        return number
+
                     try:
-                        data = request.get_json(silent=True)
-                    except RecursionError:
+                        data = request.json_module.loads(
+                            request.get_data(cache=True),
+                            parse_constant=reject_constant, parse_float=finite_float,
+                        )
+                    except NonfiniteChatNumber:
+                        return jsonify({"success": False, "reply": None,
+                                        "error": "chat requires finite JSON numbers"}), 400
+                    except (ValueError, RecursionError):
                         data = None
                     if not isinstance(data, dict):
                         return jsonify({"success": False, "reply": None,
                                         "error": "chat requires a valid JSON object"}), 400
-                    # JSON has no NaN/Infinity number values, though the default
-                    # decoder can admit them (or overflow a numeric exponent).
-                    # Reject only this request's non-finite numbers, not legacy
-                    # stored data or the parser policy of any other endpoint.
-                    from math import isfinite
-                    pending = [data]
-                    while pending:
-                        item = pending.pop()
-                        if isinstance(item, dict):
-                            pending.extend(item.values())
-                        elif isinstance(item, list):
-                            pending.extend(item)
-                        elif isinstance(item, float) and not isfinite(item):
-                            return jsonify({"success": False, "reply": None,
-                                            "error": "chat requires finite JSON numbers"}), 400
                     message = data.get("message")
                     if not isinstance(message, str) or not message.strip():
                         return jsonify({"success": False, "reply": None,

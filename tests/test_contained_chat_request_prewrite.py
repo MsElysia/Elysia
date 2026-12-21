@@ -126,6 +126,7 @@ def test_denied_malformed_body_not_parsed(tmp_path, monkeypatch):
     def never(*args,**kwargs):
         pytest.fail("denied request parsed body")
     monkeypatch.setattr(Request,"get_json",never)
+    monkeypatch.setattr(Request,"get_data",never)
     before = snapshot(tmp_path)
     res = panel.app.test_client().post("/api/chat",data="{bad",content_type="application/json")
     # Avoid response.get_json patched method: only status and bytes needed.
@@ -198,3 +199,84 @@ def test_mode_specific_controls_and_runtime_failure(rig,monkeypatch):
     res=rig.send(None,"Configured model absent",conversation_id=a)
     assert res.status_code==503 and res.get_json()["error"]=="local_model_not_configured"
     assert store.get(a)==after
+
+
+@pytest.mark.parametrize("fragment,existing", [
+    ('"message":NaN,"message":"Synthetic healthy query"', True),
+    ('"message":Infinity,"message":"Synthetic healthy query"', True),
+    ('"message":"Synthetic healthy query","task_update":{"title":"Changed title","legacy":-Infinity,"legacy":null}', True),
+    ('"message":"Synthetic healthy query","ignored":1e999,"ignored":0', True),
+    ('"message":"Synthetic first send","unused":NaN,"unused":0', False),
+    ('"message":"Synthetic query","unused":[{"sample":-1e999}],"unused":null', True),
+    ('"message":"Synthetic query","unused":NaN,"unused":{"marker":"SYNTHETIC_PRIVATE_CHAT_INPUT"}', True),
+], ids=["overwritten-nan","overwritten-infinity","nested-negative-infinity",
+        "overwritten-overflow","first-send-nan","discarded-array-negative-overflow","private-marker"])
+def test_overwritten_nonfinite_refused_before_access(circuit,tmp_path,monkeypatch,caplog,fragment,existing):
+    reopen,captured=circuit
+    panel=reopen()
+    store=panel._conversation_store()
+    a=store.create(objective="Synthetic A")["conversation_id"]
+    store.create(objective="Synthetic B")
+    calls=[]
+    for name in ("_conversation_store","_restricted_adapter"):
+        actual=getattr(panel,name)
+        def wrap(*args,_actual=actual,_name=name,**kwargs):
+            calls.append(_name)
+            return _actual(*args,**kwargs)
+        monkeypatch.setattr(panel,name,wrap)
+    body='{'+fragment+',"use_local_model":true'
+    if existing:
+        body+=',"conversation_id":'+json.dumps(a)
+    body+='}'
+    before=snapshot(tmp_path)
+    caplog.clear()
+    res=panel.app.test_client().post("/api/chat",headers=_auth(panel),data=body,content_type="application/json")
+    after=snapshot(tmp_path)
+    assert (res.status_code, calls, len(captured), after==before)==(400, [], 0, True)
+    assert res.get_json()["success"] is False and res.get_json()["reply"] is None
+    assert MARKER not in res.get_data(as_text=True)+caplog.text
+    assert all(rec.exc_info is None and not rec.stack_info for rec in caplog.records)
+
+
+@pytest.mark.parametrize("media",["application/json","application/vnd.elysia+json"])
+def test_finite_duplicate_and_quoted_token_controls(circuit,media):
+    reopen,captured=circuit
+    panel=reopen()
+    body='{"message":"First value","message":"Synthetic NaN Infinity example",'
+    body+='"ignored":1e200,"ignored":-0.125,"use_local_model":true}'
+    res=panel.app.test_client().post("/api/chat",headers=_auth(panel),data=body,content_type=media)
+    assert res.status_code==200,res.get_json()
+    cid=res.get_json()["conversation_id"]
+    saved=reopen()._conversation_store().get(cid)["messages"]
+    assert len(captured)==1 and saved[-2]["content"]=="Synthetic NaN Infinity example"
+
+
+@pytest.mark.parametrize("question",["???","x"*801])
+def test_invalid_question_precedes_missing_model_configuration(initialized,tmp_path,monkeypatch,question):
+    panel,store,a,b=initialized
+    monkeypatch.delenv("ELYSIA_LOCAL_MODEL",raising=False)
+    calls=monitor(panel,monkeypatch)
+    before=snapshot(tmp_path)
+    res=panel.app.test_client().post("/api/chat",headers=_auth(panel),
+        json={"message":question,"conversation_id":a,"use_local_model":True})
+    assert res.status_code==400 and not calls and snapshot(tmp_path)==before
+
+
+def test_first_send_runtime_failure_persists_and_retry(rig,monkeypatch):
+    original=chat.LocalOllama._request
+    def stopped(model,method,route,payload=None):
+        if route=="/api/show":
+            raise chat.ChatBoundaryError("local model unavailable")
+        return original(model,method,route,payload)
+    monkeypatch.setattr(chat.LocalOllama,"_request",stopped)
+    result=rig.send(None,"Valid first request")
+    assert result.status_code==503
+    cid=result.get_json()["conversation_id"]
+    messages=rig.reopen()._conversation_store().get(cid)["messages"]
+    assert len(messages)==1 and messages[0]["role"]=="user" and messages[0]["content"]=="Valid first request"
+    monkeypatch.setattr(chat.LocalOllama,"_request",original)
+    rig.replies=[{"answer":"Synthetic reply"}]
+    retry=rig.send(None,"Valid retry",conversation_id=cid)
+    assert retry.status_code==200,retry.get_json()
+    saved=rig.reopen()._conversation_store().get(cid)["messages"]
+    assert saved[:1]==messages and len(saved)==3 and saved[-1]["role"]=="assistant"

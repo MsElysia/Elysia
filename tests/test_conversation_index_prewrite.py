@@ -185,14 +185,23 @@ def test_post_execution_failure_record_retained(tmp_path, monkeypatch):
     assert reopened.get_checkpoint(cid)["task_steps"] == reopened.get(cid)["task_steps"]
 
 
-def test_record_serialization_refusal_before_archive(initialized, tmp_path):
+def test_record_serialization_refusal_before_archive(initialized, tmp_path, monkeypatch):
     _, store, a, _ = initialized
     for i in range(MAX_MESSAGES_RETAINED):
         store.append_message(a, role="user", content=f"Note {i}")
+    # Message admission now rejects non-string kind before serialization.
+    # Preserve this independent preparation-boundary regression by injecting
+    # a deterministic encoder refusal for the otherwise valid record.
+    original = json.dumps
+    def dumps(value, *args, **kwargs):
+        if isinstance(value, dict) and value.get("schema") == "elysia.conversation.v1":
+            raise TypeError("synthetic record encoding fault")
+        return original(value, *args, **kwargs)
+    monkeypatch.setattr(json, "dumps", dumps)
     before = snapshot(tmp_path)
     try:
         with pytest.raises(ContinuityError, match="conversation payload could not be prepared"):
-            store.append_message(a, role="assistant", content="Bad kind", kind=object())
+            store.append_message(a, role="assistant", content="Valid message")
     finally:
         assert snapshot(tmp_path) == before
 

@@ -4845,11 +4845,20 @@ class ConversationStore:
         document_summary_folder: Optional[str] = None,
         commit_guard=None,
     ) -> Dict[str, Any]:
-        if role not in {"user", "assistant", "system"}:
+        # Admit only fresh message fields, before any caller guard or storage
+        # work. Exact built-in strings avoid invoking untrusted object protocols;
+        # do not reinterpret arbitrary objects as message text or classification.
+        if type(role) is not str or role not in {"user", "assistant", "system"}:
             raise ContinuityError("invalid message role")
-        text = (content or "").strip()
+        if type(content) is not str:
+            raise ContinuityError("invalid message content")
+        text = content.strip()
         if not text or len(text) > 8000:
             raise ContinuityError("invalid message content")
+        if type(kind) is not str or not kind.strip():
+            raise ContinuityError("invalid message kind")
+        # Keep valid kind text exactly as supplied; older saved rows and the
+        # existing permissive JSON/retention policy are not revalidated here.
         with self._lock:
             try:
                 record = self._load_unlocked(conversation_id)

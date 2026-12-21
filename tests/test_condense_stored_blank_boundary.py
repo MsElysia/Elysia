@@ -264,6 +264,99 @@ class CondenseStoredBlankBoundaryTests(unittest.TestCase):
                     self.assertEqual(len(stored), 2000)
                     self.assertTrue(stored.strip())
 
+    def test_unusable_bounded_thought_bounds_nonstring_content_fallback(self):
+        for container in (list, dict):
+            for payload_length in (2001, 4096):
+                payload = "q" * payload_length
+                content = [payload] if container is list else {"payload": payload}
+                expected_fallback = str(content)[:2000]
+                for fallback_index in (0, 1):
+                    items = [_valid_item("healthy-inside-chunk") for _ in range(2)]
+                    items[fallback_index] = {
+                        "thought": " " * 2000 + "hidden",
+                        "content": content,
+                        "category": "consensus",
+                        "priority": 0.8,
+                    }
+                    reply = _reply(*items)
+                    for chunk_start in (0, 2, 4):
+                        for max_workers in (1, 3):
+                            with self.subTest(
+                                container=container.__name__,
+                                payload_length=payload_length,
+                                fallback_index=fallback_index,
+                                chunk_start=chunk_start,
+                                max_workers=max_workers,
+                            ):
+                                result, system, _ = self._run(
+                                    self._replies_with_chunk(chunk_start, reply),
+                                    max_workers=max_workers,
+                                )
+                                self.assertTrue(result)
+                                self.assertCountEqual(system.calls, [0, 2, 4])
+                                self.assertEqual(system.guardian.memory.save_count, 1)
+                                chunk_label = f"{chunk_start}-{chunk_start + 2}"
+                                stored_chunk = [
+                                    entry
+                                    for entry in system.guardian.memory.memory_log
+                                    if entry.get("metadata", {}).get("chunk")
+                                    == chunk_label
+                                ]
+                                expected = ["healthy-inside-chunk"] * 2
+                                expected[fallback_index] = expected_fallback
+                                self.assertEqual(
+                                    [entry["thought"] for entry in stored_chunk],
+                                    expected,
+                                )
+                                self.assertEqual(
+                                    len(stored_chunk[fallback_index]["thought"]),
+                                    2000,
+                                )
+                                self.assertTrue(
+                                    stored_chunk[fallback_index]["thought"].strip()
+                                )
+                                self.assertIs(
+                                    system.guardian.memory.memory_log[-2],
+                                    self.entries[6],
+                                )
+                                self.assertIs(
+                                    system.guardian.memory.memory_log[-1],
+                                    self.entries[7],
+                                )
+
+    def test_direct_oversized_nonstring_legacy_admission_is_unchanged(self):
+        for field in ("thought", "content"):
+            for container in (list, dict):
+                for payload_length in (2001, 4096):
+                    payload = "q" * payload_length
+                    value = [payload] if container is list else {"payload": payload}
+                    with self.subTest(
+                        field=field,
+                        container=container.__name__,
+                        payload_length=payload_length,
+                    ):
+                        reply = _reply(
+                            {
+                                field: value,
+                                "category": "consensus",
+                                "priority": 0.8,
+                            }
+                        )
+                        result, system, _ = self._run(
+                            self._replies_with_chunk(0, reply)
+                        )
+                        self.assertTrue(result)
+                        stored = system.guardian.memory.memory_log[0]["thought"]
+                        self.assertEqual(stored, str(value))
+                        self.assertGreater(len(stored), 2000)
+                        self.assertEqual(system.guardian.memory.save_count, 1)
+                        self.assertIs(
+                            system.guardian.memory.memory_log[-2], self.entries[6]
+                        )
+                        self.assertIs(
+                            system.guardian.memory.memory_log[-1], self.entries[7]
+                        )
+
     def test_nonblank_controls_preserve_existing_bounded_text(self):
         controls = (
             " " * 1999 + "x",

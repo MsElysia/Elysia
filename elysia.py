@@ -894,11 +894,10 @@ class UnifiedElysiaSystem:
                 if not stored_thought.strip():
                     fallback = item.get("content")
                     if fallback:
-                        stored_thought = (
-                            fallback[:2000]
-                            if isinstance(fallback, str)
-                            else str(fallback)
+                        fallback_text = (
+                            fallback if isinstance(fallback, str) else str(fallback)
                         )
+                        stored_thought = fallback_text[:2000]
                     if not stored_thought.strip():
                         return start, end, None, "Invalid condensed memory text"
                 category = item.get("category", "consensus")

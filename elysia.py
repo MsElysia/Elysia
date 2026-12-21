@@ -888,12 +888,25 @@ class UnifiedElysiaSystem:
                 if not isinstance(item, dict):
                     continue
                 thought = item.get("thought") or item.get("content") or str(item)
+                stored_thought = (
+                    thought[:2000] if isinstance(thought, str) else str(thought)
+                )
+                if not stored_thought.strip():
+                    fallback = item.get("content")
+                    if fallback:
+                        stored_thought = (
+                            fallback[:2000]
+                            if isinstance(fallback, str)
+                            else str(fallback)
+                        )
+                    if not stored_thought.strip():
+                        return start, end, None, "Invalid condensed memory text"
                 category = item.get("category", "consensus")
                 priority = float(item.get("priority", 0.5))
                 priority = max(0.0, min(1.0, priority))
                 out.append({
                     "time": now,
-                    "thought": thought[:2000] if isinstance(thought, str) else str(thought),
+                    "thought": stored_thought,
                     "category": category,
                     "priority": priority,
                     "metadata": {"condensed": True, "chunk": f"{start}-{end}"},

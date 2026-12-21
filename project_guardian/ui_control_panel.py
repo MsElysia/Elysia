@@ -7290,17 +7290,51 @@ class UIControlPanel:
                     denial = self._contained_data_admission_failure()
                     if denial is not None:
                         return denial
-                data = request.get_json() or {}
-                message = (data.get('message') or '').strip()
-                if not message:
-                    return jsonify({"error": "message is required"}), 400
+                if contained:
+                    # Authentication above precedes even parsing the request.
+                    # Use Flask's existing JSON decoder; never expose its raw errors.
+                    if not request.is_json:
+                        return jsonify({"success": False, "reply": None,
+                                        "error": "chat requires a JSON request body"}), 415
+                    try:
+                        data = request.get_json(silent=True)
+                    except RecursionError:
+                        data = None
+                    if not isinstance(data, dict):
+                        return jsonify({"success": False, "reply": None,
+                                        "error": "chat requires a valid JSON object"}), 400
+                    # JSON has no NaN/Infinity number values, though the default
+                    # decoder can admit them (or overflow a numeric exponent).
+                    # Reject only this request's non-finite numbers, not legacy
+                    # stored data or the parser policy of any other endpoint.
+                    from math import isfinite
+                    pending = [data]
+                    while pending:
+                        item = pending.pop()
+                        if isinstance(item, dict):
+                            pending.extend(item.values())
+                        elif isinstance(item, list):
+                            pending.extend(item)
+                        elif isinstance(item, float) and not isfinite(item):
+                            return jsonify({"success": False, "reply": None,
+                                            "error": "chat requires finite JSON numbers"}), 400
+                    message = data.get("message")
+                    if not isinstance(message, str) or not message.strip():
+                        return jsonify({"success": False, "reply": None,
+                                        "error": "message must be a non-empty string"}), 400
+                    message = message.strip()
+                else:
+                    data = request.get_json() or {}
+                    message = (data.get('message') or '').strip()
+                    if not message:
+                        return jsonify({"error": "message is required"}), 400
                 use_local_model = data.get("use_local_model") is True
                 saved_facts_only = data.get("saved_facts_only") is True
                 coordination = data.get("coordination")
                 if "coordination" in data:
                     from project_guardian.intelligence_coordinator import MODES
                     if (not contained or not use_local_model or saved_facts_only
-                            or coordination not in MODES
+                            or not isinstance(coordination, str) or coordination not in MODES
                             or data.get("allow_calculator", False) is not False
                             or data.get("allow_documents_search", False) is not False
                             or data.get("documents_folder") is not None
@@ -7339,6 +7373,11 @@ class UIControlPanel:
                             **({"coordination": coordination} if coordination else {}),
                             task_update=task_update,
                         )
+                    from project_guardian.restricted_runtime_adapter import fact_query_admission
+                    _, detail = fact_query_admission(message)
+                    if detail is not None:
+                        return jsonify({"success": False, "reply": None, "error": detail,
+                                        "provider": "restricted-memory"}), 400
                     try:
                         adapter = self._restricted_adapter()
                     except Exception:
@@ -8702,7 +8741,10 @@ class UIControlPanel:
         """Memory-bounded local Ollama chat; tools only with host checkbox authorization."""
         import secrets
 
-        from project_guardian.conversation_continuity import ConstraintConflict, ContinuityError, IndexPreparationError
+        from project_guardian.conversation_continuity import (
+            ConstraintConflict, ContinuityError, IndexPreparationError,
+            checked_objective, checked_constraints, checked_conversation_id,
+        )
         from project_guardian.local_memory_chat import (
             LOCAL_MODEL_ENV,
             ChatBoundaryError,
@@ -8711,6 +8753,7 @@ class UIControlPanel:
             LocalOllama,
             ManualAuthorization,
             build_context_from_adapter,
+            checked_context_question_tokens,
             verify_selected_evidence,
             selected_document_evidence,
             verify_selected_document_rows,
@@ -8728,6 +8771,29 @@ class UIControlPanel:
                 "reply": None,
                 "provider": "none",
             }), 403
+
+        # Reject deterministic input errors before loading any adapter/store,
+        # creating a conversation, applying task fields, or entering the
+        # runtime-failure handler that saves an already-admitted user turn.
+        try:
+            if coordination == "draft":
+                checked_objective(message)
+            else:
+                checked_context_question_tokens(message)
+            if conversation_id:
+                checked_conversation_id(conversation_id)
+            if task_update:
+                if isinstance(task_update.get("objective"), str):
+                    checked_objective(task_update["objective"])
+                if "constraints" in task_update:
+                    checked_constraints(task_update["constraints"])
+        except (ChatBoundaryError, ContinuityError) as exc:
+            return jsonify({
+                "success": False, "reply": None,
+                "error": safe_chat_failure_detail(exc, "invalid chat request"),
+                "provider": "none", "memory_written": False,
+                "tools_executed": [], "authorization_inherited": False,
+            }), 400
 
         model_name = configured_local_model_name()
         if not model_name:
@@ -8836,14 +8902,6 @@ class UIControlPanel:
                 "authorization_inherited": False,
             }), 409
         try:
-            from project_guardian.conversation_continuity import checked_objective, checked_constraints
-
-            # Preflight all task fields before any conversation creation or update.
-            if task_update:
-                if isinstance(task_update.get("objective"), str):
-                    checked_objective(task_update["objective"])
-                if "constraints" in task_update:
-                    checked_constraints(task_update["constraints"])
             if not conversation_id:
                 checked_objective(message)
             # Every homepage send needs a durable conversation, including the

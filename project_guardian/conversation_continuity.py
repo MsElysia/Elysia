@@ -72,6 +72,13 @@ NO_OUTSTANDING_STEPS = "No outstanding steps"
 BLOCKED_PREREQUISITES = "Review blocked task prerequisites"
 
 
+def checked_conversation_id(value: str) -> str:
+    """Admit the existing conversation ID syntax without inspecting storage."""
+    if not isinstance(value, str) or not re.fullmatch(r"conv_[a-f0-9]{16}", value):
+        raise ContinuityError("invalid conversation id")
+    return value
+
+
 def checked_objective(value: str) -> str:
     from project_guardian.capability_composition import CompositionError, checked_plan_goal
 
@@ -890,8 +897,7 @@ class ConversationStore:
         return self._admit_conv_directory(conversation_id)
 
     def _admit_conv_directory(self, conversation_id: str) -> Path:
-        if not re.fullmatch(r"conv_[a-f0-9]{16}", conversation_id or ""):
-            raise ContinuityError("invalid conversation id")
+        checked_conversation_id(conversation_id)
         directory = _admit_storage_path(self.root / conversation_id, directory=True)
         # Check the complete known per-conversation footprint before any
         # record/checkpoint/archive operation, including recoverable journals.

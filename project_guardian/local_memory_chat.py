@@ -747,6 +747,16 @@ def verify_selected_fact_rows(rows, evidence):
             )
 
 
+def checked_context_question_tokens(question: str) -> list[str]:
+    """Pure admission shared by the chat request and later context boundary."""
+    if not isinstance(question, str) or not question.strip() or len(question) > 800:
+        raise ChatBoundaryError("question must contain 1 to 800 characters")
+    query_tokens = _context_tokens(question)
+    if not query_tokens:
+        raise ChatBoundaryError("query has no content words")
+    return query_tokens
+
+
 def build_context_from_adapter(
     adapter: Any, question: str, headers: Mapping[str, str], *, require_complete: bool = False,
     document_proofs=None,
@@ -757,13 +767,9 @@ def build_context_from_adapter(
     for model context only; the stricter /facts/retrieve API is unchanged.
     """
     del headers  # Auth already enforced by the host before context construction.
-    if not isinstance(question, str) or not question.strip() or len(question) > 800:
-        raise ChatBoundaryError("question must contain 1 to 800 characters")
+    query_tokens = checked_context_question_tokens(question)
     if not hasattr(adapter, "current_fact_snapshots"):
         raise ChatBoundaryError("restricted adapter cannot expose current facts")
-    query_tokens = _context_tokens(question)
-    if not query_tokens:
-        raise ChatBoundaryError("query has no content words")
     if document_proofs is not None:
         document_proofs.clear()
     bundle = _rank_context(question, query_tokens, _verified_fact_rows(adapter),

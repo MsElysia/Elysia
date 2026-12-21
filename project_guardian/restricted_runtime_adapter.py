@@ -154,6 +154,14 @@ def _content_tokens(text: str) -> List[str]:
     return [word for word in words if word not in _STOPWORDS and len(word) > 1]
 
 
+def fact_query_admission(query: Any) -> Tuple[List[str], Optional[str]]:
+    """Pure admission for restricted retrieval; no local-model length/token rule."""
+    if not isinstance(query, str) or not query.strip():
+        return [], "query must be a non-empty string"
+    tokens = _content_tokens(query)
+    return (tokens, None) if tokens else ([], "query has no content words")
+
+
 def _clean_statement(value: Any) -> str:
     if not isinstance(value, str):
         raise ValueError("statement must be a string")
@@ -749,11 +757,9 @@ class RestrictedRuntimeAdapter:
 
     def _retrieve_facts(self, body: Mapping[str, Any]) -> AdapterResponse:
         query = body.get("query")
-        if not isinstance(query, str) or not query.strip():
-            return _error(400, "invalid_request", "query must be a non-empty string")
-        query_tokens = _content_tokens(query)
-        if not query_tokens:
-            return _error(400, "invalid_request", "query has no content words")
+        query_tokens, detail = fact_query_admission(query)
+        if detail is not None:
+            return _error(400, "invalid_request", detail)
         query_set = set(query_tokens)
         matches: List[Dict[str, Any]] = []
         with self._lock:

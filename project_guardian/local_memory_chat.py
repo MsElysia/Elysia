@@ -1476,7 +1476,12 @@ def _history_fact_versions(current_facts):
 
 
 def _history_fact_links(message):
-    """Read the persisted *structured* citation contract (revision is a string)."""
+    """Return fact links eligible for replay review, or None to withhold.
+
+    Persisted document citations are historical provenance, not evidence of
+    the source's current integrity. Even mixed fact/document turns must use
+    fresh document retrieval rather than replaying the old assistant text.
+    """
     rows = message.get("source_references", [])
     if not isinstance(rows, list) or len(rows) > 6:
         return None
@@ -1497,8 +1502,9 @@ def _history_fact_links(message):
         seen.add((source, chunk))
         if _FACT_ID.fullmatch(source) and chunk == source:
             facts[source] = (int(revision), digest)
-        elif not (_DOC_ID.fullmatch(source) and _DOC_CHUNK.fullmatch(chunk)
-                  and chunk.startswith(source + ":")):
+        else:
+            # Document citations and malformed/unknown references share the
+            # existing withheld-turn/echo path. Never partially admit a turn.
             return None
     return facts
 

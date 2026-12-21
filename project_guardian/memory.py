@@ -97,8 +97,8 @@ class MemoryCore:
                     self._build_vector_index()
                 else:
                     logger.debug("MemoryCore: EMBED_ON_STARTUP=false, skipping startup indexing (will index on-demand)")
-            except Exception as e:
-                logger.warning(f"Failed to initialize vector search: {e}")
+            except Exception:
+                logger.warning("Failed to initialize vector search; keyword search remains available")
                 self.vector_search = None
     
     def load_if_needed(self) -> None:
@@ -160,8 +160,8 @@ class MemoryCore:
             if text:
                 try:
                     self.vector_search.add_memory(memory_id, text, memory)
-                except Exception as e:
-                    logger.debug(f"Failed to index memory {i}: {e}")
+                except Exception:
+                    logger.debug("Failed to index existing memory")
         
         self._vector_index_built = True
         logger.info("MemoryCore: Vector index built")
@@ -268,8 +268,8 @@ class MemoryCore:
         try:
             entry = json.loads(json.dumps(entry))
             receipt = json.loads(json.dumps(entry))
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise RuntimeError("MemoryCore remember record not serializable") from exc
+        except (TypeError, ValueError, OverflowError):
+            raise RuntimeError("MemoryCore remember record not serializable") from None
         # Preserve the complete prior state, including any entry evicted to
         # enforce capacity, until the primary JSON commit actually succeeds.
         previous_log = list(self.memory_log)
@@ -307,10 +307,10 @@ class MemoryCore:
 
                             memory_id = f"{category}_{timestamp}"
                             self.vector_search.add_memory(memory_id, thought, entry)
-                        except Exception as e:
-                            logger.debug(f"Vector search indexing failed: {e}")
-            except Exception as ve:
-                logger.debug(f"Vector embed gate: {ve}")
+                        except Exception:
+                            logger.debug("Vector search indexing failed")
+            except Exception:
+                logger.debug("Vector embed gate failed")
         
         # Log to TimelineMemory for persistent event logging
         if self.enable_timeline_logging and self.timeline:
@@ -342,8 +342,8 @@ class MemoryCore:
                         payload=json.dumps(payload),
                         module="MemoryCore"
                     )
-            except Exception as e:
-                logger.debug(f"TimelineMemory logging failed: {e}")
+            except Exception:
+                logger.debug("TimelineMemory logging failed")
         
         logger.debug("[Guardian Memory] %s: entry saved", timestamp)
         # Avoid flooding console with heartbeat pulses and startup lines
@@ -401,16 +401,16 @@ class MemoryCore:
                             "metadata": payload.get("metadata", {}),
                             "source": "timeline"
                         })
-                    except Exception as e:
-                        logger.debug(f"Failed to parse timeline event: {e}")
+                    except Exception:
+                        logger.debug("Failed to parse timeline event")
                 
                 # Merge and deduplicate
                 all_memories = result + timeline_memories
                 # Sort by timestamp
                 all_memories.sort(key=lambda x: x.get("time", ""))
                 result = all_memories[-count:]
-            except Exception as e:
-                logger.debug(f"TimelineMemory query failed: {e}")
+            except Exception:
+                logger.debug("TimelineMemory query failed")
         
         return result
         
@@ -471,10 +471,10 @@ class MemoryCore:
                             results.append(memory_entry)
                             if len(results) >= limit:
                                 break
-                    except Exception as e:
-                        logger.debug(f"Failed to parse timeline event: {e}")
-            except Exception as e:
-                logger.debug(f"TimelineMemory search failed: {e}")
+                    except Exception:
+                        logger.debug("Failed to parse timeline event")
+            except Exception:
+                logger.debug("TimelineMemory search failed")
         
         return results[:limit]
     
@@ -537,8 +537,8 @@ class MemoryCore:
                         })
             
             return results
-        except Exception as e:
-            logger.error(f"Semantic search failed: {e}")
+        except Exception:
+            logger.error("Semantic search failed; falling back to keyword search")
             return self.search_memories(query, limit=limit)
     
     def get_memories_by_category(self, category: str) -> List[Dict[str, Any]]:
@@ -676,18 +676,18 @@ class MemoryCore:
                     if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                         raise
                     if time.monotonic() >= deadline:
-                        raise TimeoutError("MemoryCore process lock timed out") from exc
+                        raise TimeoutError("MemoryCore process lock timed out") from None
                     time.sleep(0.025)
             check_sidecar_identity()
             self._admit_primary_paths()
-        except Exception as exc:
+        except Exception:
             if fd is not None:
                 os.close(fd)
             self.persistence_blocked = True
             self.last_load_error = (
-                f"MemoryCore primary lock unavailable ({type(exc).__name__}); explicit reload required"
+                "MemoryCore primary lock unavailable; explicit reload required"
             )[:200]
-            raise RuntimeError(self.last_load_error) from exc
+            raise RuntimeError(self.last_load_error) from None
         try:
             yield
         finally:
@@ -698,8 +698,8 @@ class MemoryCore:
                         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                     else:
                         fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError as exc:
-                logger.warning("MemoryCore process lock release failed: %s", exc)
+            except OSError:
+                logger.warning("MemoryCore process lock release failed")
             finally:
                 os.close(fd)
 
@@ -752,9 +752,9 @@ class MemoryCore:
                     records, digest = [], None
                 else:
                     self._observed_primary_present = True
-            except Exception as exc:
+            except Exception:
                 # Preserve the loaded write receipt. The existing digest fence applies.
-                raise RuntimeError("MemoryCore primary unavailable for verified read") from exc
+                raise RuntimeError("MemoryCore primary unavailable for verified read") from None
             # Consumer exceptions propagate unchanged, but all locks are released.
             yield records, digest
 
@@ -774,9 +774,9 @@ class MemoryCore:
         else:
             try:
                 current_digest = self._current_primary_digest()
-            except Exception as exc:
+            except Exception:
                 reason = (
-                    f"MemoryCore primary read failed ({type(exc).__name__}); "
+                    "MemoryCore primary read failed; "
                     "explicit reload required"
                 )
             else:
@@ -856,7 +856,6 @@ class MemoryCore:
                 if self.persistence_blocked:
                     raise RuntimeError("MemoryCore persistence blocked: repair/reload original history first")
                 self._assert_primary_unchanged()
-                last_err: Optional[Exception] = None
                 directory = os.path.dirname(os.path.abspath(self.filepath)) or "."
                 os.makedirs(directory, exist_ok=True)
                 for attempt in range(3):
@@ -885,10 +884,10 @@ class MemoryCore:
                             try:
                                 if self._current_primary_digest() != staged_digest:
                                     raise RuntimeError("snapshot primary readback mismatch")
-                            except Exception as exc:
+                            except Exception:
                                 self.persistence_blocked = True
                                 self.last_load_error = "MemoryCore snapshot commit unconfirmed; explicit reload required"
-                                raise RuntimeError(self.last_load_error) from exc
+                                raise RuntimeError(self.last_load_error) from None
                             self.memory_log = replacement_log
                         self._primary_digest = staged_digest
                         try:
@@ -896,13 +895,12 @@ class MemoryCore:
                             notify_usb_persist_mirror(self.filepath)
                         except ImportError:
                             pass
-                        except Exception as mirror_error:
+                        except Exception:
                             # Primary bytes have already committed; the optional
                             # mirror must not convert that success into a false fail.
-                            logger.warning("MemoryCore optional mirror failed: %s", mirror_error)
+                            logger.warning("MemoryCore optional mirror failed")
                         return True
-                    except Exception as e:
-                        last_err = e
+                    except Exception:
                         if tmp_path:
                             try:
                                 os.unlink(tmp_path)
@@ -912,10 +910,10 @@ class MemoryCore:
                         if self.persistence_blocked:
                             raise RuntimeError(
                                 "MemoryCore persistence blocked: explicit reload required"
-                            ) from e
+                            ) from None
                         _time.sleep(0.04 * (attempt + 1))
-                print(f"[Guardian Memory] Save failed after retries: {last_err}")
-                raise RuntimeError(f"MemoryCore durable save failed: {last_err}")
+                print("[Guardian Memory] Save failed after retries")
+                raise RuntimeError("MemoryCore durable save failed") from None
 
     def load(self) -> None:
         """Reload authoritative JSON and preserve unreadable originals in place.
@@ -950,18 +948,18 @@ class MemoryCore:
                         self.persistence_blocked = False
                         self.last_load_error = None
                         print(f"[Guardian Memory] Loaded {len(self.memory_log)} past memories.")
-                    except Exception as exc:
+                    except Exception:
                         self.memory_log = []
                         self.persistence_blocked = True
-                        self.last_load_error = f"{type(exc).__name__}: {exc}"[:200]
-                        logger.error("MemoryCore authoritative history unreadable; writes blocked: %s", self.last_load_error)
+                        self.last_load_error = "MemoryCore authoritative history unreadable; explicit reload required"
+                        logger.error("MemoryCore authoritative history unreadable; writes blocked; explicit reload required")
 
-            except Exception as exc:
+            except Exception:
                 # Failed lock acquisition is not an empty authoritative store.
                 self.memory_log = []
                 self.persistence_blocked = True
-                self.last_load_error = f"{type(exc).__name__}: {exc}"[:200]
-                logger.error("MemoryCore authoritative load failed closed: %s", self.last_load_error)
+                self.last_load_error = "MemoryCore authoritative load failed closed; explicit reload required"
+                logger.error("MemoryCore authoritative load failed closed; explicit reload required")
 
     def consolidate(self, max_memories: int = 5000, keep_recent_days: int = 30) -> Dict[str, Any]:
         """
@@ -1038,8 +1036,8 @@ class MemoryCore:
                 "total_events": timeline_stats.get("total_events", 0),
                 "total_tasks": timeline_stats.get("total_tasks", 0)
                 }
-            except Exception as e:
-                logger.debug(f"Failed to get TimelineMemory stats: {e}")
+            except Exception:
+                logger.debug("Failed to get TimelineMemory stats")
         
         return stats
     
@@ -1089,10 +1087,10 @@ class MemoryCore:
                         "source": "timeline",
                         "event_type": event.get("event_type", "")
                     })
-                except Exception as e:
-                    logger.debug(f"Failed to parse timeline event: {e}")
+                except Exception:
+                    logger.debug("Failed to parse timeline event")
             
             return memories
-        except Exception as e:
-            logger.error(f"Error querying TimelineMemory: {e}")
+        except Exception:
+            logger.error("Error querying TimelineMemory")
             return [] 

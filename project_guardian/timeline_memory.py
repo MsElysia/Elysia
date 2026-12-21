@@ -14,6 +14,26 @@ from contextlib import contextmanager
 logger = logging.getLogger(__name__)
 
 
+def _timeline_us(value):
+    """Return exact microseconds, preserving naive wall time.
+
+    Explicit UTC offsets are normalized without using floating-point epoch
+    conversion.  Invalid legacy values sort after valid timestamps and are
+    excluded by bounded queries.
+    """
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+    elapsed = (
+        timestamp.replace(tzinfo=None)
+        - datetime.min
+        - (timestamp.utcoffset() or timedelta())
+    )
+    return elapsed // timedelta(microseconds=1)
+
+
 class TimelineMemory:
     """
     SQLite-backed event logging and timeline.
@@ -96,6 +116,7 @@ class TimelineMemory:
     def _get_connection(self):
         """Get database connection with context manager."""
         conn = sqlite3.connect(str(self.db_path))
+        conn.create_function("timeline_us", 1, _timeline_us, deterministic=True)
         conn.row_factory = sqlite3.Row  # Access columns by name
         try:
             yield conn
@@ -308,17 +329,17 @@ class TimelineMemory:
         # started_at is the task's primary timeline timestamp. Older or
         # partially populated records fall back to SQLite's created_at value,
         # whose format uses a space rather than datetime.isoformat()'s "T".
-        # julianday() normalizes both supported SQLite/ISO representations so
+        # timeline_us() normalizes both supported SQLite/ISO representations so
         # interval filtering happens before LIMIT without format-dependent
-        # lexical comparisons.
+        # lexical comparisons or floating-point precision loss.
         effective_timestamp = "COALESCE(started_at, created_at)"
 
         if start_time:
-            conditions.append(f"julianday({effective_timestamp}) >= julianday(?)")
+            conditions.append(f"timeline_us({effective_timestamp}) >= timeline_us(?)")
             params.append(start_time.isoformat())
 
         if end_time:
-            conditions.append(f"julianday({effective_timestamp}) <= julianday(?)")
+            conditions.append(f"timeline_us({effective_timestamp}) <= timeline_us(?)")
             params.append(end_time.isoformat())
         
         where_clause = " AND ".join(conditions) if conditions else "1=1"
@@ -326,7 +347,7 @@ class TimelineMemory:
         query = f"""
             SELECT * FROM task_history
             WHERE {where_clause}
-            ORDER BY julianday({effective_timestamp}) DESC, id DESC
+            ORDER BY timeline_us({effective_timestamp}) DESC, id DESC
             LIMIT ?
         """
         params.append(limit)
@@ -406,11 +427,8 @@ class TimelineMemory:
         # Normalize SQLite's "YYYY-MM-DD HH:MM:SS" created_at fallback and
         # ISO "YYYY-MM-DDTHH:MM:SS" values before combining events and tasks.
         def timestamp_sort_key(item):
-            timestamp = item["timestamp"] or ""
-            try:
-                return (1, datetime.fromisoformat(timestamp).isoformat())
-            except (TypeError, ValueError):
-                return (0, timestamp)
+            key = _timeline_us(item["timestamp"])
+            return (key is not None, key)
 
         timeline.sort(key=timestamp_sort_key, reverse=True)
         

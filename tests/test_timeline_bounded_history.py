@@ -1,9 +1,11 @@
 import importlib.util
 import sqlite3
+import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 
 def _load_timeline_memory():
@@ -27,9 +29,9 @@ class TimelineBoundedHistoryTests(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary_directory.cleanup)
-        module = _load_timeline_memory()
+        self.module = _load_timeline_memory()
         database = Path(self.temporary_directory.name) / "timeline.db"
-        self.timeline = module.TimelineMemory(str(database))
+        self.timeline = self.module.TimelineMemory(str(database))
 
     def _insert_event(self, timestamp, summary, payload=None):
         with sqlite3.connect(self.timeline.db_path) as connection:
@@ -225,6 +227,112 @@ class TimelineBoundedHistoryTests(unittest.TestCase):
         # Keep the preexisting fourth positional argument as the result limit.
         positional_limit = self.timeline.get_task_history(None, None, None, 1)
         self.assertEqual(len(positional_limit), 1)
+
+    def test_writer_microseconds_are_exact_before_bounds_and_limit(self):
+        for offset in (100, 1100, 499100, 999100):
+            with self.subTest(offset=offset), tempfile.TemporaryDirectory() as directory:
+                timeline = self.module.TimelineMemory(
+                    str(Path(directory) / "timeline.db")
+                )
+                base = datetime(2026, 1, 1, 12, 0, 0, offset)
+                old, middle, new = (
+                    base,
+                    base + timedelta(microseconds=100),
+                    base + timedelta(microseconds=200),
+                )
+
+                # Reverse timestamp order relative to row ids so an SQL tie
+                # cannot accidentally satisfy the expected top-N result.
+                timeline.record_task_execution(
+                    "new", "completed", started_at=new
+                )
+                timeline.record_task_execution(
+                    "old", "completed", started_at=old
+                )
+
+                class Clock(datetime):
+                    @classmethod
+                    def now(cls):
+                        return middle
+
+                with patch.object(self.module, "datetime", Clock):
+                    timeline.log_event("synthetic", task_id="middle")
+
+                def task_ids(start=None, end=None, limit=10):
+                    return [
+                        item["data"]["task_id"]
+                        for item in timeline.get_timeline(start, end, limit)
+                    ]
+
+                self.assertEqual(task_ids(old, old), ["old"])
+                self.assertEqual(task_ids(middle), ["new", "middle"])
+                self.assertEqual(task_ids(None, middle), ["middle", "old"])
+                self.assertEqual(task_ids(new, old), [])
+                self.assertEqual(task_ids(limit=1), ["new"])
+                self.assertEqual(
+                    [
+                        item["task_id"]
+                        for item in timeline.get_task_history(
+                            None, None, None, 1
+                        )
+                    ],
+                    ["new"],
+                )
+                self.assertEqual(task_ids(limit=2), ["new", "middle"])
+
+    def test_offset_aware_bounds_and_merged_order_use_actual_chronology(self):
+        old = datetime.fromisoformat("2026-01-01T12:00:00+02:00")
+        middle = datetime.fromisoformat("2026-01-01T10:30:00+00:00")
+        new = datetime.fromisoformat("2026-01-01T11:00:00+00:00")
+
+        self.timeline.record_task_execution("old", "completed", started_at=old)
+        self.timeline.record_task_execution("new", "completed", started_at=new)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls):
+                return middle
+
+        with patch.object(self.module, "datetime", Clock):
+            self.timeline.log_event("synthetic", task_id="middle")
+
+        result = self.timeline.get_timeline(
+            start_time=datetime.fromisoformat("2026-01-01T09:59:59+00:00"),
+            end_time=datetime.fromisoformat("2026-01-01T11:00:00+00:00"),
+            limit=3,
+        )
+
+        self.assertEqual(
+            [item["data"]["task_id"] for item in result],
+            ["new", "middle", "old"],
+        )
+
+    def test_naive_values_keep_wall_time_and_invalid_values_sort_last(self):
+        self._insert_task("invalid", "")
+        self._insert_task("offset", "2026-01-01T12:00:00+02:00")
+        self._insert_task("naive", "2026-01-01T11:00:00")
+
+        unbounded = self.timeline.get_task_history(limit=3)
+        bounded = self.timeline.get_task_history(
+            start_time=datetime(2026, 1, 1, 10),
+            end_time=datetime(2026, 1, 1, 11),
+            limit=3,
+        )
+
+        self.assertEqual(
+            [record["task_id"] for record in unbounded],
+            ["naive", "offset", "invalid"],
+        )
+        self.assertEqual(
+            [record["task_id"] for record in bounded],
+            ["naive", "offset"],
+        )
+
+    def test_loader_does_not_register_an_extra_module(self):
+        module_name = "timeline_memory_bounded_history_test"
+        before = sys.modules.get(module_name)
+        _load_timeline_memory()
+        self.assertIs(sys.modules.get(module_name), before)
 
 
 if __name__ == "__main__":

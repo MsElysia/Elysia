@@ -14,6 +14,7 @@ from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -960,15 +961,7 @@ class ConversationStore:
 
     def get(self, conversation_id: str) -> Dict[str, Any]:
         with self._lock:
-            path = self._conv_path(conversation_id)
-            if not path.is_file():
-                raise ContinuityError("conversation not found")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or data.get("schema") != SCHEMA_CONVERSATION:
-                raise ContinuityError("malformed conversation record")
-            if data.get("conversation_id") != conversation_id:
-                raise ContinuityError("conversation identity mismatch")
-            return data
+            return self._load_unlocked(conversation_id)
 
     @staticmethod
     def _current_evidence_checker(
@@ -5020,12 +5013,48 @@ class ConversationStore:
         return total
 
     def _load_unlocked(self, conversation_id: str) -> Dict[str, Any]:
+        """Admit the same persisted envelope for public reads and mutations.
+
+        Caller holds the existing store lock. Do not normalize corrupt JSON
+        or infer missing identity, and keep optional legacy fields untouched.
+        This boundary validates the envelope, not nested domain semantics.
+        """
         path = self._conv_path(conversation_id)
         if not path.is_file():
             raise ContinuityError("conversation not found")
-        data = json.loads(path.read_text(encoding="utf-8"))
+
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate JSON key")
+                result[key] = value
+            return result
+
+        def reject_constant(_value):
+            raise ValueError("nonfinite JSON number")
+
+        def finite_float(value):
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("nonfinite JSON number")
+            return number
+
+        try:
+            data = json.loads(
+                path.read_text(encoding="utf-8"),
+                object_pairs_hook=unique_object,
+                parse_constant=reject_constant,
+                parse_float=finite_float,
+            )
+        except (OSError, ValueError, OverflowError, RecursionError):
+            # Decoder/read exceptions can contain filesystem paths or raw
+            # record details; do not expose them at the caller boundary.
+            raise ContinuityError("malformed conversation record") from None
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_CONVERSATION:
             raise ContinuityError("malformed conversation record")
+        if data.get("conversation_id") != conversation_id:
+            raise ContinuityError("conversation identity mismatch")
         return data
 
     def _upsert_index(self, record: Mapping[str, Any]) -> None:

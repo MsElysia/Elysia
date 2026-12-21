@@ -1161,9 +1161,92 @@ class ConversationStore:
 
         return current
 
+    @staticmethod
+    def _chat_document_snapshot(record, steps, step_ids, summary_keys):
+        """Only the admitted receipt ancestry and exposed summary slots."""
+        selected = sorted((s for s in steps if s["step_id"] in step_ids),
+                          key=lambda s: s["step_id"])
+        return _canonical({
+            "steps": selected,
+            "summaries": {key: record.get(key) for key in summary_keys},
+        })
+
+    def _capture_chat_document_proof(self, record, steps, current, projected,
+                                     owners, completed_ids, include_recent):
+        """Select initially current, exposed document-backed receipt roots.
+
+        Historical replies have no receipt IDs; when history is exposed, all
+        current bound completions may support it, just as withholding checks do.
+        """
+        from project_guardian.capability_composition import _dependency_ids
+
+        by_id = {s["step_id"]: s for s in steps}
+        candidates = {sid for sid in completed_ids if sid in by_id}
+        if include_recent and not projected["withhold_recent"]:
+            candidates.update(s["step_id"] for s in steps
+                              if s["capability"] in SUPPORTED_STEP_CAPABILITIES)
+        candidates.update(owners.values())
+        roots, ancestry = set(), set()
+        for sid in candidates:
+            if sid not in by_id or not current(sid):
+                continue
+            pending, visited = [sid], set()
+            while pending:
+                dep = pending.pop()
+                if dep in visited:
+                    continue
+                visited.add(dep)
+                step = by_id[dep]  # current() admitted all required dependencies
+                args = _normalize_step_capability_arguments(step["capability"], step["arguments"])
+                pending.extend(_dependency_ids(args) | set(step.get("prerequisite_step_ids", ())))
+            if any(by_id[dep]["capability"] == "local.documents.search" for dep in visited):
+                roots.add(sid)
+                ancestry.update(visited)
+        if not roots:
+            return {}
+        summary_keys = sorted(key for key, sid in owners.items() if sid in roots)
+        return {
+            "root_ids": tuple(sorted(roots)),
+            "step_ids": tuple(sorted(ancestry)),
+            "summary_keys": tuple(summary_keys),
+            "snapshot": self._chat_document_snapshot(record, steps, ancestry, summary_keys),
+        }
+
+    def verify_chat_document_sources(self, proof, *, authorize_documents_search, documents_folder):
+        """Reobserve only captured receipt sources, never rerun folder search."""
+        if not proof:
+            return
+        try:
+            steps = json.loads(proof["snapshot"])["steps"]
+            current = self._current_evidence_checker(
+                steps, authorize_documents_search=authorize_documents_search,
+                documents_folder=documents_folder)
+            if all(current(sid) for sid in proof["root_ids"]):
+                return
+        except (ContinuityError, OSError, TypeError, ValueError, KeyError):
+            pass
+        raise ConstraintConflict("Chat document summary changed or unavailable. Refresh and retry.") from None
+
+    @classmethod
+    def _require_chat_document_identity(cls, record, proof):
+        """Under the existing record lock, compare the exact admitted ancestry."""
+        if not proof:
+            return
+        try:
+            steps = _normalize_task_steps(record.get("task_steps"))
+            if cls._chat_document_snapshot(record, steps, proof["step_ids"],
+                                            proof["summary_keys"]) == proof["snapshot"]:
+                return
+        except (ContinuityError, TypeError, ValueError, KeyError):
+            pass
+        raise ConstraintConflict("Chat document summary changed or unavailable. Refresh and retry.") from None
+
     def chat_summaries(
         self, conversation_id: str, *, authorize_documents_search: bool = False,
         documents_folder: Optional[str] = None,
+        document_proof: Optional[Dict[str, Any]] = None,
+        completed_step_ids: Sequence[str] = (),
+        include_recent: bool = False,
     ) -> Dict[str, Any]:
         """Project saved computations for this request without changing task history."""
         from project_guardian.capability_composition import DOMAIN_TEMPLATES
@@ -1222,6 +1305,7 @@ class ConversationStore:
             or h.get("event") == "reopened"
             for s in bound_steps for h in s["execution_history"])
         projected = {}
+        valid_owners = {}
         for key in ("estimate_bundle", "estimate_draft"):
             value = record.get(key)
             if isinstance(value, dict) and value.get("stale") is not True:
@@ -1232,12 +1316,20 @@ class ConversationStore:
                         or not matches_summary(key, value, owners[0])):
                     stale_steps.update(s["step_id"] for s in owners)
                     value = {"stale": True}
+                else:
+                    valid_owners[key] = owners[0]["step_id"]
             elif value is not None:
                 value = {"stale": True}
             projected[key] = value
         projected["stale_step_ids"] = sorted(stale_steps)
         projected["withhold_recent"] = bool(stale_steps or prior_generations or len(by_id) != len(steps)
             or any(isinstance(v, dict) and v.get("stale") is True for v in projected.values()))
+        if document_proof is not None:
+            document_proof.clear()
+            if authorize_documents_search is True:
+                exposed = [sid for sid in completed_step_ids if sid not in stale_steps][:8]
+                document_proof.update(self._capture_chat_document_proof(
+                    record, steps, current, projected, valid_owners, exposed, include_recent))
         return projected
 
     def get_checkpoint(self, conversation_id: str) -> Optional[Dict[str, Any]]:
@@ -4699,6 +4791,7 @@ class ConversationStore:
         self, conversation_id: str, expected: Sequence[str], *,
         expected_objective: Optional[str] = None,
         expected_task_progress: Optional[str] = None,
+        expected_document_summary=None,
     ):
         """Linearize a short send/check against edits in this conversation store."""
         with self._lock:
@@ -4713,6 +4806,7 @@ class ConversationStore:
                 self._require_chat_objective(record, expected_objective)
             if expected_task_progress is not None:
                 self._require_chat_task_progress(record, expected_task_progress)
+            self._require_chat_document_identity(record, expected_document_summary)
             yield
 
     def append_message(
@@ -4726,6 +4820,9 @@ class ConversationStore:
         expected_constraints: Optional[Sequence[str]] = None,
         expected_objective: Optional[str] = None,
         expected_task_progress: Optional[str] = None,
+        expected_document_summary=None,
+        authorize_document_summary_search: bool = False,
+        document_summary_folder: Optional[str] = None,
         commit_guard=None,
     ) -> Dict[str, Any]:
         if role not in {"user", "assistant", "system"}:
@@ -4752,6 +4849,13 @@ class ConversationStore:
                 self._require_chat_objective(record, expected_objective)
             if expected_task_progress is not None:
                 self._require_chat_task_progress(record, expected_task_progress)
+            self._require_chat_document_identity(record, expected_document_summary)
+            if expected_document_summary:
+                # Final bounded replay under the append lock, immediately
+                # before durable writes; never hold this lock over inference.
+                self.verify_chat_document_sources(expected_document_summary,
+                    authorize_documents_search=authorize_document_summary_search,
+                    documents_folder=document_summary_folder)
             # The host-owned guard must start INSIDE the append boundary,
             # after constraint validation. Hold it across all durable writes.
             with commit_guard() if commit_guard is not None else nullcontext():

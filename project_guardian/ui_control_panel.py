@@ -8824,6 +8824,7 @@ class UIControlPanel:
         # An empty string is still an ordinary chat objective to guard.
         expected_objective = None
         expected_task_progress = None
+        document_summary_proof = {}
         safe_update = {}
 
         def constraint_conflict(exc):
@@ -8949,10 +8950,16 @@ class UIControlPanel:
 
                 @contextmanager
                 def generation_guard():
+                    # Replay bounded saved-receipt sources outside the store
+                    # lock, then check the same record identity under the lock.
+                    store.verify_chat_document_sources(document_summary_proof,
+                        authorize_documents_search=allow_documents_search,
+                        documents_folder=documents_folder if allow_documents_search else None)
                     with store.chat_constraint_guard(
                         active_conversation_id, expected_constraints,
                         expected_objective=expected_objective,
                         expected_task_progress=expected_task_progress,
+                        expected_document_summary=document_summary_proof,
                     ):
                         verify_history_fact_refs(current_facts, history_fact_refs)
                         yield
@@ -8964,6 +8971,10 @@ class UIControlPanel:
                     active_conversation_id,
                     authorize_documents_search=allow_documents_search,
                     documents_folder=documents_folder if allow_documents_search else None,
+                    document_proof=document_summary_proof,
+                    completed_step_ids=[s["step_id"] for s in
+                                        assembled["operator_task_state"]["completed_steps"]],
+                    include_recent=bool(recent),
                 )
                 if conv_record.get("withhold_recent"):
                     # A historical reply can repeat the very total being withheld.
@@ -9150,6 +9161,9 @@ class UIControlPanel:
                         expected_constraints=expected_constraints,
                         expected_objective=expected_objective,
                         expected_task_progress=expected_task_progress,
+                        expected_document_summary=document_summary_proof,
+                        authorize_document_summary_search=allow_documents_search,
+                        document_summary_folder=documents_folder if allow_documents_search else None,
                         commit_guard=evidence_commit_guard if requires_evidence_commit else None,
                     )
             except ConstraintConflict as exc:
@@ -9165,7 +9179,7 @@ class UIControlPanel:
             except Exception:
                 logger.error("Could not persist conversation turn")
                 return jsonify({
-                    'success': False, 'reply': None if requires_evidence_commit else result.get('answer'),
+                    'success': False, 'reply': None if requires_evidence_commit or document_summary_proof else result.get('answer'),
                     'error': 'Local reply received, but conversation history could not be saved. Retry after checking local storage.',
                     'conversation_id': active_conversation_id,
                     'conversation_saved': False, 'provider': 'local-ollama',

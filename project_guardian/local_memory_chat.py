@@ -44,6 +44,7 @@ _PUBLIC_CHAT_FAILURES = frozenset({
     'Both names refer to the same model. Select a different reviewer.',
     'Cannot inspect conversation storage layout',
     'Chat constraints changed during this request. Refresh and retry.',
+    'Chat document summary changed or unavailable. Refresh and retry.',
     'Chat objective changed during this request. Refresh and retry.',
     'Chat task progress changed during this request. Refresh and retry.',
     'Could not verify the selected facts. Narrow the question.',

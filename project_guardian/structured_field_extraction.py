@@ -285,7 +285,7 @@ def _normalize_scalar(
             d = Decimal(m.group(1))
         except InvalidOperation:
             return None, FIELD_STATUS_INVALID, "decimal parse failed"
-        places = int(field.get("decimal_places") or 2)
+        places = int(field.get("decimal_places", 2))
         return format(d.quantize(Decimal(10) ** -places), "f"), "ok", None
     if ftype == "currency_amount":
         m = _MONEY.search(text.replace(",", ""))

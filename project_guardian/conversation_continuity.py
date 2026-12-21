@@ -2506,6 +2506,16 @@ class ConversationStore:
                     continue
                 except OSError as exc:
                     raise ContinuityError("Unsafe or unavailable conversation storage path") from exc
+                # A partially recorded synthesis failure still has its original
+                # diagnostic; the journal remains a refusal fence, not authority.
+                if (capability == CAPABILITY_SYNTHESIZE
+                        and authorize_compose_synthesize is True
+                        and authorize_record_completion is True
+                        and any(h.get("execution_id") == execution_id and h.get("verified") is False
+                                for s in steps for h in s.get("execution_history", []))):
+                    raise ContinuityError(
+                        "execution_id already failed; unresolved pending execution state; execution refused"
+                    )
                 raise ContinuityError("unresolved pending execution state; execution refused")
 
             if "planned_capability" in target:
@@ -3747,6 +3757,27 @@ class ConversationStore:
                     banner=banner,
                     scope_notes=str(args.get("scope_notes") or ""),
                 )
+                # The existing same-ID journal fence must become durable before
+                # the first model call, not after a verified result. It stores
+                # only request identity, never a grant or draft/prompt contents.
+                admission_marker = {
+                    "schema": "elysia.execution-pending.v1",
+                    "phase": "ADMITTED",
+                    "conversation_id": conversation_id,
+                    "execution_id": execution_id,
+                    "step_id": step_id,
+                    "expected_revision": current_rev,
+                    "capability": CAPABILITY_SYNTHESIZE,
+                    "binding_sha256": hashlib.sha256(_canonical(args).encode("utf-8")).hexdigest(),
+                    "authorization_state": "request_only_not_persisted",
+                }
+                try:
+                    _atomic_write_json(pending_path, admission_marker)
+                    self._require_synthesis_journal_unlocked(pending_path, admission_marker)
+                except Exception as exc:
+                    raise ContinuityError(
+                        "could not durably admit synthesis before model invocation"
+                    ) from exc
                 # Host-authored provenance survives restart without retaining rejected
                 # drafts or exception messages in task/learning records.
                 generation = {
@@ -3859,6 +3890,19 @@ class ConversationStore:
                             execution_id=execution_id, attempts=generation["model_attempts"],
                             recorded=False, checkpoint_saved=False, index_saved=False,
                         ) from persistence_error
+                    # Incomplete persistence raises above and leaves ADMITTED
+                    # intact. Retire only after the recorded failure is verified.
+                    try:
+                        self._verify_synthesis_persistence_unlocked(
+                            record, step_id, execution_id, success=False)
+                    except Exception as persistence_error:
+                        raise SynthesisAttemptError(
+                            "compose.synthesize failed; failure state could not be durably recorded",
+                            execution_id=execution_id, attempts=generation["model_attempts"],
+                            recorded=False, checkpoint_saved=False, index_saved=False,
+                        ) from persistence_error
+                    self._retire_synthesis_journal_unlocked(
+                        pending_path, admission_marker, generation, success=False)
                     raise SynthesisAttemptError(
                         ("compose.synthesize rejected: the draft failed verification"
                          if isinstance(exc, CompositionError)
@@ -3980,17 +4024,30 @@ class ConversationStore:
             record["updated_utc"] = now
 
             pending_path = self._conv_dir(conversation_id) / f"{execution_id}.pending.json"
+            pending_payload = {
+                "schema": "elysia.execution-pending.v1",
+                "receipt": receipt,
+                "step_id": step_id,
+                "expected_revision": expected_revision,
+            }
             try:
-                _atomic_write_json(
-                    pending_path,
-                    {
-                        "schema": "elysia.execution-pending.v1",
-                        "receipt": receipt,
-                        "step_id": step_id,
-                        "expected_revision": expected_revision,
-                    },
-                )
-            except Exception:
+                if capability == CAPABILITY_SYNTHESIZE:
+                    self._require_synthesis_journal_unlocked(pending_path, admission_marker)
+                    pending_payload = {
+                        **admission_marker, "phase": "VERIFIED_RECEIPT", "receipt": receipt,
+                    }
+                _atomic_write_json(pending_path, pending_payload)
+                if capability == CAPABILITY_SYNTHESIZE:
+                    self._require_synthesis_journal_unlocked(pending_path, pending_payload)
+            except Exception as exc:
+                if capability == CAPABILITY_SYNTHESIZE:
+                    # Use the existing synthesis-attempt response contract:
+                    # model work happened, but no completion was saved.
+                    raise SynthesisAttemptError(
+                        "could not preserve recoverable execution state before checkpoint",
+                        execution_id=execution_id, attempts=generation["model_attempts"],
+                        recorded=False, checkpoint_saved=False, index_saved=False,
+                    ) from exc
                 raise ContinuityError(
                     "could not preserve recoverable execution state before checkpoint"
                 )
@@ -4020,11 +4077,20 @@ class ConversationStore:
                     f"recoverable execution_id={execution_id}"
                 ) from exc
 
-            try:
-                if pending_path.is_file():
-                    pending_path.unlink()
-            except OSError:
-                pass
+            if capability == CAPABILITY_SYNTHESIZE:
+                try:
+                    self._verify_synthesis_persistence_unlocked(
+                        record, step_id, execution_id, success=True)
+                except Exception as exc:
+                    raise ContinuityError(
+                        f"{persist_failure_prefix}; recoverable execution_id={execution_id}"
+                    ) from exc
+            else:
+                try:
+                    if pending_path.is_file():
+                        pending_path.unlink()
+                except OSError:
+                    pass
 
             if capability == "calculator.labor":
                 result["outcome_feedback_status"] = self._reconcile_calculator_feedback_unlocked(
@@ -4049,6 +4115,10 @@ class ConversationStore:
                         "reason": "host-verified execution with durable receipt",
                     },
                 )
+
+            if capability == CAPABILITY_SYNTHESIZE:
+                self._retire_synthesis_journal_unlocked(
+                    pending_path, pending_payload, generation, success=True)
 
             result.update(
                 {
@@ -4256,6 +4326,62 @@ class ConversationStore:
                 f"stale task edit: expected revision {expected_revision}, current is {current_rev}"
             )
         return record, existing, current_rev
+
+    @staticmethod
+    def _require_synthesis_journal_unlocked(path: Path, expected: Mapping[str, Any]) -> None:
+        """Require exact readback, not just the common writer's schema check."""
+        path = _admit_json_destination(path)
+        try:
+            path.with_suffix(".json.tmp").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ContinuityError("unresolved pending execution state; execution refused")
+        if path.read_text(encoding="utf-8") != _json_write_text(expected):
+            raise ContinuityError("synthesis pending execution readback mismatch")
+
+    def _verify_synthesis_persistence_unlocked(
+        self, record: Mapping[str, Any], step_id: str, execution_id: str, *, success: bool,
+    ) -> None:
+        """Check existing durable record/checkpoint/index identity before retirement."""
+        cid = record["conversation_id"]
+        if self._conv_path(cid).read_text(encoding="utf-8") != _json_write_text(record):
+            raise ContinuityError("synthesis conversation readback mismatch")
+        checkpoint = self._load_prior_checkpoint_unlocked(cid, self._checkpoint_path(cid))
+        revision = record["checkpoint_revision"]
+        if (not isinstance(checkpoint, dict) or checkpoint.get("revision") != revision
+                or checkpoint.get("task_steps") != record.get("task_steps")):
+            raise ContinuityError("synthesis checkpoint readback mismatch")
+        if success:
+            self._validate_synthesis_replay(cid, record, checkpoint, step_id, execution_id, revision)
+        else:
+            step = next((s for s in record["task_steps"] if s["step_id"] == step_id), None)
+            if (not step or step.get("execution_status") != "failed"
+                    or step.get("verification_status") != "failed"
+                    or step.get("result_reference", {}).get("execution_id") != execution_id
+                    or not any(h.get("execution_id") == execution_id and h.get("verified") is False
+                               for h in step.get("execution_history", []))):
+                raise ContinuityError("synthesis failure readback mismatch")
+        if json.loads(self._index_path().read_text(encoding="utf-8")) != self._prepare_index_unlocked(record):
+            raise ContinuityError("synthesis index readback mismatch")
+
+    def _retire_synthesis_journal_unlocked(
+        self, path: Path, expected: Mapping[str, Any], generation: Mapping[str, Any], *, success: bool,
+    ) -> None:
+        """Feedback is best effort; retain evidence if durable ID credit is absent."""
+        try:
+            self._require_synthesis_journal_unlocked(path, expected)
+            retained = self.outcome_store.read_receipt_entries(
+                expected["execution_id"], require_identity_integrity=True)
+            if (len(retained) != 1 or retained[0].get("capability") != "compose.synthesize"
+                    or retained[0].get("task_instance_id") != expected["conversation_id"]
+                    or retained[0].get("success") is not success
+                    or retained[0].get("generation") != generation):
+                return
+            path.unlink()
+        except Exception:
+            # Never sacrifice the recovery fence to best-effort cleanup.
+            pass
 
     @staticmethod
     def _validate_synthesis_replay(

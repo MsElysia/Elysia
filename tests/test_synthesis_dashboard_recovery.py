@@ -324,3 +324,39 @@ def test_verified_fallback_is_not_a_model_success_or_corrupt_history(session, tm
     assert stats["sample_size"] == stats["failure_count"] == int(not outage)
     assert stats["excluded_damaged_entries"] == 0, stats
     assert stats["recovered_output_count"] == 1
+
+
+@pytest.mark.parametrize("fault", ["admission", "upgrade"])
+def test_synthesis_journal_fault_http_contract_and_exact_id_restart(session, tmp_path, monkeypatch, fault):
+    from project_guardian import conversation_continuity as cc
+    from test_conversation_store_containment import snapshot
+    client, replies, calls = session
+    path, execute, before = _prepare(client)
+    eid = "exec_000000000000d0b1"
+    body = {"expected_revision": before["checkpoint_revision"], "execution_id": eid, **SYNTH_AUTH}
+    journal = tmp_path / "conversations" / before["conversation_id"] / (eid + ".pending.json")
+    real = cc._atomic_write_json
+    def write(dest, payload):
+        if dest == journal and (fault == "admission" or "receipt" in payload):
+            raise OSError("synthetic private path")
+        return real(dest, payload)
+    replies.append({"draft": "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY\nVerified labor: USD 1680.00"})
+    stable = snapshot(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(cc, "_atomic_write_json", write)
+        rejected = _request(client, execute, body, 400)
+    assert rejected["saved"] is False and not rejected.get("receipt")
+    assert "synthetic private path" not in json.dumps(rejected)
+    if fault == "admission":
+        assert not rejected["executed"] and not calls and snapshot(tmp_path) == stable
+        assert not journal.exists()
+        return
+    assert rejected["executed"] and rejected["failure_recorded"] is False
+    assert rejected["execution_id"] == eid and len(calls) == 1
+    assert json.loads(journal.read_text())["phase"] == "ADMITTED"
+    client = _reload(tmp_path)
+    stable = snapshot(tmp_path)
+    again = _request(client, execute, body, 400)
+    assert not again["executed"] and not again["saved"] and not again.get("receipt")
+    assert "unresolved pending" in again["error"]
+    assert len(calls) == 1 and snapshot(tmp_path) == stable

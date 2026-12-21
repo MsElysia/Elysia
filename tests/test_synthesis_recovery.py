@@ -55,7 +55,7 @@ def _valid_draft(phrase="source reviewed"):
     return json.dumps({"draft": f"WORKING DRAFT\nVerified amount USD 80.00. {phrase}"})
 
 
-def _prepared(tmp_path, *, phrase="source reviewed"):
+def _prepared(tmp_path, *, phrase="source reviewed", planned=False):
     root = resolve_conversation_root(tmp_path)
     store = ConversationStore(root)
     other = store.create(objective="Unrelated research remains unchanged")
@@ -64,10 +64,17 @@ def _prepared(tmp_path, *, phrase="source reviewed"):
         completion_condition="A grounded working draft retains the verified amount",
     )
     cid = conv["conversation_id"]
+    labels = ["Calculate the verified amount", "Summarize the budget"]
+    plan_options = {}
+    if planned:
+        from project_guardian.capability_composition import map_validated_plan_to_outstanding_steps
+        plan = [{"capability": "calculator.labor", "expected_outcome": labels[0], "depends_on": []},
+                {"capability": "compose.synthesize", "expected_outcome": labels[1], "depends_on": [0]}]
+        labels = map_validated_plan_to_outstanding_steps({"steps": plan})
+        plan_options["validated_steps"] = plan
     state = store.commit_operator_task_state(
         cid, expected_revision=0,
-        outstanding_steps=["Calculate the verified amount", "Summarize the budget"],
-        next_safe_action="Calculate the verified amount",
+        outstanding_steps=labels, next_safe_action=labels[0], **plan_options,
     )["conversation"]
     source_id, synth_id = [s["step_id"] for s in state["task_steps"]]
     state = store.bind_operator_step(
@@ -382,3 +389,286 @@ def test_malformed_prior_failure_archive_stops_before_execution_without_rewritin
     assert not model.calls
     assert path.read_bytes() == original_bytes
     assert store.outcome_store.stats_for("compose.synthesize")["raw_entry_count"] == 0
+
+
+SYNTHESIS_ADMISSION_ID = "exec_000000000000d0a1"
+
+
+def _synthesis_journal(store, cid, eid=SYNTHESIS_ADMISSION_ID):
+    return store._conv_dir(cid) / (eid + ".pending.json")
+
+
+def test_verified_journal_first_write_fault_restart_never_repeats_model(tmp_path, monkeypatch):
+    from test_conversation_store_containment import snapshot
+    store, cid, _, sid, before, _ = _prepared(tmp_path)
+    journal = _synthesis_journal(store, cid)
+    previous = snapshot(tmp_path)
+    real = continuity._atomic_write_json
+    model = ScriptedModel(_valid_draft(), _valid_draft())
+    faults = []
+
+    def fail_verified_receipt(path, payload):
+        if path == journal and "receipt" in payload and not faults:
+            faults.append(True)
+            raise OSError("synthetic journal write failure before bytes")
+        return real(path, payload)
+
+    with monkeypatch.context() as m:
+        m.setattr(continuity, "_atomic_write_json", fail_verified_receipt)
+        with pytest.raises(ContinuityError, match="recoverable execution state"):
+            _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert faults == [True] and len(model.calls) == 1
+    restarted = ConversationStore(resolve_conversation_root(tmp_path))
+    assert restarted.get(cid) == before
+    stable = snapshot(tmp_path)
+    # Run the actual retry even on BASE: no marker is left by the first failed
+    # post-model receipt write, so BASE erroneously invokes the model again.
+    try:
+        replay = _execute(restarted, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    except ContinuityError as exc:
+        assert "unresolved pending execution state" in str(exc)
+    else:
+        pytest.fail(f"same unresolved ID executed again: calls={len(model.calls)}, verified={replay['verified']}")
+    assert len(model.calls) == 1
+    assert journal.is_file()
+    marker = json.loads(journal.read_text())
+    assert marker["phase"] == "ADMITTED"
+    assert marker["conversation_id"] == cid and marker["step_id"] == sid
+    assert marker["execution_id"] == SYNTHESIS_ADMISSION_ID
+    assert marker["expected_revision"] == before["checkpoint_revision"]
+    assert "receipt" not in marker
+    assert snapshot(tmp_path) == stable
+    assert {k:v for k,v in stable.items() if not k.endswith(journal.name)} == previous
+
+
+@pytest.mark.parametrize("fault", ["before-write", "temp-replace", "bad-readback"])
+def test_synthesis_admission_failure_never_invokes_model(tmp_path, monkeypatch, fault):
+    from test_conversation_store_containment import snapshot
+    store, cid, _, sid, before, _ = _prepared(tmp_path)
+    journal = _synthesis_journal(store, cid)
+    temp = journal.with_suffix(".json.tmp")
+    old = snapshot(tmp_path)
+    real = continuity._atomic_write_json
+    replace = continuity.os.replace
+    model = ScriptedModel(_valid_draft())
+    def write(path, payload):
+        if path == journal and fault == "before-write":
+            raise OSError("synthetic private path")
+        real(path, payload)
+        if path == journal and fault == "bad-readback":
+            journal.write_text('{"schema":"elysia.execution-pending.v1","phase":"wrong"}')
+    def replace_temp(src, dst):
+        if Path(dst) == journal:
+            raise OSError("synthetic private path")
+        return replace(src, dst)
+    with monkeypatch.context() as m:
+        m.setattr(continuity, "_atomic_write_json", write)
+        if fault == "temp-replace":
+            m.setattr(continuity.os, "replace", replace_temp)
+        with pytest.raises(ContinuityError, match="could not durably admit synthesis") as exc:
+            _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+        assert "synthetic private path" not in str(exc.value)
+    assert not model.calls
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    assert reopened.get(cid) == before
+    stable = snapshot(tmp_path)
+    if fault == "before-write":
+        assert stable == old
+        # No bytes and no invocation: the explicit same ID is safe to admit.
+        done = _execute(reopened, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+        assert done["verified"] and len(model.calls) == 1 and not journal.exists()
+    else:
+        assert (temp if fault == "temp-replace" else journal).is_file()
+        with pytest.raises(ContinuityError, match="unresolved pending"):
+            _execute(reopened, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+        assert not model.calls and snapshot(tmp_path) == stable
+
+
+@pytest.mark.parametrize("fault", ["upgrade-temp", "upgrade-readback", "checkpoint", "record", "index"])
+def test_synthesis_verified_fault_keeps_admission_or_receipt(tmp_path, monkeypatch, fault):
+    from test_conversation_store_containment import snapshot
+    store, cid, _, sid, before, _ = _prepared(tmp_path)
+    journal = _synthesis_journal(store, cid)
+    temp = journal.with_suffix(".json.tmp")
+    cp = store._checkpoint_path(cid)
+    rec = store._conv_path(cid)
+    index = store._index_path()
+    initial = {p: p.read_bytes() for p in (cp, rec, index, store.outcome_store.path)}
+    model = ScriptedModel(_valid_draft())
+    real = continuity._atomic_write_json
+    replace = continuity.os.replace
+    def write(path, payload):
+        if fault == "checkpoint" and path == cp or fault == "record" and path == rec or fault == "index" and path == index:
+            raise OSError("synthetic persistence fault")
+        real(path, payload)
+        if fault == "upgrade-readback" and path == journal and "receipt" in payload:
+            journal.write_text('{"schema":"elysia.execution-pending.v1","phase":"wrong"}')
+    def replace_temp(src, dst):
+        if Path(dst) == journal and json.loads(Path(src).read_text()).get("phase") == "VERIFIED_RECEIPT":
+            raise OSError("synthetic upgrade fault")
+        return replace(src, dst)
+    with monkeypatch.context() as m:
+        m.setattr(continuity, "_atomic_write_json", write)
+        if fault == "upgrade-temp":
+            m.setattr(continuity.os, "replace", replace_temp)
+        with pytest.raises(ContinuityError):
+            _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert len(model.calls) == 1
+    marker = json.loads(journal.read_text())
+    assert marker["phase"] == ("ADMITTED" if fault == "upgrade-temp" else
+                               "wrong" if fault == "upgrade-readback" else "VERIFIED_RECEIPT")
+    if fault == "upgrade-temp":
+        assert json.loads(temp.read_text())["receipt"]["verified"] is True
+    if fault in ("upgrade-temp", "upgrade-readback", "checkpoint"):
+        assert all(p.read_bytes() == contents for p, contents in initial.items())
+    elif fault == "record":
+        assert cp.read_bytes() != initial[cp] and rec.read_bytes() == initial[rec]
+    else:
+        assert cp.read_bytes() != initial[cp] and rec.read_bytes() != initial[rec]
+    assert index.read_bytes() == initial[index]
+    assert store.outcome_store.path.read_bytes() == initial[store.outcome_store.path]
+    restarted = ConversationStore(resolve_conversation_root(tmp_path))
+    stable = snapshot(tmp_path)
+    if fault == "index":
+        # Durable record + exact checkpoint permit existing committed replay,
+        # even with the retained journal; no new execution or feedback.
+        replay = _execute(restarted, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+        assert replay["idempotent"] and not replay["executed"]
+        assert replay["receipt"] == marker["receipt"]
+    else:
+        with pytest.raises(ContinuityError):
+            _execute(restarted, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert len(model.calls) == 1 and snapshot(tmp_path) == stable
+
+
+@pytest.mark.parametrize("fault", ["record", "checkpoint", "index", "feedback"])
+def test_synthesis_failed_attempt_fault_retains_exact_id(tmp_path, monkeypatch, fault):
+    from test_conversation_store_containment import snapshot
+    store, cid, _, sid, before, _ = _prepared(tmp_path, phrase="field notes: reviewed")
+    journal = _synthesis_journal(store, cid)
+    cp, rec, index = store._checkpoint_path(cid), store._conv_path(cid), store._index_path()
+    paths = {"checkpoint": cp, "record": rec, "index": index, "feedback": store.outcome_store.path}
+    old = {p: p.read_bytes() for p in paths.values()}
+    model = ScriptedModel('{"draft":"bad"}', '{"draft":"still bad"}')
+    real = continuity._atomic_write_json
+    replace = continuity.os.replace
+    def write(path, payload):
+        if fault != "feedback" and path == paths[fault]:
+            raise OSError("synthetic failure write")
+        return real(path, payload)
+    def replace_feedback(src, dst):
+        if Path(dst) == paths["feedback"]:
+            raise OSError("synthetic feedback failure")
+        return replace(src, dst)
+    with monkeypatch.context() as m:
+        m.setattr(continuity, "_atomic_write_json", write)
+        if fault == "feedback":
+            m.setattr(continuity.os, "replace", replace_feedback)
+        with pytest.raises(continuity.SynthesisAttemptError) as caught:
+            _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert len(model.calls) == 2
+    assert caught.value.recorded is (fault != "record")
+    assert caught.value.checkpoint_saved is (fault in ("index", "feedback"))
+    assert caught.value.index_saved is (fault == "feedback")
+    assert paths[fault].read_bytes() == old[paths[fault]]
+    assert json.loads(journal.read_text())["phase"] == "ADMITTED"
+    assert 'still bad' not in journal.read_text() and 'field notes' not in journal.read_text()
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    stable = snapshot(tmp_path)
+    with pytest.raises(ContinuityError, match="unresolved pending"):
+        _execute(reopened, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert len(model.calls) == 2 and snapshot(tmp_path) == stable
+
+
+@pytest.mark.parametrize("planned", [False, True])
+def test_synthesis_marker_present_during_model_and_retired_on_commit(tmp_path, planned):
+    store, cid, _, sid, before, _ = _prepared(tmp_path, planned=planned)
+    journal = _synthesis_journal(store, cid)
+    assert not journal.exists()
+    class ObservedModel(ScriptedModel):
+        def generate(self, messages, *, json_mode=False):
+            marker = json.loads(journal.read_text())
+            assert marker == {
+                "schema": "elysia.execution-pending.v1", "phase": "ADMITTED",
+                "conversation_id": cid, "step_id": sid, "execution_id": SYNTHESIS_ADMISSION_ID,
+                "expected_revision": before["checkpoint_revision"], "capability": "compose.synthesize",
+                "binding_sha256": continuity.hashlib.sha256(
+                    continuity._canonical(before["task_steps"][1]["arguments"]).encode()).hexdigest(),
+                "authorization_state": "request_only_not_persisted",
+            }
+            return super().generate(messages, json_mode=json_mode)
+    model = ObservedModel(_valid_draft())
+    with pytest.raises(ContinuityError, match="not authorized"):
+        store.execute_verified_bound_step(cid, step_id=sid, expected_revision=before["checkpoint_revision"],
+            authorize_record_completion=True, draft_model=model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert not model.calls and not journal.exists()
+    result = _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert len(model.calls) == 1 and result["verified"] and not journal.exists()
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    replay = _execute(reopened, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert replay["idempotent"] and not replay["executed"] and replay["receipt"] == result["receipt"]
+    assert len(model.calls) == 1
+
+
+@pytest.mark.parametrize("suffix", [".pending.json", ".pending.json.tmp"])
+def test_synthesis_pending_residue_survives_revision_change_and_explicit_fresh_id(tmp_path, suffix):
+    from test_conversation_store_containment import snapshot
+    store, cid, _, sid, before, _ = _prepared(tmp_path)
+    journal = store._conv_dir(cid) / (SYNTHESIS_ADMISSION_ID + suffix)
+    journal.write_bytes(b"synthetic malformed admission")
+    model = ScriptedModel(_valid_draft())
+    changed = store.commit_operator_task_state(cid, expected_revision=before["checkpoint_revision"],
+        next_safe_action="Review the verified budget")["conversation"]
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    stable = snapshot(tmp_path)
+    with pytest.raises(ContinuityError):
+        _execute(reopened, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    with pytest.raises(ContinuityError, match="unresolved pending"):
+        _execute(reopened, cid, sid, changed, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert not model.calls and snapshot(tmp_path) == stable
+    done = _execute(reopened, cid, sid, changed, model, execution_id="exec_000000000000d0a2")
+    assert done["verified"] and len(model.calls) == 1
+    assert journal.read_bytes() == b"synthetic malformed admission"
+
+
+def test_synthesis_success_outcome_write_fault_keeps_verified_marker_and_replays(tmp_path, monkeypatch):
+    from test_conversation_store_containment import snapshot
+    store, cid, _, sid, before, _ = _prepared(tmp_path)
+    journal = _synthesis_journal(store, cid)
+    outcome = store.outcome_store.path
+    old = outcome.read_bytes()
+    replace = continuity.os.replace
+    model = ScriptedModel(_valid_draft())
+    def replace_feedback(src, dst):
+        if Path(dst) == outcome:
+            raise OSError("synthetic feedback failure")
+        return replace(src, dst)
+    with monkeypatch.context() as m:
+        m.setattr(continuity.os, "replace", replace_feedback)
+        done = _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert done["verified"] and len(model.calls) == 1
+    assert outcome.read_bytes() == old
+    marker = json.loads(journal.read_text())
+    assert marker["phase"] == "VERIFIED_RECEIPT" and marker["receipt"] == done["receipt"]
+    reboot = ConversationStore(resolve_conversation_root(tmp_path))
+    stable = snapshot(tmp_path)
+    replay = _execute(reboot, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert replay["idempotent"] and not replay["executed"] and replay["receipt"] == done["receipt"]
+    assert len(model.calls) == 1 and snapshot(tmp_path) == stable
+
+
+def test_synthesis_complete_recorded_failure_retires_marker_and_allows_fresh_id(tmp_path):
+    store, cid, _, sid, before, _ = _prepared(tmp_path, phrase="field notes: reviewed")
+    journal = _synthesis_journal(store, cid)
+    model = ScriptedModel('{"draft":"bad"}', '{"draft":"bad"}', _valid_draft("field notes: reviewed"))
+    with pytest.raises(continuity.SynthesisAttemptError) as err:
+        _execute(store, cid, sid, before, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert err.value.recorded and err.value.checkpoint_saved and err.value.index_saved
+    assert not journal.exists() and len(model.calls) == 2
+    reopened = ConversationStore(resolve_conversation_root(tmp_path))
+    failed = reopened.get(cid)
+    with pytest.raises(ContinuityError, match="already failed"):
+        _execute(reopened, cid, sid, failed, model, execution_id=SYNTHESIS_ADMISSION_ID)
+    assert len(model.calls) == 2
+    done = _execute(reopened, cid, sid, failed, model, execution_id="exec_000000000000d0a2")
+    assert done["verified"] and len(model.calls) == 3

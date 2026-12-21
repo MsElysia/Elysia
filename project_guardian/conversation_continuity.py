@@ -109,6 +109,30 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 
 
+def _decode_checkpoint_json(text: str) -> Any:
+    """Decode persisted checkpoint JSON without silently discarding duplicate keys.
+
+    Complete syntax validation first so truly undecodable predecessors retain
+    their existing recovery policy. A decoded ambiguous object is instead an
+    explicit admission failure, never an absent predecessor.
+    """
+    ambiguous = False
+
+    def unique_object(pairs):
+        nonlocal ambiguous
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                ambiguous = True
+            result[key] = value
+        return result
+
+    data = json.loads(text, object_pairs_hook=unique_object)
+    if ambiguous:
+        raise ContinuityError("ambiguous checkpoint JSON")
+    return data
+
+
 def _checkpoint_content_sha256(checkpoint: Mapping[str, Any]) -> str:
     """The existing writer commitment; mutable metadata is deliberately excluded."""
     fields = {k: v for k, v in checkpoint.items()
@@ -1367,7 +1391,7 @@ class ConversationStore:
         path = self._checkpoint_path(conversation_id)
         if not path.is_file():
             return None
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = _decode_checkpoint_json(path.read_text(encoding="utf-8"))
         return self._admit_checkpoint(data, conversation_id)
 
     @staticmethod
@@ -1391,7 +1415,7 @@ class ConversationStore:
     ) -> Dict[str, Any]:
         try:
             loaded = self._admit_checkpoint(
-                json.loads(path.read_text(encoding="utf-8")), checkpoint["conversation_id"])
+                _decode_checkpoint_json(path.read_text(encoding="utf-8")), checkpoint["conversation_id"])
             if loaded["content_sha256"] == checkpoint["content_sha256"]:
                 return loaded
         except (OSError, ValueError, RecursionError):
@@ -1408,7 +1432,7 @@ class ConversationStore:
         if not path.is_file():
             return None
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = _decode_checkpoint_json(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
         return self._admit_checkpoint(data, conversation_id)
@@ -4576,7 +4600,7 @@ class ConversationStore:
             # fit, the authoritative failure record still saves untrimmed.
             try:
                 previous = (self._admit_checkpoint(
-                    json.loads(cpath.read_text(encoding="utf-8")), conversation_id)
+                    _decode_checkpoint_json(cpath.read_text(encoding="utf-8")), conversation_id)
                     if cpath.is_file() else {})
                 fitted_record = deepcopy(record)
                 revision = int(record.get("checkpoint_revision") or 0)

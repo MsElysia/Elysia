@@ -95,6 +95,7 @@ _PUBLIC_CHAT_FAILURES = frozenset({
     'calculator requires a current retrieved rate source',
     'checkpoint identity mismatch',
     'checkpoint content commitment mismatch',
+    'ambiguous checkpoint JSON',
     'checkpoint persistence failed',
     'checkpoint persistence failed; previous checkpoint retained',
     'checkpoint readback mismatch',

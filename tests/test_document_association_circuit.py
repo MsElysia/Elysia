@@ -56,11 +56,11 @@ class AssociationCircuit(unittest.TestCase):
             werkzeug.exceptions = exceptions
             self.enterContext(patch.dict(sys.modules, {"werkzeug":werkzeug,"werkzeug.exceptions":exceptions}))
 
-    def route(self, name, approvals=(), *, headers=HEADERS, raw=RAW, remote="127.0.0.1"):
+    def route(self, name, approvals=(), *, headers=HEADERS, raw=RAW, remote="127.0.0.1", reviewed=()):
         self.scope["request"] = types.SimpleNamespace(
             remote_addr=remote, method="POST", headers=headers,
             files={"file":types.SimpleNamespace(filename=NAME,stream=io.BytesIO(raw))},
-            form=types.SimpleNamespace(getlist=lambda key:list(approvals) if key==FIELD else []))
+            form=types.SimpleNamespace(getlist=lambda key:list(approvals) if key==FIELD else list(reviewed) if key=="preview_sha256" else []))
         return self.scope[name]()
 
     def preview(self):
@@ -124,7 +124,7 @@ class AssociationCircuit(unittest.TestCase):
         preview=self.preview()
         call=self.form(preview)
         approvals=[call["approval"]] if call["approval"] else []
-        imported=self.route("api_documents",approvals,headers=call["headers"])
+        imported=self.route("api_documents",approvals,headers=call["headers"],reviewed=[call["preview_sha256"]])
         self.assertTrue(imported["success"],imported)
         source=preview["source_id"]
         self.assertEqual(imported["document"]["source_id"],source)
@@ -211,7 +211,7 @@ def test_navigation_reapproval_payload_reaches_real_flask_import(tmp_path):
     library = DocumentLibrary(panel._runtime_memory_core())
     assert library.receipts() == []
     uploaded = client.post("/api/documents", headers=headers,
-                           data={"file": (io.BytesIO(RAW), NAME), FIELD: call["approval"]})
+                           data={"file": (io.BytesIO(RAW), NAME), FIELD: call["approval"], "preview_sha256": call["preview_sha256"]})
     assert uploaded.status_code == 200, uploaded.get_json()
     receipt = uploaded.get_json()["document"]
     assert receipt["source_id"] == p["source_id"]

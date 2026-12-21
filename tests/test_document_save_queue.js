@@ -1,4 +1,5 @@
 const fs = require('fs');
+const crypto = require('crypto');
 
 const assert = (value, message) => { if (!value) throw Error(message); };
 global.window = global;
@@ -10,49 +11,86 @@ const elements = {
   'document-preview': {textContent: ''},
 };
 global.document = {getElementById: id => elements[id] || {}};
-global.FormData = class { append(key, value) { if (key === 'file') this.file = value; } };
+global.FormData = class { append(key, value) { if (key === 'file') this.file = value; else (this[key] ||= []).push(value); } };
 global.restrictedUploadHeaders = () => ({});
-window.refreshDocumentLibrary = () => {};
+let refreshes = 0;
+window.refreshDocumentLibrary = () => { refreshes++; };
 
 let calls = [];
+let hashes = [];
 let saveHandler;
 let previewHandler;
 global.fetch = (url, options) => {
   if (url === '/api/documents/preview') return previewHandler(options.body.file);
   if (url !== '/api/documents') throw Error('unexpected ' + url);
   const file = options.body.file;
-  calls.push(file.name);
+  calls.push(file.name); hashes.push(options.body.preview_sha256);
   return saveHandler(file);
 };
+const previewFor = file => {
+  const sha256 = crypto.createHash('sha256').update(file.name + ' synthetic contents').digest('hex');
+  return {filename:file.name,sha256,source_id:'doc_'+sha256,chunk_count:1,page_count:1};
+};
+const receiptFor = (file, duplicate=false) => ({...previewFor(file),status:'completed',duplicate});
+const previewResponse = file => Promise.resolve({ok:true,json:async()=>({success:true,preview:previewFor(file)})});
 const response = (file, {ok = true, duplicate = false, error = 'rejected'} = {}) => Promise.resolve({
   ok,
   status: ok ? 200 : 503,
   json: async () => ok
-    ? {success: true, document: {duplicate, source_id: 'src-' + file.name, chunk_count: 1}}
+    ? {success: true, document: receiptFor(file, duplicate)}
     : {success: false, error},
 });
 
-const source = fs.readFileSync('project_guardian/ui_control_panel.py', 'utf8');
+const source = fs.readFileSync(process.env.ELYSIA_TEST_RENDERED_DASHBOARD || 'project_guardian/ui_control_panel.py', 'utf8');
 const start = source.indexOf('        window._documentPreviewQueue = [];');
 const end = source.indexOf('        window.searchImportedDocuments = function()', start);
 if (start < 0 || end < 0) throw Error('embedded document queue code not found');
 eval(source.slice(start, end));
 
 const names = () => _documentPreviewQueue.map(item => item.file.name);
-const reset = fileNames => {
-  _documentPreviewGeneration += 1;
-  const generation = _documentPreviewGeneration;
-  _documentPreviewQueue = fileNames.map(name => ({file: {name}, preview: {}, generation}));
-  _documentImportBusy = false;
-  _cancelDocumentQueue = false;
-  elements['document-import-button'].disabled = false;
-  elements['document-files'].disabled = false;
-  elements['document-import-status'].textContent = '';
-  calls = [];
+const reset = async fileNames => {
+  previewHandler = previewResponse;
+  await previewSelectedDocuments(fileNames.map(name=>({name})));
+  calls = []; hashes = []; refreshes = 0;
 };
 
 (async () => {
-  reset(['A.txt', 'B.txt', 'C.txt']);
+  // A structurally plausible completed receipt belonging to B cannot clear A.
+  await reset(['A.txt']);
+  saveHandler = () => response({name:'B.txt'});
+  await savePreviewedDocuments();
+  assert(names().join() === 'A.txt', 'wrong-source receipt removed reviewed item');
+  assert(hashes.length===1 && JSON.stringify(hashes[0])===JSON.stringify([previewFor({name:'A.txt'}).sha256]), 'Save did not bind reviewed digest exactly once');
+  assert(refreshes===1 && /unconfirmed/i.test(elements['document-import-status'].textContent), 'unconfirmed import needs refresh and truthful status');
+  for (const override of [
+    {sha256:undefined},{source_id:undefined},{source_id:'doc_'+'0'.repeat(64)},
+    {sha256:'0'.repeat(64)},{status:undefined},{status:'processing'},
+    {duplicate:undefined},{duplicate:'false'},{chunk_count:undefined},
+    {chunk_count:0},{chunk_count:-1},{chunk_count:1.5},{chunk_count:true},{chunk_count:20001}
+  ]) {
+    await reset(['A.txt']);
+    saveHandler = file=>Promise.resolve({ok:true,json:async()=>({success:true,document:{...receiptFor(file),...override}})});
+    await savePreviewedDocuments();
+    assert(names().join()==='A.txt' && refreshes===1, 'invalid receipt cleared queue: '+JSON.stringify(override));
+    assert(!/ Saved | Already indexed /.test(elements['document-import-status'].textContent), 'false success shown');
+  }
+  for (const handler of [
+    file=>Promise.resolve({ok:false,json:async()=>({success:true,document:receiptFor(file)})}),
+    file=>Promise.resolve({ok:true,json:async()=>({success:'true',document:receiptFor(file)})}),
+    ()=>Promise.resolve({ok:true,json:async()=>{throw Error('invalid JSON')}}),
+    ()=>Promise.reject(Error('network'))
+  ]) {
+    await reset(['A.txt']); saveHandler=handler; await savePreviewedDocuments();
+    assert(names().join()==='A.txt' && refreshes===1, 'unconfirmed response cleared queue');
+  }
+  for (const override of [{sha256:undefined},{sha256:'A'.repeat(64)},{sha256:'a'.repeat(64)+'\n'}, {source_id:'wrong'},{chunk_count:0},{page_count:0}]) {
+    previewHandler=file=>Promise.resolve({ok:true,json:async()=>({success:true,preview:{...previewFor(file),...override}})});
+    await previewSelectedDocuments([{name:'A.txt'}]);
+    assert(names().length===0 && elements['document-import-button'].disabled, 'invalid preview admitted');
+  }
+  await reset(['A.txt']); saveHandler=file=>Promise.resolve({ok:true,json:async()=>({success:true,document:{...receiptFor(file,true),filename:'alias.txt'}})});
+  await savePreviewedDocuments(); assert(names().length===0,'valid duplicate alias retained');
+  await reset(['A.txt', 'B.txt', 'C.txt']);
   saveHandler = file => response(file, {ok: file.name !== 'B.txt'});
   await savePreviewedDocuments();
   assert(JSON.stringify(calls) === '["A.txt","B.txt","C.txt"]', 'partial calls ' + JSON.stringify(calls));
@@ -64,15 +102,15 @@ const reset = fileNames => {
   assert(JSON.stringify(calls) === '["B.txt"]', 'retry resent completed items ' + JSON.stringify(calls));
   assert(names().length === 0 && elements['document-import-button'].disabled, 'completed retry not cleared');
 
-  reset(['duplicate.txt']);
+  await reset(['duplicate.txt']);
   saveHandler = file => response(file, {duplicate: true});
   await savePreviewedDocuments();
   assert(names().length === 0, 'successful duplicate retained');
 
-  reset(['A.txt', 'B.txt', 'C.txt']);
+  await reset(['A.txt', 'B.txt', 'C.txt']);
   let releaseA;
   saveHandler = file => file.name === 'A.txt'
-    ? new Promise(resolve => { releaseA = () => resolve({ok: true, status: 200, json: async () => ({success: true, document: {duplicate: false, source_id: 'src-A', chunk_count: 1}})}); })
+    ? new Promise(resolve => { releaseA = () => resolve({ok: true, status: 200, json: async () => ({success: true, document: receiptFor(file)})}); })
     : response(file);
   const first = savePreviewedDocuments();
   await savePreviewedDocuments();
@@ -88,9 +126,9 @@ const reset = fileNames => {
   await savePreviewedDocuments();
   assert(JSON.stringify(calls) === '["B.txt","C.txt"]', 'cancel retry wrong ' + JSON.stringify(calls));
 
-  reset(['old-A.txt', 'old-B.txt']);
+  await reset(['old-A.txt', 'old-B.txt']);
   let releaseOld;
-  saveHandler = () => new Promise(resolve => { releaseOld = () => resolve({ok: true, status: 200, json: async () => ({success: true, document: {duplicate: false, source_id: 'old', chunk_count: 1}})}); });
+  saveHandler = () => new Promise(resolve => { releaseOld = () => resolve({ok: true, status: 200, json: async () => ({success: true, document: receiptFor({name:'old-A.txt'})})}); });
   const oldSave = savePreviewedDocuments();
   invalidateDocumentPreviewSelection('changed');
   releaseOld();
@@ -101,7 +139,7 @@ const reset = fileNames => {
   // Delayed responses for a superseded file selection must not append
   // receipt/error/cancel messages to the current selection message.
   for (const outcome of ['success','failure','malformed']) {
-    reset(['stale.txt','remaining.txt']);
+    await reset(['stale.txt','remaining.txt']);
     let release;
     saveHandler = () => new Promise(resolve => { release=resolve; });
     const saving=savePreviewedDocuments();
@@ -114,6 +152,7 @@ const reset = fileNames => {
     assert(names().length===0 && elements['document-import-button'].disabled,'stale save revived selection');
     assert(JSON.stringify(calls)==='["stale.txt"]','stale save sent more items');
     assert(!elements['document-files'].disabled,'file input remained locked');
+    assert(refreshes===1,'stale dispatched response did not refresh global library');
   }
   for (const outcome of ['success','failure','malformed']) {
     let release;
@@ -129,7 +168,7 @@ const reset = fileNames => {
     assert(!elements['document-preview-button'].disabled,'preview remained locked');
   }
   // A malformed current response is a failure, not an import receipt or preview.
-  reset(['bad-receipt.txt']);
+  await reset(['bad-receipt.txt']);
   saveHandler=()=>Promise.resolve({ok:true,json:async()=>({success:true,document:{}})});
   await savePreviewedDocuments();
   assert(JSON.stringify(names())==='["bad-receipt.txt"]','malformed receipt removed item');

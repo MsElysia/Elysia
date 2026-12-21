@@ -26,14 +26,17 @@ const previewFor=f=>{
   const sha=crypto.createHash('sha256').update(f.text).digest('hex');
   return {filename:f.name,sha256:sha,source_id:'doc_'+sha,file_type:'.txt',chunk_count:1,page_count:1,preview_text:f.text,association_available:true};
 };
+const receiptFor=f=>({...previewFor(f),status:'completed',duplicate:false});
+const saved=f=>({success:true,document:receiptFor(f)});
 let previews={};
 let calls=[];
-let saveHandler=()=>({success:true,document:{chunk_count:1,source_id:'doc-result'}});
+let saveHandler=saved;
 global.fetch=async (url, options)=>{
   const {fields}=options.body; const f=fields.file[0];
   if(url==='/api/documents/preview') return {ok:true,json:async()=>({success:true,preview:previews[f.name]||previewFor(f)})};
   assert.equal(url,'/api/documents');
-  calls.push({file:f,approval:(fields.approved_document_association_v1||[])[0]||null,headers:options.headers});
+  assert.deepEqual(fields.preview_sha256,[previewFor(f).sha256]);
+  calls.push({file:f,preview_sha256:fields.preview_sha256[0],approval:(fields.approved_document_association_v1||[])[0]||null,headers:options.headers});
   const data=await saveHandler(f);
   return {ok:data.success,status:data.success?200:400,json:async()=>data};
 };
@@ -94,18 +97,18 @@ const approval=call=>JSON.parse(call.approval);
   elements['conversation-select'].fire('change'); await savePreviewedDocuments(); assert.equal(calls.length,0);
   elements['conversation-select'].value=''; review(item);
   // A failed save retains exactly its own approval; untagged batch item is removed.
-  saveHandler=f=>f.name===A.name?{success:false,error:'retry'}:{success:true,document:{chunk_count:1,source_id:'doc-result'}};
+  saveHandler=f=>f.name===A.name?{success:false,error:'retry'}:saved(f);
   await savePreviewedDocuments(); assert.equal(calls.length,1); const retained=calls[0].approval;
   assert.equal(_documentPreviewQueue.length,1);
-  calls=[]; saveHandler=()=>({success:true,document:{chunk_count:1,source_id:'doc-result'}});
+  calls=[]; saveHandler=saved;
   await savePreviewedDocuments(); assert.equal(calls[0].approval,retained);
   // Cancel during one write, do not issue remaining requests; retry preserved review.
   await previewSelectedDocuments([A,B]); review(_documentPreviewQueue[0]); review(_documentPreviewQueue[1], 'other_choice','other phrase');
   calls=[]; let release; saveHandler=()=>new Promise(resolve=>{release=resolve;});
   const saving=savePreviewedDocuments(); _cancelDocumentQueue=true;
-  release({success:true,document:{chunk_count:1,source_id:'doc-result'}}); await saving;
+  release(saved(A)); await saving;
   assert.equal(calls.length,1); assert.equal(_documentPreviewQueue.length,1);
-  calls=[]; saveHandler=()=>({success:true,document:{chunk_count:1,source_id:'doc-result'}}); await savePreviewedDocuments();
+  calls=[]; saveHandler=saved; await savePreviewedDocuments();
   assert.equal(approval(calls[0]).links[0].concept,'other_choice');
   // Same-ID navigation starts before the new conversation resolves.
   calls=[]; await previewSelectedDocuments([A,B]); item=_documentPreviewQueue[0]; review(item);
@@ -139,11 +142,11 @@ const approval=call=>JSON.parse(call.approval);
   // An already-dispatched tagged request may complete; remaining tagged drafts
   // must not send, even though the ordinary shared import is still usable.
   calls=[]; await previewSelectedDocuments([A,B,C]); review(_documentPreviewQueue[0]); review(_documentPreviewQueue[1]);
-  let releaseFirst; saveHandler=f=>f===A ? new Promise(resolve=>{releaseFirst=resolve;}) : {success:true,document:{chunk_count:1,source_id:'doc-C'}};
+  let releaseFirst; saveHandler=f=>f===A ? new Promise(resolve=>{releaseFirst=resolve;}) : saved(f);
   const inFlight=savePreviewedDocuments();
   assert.equal(calls.length,1);
   const pendingNav=_beginChatNavigation();
-  releaseFirst({success:true,document:{chunk_count:1,source_id:'doc-A'}}); await inFlight;
+  releaseFirst(saved(A)); await inFlight;
   assert.deepEqual(calls.map(c=>c.file.name),[A.name,C.name]);
   assert(calls[0].approval); assert.equal(calls[1].approval,null);
   assert.deepEqual(_documentPreviewQueue.map(i=>i.file.name),[B.name]);
@@ -151,12 +154,19 @@ const approval=call=>JSON.parse(call.approval);
   pendingNav.finish();
   calls=[]; await savePreviewedDocuments(); assert.equal(calls.length,0);
   review(_documentPreviewQueue[0]); await savePreviewedDocuments(); assert.equal(calls.length,1); assert(calls[0].approval);
-  saveHandler=()=>({success:true,document:{chunk_count:1,source_id:'doc-result'}});
+  saveHandler=saved;
   // Already-completed, unsupported or digest-inconsistent preview cannot be tagged.
-  for(const override of [{already_imported:true},{association_available:false},{file_type:'.pdf'},{chunk_count:2},{source_id:'wrong'}]){
+  for(const override of [{already_imported:true},{association_available:false},{file_type:'.pdf'},{chunk_count:2}]){
     previews[A.name]={...previewFor(A),...override}; calls=[];
     await previewSelectedDocuments([A]); assert(!_documentPreviewQueue[0].review);
     await savePreviewedDocuments(); assert.equal(calls[0].approval,null);
   }
+  previews[A.name]={...previewFor(A),source_id:'wrong'}; calls=[];
+  await previewSelectedDocuments([A]); assert.equal(_documentPreviewQueue.length,0);
+  await savePreviewedDocuments(); assert.equal(calls.length,0);
+  delete previews[A.name]; await previewSelectedDocuments([A]); review(_documentPreviewQueue[0]);
+  saveHandler=()=>saved(B); await savePreviewedDocuments(); assert.equal(_documentPreviewQueue.length,1);
+  const wrongReceiptApproval=calls[0].approval; assert(wrongReceiptApproval);
+  saveHandler=saved; await savePreviewedDocuments(); assert.equal(calls[1].approval,wrongReceiptApproval);
   console.log('PASS explicit association form, edit/selection/conversation fences, retry/cancel and eligibility');
 })().catch(err=>{console.error(err);process.exit(1);});

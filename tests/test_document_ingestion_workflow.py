@@ -63,6 +63,19 @@ def test_pdf_docx_csv_extractors(tmp_path):
         receipt = library.import_bytes(name, raw)
         assert receipt['status'] == 'completed'
         assert library.import_bytes(name, raw)['duplicate']
+        # Exercise the authenticated first-party preview digest with real binary
+        # fixtures, including a fresh import through the existing Flask route.
+        panel = _panel(_memory(tmp_path / (name + '.json')), config={'contained_startup': True})
+        preview = panel.app.test_client().post('/api/documents/preview', headers=_auth(panel),
+                                               data={'file': (io.BytesIO(raw), name)})
+        assert preview.status_code == 200, preview.get_json()
+        reviewed = preview.get_json()['preview']
+        imported = _reviewed_upload(panel, raw, name, [(_REVIEWED_FIELD, reviewed['sha256'])])
+        assert imported.status_code == 200, imported.get_json()
+        actual = imported.get_json()['document']
+        assert actual['sha256'] == reviewed['sha256'] == hashlib.sha256(raw).hexdigest()
+        assert actual['source_id'] == reviewed['source_id']
+        assert actual['status'] == 'completed' and actual['duplicate'] is False
     assert any(row['page'] == 2 for row in library.search('departure November'))
 
 
@@ -889,23 +902,149 @@ def test_document_preview_selection_change_fences_stale_queue():
     start = source.index("        window._documentPreviewQueue = [];")
     end = source.index("        window.searchImportedDocuments = function()", start)
     browser_code = source[start:end]
-    harness = r"""const assert=(v,m)=>{if(!v)throw Error(m)};global.window=global;const e={'document-files':{files:[],disabled:false,addEventListener:(n,f)=>global.changeHandler=f},'document-import-button':{disabled:true},'document-preview-button':{disabled:false},'document-import-status':{textContent:''},'document-preview':{textContent:''}};global.document={getElementById:id=>e[id]||{}};global.FormData=class{append(k,v){if(k==='file')this.file=v}};global.restrictedUploadHeaders=()=>({});window.refreshDocumentLibrary=()=>{};let pending,mode='pending',saved=[];global.fetch=(url,opt)=>{const f=opt.body.file;if(url==='/api/documents/preview'){if(mode==='pending')return new Promise(r=>pending=()=>r({ok:true,status:200,json:async()=>({success:true,preview:{filename:f.name,source_id:'src-'+f.name,chunk_count:1,page_count:1,chunk_settings:{},preview_text:'text'}})}));return Promise.resolve({ok:true,status:200,json:async()=>({success:true,preview:{filename:f.name,source_id:'src-'+f.name,chunk_count:1,page_count:1,chunk_settings:{},preview_text:'text'}})});}if(url==='/api/documents'){saved.push(f.name);return Promise.resolve({ok:true,status:200,json:async()=>({success:true,document:{duplicate:false,source_id:'src-'+f.name,chunk_count:1}})});}throw Error('unexpected')};""" + browser_code + r"""(async()=>{const A={name:'A.txt'},B={name:'B.txt'};assert(typeof changeHandler==='function','BASELINE_RED missing change listener');e['document-files'].files=[A];changeHandler();const p=previewSelectedDocuments();assert(typeof pending==='function','A preview not started');e['document-files'].files=[B];changeHandler();assert(e['document-import-button'].disabled,'Save enabled after selection change');pending();await p;assert(_documentPreviewQueue.length===0,'stale A repopulated queue');mode='immediate';await previewSelectedDocuments();assert(_documentPreviewQueue.length===1&&_documentPreviewQueue[0].file.name==='B.txt','B not pinned');assert(!e['document-import-button'].disabled,'Save not enabled for B');assert(saved.length===0,'chooser cancel mutated storage');await savePreviewedDocuments();assert(JSON.stringify(saved)==='["B.txt"]','wrong saved files '+JSON.stringify(saved));assert(_documentPreviewQueue.length===0,'queue not cleared');console.log('PASS selection fence');})().catch(x=>{console.error(x.message);process.exit(1)});"""
+    harness = r"""const assert=(v,m)=>{if(!v)throw Error(m)};global.window=global;const e={'document-files':{files:[],disabled:false,addEventListener:(n,f)=>global.changeHandler=f},'document-import-button':{disabled:true},'document-preview-button':{disabled:false},'document-import-status':{textContent:''},'document-preview':{textContent:''}};global.document={getElementById:id=>e[id]||{}};global.FormData=class{append(k,v){if(k==='file')this.file=v}};global.restrictedUploadHeaders=()=>({});window.refreshDocumentLibrary=()=>{};let pending,mode='pending',saved=[];global.fetch=(url,opt)=>{const f=opt.body.file;if(url==='/api/documents/preview'){if(mode==='pending')return new Promise(r=>pending=()=>r({ok:true,status:200,json:async()=>({success:true,preview:{filename:f.name,sha256:require('crypto').createHash('sha256').update(f.name).digest('hex'),source_id:'doc_'+require('crypto').createHash('sha256').update(f.name).digest('hex'),chunk_count:1,page_count:1,chunk_settings:{},preview_text:'text'}})}));return Promise.resolve({ok:true,status:200,json:async()=>({success:true,preview:{filename:f.name,sha256:require('crypto').createHash('sha256').update(f.name).digest('hex'),source_id:'doc_'+require('crypto').createHash('sha256').update(f.name).digest('hex'),chunk_count:1,page_count:1,chunk_settings:{},preview_text:'text'}})});}if(url==='/api/documents'){saved.push(f.name);return Promise.resolve({ok:true,status:200,json:async()=>({success:true,document:{status:'completed',duplicate:false,sha256:require('crypto').createHash('sha256').update(f.name).digest('hex'),source_id:'doc_'+require('crypto').createHash('sha256').update(f.name).digest('hex'),chunk_count:1}})});}throw Error('unexpected')};""" + browser_code + r"""(async()=>{const A={name:'A.txt'},B={name:'B.txt'};assert(typeof changeHandler==='function','BASELINE_RED missing change listener');e['document-files'].files=[A];changeHandler();const p=previewSelectedDocuments();assert(typeof pending==='function','A preview not started');e['document-files'].files=[B];changeHandler();assert(e['document-import-button'].disabled,'Save enabled after selection change');pending();await p;assert(_documentPreviewQueue.length===0,'stale A repopulated queue');mode='immediate';await previewSelectedDocuments();assert(_documentPreviewQueue.length===1&&_documentPreviewQueue[0].file.name==='B.txt','B not pinned');assert(!e['document-import-button'].disabled,'Save not enabled for B');assert(saved.length===0,'chooser cancel mutated storage');await savePreviewedDocuments();assert(JSON.stringify(saved)==='["B.txt"]','wrong saved files '+JSON.stringify(saved));assert(_documentPreviewQueue.length===0,'queue not cleared');console.log('PASS selection fence');})().catch(x=>{console.error(x.message);process.exit(1)});"""
     result = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PASS selection fence" in result.stdout
 
 
-def test_document_save_queue_retains_only_unsaved_current_selection():
+def test_document_save_queue_retains_only_unsaved_current_selection(tmp_path):
     """Run the standalone Node regression against the embedded browser code."""
+    import os
     import shutil
     import subprocess
 
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is required for the embedded browser queue regression")
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
+    html = tmp_path / "dashboard.html"
+    html.write_text(panel.app.test_client().get("/").get_data(as_text=True), encoding="utf-8")
     result = subprocess.run(
         [node, str(_TESTS / "test_document_save_queue.js")],
-        cwd=_ROOT, capture_output=True, text=True, timeout=15, check=False,
+        cwd=_ROOT, env={**os.environ, "ELYSIA_TEST_RENDERED_DASHBOARD": str(html)}, capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PASS save queue recovery" in result.stdout
+
+
+# First-party Save binds to the reviewed upload bytes. Legacy explicit imports
+# can still omit the field; supplied values must never be silently ignored.
+_REVIEWED_FIELD = 'preview_sha256'
+_OTHER_RAW = b'Synthetic private alternate source: the sapphire instrument sits in the coastal archive.'
+
+
+def _reviewed_upload(panel, raw, name='guide.txt', fields=(), *, headers=None):
+    from werkzeug.datastructures import MultiDict
+    return panel.app.test_client().post(
+        '/api/documents', headers=_auth(panel) if headers is None else headers,
+        data=MultiDict([('file', (io.BytesIO(raw), name)), *fields]))
+
+
+@pytest.mark.parametrize('existing', [False, True], ids=['fresh', 'already-indexed'])
+@pytest.mark.parametrize('fault', ['different-bytes', 'empty', 'uppercase', 'short', 'extra-newline',
+                                    'multiple-identical', 'multiple-conflicting', 'file-field'])
+def test_reviewed_upload_refuses_before_import(tmp_path, monkeypatch, existing, fault):
+    from test_conversation_store_containment import snapshot
+    raw = FACT.encode()
+    panel = _panel(_memory(tmp_path / 'memory.json'), config={'contained_startup': True})
+    if existing:
+        assert _reviewed_upload(panel, _OTHER_RAW, 'alternate.txt').status_code == 200
+    p = panel.app.test_client().post('/api/documents/preview', headers=_auth(panel),
+                                    data={'file': (io.BytesIO(raw), 'guide.txt')})
+    assert p.status_code == 200
+    preview = p.get_json()['preview']
+    sha = preview['sha256']
+    assert sha == hashlib.sha256(raw).hexdigest()
+    fields = {
+        'different-bytes': [(_REVIEWED_FIELD, sha)],
+        'empty': [(_REVIEWED_FIELD, '')],
+        'uppercase': [(_REVIEWED_FIELD, sha.upper())],
+        'short': [(_REVIEWED_FIELD, sha[:-1])],
+        'extra-newline': [(_REVIEWED_FIELD, sha + '\n')],
+        'multiple-identical': [(_REVIEWED_FIELD, sha), (_REVIEWED_FIELD, sha)],
+        'multiple-conflicting': [(_REVIEWED_FIELD, sha), (_REVIEWED_FIELD, '0'*64)],
+        'file-field': [(_REVIEWED_FIELD, (io.BytesIO(sha.encode()), 'digest.txt'))],
+    }[fault]
+    before = snapshot(tmp_path)
+    attempts = []
+    actual_import = DocumentLibrary.import_bytes
+    def spy(self, *args, **kwargs):
+        attempts.append(1)
+        return actual_import(self, *args, **kwargs)
+    monkeypatch.setattr(DocumentLibrary, 'import_bytes', spy)
+    # If the wrong bytes were already indexed, even the duplicate worker
+    # would be a violation: the predicate must precede every import path.
+    res = _reviewed_upload(panel, _OTHER_RAW if fault == 'different-bytes' else raw,
+                           'alternate.txt' if fault == 'different-bytes' else 'guide.txt', fields)
+    assert res.status_code == 400, res.get_json()
+    assert res.get_json()['success'] is False and 'document' not in res.get_json()
+    assert sha not in res.get_data(as_text=True)
+    assert _OTHER_RAW.decode() not in res.get_data(as_text=True)
+    assert FACT not in res.get_data(as_text=True)
+    assert not attempts
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize('mode', ['ordinary', 'tagged'])
+def test_reviewed_upload_actual_receipt_restart_and_alias(tmp_path, mode):
+    from test_conversation_store_containment import snapshot
+    path = tmp_path / 'memory.json'
+    panel = _panel(_memory(path), config={'contained_startup': True})
+    raw = _DOC_TEXT.encode() if mode == 'tagged' else FACT.encode()
+    preview = panel.app.test_client().post('/api/documents/preview', headers=_auth(panel),
+                                          data={'file': (io.BytesIO(raw), 'guide.txt')}).get_json()['preview']
+    fields = [(_REVIEWED_FIELD, preview['sha256'])]
+    if mode == 'tagged':
+        fields.append((_DOC_FIELD, json.dumps(_doc_approval(raw))))
+    res = _reviewed_upload(panel, raw, fields=fields)
+    assert res.status_code == 200, res.get_json()
+    receipt = res.get_json()['document']
+    assert receipt['sha256'] == preview['sha256'] == hashlib.sha256(raw).hexdigest()
+    assert receipt['source_id'] == preview['source_id'] == 'doc_' + receipt['sha256']
+    assert receipt['status'] == 'completed' and receipt['duplicate'] is False
+    assert receipt['chunk_count'] == preview['chunk_count'] == 1
+    assert (_DOC_FIELD in receipt) == (mode == 'tagged')
+    if mode == 'tagged':
+        assert receipt[_DOC_FIELD]['raw_sha256'] == preview['sha256']
+    assert (DocumentLibrary(panel._runtime_memory_core()).root / receipt['managed_copy']).read_bytes() == raw
+    reopened = _panel(_memory(path), config={'contained_startup': True})
+    before = snapshot(tmp_path)
+    alias = reopened.app.test_client().post('/api/documents/preview', headers=_auth(reopened),
+                                            data={'file': (io.BytesIO(raw), 'renamed.txt')}).get_json()['preview']
+    assert alias['source_id'] == preview['source_id'] and alias['already_imported'] is True
+    repeated = _reviewed_upload(reopened, raw, 'renamed.txt', [(_REVIEWED_FIELD, alias['sha256'])])
+    assert repeated.status_code == 200, repeated.get_json()
+    replay = repeated.get_json()['document']
+    assert replay == dict(receipt, duplicate=True)
+    assert snapshot(tmp_path) == before
+    assert len(DocumentLibrary(reopened._runtime_memory_core()).receipts()) == 1
+
+
+@pytest.mark.parametrize('variant', ['review-mismatch', 'association-mismatch', 'denied', 'mixed-field'])
+def test_reviewed_upload_preserves_independent_approval_gate(tmp_path, variant):
+    from test_conversation_store_containment import snapshot
+    raw = _DOC_TEXT.encode()
+    panel = _panel(_memory(tmp_path / 'memory.json'), config={'contained_startup': True})
+    approved = _doc_approval(raw)
+    fields = [(_REVIEWED_FIELD, approved['preview_sha256']), (_DOC_FIELD, json.dumps(approved))]
+    if variant == 'review-mismatch':
+        fields[0] = (_REVIEWED_FIELD, '0'*64)
+    elif variant == 'association-mismatch':
+        fields[1] = (_DOC_FIELD, json.dumps(dict(approved, preview_sha256='0'*64)))
+    elif variant == 'mixed-field':
+        fields.append((_REVIEWED_FIELD, (io.BytesIO(b'junk'), 'digest.txt')))
+    before = snapshot(tmp_path)
+    res = _reviewed_upload(panel, raw, fields=fields, headers={} if variant == 'denied' else None)
+    assert res.status_code == (401 if variant == 'denied' else 400), res.get_json()
+    assert not res.get_json()['success']
+    assert 'document' not in res.get_json()
+    assert snapshot(tmp_path) == before
+
+
+def test_reviewed_upload_legacy_absent_field_is_supported(tmp_path):
+    panel = _panel(_memory(tmp_path / 'memory.json'), config={'contained_startup': True})
+    res = _reviewed_upload(panel, FACT.encode())
+    assert res.status_code == 200
+    receipt = res.get_json()['document']
+    assert receipt['status'] == 'completed' and receipt['sha256'] == hashlib.sha256(FACT.encode()).hexdigest()

@@ -2056,6 +2056,14 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window._documentPreviewQueue = [];
         window._documentPreviewGeneration = 0;
+        window.hasDocumentSourceIdentity = function(value) {
+            return value && typeof value === 'object' && !Array.isArray(value) &&
+                typeof value.sha256 === 'string' && value.sha256.length === 64 &&
+                /^[a-f0-9]{64}$/.test(value.sha256) && value.source_id === 'doc_' + value.sha256;
+        };
+        window.validDocumentChunkCount = function(value) {
+            return Number.isSafeInteger(value) && value > 0 && value <= 20000;
+        };
         window.documentAssociationContext = function() {
             var sel = document.getElementById('conversation-select');
             return JSON.stringify([window._activeConversationId || '', (sel && sel.value) || '']);
@@ -2276,14 +2284,15 @@ CONTROL_PANEL_TEMPLATE = """
                         var response = await fetch('/api/documents/preview', {method: 'POST', headers: restrictedUploadHeaders(), body: form});
                         var data = await response.json();
                         if (generation !== window._documentPreviewGeneration) break;
-                        if (!response.ok || !data.success) throw new Error(data.error || ('HTTP ' + response.status));
+                        if (!response.ok || !data || data.success !== true) throw new Error((data && typeof data.error === 'string' && data.error) || ('HTTP ' + response.status));
                         var p = data.preview;
-                        if (!p || typeof p !== 'object' || Array.isArray(p) ||
+                        if (!window.hasDocumentSourceIdentity(p) ||
                             typeof p.filename !== 'string' || !p.filename ||
-                            typeof p.source_id !== 'string' || !p.source_id) {
+                            !window.validDocumentChunkCount(p.chunk_count) ||
+                            !Number.isSafeInteger(p.page_count) || p.page_count < 1) {
                             throw new Error('Invalid document preview response.');
                         }
-                        var item = {file: file, preview: p, generation: generation};
+                        var item = {file: file, preview: p, generation: generation, reviewedSha256: p.sha256, reviewedSourceId: p.source_id};
                         window._documentPreviewQueue.push(item);
                         window.addDocumentAssociationReview(item);
                         status.textContent += ' Ready · ' + p.chunk_count + ' chunks · ' + p.page_count + ' page(s)' + (p.already_imported ? ' · already in memory (reimport will not duplicate)' : '');
@@ -2326,38 +2335,49 @@ CONTROL_PANEL_TEMPLATE = """
                         break;
                     }
                     status.textContent += '\\nSaving ' + item.file.name + ' to durable memory...';
+                    var dispatched = false;
                     try {
+                        if (!window.hasDocumentSourceIdentity(item.preview) ||
+                            item.preview.sha256 !== item.reviewedSha256 ||
+                            item.preview.source_id !== item.reviewedSourceId) {
+                            throw new Error('Preview identity changed. Extract and review again.');
+                        }
                         var form = new FormData(); form.append('file', item.file);
+                        form.append('preview_sha256', item.reviewedSha256);
                         var association = window.documentAssociationFormValue(item);
                         if (association !== null) form.append('approved_document_association_v1', association);
+                        dispatched = true;
                         var response = await fetch('/api/documents', {method: 'POST', headers: restrictedUploadHeaders(), body: form});
                         var data = await response.json();
-                        if (!response.ok || !data.success) throw new Error(data.error || ('HTTP ' + response.status));
-                        if (!data.document || typeof data.document !== 'object' || Array.isArray(data.document) ||
-                            typeof data.document.source_id !== 'string' || !data.document.source_id) {
+                        if (generation !== window._documentPreviewGeneration) break;
+                        if (!response.ok || !data || data.success !== true) throw new Error((data && typeof data.error === 'string' && data.error) || ('HTTP ' + response.status));
+                        var receipt = data.document;
+                        if (!window.hasDocumentSourceIdentity(receipt) ||
+                            receipt.sha256 !== item.reviewedSha256 ||
+                            receipt.source_id !== item.reviewedSourceId ||
+                            receipt.status !== 'completed' || typeof receipt.duplicate !== 'boolean' ||
+                            !window.validDocumentChunkCount(receipt.chunk_count)) {
                             throw new Error('Invalid document save response.');
                         }
-                        if (generation !== window._documentPreviewGeneration) {
-                            // The dispatched import may have committed shared memory.
-                            // Refresh the library, never the new selection's receipt.
-                            window.refreshDocumentLibrary();
-                            break;
-                        }
-                        status.textContent += data.document.duplicate
-                            ? (' Already indexed (' + data.document.source_id + '); no duplicates created.')
-                            : (' Saved · ' + (data.document.chunk_count || 0) + ' chunks'
-                               + (data.document.char_count ? (' · ' + data.document.char_count + ' chars') : '')
-                               + (data.document.elapsed_ms ? (' · ' + data.document.elapsed_ms + ' ms') : '')
-                               + ' · ' + data.document.source_id);
-                        if (generation === window._documentPreviewGeneration) {
-                            var savedIndex = window._documentPreviewQueue.indexOf(item);
-                            if (savedIndex !== -1) window._documentPreviewQueue.splice(savedIndex, 1);
-                            if (item.reviewElement) item.reviewElement.remove();
-                        }
+                        status.textContent += receipt.duplicate
+                            ? (' Already indexed (' + receipt.source_id + '); no duplicates created.')
+                            : (' Saved · ' + receipt.chunk_count + ' chunks'
+                               + (Number.isSafeInteger(receipt.char_count) && receipt.char_count > 0 ? (' · ' + receipt.char_count + ' chars') : '')
+                               + (Number.isFinite(receipt.elapsed_ms) && receipt.elapsed_ms > 0 ? (' · ' + receipt.elapsed_ms + ' ms') : '')
+                               + ' · ' + receipt.source_id);
+                        var savedIndex = window._documentPreviewQueue.indexOf(item);
+                        if (savedIndex !== -1) window._documentPreviewQueue.splice(savedIndex, 1);
+                        if (item.reviewElement) item.reviewElement.remove();
                     } catch (err) {
-                        if (generation === window._documentPreviewGeneration) status.textContent += ' Failed: ' + err.message;
+                        if (generation === window._documentPreviewGeneration) {
+                            status.textContent += dispatched
+                                ? ' Save unconfirmed; the import may already have committed. Retained for retry. ' + err.message
+                                : ' Failed: ' + err.message;
+                        }
+                    } finally {
+                        // Even a malformed or late response may follow a committed shared import.
+                        if (dispatched) window.refreshDocumentLibrary();
                     }
-                    if (generation === window._documentPreviewGeneration) window.refreshDocumentLibrary();
                 }
             } finally {
                 window._documentImportBusy = false;
@@ -5929,9 +5949,8 @@ class UIControlPanel:
             denied = document_request_gate()
             if denied is not None:
                 return denied
-            from project_guardian.document_ingestion import DocumentLibrary, ImportFailure, MAX_BYTES
+            from project_guardian.document_ingestion import DocumentLibrary, ImportFailure, MAX_BYTES, digest
             from werkzeug.exceptions import RequestEntityTooLarge
-            library = DocumentLibrary(self._runtime_memory_core())
             if request.method == 'POST':
                 request.max_content_length = MAX_BYTES + 64 * 1024
                 try:
@@ -5940,7 +5959,16 @@ class UIControlPanel:
                         raise ImportFailure('Choose a file')
                     from project_guardian.document_ingestion import DOCUMENT_ASSOCIATION_FIELD
                     approvals = request.form.getlist(DOCUMENT_ASSOCIATION_FIELD)
+                    import re
+                    reviewed = request.form.getlist('preview_sha256')
+                    if ('preview_sha256' in request.files or
+                            (reviewed and (len(reviewed) != 1 or
+                             re.fullmatch(r'[a-f0-9]{64}', reviewed[0]) is None))):
+                        raise ImportFailure('Invalid reviewed preview digest')
                     raw = upload.stream.read(MAX_BYTES + 1)
+                    if reviewed and digest(raw) != reviewed[0]:
+                        raise ImportFailure('Upload does not match reviewed preview')
+                    library = DocumentLibrary(self._runtime_memory_core())
                     if approvals:
                         if len(approvals) != 1:
                             raise ImportFailure('Exactly one document approval is allowed')
@@ -5961,6 +5989,7 @@ class UIControlPanel:
                 except Exception:
                     logger.error('Document import persistence failure')
                     return jsonify({'success': False, 'error': 'Document persistence failed; no success receipt issued'}), 503
+            library = DocumentLibrary(self._runtime_memory_core())
             rows = library.receipts()
             completed = {r['source_id'] for r in rows if r['status'] == 'completed'}
             events = []

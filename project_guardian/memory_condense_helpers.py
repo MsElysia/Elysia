@@ -29,6 +29,19 @@ _MEMORY_CONDENSE_INSTRUCTIONS = """You are condensing a list of memory entries f
 5. Do not wrap JSON in markdown code fences; respond with raw JSON only."""
 
 
+class _DuplicateJsonKey(ValueError):
+    """Internal signal for structurally ambiguous model output."""
+
+
+def _unique_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    obj: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateJsonKey
+        obj[key] = value
+    return obj
+
+
 def build_memory_condense_prompt_extra(chunk_text: str) -> Dict[str, Any]:
     """
     Fields consumed by unified_chat_completion / elysia_cloud_fallback via prompt_extra.
@@ -66,7 +79,9 @@ def parse_condensed_memory_json(reply: str) -> Tuple[Optional[List[Any]], Option
         return None, "empty_reply"
     text = strip_json_fences(reply.strip())
     try:
-        arr = json.loads(text)
+        arr = json.loads(text, object_pairs_hook=_unique_object_pairs)
+    except _DuplicateJsonKey:
+        return None, "Ambiguous JSON object"
     except json.JSONDecodeError:
         return None, "JSON parse failed"
     if not isinstance(arr, list):

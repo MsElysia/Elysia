@@ -362,10 +362,11 @@ class RestrictedRuntimeAdapter:
             return self._snapshot_fact_rows(records)
 
     @contextmanager
-    def verified_fact_snapshot_guard(self):
-        """Read current fact rows while preventing cooperating primary commits."""
+    def verified_fact_snapshot_guard(self, *, include_entries=False):
+        """Read current fact rows and optionally the same guarded primary entries."""
         with self._lock, self.memory.verified_primary_guard() as (entries, _digest):
-            yield self._snapshot_fact_rows(self._fact_records(entries))
+            rows = self._snapshot_fact_rows(self._fact_records(entries))
+            yield (rows, entries) if include_entries else rows
 
     def _snapshot_fact_rows(self, records):
         return [

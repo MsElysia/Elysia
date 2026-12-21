@@ -8705,7 +8705,9 @@ class UIControlPanel:
             LocalOllama,
             ManualAuthorization,
             build_context_from_adapter,
-            verify_selected_fact_evidence,
+            verify_selected_evidence,
+            selected_document_evidence,
+            verify_selected_document_rows,
             verify_selected_fact_rows,
             verify_history_fact_refs,
             configured_local_model_name,
@@ -9013,7 +9015,7 @@ class UIControlPanel:
                 )
             # Observe the authoritative primary again after inference, against
             # the final fitted evidence, before publishing/persisting the reply.
-            verify_selected_fact_evidence(adapter, result.get("evidence_supplied") or [])
+            verify_selected_evidence(adapter, result.get("evidence_supplied") or [])
             with model.generation_guard():
                 pass
         except ConstraintConflict as exc:
@@ -9066,25 +9068,31 @@ class UIControlPanel:
 
         if store is not None and active_conversation_id:
             selected = result.get("evidence_supplied") or []
-            requires_fact_commit = bool(history_fact_refs or any(
+            documents = selected_document_evidence(selected)
+            requires_evidence_commit = bool(documents or history_fact_refs or any(
                 str(row.get("source_id", "")).startswith("fact_") for row in selected))
             try:
                 store.append_message(active_conversation_id, role="user", content=message,
                                      expected_constraints=expected_constraints)
                 if result.get("answer"):
                     @contextmanager
-                    def fact_commit_guard():
+                    def evidence_commit_guard():
                         # Called *inside* ConversationStore's constraint-checked
                         # append lock. Reuse the existing MemoryCore sidecar and
                         # detached primary view until the assistant is committed.
                         # Do not acquire this lock over inference or user append.
                         with ExitStack() as stack:
                             try:
-                                rows = stack.enter_context(adapter.verified_fact_snapshot_guard())
-                            except Exception as exc:
+                                if documents:
+                                    rows, entries = stack.enter_context(adapter.verified_fact_snapshot_guard(include_entries=True))
+                                else:
+                                    rows = stack.enter_context(adapter.verified_fact_snapshot_guard())
+                            except Exception:
                                 raise ChatBoundaryError(
+                                    "Imported document evidence unavailable at reply commit; retry with current sources."
+                                    if documents else
                                     "Durable fact history unavailable at reply commit; retry with current memory."
-                                ) from exc
+                                ) from None
                             verify_history_fact_refs(lambda: rows, history_fact_refs)
                             if coordination == "facts":
                                 from project_guardian.local_memory_chat import verify_review_fact_rows
@@ -9094,6 +9102,8 @@ class UIControlPanel:
                                 if result.get("kind") == "generated_local_model" and result.get("answer_sources"):
                                     from project_guardian.local_memory_chat import verify_cited_phrase_coverage
                                     verify_cited_phrase_coverage(rows, message, selected, result["answer_sources"])
+                            if documents:
+                                verify_selected_document_rows(adapter, entries, documents)
                             yield
 
                     store.append_message(
@@ -9103,7 +9113,7 @@ class UIControlPanel:
                         content=str(result.get("answer")),
                         source_references=result.get("answer_sources") or [],
                         expected_constraints=expected_constraints,
-                        commit_guard=fact_commit_guard if requires_fact_commit else None,
+                        commit_guard=evidence_commit_guard if requires_evidence_commit else None,
                     )
             except ConstraintConflict as exc:
                 return constraint_conflict(exc)
@@ -9117,7 +9127,7 @@ class UIControlPanel:
             except Exception:
                 logger.error("Could not persist conversation turn")
                 return jsonify({
-                    'success': False, 'reply': None if requires_fact_commit else result.get('answer'),
+                    'success': False, 'reply': None if requires_evidence_commit else result.get('answer'),
                     'error': 'Local reply received, but conversation history could not be saved. Retry after checking local storage.',
                     'conversation_id': active_conversation_id,
                     'conversation_saved': False, 'provider': 'local-ollama',

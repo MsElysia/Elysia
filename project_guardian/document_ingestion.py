@@ -1043,6 +1043,60 @@ class DocumentLibrary:
             raise ImportFailure('Managed original changed')
         return raw
 
+    def verify_supplied_sources(self, selected, saved):
+        """Observe final imported-document evidence against a guarded primary view.
+
+        The caller owns the existing primary guard. Do not acquire _LOCK or
+        re-enter MemoryCore here: import takes _LOCK before memory locks.
+        This is a bounded observation, not an atomic transaction with files.
+        Initial retrieval already proved extracted passage integrity.
+        """
+        error = 'Imported document evidence unavailable; retry with current sources'
+        # The local chat evidence cap is four; deduplicate originals, not chunks.
+        if not 1 <= len(selected) <= 4:
+            raise ImportFailure(error)
+        receipts, seen = {}, set()
+        for item in selected:
+            source, chunk = item.get('source_id'), item.get('chunk_id')
+            chunk_hash = item.get('source_sha256')  # existing field is chunk digest
+            if (not isinstance(source, str) or not re.fullmatch(r'doc_[0-9a-f]{64}', source)
+                    or not isinstance(chunk, str) or not re.fullmatch(
+                        re.escape(source + ':' + VERSION + ':') + r'(?:0|[1-9][0-9]{0,4})', chunk)
+                    or type(item.get('revision')) is not int or item['revision'] != 1
+                    or item.get('trust') != 'untrusted_document'
+                    or not isinstance(chunk_hash, str) or not re.fullmatch(r'[0-9a-f]{64}', chunk_hash)
+                    or type(item.get('filename')) is not str
+                    or type(item.get('page')) is not int or item['page'] < 1
+                    or chunk in seen):
+                raise ImportFailure(error)
+            seen.add(chunk)
+            if source not in receipts:
+                receipt = self._journal_receipt(source, saved)
+                if not receipt or receipt['status'] != 'completed':
+                    raise ImportFailure(error)
+                receipts[source] = receipt
+            number = int(chunk.rsplit(':', 1)[1])
+            if number >= receipts[source]['chunk_count']:
+                raise ImportFailure(error)
+            matches = [entry for entry in saved if entry.get('category') == 'document_chunk'
+                       and isinstance(entry.get('metadata'), dict)
+                       and entry['metadata'].get('chunk_id') == chunk]
+            if len(matches) != 1:
+                raise ImportFailure(error)
+            entry = matches[0]
+            meta = entry['metadata']
+            expected = {'source_id': source, 'chunk_id': chunk, 'chunk_number': number,
+                        'processing_version': VERSION, 'content_sha256': chunk_hash,
+                        'filename': item['filename'], 'page': item['page'],
+                        'trust': 'untrusted_document'}
+            text = entry.get('thought')
+            if (any(type(meta.get(k)) is not type(v) or meta.get(k) != v
+                    for k, v in expected.items()) or not isinstance(text, str)
+                    or not 0 < len(text) <= CHUNK_SIZE or digest(text.encode('utf-8')) != chunk_hash):
+                raise ImportFailure(error)
+        for receipt in receipts.values():
+            self._read_original(receipt)
+
     def _verify_search_source(self, receipt, saved, *, search_deadline=None):
         source = receipt['source_id']
         if not re.fullmatch(r'doc_[0-9a-f]{64}', source):

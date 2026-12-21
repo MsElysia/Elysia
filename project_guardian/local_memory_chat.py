@@ -523,6 +523,41 @@ def verify_selected_fact_evidence(adapter: Any, evidence: Sequence[Mapping[str, 
     verify_selected_fact_rows(_verified_fact_rows(adapter), evidence)
 
 
+def selected_document_evidence(evidence):
+    """Only supplied imported documents, not authorized folder-search results."""
+    return [row for row in evidence if row.get("trust") == "untrusted_document"
+            or (isinstance(row.get("source_id"), str) and row["source_id"].startswith("doc_"))]
+
+
+def verify_selected_document_rows(adapter, entries, documents):
+    """Reuse the existing managed-source admission without a second lock or extraction."""
+    from project_guardian.document_ingestion import DocumentLibrary
+    try:
+        DocumentLibrary(adapter.memory).verify_supplied_sources(documents, entries)
+    except Exception:
+        raise ChatBoundaryError(
+            "Imported document evidence unavailable; retry with current sources."
+        ) from None
+
+
+def verify_selected_evidence(adapter, evidence):
+    """Observe final supplied facts/documents together when documents are present."""
+    documents = selected_document_evidence(evidence)
+    if not documents:
+        verify_selected_fact_evidence(adapter, evidence)
+        return
+    try:
+        with adapter.verified_fact_snapshot_guard(include_entries=True) as (rows, entries):
+            verify_selected_fact_rows(rows, evidence)
+            verify_selected_document_rows(adapter, entries, documents)
+    except ChatBoundaryError:
+        raise
+    except Exception:
+        raise ChatBoundaryError(
+            "Imported document evidence unavailable; retry with current sources."
+        ) from None
+
+
 def verify_selected_fact_rows(rows, evidence):
     """Check selected identities against an already coordinated primary view."""
     current = {row["fact_id"]: row for row in rows}

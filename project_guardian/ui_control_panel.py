@@ -5958,6 +5958,10 @@ class UIControlPanel:
                     if upload is None:
                         raise ImportFailure('Choose a file')
                     from project_guardian.document_ingestion import DOCUMENT_ASSOCIATION_FIELD
+                    # Approval is a form value, never a file part. Check both
+                    # namespaces so a malformed tagged upload cannot become untagged.
+                    if DOCUMENT_ASSOCIATION_FIELD in request.files:
+                        raise ImportFailure('Invalid document approval field')
                     approvals = request.form.getlist(DOCUMENT_ASSOCIATION_FIELD)
                     import re
                     reviewed = request.form.getlist('preview_sha256')

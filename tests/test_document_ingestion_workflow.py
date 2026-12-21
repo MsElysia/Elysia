@@ -1048,3 +1048,152 @@ def test_reviewed_upload_legacy_absent_field_is_supported(tmp_path):
     assert res.status_code == 200
     receipt = res.get_json()['document']
     assert receipt['status'] == 'completed' and receipt['sha256'] == hashlib.sha256(FACT.encode()).hexdigest()
+
+
+@pytest.mark.parametrize('reviewed', [True, False], ids=['reviewed', 'legacy'])
+@pytest.mark.parametrize('shape', ['file-only', 'empty-filename', 'mixed-form-file',
+                                   'multiple-files', 'empty-file'])
+def test_approval_file_parts_refused_before_runtime_and_restart_retry(tmp_path, monkeypatch, reviewed, shape):
+    """A multipart file cannot be accepted as, or silently replace, explicit approval."""
+    from test_conversation_store_containment import snapshot
+    path = tmp_path / 'memory.json'
+    panel = _panel(_memory(path), config={'contained_startup': True})
+    raw = _DOC_TEXT.encode()
+    preview = panel.app.test_client().post('/api/documents/preview', headers=_auth(panel),
+                                          data={'file': (io.BytesIO(raw), 'decision.txt')})
+    assert preview.status_code == 200
+    reviewed_sha = preview.get_json()['preview']['sha256']
+    approval = json.dumps(_doc_approval(raw))
+    fields = [(_REVIEWED_FIELD, reviewed_sha)] if reviewed else []
+    def file_part(filename='synthetic-private-approval.json', content=approval.encode()):
+        return (_DOC_FIELD, (io.BytesIO(content), filename))
+    if shape == 'file-only':
+        fields.append(file_part())
+    elif shape == 'empty-filename':
+        fields.append(file_part(''))
+    elif shape == 'mixed-form-file':
+        fields.extend([(_DOC_FIELD, approval), file_part()])
+    elif shape == 'multiple-files':
+        fields.extend([file_part(), file_part('')])
+    else:
+        fields.append(file_part(content=b''))
+    before = snapshot(tmp_path)
+    calls = []
+    def observed(label, fn):
+        def invoke(*args, **kwargs):
+            calls.append(label)
+            return fn(*args, **kwargs)
+        return invoke
+    with monkeypatch.context() as m:
+        m.setattr(panel, '_runtime_memory_core', observed('runtime', panel._runtime_memory_core))
+        for method in ('__init__', 'import_bytes', '_extract_upload'):
+            m.setattr(DocumentLibrary, method, observed(method, getattr(DocumentLibrary, method)))
+        response = _reviewed_upload(panel, raw, 'decision.txt', fields)
+    assert response.status_code == 400, response.get_json()
+    assert response.get_json() == {'success': False, 'error': 'Invalid document approval field'}
+    for secret in (reviewed_sha, approval, _DOC_TEXT, 'synthetic-private-approval.json', str(path)):
+        assert secret not in response.get_data(as_text=True)
+    assert not calls
+    assert snapshot(tmp_path) == before
+    reopened = _panel(_memory(path), config={'contained_startup': True})
+    library = DocumentLibrary(reopened._runtime_memory_core())
+    assert not library.receipts()
+    assert not list(library.root.glob('doc_*'))
+    _assert_both_queries_empty(reopened)
+    proper = [(_DOC_FIELD, approval)]
+    if reviewed:
+        proper.append((_REVIEWED_FIELD, reviewed_sha))
+    success = _reviewed_upload(reopened, raw, 'decision.txt', proper)
+    assert success.status_code == 200, success.get_json()
+    receipt = success.get_json()['document']
+    _assert_approved_receipt(receipt, raw)
+    restored = _panel(_memory(path), config={'contained_startup': True})
+    restored_library = DocumentLibrary(restored._runtime_memory_core())
+    assert len(restored_library.receipts()) == 1
+    persisted = restored_library.receipts()[0]
+    assert persisted[_DOC_FIELD] == receipt[_DOC_FIELD]
+    assert (restored_library.root / persisted['managed_copy']).read_bytes() == raw
+    stable = snapshot(tmp_path)
+    duplicate_tag = _reviewed_upload(restored, raw, 'decision.txt', proper)
+    assert duplicate_tag.status_code == 400
+    assert snapshot(tmp_path) == stable
+
+
+@pytest.mark.parametrize('fault', ['nul', 'space', 'non-ascii', 'mixed-file-form', 'csv-newline'])
+def test_reviewed_digest_additional_multipart_refusals(tmp_path, monkeypatch, fault):
+    from test_conversation_store_containment import snapshot
+    panel = _panel(_memory(tmp_path / 'memory.json'), config={'contained_startup': True})
+    raw = b'item,location\r\ncompass,Lumenport observatory\r\n'
+    preview = panel.app.test_client().post('/api/documents/preview', headers=_auth(panel),
+                                          data={'file': (io.BytesIO(raw), 'source.csv')})
+    assert preview.status_code == 200
+    sha = preview.get_json()['preview']['sha256']
+    assert sha == hashlib.sha256(raw).hexdigest()
+    values = {'nul': sha + '\x00', 'space': ' ' + sha, 'non-ascii': 'é' + sha[1:],
+              'mixed-file-form': sha, 'csv-newline': sha}
+    fields = [(_REVIEWED_FIELD, values[fault])]
+    if fault == 'mixed-file-form':
+        fields.append((_REVIEWED_FIELD, (io.BytesIO(sha.encode()), 'digest.txt')))
+    before = snapshot(tmp_path)
+    calls = []
+    def spy(self, *args, **kwargs):
+        calls.append(1)
+        raise AssertionError('must not reach importer')
+    monkeypatch.setattr(DocumentLibrary, 'import_bytes', spy)
+    response = _reviewed_upload(panel, raw.replace(b'\r\n', b'\n') if fault == 'csv-newline' else raw,
+                                'source.csv', fields)
+    assert response.status_code == 400, response.get_json()
+    assert not response.get_json()['success'] and 'document' not in response.get_json()
+    assert sha not in response.get_data(as_text=True)
+    assert not calls and snapshot(tmp_path) == before
+
+
+def test_reviewed_csv_exact_bytes_and_duplicate_after_restart(tmp_path):
+    from test_conversation_store_containment import snapshot
+    path = tmp_path / 'memory.json'
+    raw = b'item,location\r\ncompass,Lumenport observatory\r\n'
+    panel = _panel(_memory(path), config={'contained_startup': True})
+    preview = panel.app.test_client().post('/api/documents/preview', headers=_auth(panel),
+                                          data={'file': (io.BytesIO(raw), 'source.csv')}).get_json()['preview']
+    fields = [(_REVIEWED_FIELD, preview['sha256'])]
+    response = _reviewed_upload(panel, raw, 'source.csv', fields)
+    assert response.status_code == 200
+    receipt = response.get_json()['document']
+    assert receipt['sha256'] == hashlib.sha256(raw).hexdigest() == preview['sha256']
+    assert receipt['source_id'] == preview['source_id'] and receipt['status'] == 'completed'
+    reopened = _panel(_memory(path), config={'contained_startup': True})
+    library = DocumentLibrary(reopened._runtime_memory_core())
+    assert (library.root / receipt['managed_copy']).read_bytes() == raw
+    stable = snapshot(tmp_path)
+    assert _reviewed_upload(reopened, raw.replace(b'\r\n', b'\n'), 'source.csv', fields).status_code == 400
+    alias = _reviewed_upload(reopened, raw, 'alias.csv', fields)
+    assert alias.status_code == 200 and alias.get_json()['document'] == dict(receipt, duplicate=True)
+    assert snapshot(tmp_path) == stable and len(library.receipts()) == 1
+
+
+@pytest.mark.parametrize('variant', ['unauthorized-file', 'malformed-form', 'duplicate-form'])
+def test_association_transport_refusal_controls(tmp_path, monkeypatch, variant):
+    from test_conversation_store_containment import snapshot
+    panel = _panel(_memory(tmp_path / 'memory.json'), config={'contained_startup': True})
+    raw = _DOC_TEXT.encode()
+    approval = json.dumps(_doc_approval(raw))
+    fields = [(_REVIEWED_FIELD, hashlib.sha256(raw).hexdigest())]
+    if variant == 'unauthorized-file':
+        fields.append((_DOC_FIELD, (io.BytesIO(approval.encode()), 'approval.json')))
+    elif variant == 'malformed-form':
+        fields.append((_DOC_FIELD, '{not JSON'))
+    else:
+        fields.extend([(_DOC_FIELD, approval), (_DOC_FIELD, approval)])
+    before = snapshot(tmp_path)
+    calls = []
+    def spy(*args, **kwargs):
+        calls.append(1)
+        raise AssertionError('must not reach importer')
+    monkeypatch.setattr(DocumentLibrary, 'import_bytes', spy)
+    if variant == 'unauthorized-file':
+        monkeypatch.setattr(panel, '_runtime_memory_core', spy)
+    response = _reviewed_upload(panel, raw, fields=fields,
+                                headers={} if variant == 'unauthorized-file' else None)
+    assert response.status_code == (401 if variant == 'unauthorized-file' else 400)
+    assert not response.get_json()['success'] and 'document' not in response.get_json()
+    assert not calls and snapshot(tmp_path) == before

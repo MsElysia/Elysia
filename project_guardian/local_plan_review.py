@@ -1,11 +1,15 @@
-"""Two advisory passes over one local plan. No execution or memory writes."""
+"""Local or manually exchanged reviews of one plan. No execution or memory writes."""
 from __future__ import annotations
 
+import hashlib
 import json
+import secrets
+import threading
 
 from contextlib import nullcontext
+from time import monotonic
 
-from .local_memory_chat import ChatBoundaryError, LocalOllama, _unique_json_object
+from .local_memory_chat import ChatBoundaryError, LocalOllama, _unique_json_object, canonical
 from .prompts.plan_review import CHECKS, REASONS, _drafts_for_shape, _plan_shape
 
 
@@ -50,6 +54,104 @@ def _advice(role, raw, shape):
 
 class PlanReviewStale(ChatBoundaryError):
     """Task ownership changed or could not be re-established."""
+
+
+def _review_snapshot(record, checkpoint):
+    """Only a typed digest of the admitted local snapshot is retained."""
+    from .conversation_continuity import ConversationStore, checked_constraints, checked_conversation_id
+
+    try:
+        cid = checked_conversation_id(record["conversation_id"])
+        revision = record["checkpoint_revision"]
+        if (type(revision) is not int or revision < 0 or (revision == 0) != (checkpoint is None)
+                or type(record["objective"]) is not str or type(record["constraints"]) is not list
+                or type(record["completion_condition"]) is not str):
+            raise ValueError
+        if checkpoint is not None:
+            ConversationStore._admit_checkpoint(checkpoint, cid)
+            if type(checkpoint["revision"]) is not int or checkpoint["revision"] != revision:
+                raise ValueError
+        constraints = checked_constraints(record["constraints"])
+        packed = json.dumps([record, checkpoint], sort_keys=True, allow_nan=False)
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise PlanReviewStale("task state unavailable") from None
+    return cid, hashlib.sha256(packed.encode()).digest(), constraints
+
+
+def _offline_advice(role, reply, ticket, shape):
+    try:
+        if type(reply) is not str or len(reply) > 768 or len(reply.encode()) > 768:
+            raise ValueError
+        data = json.loads(reply, object_pairs_hook=_unique_json_object)
+        if (type(data) is not dict or set(data) != {"request_id", "advice"}
+                or data["request_id"] != ticket):
+            raise ValueError
+        return _advice(role, canonical(data["advice"]), shape)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid offline review reply") from None
+
+
+class OfflinePlanExchange:
+    """One pending pair per conversation, local to this process and panel.
+
+    The caller holds the existing store lock across observation and submission.
+    Random IDs correlate replies, without proving who wrote them. Never send
+    the local batch ID, snapshot digest or one reviewer's view to the other.
+    """
+
+    def __init__(self):
+        self._pending = {}
+        self._lock = threading.Lock()
+
+    def prepare(self, proposal, validated, record, checkpoint):
+        cid, snapshot, constraints = _review_snapshot(record, checkpoint)
+        shape = _plan_shape(proposal, validated)
+        drafts = _drafts_for_shape(shape)
+        with self._lock:
+            self._pending.pop(cid, None)
+            if not drafts:
+                return None
+            if (type(proposal.get("objective")) is not str
+                    or proposal["objective"].strip() != validated.get("objective")
+                    or validated.get("objective") != record["objective"].strip()
+                    or validated.get("constraints") != constraints):
+                raise PlanReviewStale("plan does not match current task")
+            batch = secrets.token_hex(16)
+            tickets, prompts = {}, {}
+            for role, fields in (("sequencing", ("step", "reason")),
+                                 ("verification", ("operation", "check"))):
+                tickets[role] = secrets.token_hex(16)
+                example = canonical({"request_id": tickets[role], "advice": {
+                    "decision": "defer", fields[0]: None, fields[1]: None}})
+                prompts[role] = (drafts[role]["text"] +
+                    "\n\nOffline response format: wrap the three fields above inside advice. "
+                    "Return only one JSON object. Echo request_id exactly. Example for defer:\n" + example)
+                if len(prompts[role].encode()) > 4096:
+                    return None
+            now = monotonic()
+            self._pending = {key: entry for key, entry in self._pending.items() if entry[0] > now}
+            if len(self._pending) >= 32:
+                del self._pending[next(iter(self._pending))]
+            self._pending[cid] = (now + 900, batch, snapshot, tickets, shape)
+            return dict(prompts, batch_id=batch)
+
+    def receive(self, batch_id, sequencing, verification, record, checkpoint):
+        if type(batch_id) is not str or len(batch_id) != 32:
+            raise ValueError("invalid offline review batch")
+        cid, snapshot, _ = _review_snapshot(record, checkpoint)
+        with self._lock:
+            entry = self._pending.get(cid)
+            if entry is None or batch_id != entry[1]:
+                raise PlanReviewStale("offline review unavailable")
+            expires, _, expected, tickets, shape = entry
+            if expires <= monotonic() or expected != snapshot:
+                del self._pending[cid]
+                raise PlanReviewStale("offline review expired or task changed")
+            # No partial result. A malformed paste can be corrected in this batch.
+            pair = {role: _offline_advice(role, text, tickets[role], shape)
+                    for role, text in (("sequencing", sequencing), ("verification", verification))}
+            del self._pending[cid]
+            return pair
 
 
 def _ask(role, model, drafts, shape, guard, attempts):

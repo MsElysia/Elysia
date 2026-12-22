@@ -651,6 +651,18 @@ CONTROL_PANEL_TEMPLATE = """
                                     </div>
                                     <div style="margin-bottom: 8px;">
                                         <button type="button" id="plan-review-preview-run" onclick="proposeCapabilityPlan(false, true)">Preview review prompts (no extra calls)</button>
+                                        {% if contained_dashboard and restricted_identity and restricted_token %}
+                                        <button type="button" id="plan-offline-run" onclick="proposeCapabilityPlan(false, true, true)">Prepare two offline reviews</button>
+                                        <div id="plan-offline-box" hidden>
+                                            <p>Inspect each question before sharing it yourself. Even the order of operations can reveal your project. Each reviewer gets a different question. Nothing is sent automatically.</p>
+                                            <label>Question for the sequencing reviewer<textarea readonly rows="5" id="offline-sequencing" style="width:100%"></textarea></label>
+                                            <label>Sequencing reply<textarea rows="2" autocomplete="off" id="answer-sequencing" style="width:100%"></textarea></label>
+                                            <label>Question for the verification reviewer<textarea readonly rows="5" id="offline-verification" style="width:100%"></textarea></label>
+                                            <label>Verification reply<textarea rows="2" autocomplete="off" id="answer-verification" style="width:100%"></textarea></label>
+                                            <button type="button" id="plan-offline-check" onclick="checkOfflineReviews()">Check both replies locally</button>
+                                            <p id="plan-offline-result" role="status" style="white-space:pre-wrap;"></p>
+                                        </div>
+                                        {% endif %}
                                         <button type="button" id="plan-review-run" onclick="proposeCapabilityPlan(true, true)">Propose and review locally</button>
                                         <label for="plan-review-checker">Checker</label>
                                         <select id="plan-review-checker"><option value="">Configured planner (same model)</option></select>
@@ -3760,6 +3772,18 @@ CONTROL_PANEL_TEMPLATE = """
         window._clearPlanReview = function(keepChecker) {
             ++window._checkerRequestGeneration;
             window._reviewRequest = null;
+            window._offlineBatch = null;
+            const offline = document.getElementById('plan-offline-box');
+            if (offline) {
+                offline.hidden = true;
+                ['offline-sequencing', 'offline-verification', 'answer-sequencing', 'answer-verification'].forEach(function(id) {
+                    document.getElementById(id).value = '';
+                });
+                document.getElementById('plan-offline-result').textContent = '';
+                document.getElementById('plan-offline-check').disabled = false;
+                document.getElementById('answer-sequencing').readOnly = false;
+                document.getElementById('answer-verification').readOnly = false;
+            }
             var preview = document.getElementById('plan-review-preview');
             if (preview) { preview.hidden = true; preview.open = false; }
             ['plan-order-prompt', 'plan-check-prompt'].forEach(function(id) {
@@ -3768,7 +3792,7 @@ CONTROL_PANEL_TEMPLATE = """
             });
             var result = document.getElementById('plan-review-result');
             if (result) result.textContent = '';
-            ['plan-review-run', 'plan-review-preview-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+            ['plan-review-run', 'plan-review-preview-run', 'plan-offline-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                 var el = document.getElementById(id);
                 if (el) el.disabled = false;
             });
@@ -3818,6 +3842,15 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window._displayPlanReview = function(data) {
             var result = document.getElementById('plan-review-result');
+            const batch = data.offline_review;
+            const box = document.getElementById('plan-offline-box');
+            if (box && batch && window._planIsCurrent(window._planOwner)) {
+                window._offlineBatch = batch.batch_id;
+                document.getElementById('offline-sequencing').value = batch.sequencing;
+                document.getElementById('offline-verification').value = batch.verification;
+                document.getElementById('plan-offline-result').textContent = 'Use both replies within 15 minutes. Advice cannot run steps.';
+                box.hidden = false;
+            }
             var preview = document.getElementById('plan-review-preview');
             var drafts = data.review_previews;
             if (preview && drafts && drafts.sequencing && drafts.verification) {
@@ -3876,7 +3909,53 @@ CONTROL_PANEL_TEMPLATE = """
             window._planStatus('Selected step ' + (window._selectedPlanStepId || 'none') + ' for evaluate/replan.');
         };
 
-        window.proposeCapabilityPlan = function(runReview, previewReview) {
+        window.checkOfflineReviews = async function() {
+            const owner = window._planOwner, batch = window._offlineBatch;
+            const button = document.getElementById('plan-offline-check');
+            if (!batch || !button || button.disabled || !window._planIsCurrent(owner)) return;
+            const result = document.getElementById('plan-offline-result');
+            const first = document.getElementById('answer-sequencing');
+            const second = document.getElementById('answer-verification');
+            const current = () => window._offlineBatch === batch && window._planIsCurrent(owner);
+            const body = {batch_id: batch, conversation_id: owner.id,
+                sequencing: first.value, verification: second.value};
+            if (!body.sequencing.trim() || !body.verification.trim()) {
+                result.textContent = 'Paste both JSON replies first.';
+                return;
+            }
+            button.disabled = true;
+            first.readOnly = second.readOnly = true;
+            result.textContent = 'Checking both replies on this device…';
+            try {
+                const response = await containedWorkflowFetch('/api/composition/receive-reviews', {
+                    method:'POST', body:JSON.stringify(body), redirect:'error'
+                });
+                const data = await response.json();
+                if (!current()) return;
+                if (response.status === 409) {
+                    result.textContent = 'This review expired or the task changed. Prepare fresh questions.';
+                    return;
+                }
+                if (!response.ok || !data.success) {
+                    button.disabled = false;
+                    result.textContent = 'Replies did not match these questions. Check both JSON answers.';
+                    return;
+                }
+                const lines = ['Advisory only. No steps approved or executed.'];
+                ['sequencing', 'verification'].forEach(function(role) {
+                    lines.push((role === 'sequencing' ? 'Order' : 'Evidence') + ' · ' +
+                        (data.advice[role].advice || 'Reviewer deferred.'));
+                });
+                first.value = second.value = '';
+                result.textContent = lines.join('\\n');
+            } catch (_) {
+                if (current()) result.textContent = 'Review unavailable. Prepare fresh questions.';
+            } finally {
+                if (current()) first.readOnly = second.readOnly = button.disabled;
+            }
+        };
+
+        window.proposeCapabilityPlan = function(runReview, previewReview, offlineReview) {
             if (window._reviewRequest) return;
             var checker = (document.getElementById('plan-review-checker') || {}).value;
             var goalEl = document.getElementById('plan-goal-input');
@@ -3906,6 +3985,13 @@ CONTROL_PANEL_TEMPLATE = """
                 return;
             }
             var body = {goal: goal};
+            if (offlineReview === true) {
+                if (!owner.id) {
+                    window._planStatus('Resume a saved conversation before preparing offline reviews.');
+                    return;
+                }
+                body.prepare_offline_review = true;
+            }
             if (owner.id) {
                 body.conversation_id = owner.id;
                 body.constraints = snapshot.constraints || [];
@@ -3920,7 +4006,7 @@ CONTROL_PANEL_TEMPLATE = """
             }
             if (runReview === true || previewReview === true) {
                 window._reviewRequest = owner;
-                ['plan-review-run', 'plan-review-preview-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                ['plan-review-run', 'plan-review-preview-run', 'plan-offline-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                     var el = document.getElementById(id);
                     if (el) el.disabled = true;
                 });
@@ -3986,7 +4072,7 @@ CONTROL_PANEL_TEMPLATE = """
                 .finally(function() {
                     if (window._reviewRequest !== owner) return;
                     window._reviewRequest = null;
-                    ['plan-review-run', 'plan-review-preview-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                    ['plan-review-run', 'plan-review-preview-run', 'plan-offline-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                         var el = document.getElementById(id);
                         if (el) el.disabled = false;
                     });
@@ -5596,6 +5682,7 @@ class UIControlPanel:
         self.app = Flask(__name__)
         self.socketio = SocketIO(self.app, cors_allowed_origins=None if self._contained_startup_active() else "*")
         self._restricted_lock = threading.Lock()
+        self._offline_plan_exchange = None
         self._restricted_runtime_adapter = None
         self._restricted_memory = None
         self._dashboard_operator_token_value = None
@@ -6667,10 +6754,11 @@ class UIControlPanel:
             from project_guardian.local_plan_review import PlanReviewStale, review_local_plan
             from project_guardian.prompts.plan_review import plan_review_previews
 
-            review_flags = ("run_local_reviews", "preview_review_prompts")
+            review_flags = ("run_local_reviews", "preview_review_prompts", "prepare_offline_review")
             checker = data.get("checker_model")
             run_review = data.get("run_local_reviews") is True
             preview_review = data.get("preview_review_prompts") is True
+            offline = data.get("prepare_offline_review") is True
             opted_in = run_review or preview_review
             attempts = []
             planner = None
@@ -6691,6 +6779,8 @@ class UIControlPanel:
                                 planner_calls=planner_calls())
                 return jsonify(body), 409
 
+            if offline and (not preview_review or run_review or not data.get("conversation_id")):
+                return rejected("invalid_plan_review_options")
             if opted_in and (type(data.get("goal")) is not str
                     or ("conversation_id" in data and (
                         type(data["conversation_id"]) is not str or not data["conversation_id"]))):
@@ -6943,6 +7033,16 @@ class UIControlPanel:
                     result.update(review_local_plan(proposed, validated, model_name, checker or model_name,
                                                     guard=task_guard, attempts=attempts))
                     result.update(review_status=result["local_review"]["status"], review_calls=len(attempts))
+                elif offline:
+                    from project_guardian.local_plan_review import OfflinePlanExchange
+                    with self._restricted_lock:
+                        if self._offline_plan_exchange is None:
+                            self._offline_plan_exchange = OfflinePlanExchange()
+                    with task_guard():
+                        batch = self._offline_plan_exchange.prepare(proposed, validated, record, checkpoint)
+                        result.update(offline_review=batch, review_calls=0, planner_calls=planner_calls(),
+                                      review_status="offline" if batch else "unsupported")
+                        return jsonify(result)
                 elif preview_review:
                     drafts = plan_review_previews(proposed, validated)
                     result.update(review_previews=drafts, review_status="preview" if drafts else "unsupported",
@@ -6953,6 +7053,42 @@ class UIControlPanel:
                     return jsonify(result)
             except PlanReviewStale:
                 return stale()
+
+        @self.app.route('/api/composition/receive-reviews', methods=['POST'])
+        def receive_offline_reviews():
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
+            from project_guardian.conversation_continuity import checked_conversation_id
+            from project_guardian.local_plan_review import PlanReviewStale
+
+            def refuse(status):
+                return jsonify(success=False, authorization_granted=False, executed=False,
+                               error="review_unavailable" if status == 409 else "invalid_review"), status
+
+            try:
+                body = owner_json()
+                if (set(body) != {"batch_id", "conversation_id", "sequencing", "verification"}
+                        or any(type(v) is not str for v in body.values())):
+                    return refuse(400)
+                cid = checked_conversation_id(body["conversation_id"])
+                exchange = self._offline_plan_exchange
+                if exchange is None:
+                    return refuse(409)
+                store = self._conversation_store()
+                with store._lock:
+                    try:
+                        record, checkpoint = store._observe_plan_review_unlocked(cid)
+                    except (ValueError, OSError, RecursionError, TypeError):
+                        return refuse(409)
+                    advice = exchange.receive(body["batch_id"], body["sequencing"],
+                                              body["verification"], record, checkpoint)
+                    return jsonify(success=True, advice=advice, authorization_granted=False,
+                                   executed=False), 200, {"Cache-Control": "private, no-store"}
+            except PlanReviewStale:
+                return refuse(409)
+            except (ValueError, RecursionError):
+                return refuse(400)
 
         @self.app.route('/api/composition/evaluate-step', methods=['POST'])
         def api_composition_evaluate_step():

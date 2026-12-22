@@ -761,15 +761,15 @@ CONTROL_PANEL_TEMPLATE = """
                 <div class="card">
                     <h2>Security Status</h2>
                     <div class="metric">
-                        <span class="metric-label">Recent Violations:</span>
+                        <span class="metric-label">{% if contained_dashboard %}Violations (last 100 retained audit records):{% else %}Recent Violations:{% endif %}</span>
                         <span class="metric-value" id="violations">-</span>
                     </div>
                     <div class="metric">
-                        <span class="metric-label">Pending Reviews:</span>
+                        <span class="metric-label">{% if contained_dashboard %}Pending Reviews (stored state):{% else %}Pending Reviews:{% endif %}</span>
                         <span class="metric-value" id="pending-reviews">-</span>
                     </div>
                     <div class="metric">
-                        <span class="metric-label">Policy Loaded:</span>
+                        <span class="metric-label">{% if contained_dashboard %}Policy Rules Loaded (in memory):{% else %}Policy Loaded:{% endif %}</span>
                         <span class="metric-value" id="policy-loaded">-</span>
                     </div>
                 </div>
@@ -1427,9 +1427,7 @@ CONTROL_PANEL_TEMPLATE = """
                 (!data.system.running || data.system.initialized) &&
                 (!data.loop.running || data.system.running) &&
                 object(data.memory) && numbers(data.memory, ['total_entries', 'total_memories']) &&
-                booleans(data.memory, ['vector_memory_enabled', 'vector_enabled']) &&
-                object(data.security) && numbers(data.security, ['recent_violations', 'pending_reviews']) &&
-                booleans(data.security, ['policy_loaded']);
+                booleans(data.memory, ['vector_memory_enabled', 'vector_enabled']);
         }
 
         function showContainedStatusUnavailable() {
@@ -1734,7 +1732,23 @@ CONTROL_PANEL_TEMPLATE = """
                 }
             }
             
-            if (data.security) {
+            if (CONTAINED_DASHBOARD) {
+                // Optional security metrics are independently admitted. A bad
+                // field must not erase unrelated valid lifecycle/count evidence.
+                const raw = data.security;
+                const security = raw && typeof raw === 'object' && !Array.isArray(raw) &&
+                    !('error' in raw) && (!('timeout' in raw) || raw.timeout === false) &&
+                    ['ok', 'success'].every(key => !(key in raw) || raw[key] === true) ? raw : {};
+                const count = (value, cap) =>
+                    Number.isSafeInteger(value) && value >= 0 && value <= cap ? value : 'Unknown';
+                const violationsEl = document.getElementById('violations');
+                if (violationsEl) violationsEl.textContent = count(security.recent_violations, 100);
+                const pendingReviewsEl = document.getElementById('pending-reviews');
+                if (pendingReviewsEl) pendingReviewsEl.textContent = count(security.pending_reviews, 10000);
+                const policyLoadedEl = document.getElementById('policy-loaded');
+                if (policyLoadedEl) policyLoadedEl.textContent = typeof security.policy_loaded === 'boolean' ?
+                    (security.policy_loaded ? 'Yes' : 'No') : 'Unknown';
+            } else if (data.security) {
                 const violationsEl = document.getElementById('violations');
                 if (violationsEl) {
                     violationsEl.textContent = data.security.recent_violations || 0;
@@ -5655,7 +5669,7 @@ class UIControlPanel:
                         "loop": {"running": None if contained else False, "paused": None if contained else False,
                                  "queue_size": 0},
                         "memory": {"total_entries": 0, "total_memories": 0},
-                        "security": {"policy_loaded": False, "recent_violations": 0, "pending_reviews": 0},
+                        "security": {} if contained else {"policy_loaded": False, "recent_violations": 0, "pending_reviews": 0},
                         "trust": {"components": 0, "average_trust": 0},
                         "timestamp": datetime.now().isoformat()
                     }), 200
@@ -5886,7 +5900,27 @@ class UIControlPanel:
                 
                 # Get security status (quick check)
                 security_status = {}
-                if hasattr(self.orchestrator, 'safety') and self.orchestrator.safety:
+                if contained:
+                    # Only bounded, non-mutating in-memory aggregates; no raw
+                    # audit/review records or implicit load/expiry operations.
+                    for source, method, field, cap in (
+                        ("trust_audit", "get_dashboard_violation_count", "recent_violations", 100),
+                        ("trust_escalation", "get_dashboard_pending_count", "pending_reviews", 10000),
+                        ("trust_policy", "get_dashboard_policy_loaded", "policy_loaded", None),
+                    ):
+                        try:
+                            component = getattr(self.orchestrator, source, None)
+                            if component is None:
+                                continue
+                            value = getattr(component, method)()
+                            if (type(value) is bool if cap is None else
+                                    type(value) is int and 0 <= value <= cap):
+                                security_status[field] = value
+                        except Exception:
+                            # A missing/failed optional source is unknown.
+                            # Do not log private record or exception details.
+                            pass
+                elif hasattr(self.orchestrator, 'safety') and self.orchestrator.safety:
                     security_status["policy_loaded"] = True
                     security_status["recent_violations"] = 0
                     security_status["pending_reviews"] = 0
@@ -5928,7 +5962,7 @@ class UIControlPanel:
                         "queue_size": 0
                     },
                     "memory": {"total_entries": 0, "total_memories": 0},
-                    "security": {"policy_loaded": False, "recent_violations": 0, "pending_reviews": 0},
+                    "security": {} if contained else {"policy_loaded": False, "recent_violations": 0, "pending_reviews": 0},
                     "trust": {"components": 0, "average_trust": 0},
                     "timestamp": datetime.now().isoformat()
                 }), 200

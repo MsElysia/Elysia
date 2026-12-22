@@ -272,6 +272,14 @@ const renderCalls = () => vm.runInContext('statusRenderCalls', context);
 window.refreshDocumentLibrary = () => {};
 window.refreshConversations = () => {};
 async function main() {
+    if (scenario === 'legacy-security') {
+        context.legacySnapshot = status;
+        vm.runInContext('updateDashboard(legacySnapshot)', context);
+        assert.equal(element('violations').textContent, 0);
+        assert.equal(element('pending-reviews').textContent, 0);
+        assert.equal(element('policy-loaded').textContent, 'Yes');
+        return;
+    }
     if (scenario === 'legacy-count') {
         context.legacySnapshot = status;
         vm.runInContext('updateDashboard(legacySnapshot)', context);
@@ -313,6 +321,17 @@ async function main() {
     if (scenario === 'startup') neutral();
     await advance(100);
     assert.equal(requests.length, 1);
+    if (scenario === 'security-sequence') {
+        for (let i = 0; i < snapshots.length; i++) {
+            if (i) await advance(2000);
+            await success(i, snapshots[i]);
+            assert.equal(element('status-text').textContent, 'Running (reported)');
+            assert.equal(element('active-tasks').textContent, 4);
+            for (const [j, id] of ['violations','pending-reviews','policy-loaded'].entries())
+                assert.equal(element(id).textContent, expectedCounts[i][j], id);
+        }
+        return;
+    }
     if (scenario === 'count-sequence') {
         for (let i = 0; i < snapshots.length; i++) {
             if (i) await advance(2000);
@@ -1019,3 +1038,250 @@ def test_active_count_legacy_and_denials_do_not_read_source(tmp_path):
     response = client.get("/api/status")
     assert "tasks" not in response.get_json()["system"]
     _count_render(panel, [response.get_json()], [19], "legacy-count")
+
+def _security_panel(tmp_path):
+    from project_guardian.trust_audit_log import TrustAuditLog
+    from project_guardian.trust_escalation_handler import TrustEscalationHandler
+    from project_guardian.trust_policy_manager import TrustPolicyManager
+    panel = _panel(None, config={"contained_startup": True})
+    host = panel.orchestrator
+    host._initialized = host._running = True
+    host.elysia_loop = SimpleNamespace(running=True, paused=False, queue_size=2)
+    host.safety = object()
+    host.tasks = SimpleNamespace(get_active_tasks=lambda: [{"completed": False} for _ in range(4)])
+    host.trust_audit = TrustAuditLog(str(tmp_path / "audit.json"))
+    host.trust_escalation = TrustEscalationHandler(host.trust_audit, str(tmp_path / "reviews.json"),
+                                                  auto_expire=True)
+    host.trust_policy = TrustPolicyManager(str(tmp_path / "policy.json"))
+    return panel
+
+
+def _security_entries(panel, count, nonviolations=0):
+    from datetime import datetime
+    from project_guardian.trust_audit_log import AuditEntry, AuditEventType, AuditSeverity
+    panel.orchestrator.trust_audit.entries = [
+        AuditEntry(str(i), AuditEventType.POLICY_VIOLATION if i < count else AuditEventType.ACTION_ALLOWED,
+                   AuditSeverity.INFO, datetime.now(), "synthetic private audit text")
+        for i in range(count + nonviolations)
+    ]
+
+
+def _security_reviews(panel):
+    from datetime import datetime, timedelta
+    from project_guardian.trust_escalation_handler import EscalationRequest, EscalationPriority, EscalationStatus
+    handler = panel.orchestrator.trust_escalation
+    for i, status in enumerate([EscalationStatus.PENDING, EscalationStatus.PENDING,
+                                EscalationStatus.APPROVED, EscalationStatus.UNDER_REVIEW]):
+        key = str(i)
+        handler.escalations[key] = EscalationRequest(
+            key, {"private": "synthetic review detail"}, {}, None, "low", EscalationPriority.LOW,
+            "synthetic actor", datetime.now(), status=status,
+            expiration_time=datetime.now() - timedelta(days=1))
+    handler.stats["pending"] = 999  # deliberately stale accumulated statistic
+
+
+def _security_status(panel):
+    response = panel.app.test_client().get("/api/status", headers=_auth(panel))
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["system"]["running"] is True
+    assert "error" not in body["system"]
+    assert "synthetic private" not in str(body) and "synthetic review detail" not in str(body)
+    return body
+
+
+def _security_snapshots(panel):
+    host = panel.orchestrator
+    _security_entries(panel, 3, 2)
+    _security_reviews(panel)
+    host.trust_audit.stats["violations"] = 999
+    positive = _security_status(panel)
+    _security_entries(panel, 0, 2)
+    host.trust_escalation.escalations.clear()
+    host.trust_policy.policies.clear()
+    zero = _security_status(panel)
+    _security_entries(panel, 101, 0)
+    capped = _security_status(panel)
+    audit, reviews, policy = host.trust_audit, host.trust_escalation, host.trust_policy
+    del host.trust_audit, host.trust_escalation, host.trust_policy
+    unknown = _security_status(panel)
+    host.trust_audit, host.trust_escalation, host.trust_policy = audit, reviews, policy
+    return [positive, zero, capped, unknown, _security_status(panel)]
+
+
+def test_security_truth_real_route(tmp_path):
+    panel = _security_panel(tmp_path)
+    snapshots = _security_snapshots(panel)
+    assert [s["security"] for s in snapshots] == [
+        {"recent_violations": 3, "pending_reviews": 2, "policy_loaded": True},
+        {"recent_violations": 0, "pending_reviews": 0, "policy_loaded": False},
+        {"recent_violations": 100, "pending_reviews": 0, "policy_loaded": False},
+        {},
+        {"recent_violations": 100, "pending_reviews": 0, "policy_loaded": False},
+    ]
+
+
+def test_security_truth_real_render(tmp_path):
+    panel = _security_panel(tmp_path)
+    snapshots = _security_snapshots(panel)
+    _count_render(panel, snapshots, [[3, 2, "Yes"], [0, 0, "No"], [100, 0, "No"],
+                                     ["Unknown", "Unknown", "Unknown"], [100, 0, "No"]],
+                  "security-sequence")
+
+
+def test_security_truth_expired_pending_read_only(tmp_path, monkeypatch):
+    from copy import deepcopy
+    panel = _security_panel(tmp_path)
+    host = panel.orchestrator
+    _security_reviews(panel)
+    _security_entries(panel, 1)
+    # A status read cannot call any API that mutates, loads or returns raw records.
+    def forbidden(*args, **kwargs):
+        pytest.fail("status attempted expiry, mutation, load or record query")
+    for obj, names in [(host.trust_audit, ("load", "save", "query_entries", "get_recent_violations", "_cleanup_old_entries")),
+                       (host.trust_escalation, ("load", "save", "get_pending_reviews", "_expire_old_requests")),
+                       (host.trust_policy, ("load", "save", "list_policies", "get_current_policy_summary"))]:
+        for name in names:
+            monkeypatch.setattr(obj, name, forbidden)
+    before = deepcopy((host.trust_audit.entries, host.trust_audit.stats,
+                       host.trust_escalation.escalations, host.trust_escalation.stats,
+                       host.trust_policy.policies))
+    files = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    assert _security_status(panel)["security"] == {"recent_violations": 1, "pending_reviews": 2, "policy_loaded": True}
+    assert before == (host.trust_audit.entries, host.trust_audit.stats,
+                      host.trust_escalation.escalations, host.trust_escalation.stats,
+                      host.trust_policy.policies)
+    assert files == {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+
+
+@pytest.mark.parametrize("source,field", [("trust_audit", "recent_violations"),
+    ("trust_escalation", "pending_reviews"), ("trust_policy", "policy_loaded")])
+@pytest.mark.parametrize("mode", ["missing", "none", "malformed", "busy", "bad-return", "raising"])
+def test_security_truth_optional_sources(tmp_path, source, field, mode):
+    panel = _security_panel(tmp_path)
+    host = panel.orchestrator
+    obj = getattr(host, source)
+    storage = {"trust_audit": "entries", "trust_escalation": "escalations", "trust_policy": "policies"}[source]
+    method = {"trust_audit": "get_dashboard_violation_count", "trust_escalation": "get_dashboard_pending_count",
+              "trust_policy": "get_dashboard_policy_loaded"}[source]
+    if mode == "missing":
+        delattr(host, source)
+    elif mode == "none":
+        setattr(host, source, None)
+    elif mode == "malformed":
+        setattr(obj, storage, [object()] if source == "trust_audit" else {"x": object()})
+    elif mode == "busy":
+        assert obj._lock.acquire(blocking=False)
+    elif mode == "bad-return":
+        setattr(obj, method, lambda: "invalid")
+    else:
+        def fail():
+            raise RuntimeError("synthetic private exception")
+        setattr(obj, method, fail)
+    try:
+        snapshot = _security_status(panel)["security"]
+        assert field not in snapshot
+        assert len(snapshot) == 2
+    finally:
+        if mode == "busy":
+            obj._lock.release()
+
+
+@pytest.mark.parametrize("value", [None, "7", True, -1, 1.5, 2**53, 101])
+def test_security_truth_injected_violation_is_individual_unknown(tmp_path, value):
+    panel = _security_panel(tmp_path)
+    initial = _security_status(panel)
+    initial["security"] = {"recent_violations": 2, "pending_reviews": 1, "policy_loaded": True}
+    invalid = _security_status(panel)
+    invalid["security"] = dict(initial["security"], recent_violations=value)
+    _count_render(panel, [initial, invalid, initial], [[2, 1, "Yes"], ["Unknown", 1, "Yes"], [2, 1, "Yes"]],
+                  "security-sequence")
+
+
+@pytest.mark.parametrize("value", [None, "7", True, -1, 1.5, 10001])
+def test_security_truth_injected_pending_is_individual_unknown(tmp_path, value):
+    panel = _security_panel(tmp_path)
+    initial = _security_status(panel)
+    initial["security"] = {"recent_violations": 2, "pending_reviews": 1, "policy_loaded": True}
+    invalid = _security_status(panel)
+    invalid["security"] = dict(initial["security"], pending_reviews=value)
+    _count_render(panel, [initial, invalid], [[2, 1, "Yes"], [2, "Unknown", "Yes"]], "security-sequence")
+
+
+@pytest.mark.parametrize("value", [None, "false", 0, 1])
+def test_security_truth_injected_policy_is_individual_unknown(tmp_path, value):
+    panel = _security_panel(tmp_path)
+    initial = _security_status(panel)
+    initial["security"] = {"recent_violations": 2, "pending_reviews": 1, "policy_loaded": False}
+    invalid = _security_status(panel)
+    invalid["security"] = dict(initial["security"], policy_loaded=value)
+    _count_render(panel, [initial, invalid], [[2, 1, "No"], [2, 1, "Unknown"]], "security-sequence")
+
+
+def test_security_truth_malformed_section_and_recovery(tmp_path):
+    panel = _security_panel(tmp_path)
+    initial = _security_status(panel)
+    initial["security"] = {"recent_violations": 2, "pending_reviews": 1, "policy_loaded": True}
+    absent = dict(initial)
+    del absent["security"]
+    snapshots = [initial, absent, dict(initial, security=[]), dict(initial, security=None),
+                 dict(initial, security={"error": "synthetic", **initial["security"]}), initial]
+    _count_render(panel, snapshots, [[2, 1, "Yes"]] + [["Unknown"]*3]*4 + [[2, 1, "Yes"]],
+                  "security-sequence")
+
+
+def test_security_truth_legacy_denial_no_source_read(tmp_path):
+    panel = _security_panel(tmp_path)
+    host = panel.orchestrator
+    class Trap:
+        def __getattribute__(self, name):
+            pytest.fail("unauthorized or legacy access to security source")
+    host.trust_audit = host.trust_escalation = host.trust_policy = Trap()
+    client = panel.app.test_client()
+    assert "security" not in client.get("/api/status").get_json()
+    auth = _auth(panel)
+    assert client.get("/api/status", headers={**auth, "X-Elysia-Token": "wrong"}).status_code in (401, 403)
+    assert client.get("/api/status", headers=auth, environ_overrides={"REMOTE_ADDR": "192.0.2.5"}).status_code == 403
+    host.config = {}
+    doc = client.get("/api/status").get_json()
+    assert doc["security"] == {"recent_violations": 0, "pending_reviews": 0, "policy_loaded": True}
+    _count_render(panel, [doc], [], "legacy-security")
+
+
+def test_security_truth_audit_sample_bound_not_lifetime(tmp_path):
+    panel = _security_panel(tmp_path)
+    _security_entries(panel, 4, 100)
+    del panel.orchestrator.safety
+    assert _security_status(panel)["security"]["recent_violations"] == 0
+    _security_entries(panel, 99, 1)
+    assert _security_status(panel)["security"]["recent_violations"] == 99
+    html = panel.app.test_client().get("/", headers=_auth(panel)).get_data(as_text=True)
+    assert "Violations (last 100 retained audit records)" in html
+    assert "Pending Reviews (stored state)" in html
+    assert "Policy Rules Loaded (in memory)" in html
+
+
+def test_security_truth_oversize_collections_are_unknown_not_partial(tmp_path):
+    panel = _security_panel(tmp_path)
+    host = panel.orchestrator
+    host.trust_escalation.escalations = dict.fromkeys(map(str, range(10001)), object())
+    host.trust_policy.policies = dict.fromkeys(map(str, range(10001)), object())
+    assert _security_status(panel)["security"] == {"recent_violations": 0}
+
+
+def test_security_truth_malformed_record_fields_are_unknown(tmp_path):
+    panel = _security_panel(tmp_path)
+    host = panel.orchestrator
+    _security_entries(panel, 2)
+    _security_reviews(panel)
+    host.trust_audit.entries[1].event_type = "policy_violation"
+    host.trust_escalation.escalations["1"].status = "pending"
+    next(iter(host.trust_policy.policies.values())).enabled = 1
+    assert _security_status(panel)["security"] == {}
+
+
+def test_security_truth_policy_presence_not_enforcement(tmp_path):
+    panel = _security_panel(tmp_path)
+    for policy in panel.orchestrator.trust_policy.policies.values():
+        policy.enabled = False
+    assert _security_status(panel)["security"]["policy_loaded"] is True

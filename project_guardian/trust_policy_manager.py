@@ -509,6 +509,29 @@ class TrustPolicyManager:
         
         return policies
     
+    def get_dashboard_policy_loaded(self) -> Optional[bool]:
+        """Report whether validly typed policy records are present in memory.
+
+        This is record presence, not policy effectiveness, disk integrity or
+        permission to act. Busy, oversized or malformed collections are unknown.
+        """
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if type(self.policies) is not dict or len(self.policies) > 10000:
+                return None
+            for key, policy in self.policies.items():
+                if (type(policy) is not TrustPolicy or type(key) is not str
+                        or type(policy.policy_id) is not str or policy.policy_id != key
+                        or type(policy.action) is not PolicyAction
+                        or type(policy.severity) is not PolicySeverity
+                        or type(policy.enabled) is not bool or type(policy.conditions) is not dict
+                        or type(policy.priority) is not int):
+                    return None
+            return bool(self.policies)
+        finally:
+            self._lock.release()
+
     def get_current_policy_summary(self) -> Dict[str, Any]:
         """
         Get summary of current active policies.

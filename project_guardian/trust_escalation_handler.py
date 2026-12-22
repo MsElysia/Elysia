@@ -214,6 +214,29 @@ class TrustEscalationHandler:
         logger.info(f"Action escalated: {escalation_id} (priority: {priority.value})")
         return escalation_id
     
+    def get_dashboard_pending_count(self) -> Optional[int]:
+        """Count stored PENDING records, without expiry or review side effects.
+
+        Pending includes requests whose expiry time has elapsed but whose
+        stored state has not changed. Over-limit/busy/malformed stores are
+        unknown, not a truncated count. Never touch action/review contents.
+        """
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if type(self.escalations) is not dict or len(self.escalations) > 10000:
+                return None
+            count = 0
+            for key, entry in self.escalations.items():
+                if (type(entry) is not EscalationRequest or type(key) is not str
+                        or type(entry.escalation_id) is not str or entry.escalation_id != key
+                        or type(entry.status) is not EscalationStatus):
+                    return None
+                count += entry.status is EscalationStatus.PENDING
+            return count
+        finally:
+            self._lock.release()
+
     def get_pending_reviews(
         self,
         priority: Optional[EscalationPriority] = None,

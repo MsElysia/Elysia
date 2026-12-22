@@ -449,6 +449,27 @@ class TrustAuditLog:
                 "newest_entry": self.entries[-1].timestamp.isoformat() if self.entries else None
             }
     
+    def get_dashboard_violation_count(self) -> Optional[int]:
+        """Count policy-violation records in the last 100 retained in-memory entries.
+
+        This is a bounded sample, not a lifetime/time-window total or proof of
+        audit-store completeness. Do not load, clean up or serialize records.
+        A busy or malformed source is unknown, not a zero.
+        """
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if type(self.entries) is not list:
+                return None
+            count = 0
+            for entry in self.entries[-100:]:
+                if type(entry) is not AuditEntry or type(entry.event_type) is not AuditEventType:
+                    return None
+                count += entry.event_type is AuditEventType.POLICY_VIOLATION
+            return count
+        finally:
+            self._lock.release()
+
     def get_recent_violations(
         self,
         limit: int = 10

@@ -8,6 +8,7 @@ import os
 import logging
 import threading
 import hashlib
+import math
 from contextlib import contextmanager, ExitStack
 from typing import List, Dict, Any, Optional
 
@@ -734,7 +735,7 @@ class MemoryCore:
         except FileNotFoundError:
             return None
 
-    def _read_decoded_primary(self):
+    def _read_decoded_primary(self, *, strict_json=False):
         """Decode the exact bytes whose digest identifies the observation.
 
         Caller holds the existing instance/save and OS sidecar locks.
@@ -742,13 +743,31 @@ class MemoryCore:
         primary, _lock = self._admit_primary_paths()
         with open(primary, "rb") as source:
             raw = source.read()
-        decoded = json.loads(raw.decode("utf-8"))
+        if strict_json:
+            def unique_object(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate primary JSON field")
+                    result[key] = value
+                return result
+
+            def finite_float(value):
+                number = float(value)
+                if not math.isfinite(number):
+                    raise ValueError("nonfinite primary JSON number")
+                return number
+
+            decoded = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                                 parse_float=finite_float, parse_constant=finite_float)
+        else:
+            decoded = json.loads(raw.decode("utf-8"))
         if not isinstance(decoded, list) or any(not isinstance(x, dict) for x in decoded):
             raise ValueError("memory history must be a JSON list of records")
         return decoded, hashlib.sha256(raw).digest()
 
     @contextmanager
-    def verified_primary_guard(self):
+    def verified_primary_guard(self, *, strict_json=False):
         """Hold the existing primary coordination while consuming a snapshot.
 
         Read-only, never refreshes a writer receipt. A short cooperating
@@ -763,7 +782,8 @@ class MemoryCore:
             try:
                 stack.enter_context(self._primary_process_lock())
                 try:
-                    records, digest = self._read_decoded_primary()
+                    records, digest = (self._read_decoded_primary(strict_json=True)
+                                       if strict_json else self._read_decoded_primary())
                 except FileNotFoundError:
                     if (self._primary_digest is not None or self._observed_primary_present
                             or self.memory_log):

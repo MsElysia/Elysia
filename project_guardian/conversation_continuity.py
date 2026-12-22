@@ -5052,6 +5052,7 @@ class ConversationStore:
         content: str,
         kind: str = "chat",
         source_references: Optional[Sequence[Mapping[str, Any]]] = None,
+        unconstrained_review_of: Optional[str] = None,
         expected_constraints: Optional[Sequence[str]] = None,
         expected_objective: Optional[str] = None,
         expected_task_progress: Optional[str] = None,
@@ -5116,6 +5117,18 @@ class ConversationStore:
                     "kind": kind,
                     "ts": _utc_now(),
                 }
+                if unconstrained_review_of is not None:
+                    # Bind reuse to the exact request under the append lock.
+                    # Older rows and reviews made with constraints lack this link.
+                    if (role != "assistant" or kind not in ("source_agreement", "source_rechecked")
+                            or expected_constraints != () or commit_guard is None
+                            or type(unconstrained_review_of) is not str
+                            or not re.fullmatch(r"msg_[0-9a-f]{12}", unconstrained_review_of)
+                            or not messages or type(messages[-1]) is not dict
+                            or messages[-1].get("role") != "user"
+                            or messages[-1].get("message_id") != unconstrained_review_of):
+                        raise ConstraintConflict("Chat state changed during this request. Refresh and retry.")
+                    msg["unconstrained_review_of"] = unconstrained_review_of
                 if source_references:
                     # Provenance is untrusted context, never a stored tool grant.
                     msg['source_references'] = [

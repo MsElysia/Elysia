@@ -20,6 +20,7 @@ from project_guardian.restricted_runtime_adapter import (
 
 STATEMENT = "Client selected water-based deck finish."
 QUESTION = "Which coating did we decide on?"
+TAG_ONLY = "Which coating?"
 TAG = {"concept": "#finish_choice", "aliases": ["coating"], "state": "selected_existing"}
 CANDIDATE = {**TAG, "state": "candidate_proposed"}
 
@@ -78,7 +79,21 @@ def test_tag_recall_survives_reopen_with_source_identity_and_no_model_history(st
     assert row["recall_reasons"][0]["type"] == "approved_semantic_tag"
     assert row["recall_reasons"][0]["concept"] == "finish_choice"
     assert row["recall_reasons"][0]["matched_alias"] == "coating"
+    assert bundle(store, TAG_ONLY)["evidence"][0]["recall_reasons"] == row["recall_reasons"]
     assert bundle(store, "Which enamel did we decide on?")["evidence"] == []
+
+
+def assert_no_tag_match(store):
+    # Only a valid approved association can match this single concept.
+    assert bundle(store, TAG_ONLY)["evidence"] == []
+    # The original two-concept question can independently find the same
+    # statement through context_vocabulary. It must never acquire an approval.
+    rows = bundle(store, QUESTION)["evidence"]
+    assert rows
+    for row in rows:
+        assert row["highlights"][0]["text"] == STATEMENT
+        assert row["related_terms"] == ["choose", "coating"]
+        assert not row["matched_tokens"] and "recall_reasons" not in row
 
 
 def test_candidate_quarantine_and_missing_explicit_approval(store):
@@ -87,7 +102,7 @@ def test_candidate_quarantine_and_missing_explicit_approval(store):
     candidate = save(adapter, headers, links=[CANDIDATE])
     untagged = save(adapter, headers)
     assert candidate != untagged
-    assert bundle(store, QUESTION)["evidence"] == []
+    assert_no_tag_match(store)
     assert len(bundle(store, "What deck finish was selected?")["evidence"]) >= 1
 
 
@@ -145,7 +160,7 @@ def test_tampered_persisted_association_fails_closed(store, corruption):
                             "fact_0000000000000000" if corruption == "fact_id" else
                             99 if corruption == "revision" else "forged-actor")
     adapter.memory._save()  # synthetic corruption; same existing primary store
-    assert bundle(store, QUESTION)["evidence"] == []
+    assert_no_tag_match(store)
 
 
 def test_correction_invalidates_old_revision_tag_until_reapproved(store):

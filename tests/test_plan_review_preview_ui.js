@@ -138,3 +138,60 @@ test('preview and review controls cannot dispatch a second in-flight request', a
     await tick();
     assert.match(p.field('plan-review-result').textContent, /independent verification is not established/);
 });
+
+async function openOfflineReview(p) {
+    await p.load();
+    p.window.proposeCapabilityPlan(false, true, true);
+    const proposal = p.take('/api/composition/propose');
+    assert.equal(proposal.body.prepare_offline_review, true);
+    assert.equal(proposal.body.preview_review_prompts, true);
+    assert.equal(proposal.body.run_local_reviews, undefined);
+    proposal.reply({...result, review_status: 'offline', review_calls: 0, offline_review: {
+        batch_id: 'local', sequencing: 'review order', verification: 'review evidence'
+    }});
+    await tick();
+    assert.equal(p.field('plan-offline-box').hidden, false);
+    assert.equal(p.field('offline-sequencing').value, 'review order');
+    assert.equal(p.field('offline-verification').value, 'review evidence');
+    p.field('answer-sequencing').value = 'first reply';
+    await p.window.checkOfflineReviews();
+    assert.equal(p.calls.length, 0);
+    p.field('answer-verification').value = 'second reply';
+}
+
+test('paired replies stay local, incomplete pairs wait, accepted advice is displayed once', async () => {
+    const p = panel();
+    await openOfflineReview(p);
+    const pending = p.window.checkOfflineReviews();
+    const inbound = p.take('/api/composition/receive-reviews');
+    assert.deepEqual(inbound.body, {batch_id: 'local', conversation_id: 'A',
+        sequencing:'first reply', verification:'second reply'});
+    await p.window.checkOfflineReviews();
+    assert.equal(p.calls.length, 0);
+    inbound.reply({success:true, advice:{sequencing:{advice:'Check prerequisites'}, verification:{status:'deferred'}}});
+    await pending;
+    const message = p.field('plan-offline-result').textContent;
+    assert.match(message, /Advisory only/);
+    assert.match(message, /Check prerequisites/);
+    assert.match(message, /Reviewer deferred/);
+    assert.equal(p.field('answer-sequencing').value, '');
+    assert.equal(p.field('answer-verification').value, '');
+    await p.window.checkOfflineReviews();
+    assert.equal(p.calls.length, 0);
+});
+
+test('switching away and back erases questions and discards a delayed review', async () => {
+    const p = panel();
+    await openOfflineReview(p);
+    const pending = p.window.checkOfflineReviews();
+    const inbound = p.take('/api/composition/receive-reviews');
+    p.window.setDocumentReviewConversation('B');
+    p.window.setDocumentReviewConversation('A');
+    inbound.reply({success:true, advice:{sequencing:{advice:'stale'}, verification:{advice:'old'}}});
+    await pending;
+    assert.equal(p.field('plan-offline-box').hidden, true);
+    assert.equal(p.field('plan-offline-result').textContent, '');
+    for (const field of ['offline-sequencing','answer-sequencing','offline-verification','answer-verification']) {
+        assert.equal(p.field(field).value, '');
+    }
+});

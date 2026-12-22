@@ -1,6 +1,6 @@
 # Local intelligence coordinator
 
-This candidate adds two optional workflows to the contained dashboard's existing Chat tab. Each selection applies to one message. Ordinary chat remains the default. No workflow starts a server, installs a model, authorizes a tool, or sends a message outside Elysia.
+The contained dashboard offers three optional Chat workflows. Each selection applies to one message. Ordinary chat remains the default. No workflow starts a server, installs a model, authorizes a tool, or sends a message outside Elysia.
 
 ## Using it
 
@@ -9,6 +9,7 @@ On a reviewed development checkout with an authenticated contained dashboard, lo
 | Selection | What each worker sees | What you receive |
 | --- | --- | --- |
 | Cross-check saved facts | Both see the current question, saved constraints and matching fact text with local indices and revisions. Neither sees the other's choices. | Exact stored quotations with source references when both select the same nonempty set. Disagreement withholds the answer. |
+| Check facts and reuse an unchanged review | The host retrieves the current facts and checks the previous review. A fresh review uses the same inputs as cross-checking. | A current quotation with the source revision and a record of any generation calls. |
 | Write and review a draft | The reviewer proposes a checklist. The primary writes from the checklist. The reviewer checks the resulting draft. Every call includes the request and saved constraints. | One clearly labeled draft if the reviewer accepts. Rejected text and intermediate messages stay out of the transcript. |
 
 For example, correct a synthetic saved fact from “The depot door finish is oil paint” to “The depot door finish is water-based paint.” Ask “What is the depot door finish?” in fact mode. Inspect the quoted statement and revision. Reopen the conversation to inspect the transcript. Then try “Write a short pickup reminder. Leave the time blank.” in draft mode. Neither mode sends prior messages or the saved objective. Include the full request in the current message.
@@ -27,10 +28,57 @@ Identical statements in the same project scope take one slot. A duplicate may ca
 
 Fact review has room for up to four distinct matching records. If more qualify or the full text cannot fit, narrow the question, for example by naming the project or a specific item. Ordinary chat still uses the best matches. If matching facts change during review, retry the question to check the new evidence. Elysia does not automatically repeat a review.
 
+## Reuse a review with current evidence
+
+Choose **Check facts and reuse an unchanged review** for each turn you want checked. Try saving “The seminar meets Monday.” Ask “When does the seminar meet?” twice in the same saved conversation. If both workers selected the full set on the first turn, the second can return a fresh quotation with zero generation calls. Correct Monday to Friday and ask again. The old review cannot supply Monday. A new two-worker review needs both configured local models. An unavailable review never falls back to an outside provider.
+
+The host retrieves evidence again. It checks the exact question, ordered source IDs, chunk IDs, revisions, content hashes and full quotations against the original review. A stored message ID ties that review to its question. The original must remain in the retained conversation after the new turn. Rechecks cannot extend its lifetime. Older transcripts without this marker require a fresh review. Constraints on either review, a rephrasing, a partial selection or changed matching facts prevent reuse. Ambiguous or incomplete evidence can stop the check. A matching document also prevents this fact-only path at retrieval. The host rechecks facts under the existing write guard. Documents and facts do not share an atomic snapshot.
+
+A change of local model can preserve an eligible review. The response reports `source_rechecked` and an empty call list when this happens. No current model gets credit for reviewing the old decision. To request two fresh selections choose **Cross-check saved facts**.
+
+## Apply a rule entirely on this computer
+
+Open **Chat → Check a total on this device**. Enter a total quantity, item quantity and USD rate. The item may occur once or be separate. For a fence with two five-foot gates, enter 320, 10 and 20. Choose **Exclude the item** and **Unsure**. If the gates were in the 320 feet, the subtotal is $6,200. If separate, it is $6,400. Select the correct interpretation and check again. Elysia asks about inclusion only if the rounded amounts differ. Use the same units, up to seven whole digits and two decimal places. This is a subtotal only.
+
+Alternatively save a single fact such as `West fence | total=320 | item=10 | rate=20`. Review it in Chat without saved constraints. If the latest complete answer has that one fact, select the offered source. The server retrieves and verifies the current record again before using its numbers. After an edit, another turn or a changed match, review the fact again. Manual inputs remain available without a model.
+
+The optional sharing panel prepares a fixed method for another Elysia or a generic question for another AI. Inspect the text and copy it yourself if desired. An incoming method must exactly match a supported version 1 template. A proposed answer has to give the expected actions for included, separate and unknown cases. The host checks the rule and computes both quantities locally. Only `include_once` and `exclude_once` are supported. No remote text becomes an executable instruction or a new saved method.
+
+## Split a plan across two reviewers
+
+1. Resume a saved conversation with an objective. Load its task state and keep the goal aligned with the objective.
+2. In the plan controls choose **Prepare two offline reviews**. The existing local planner proposes one plan. Elysia validates it, then prepares an order question and an evidence question if the operations are supported. It makes no reviewer calls.
+3. Inspect the separate questions. These use generic operations, per-question IDs and limited structural information. They omit the raw objective, constraints, history and source text. Even the operations can reveal information. Copy only the question you intend each reviewer to see. Any disclosure to a service you choose is outside Elysia's control.
+4. Paste both JSON answers and choose **Check both replies locally**. Elysia checks each role and presents advice from its own vocabulary. A reviewer can defer. Advice cannot change a task, approve an action or execute a step.
+
+The pair belongs to one task snapshot. A successful check consumes both tickets together. An invalid paste can be corrected. Each answer has a 768-byte limit. Prepare a new pair after 15 minutes, a conversation or checkpoint change, another preparation for that conversation, or a restart. The dashboard holds at most 32 pending pairs in memory. The IDs correlate answers and cannot establish who wrote them, their independence or the truth of the advice.
+
+## Take current facts with you
+
+In the saved facts controls expand **Take your current facts with you**, select **Download current facts**, then confirm. Keep the downloaded plaintext JSON private, including any copies in synced download folders. This contains current restricted statements, IDs, revisions, operation, approved labels and checksums. It omits chat, documents and previous statements. The host refuses incomplete exports over 5,000 facts or 4 MiB. The offline reader `portable_facts.read_current_facts` validates structure and checksums without writing to memory. Checksums cannot establish authorship. Full restoration and importing approvals are outside this format.
+
+## Reproduce the routing comparison
+
+Run `python -m pytest -qs tests/test_guided_comparison.py` with the development dependencies. Three synthetic cases cover painting, farming and teaching. Each mode receives the same five turns per case, including a repeat, a correction and a rephrasing. Each uses a fresh local store and scripted replies through the dashboard. The assertions cover exact quotations, revisions, omitted unrelated facts, no tool execution and generation counts.
+
+| Mode | Turns | Scripted generations |
+| --- | ---: | ---: |
+| Ordinary | 15 | 15 |
+| Two fresh selections | 15 | 30 |
+| Guided | 15 | 18 |
+
+The six eligible repeats saved twelve generations relative to always asking two workers. Ordinary chat still used the fewest generations. Inventory lookups and host work are excluded. This measures the routing rule only. Real model accuracy, latency and energy use require separate trials.
+
+## Scope and next evidence
+
+This is a local implementation of the owner direction in [#232](https://github.com/MsElysia/Elysia/issues/232) and [#234](https://github.com/MsElysia/Elysia/issues/234). It uses the existing conversation, memory, review, composition and permission paths. One reusable rule, one plan and one fact review can each be checked without a provider account. The operator chooses the workflow. No background discovery, provider activation, direct peer connection, model training, paid compute or permission change is included.
+
+Before expanding to automated routing, compare the same unseen tasks under one worker, fixed review and guided review. Record incorrect reuse, omissions, unnecessary questions, disclosure, elapsed time and cost. Include restarts, model replacement, source corrections and contradictory answers. Use the existing outcome store for verified feedback only. Keep a manual override. For future multi-step work, invalidate only descendants of changed evidence, bound retries and stop at an unresolved prerequisite. Require separate operator decisions for any new transport or spending. A peer should be replaceable without moving the owner's private memory.
+
 ## Host behavior
 
-- The authenticated loopback POST /api/chat accepts use_local_model=true and coordination set to facts or draft. Omit coordination for ordinary chat. Direct review requests with other fields beyond message, conversation_id and disabled tool controls are rejected. Clear calculator and document grants before reviewing.
-- Every generation uses the existing local destination projection, strict Ollama client, prompt byte limit and conversation constraint guard. Both configured tags must keep distinct, stable local digests on every observed inventory, including each worker's own lookup. These observations do not lock the Ollama process against a concurrent model replacement.
+- The authenticated loopback POST /api/chat accepts use_local_model=true and coordination set to facts, guided or draft. Omit coordination for ordinary chat. Direct review requests with other fields beyond message, conversation_id and disabled tool controls are rejected. Clear calculator and document grants before reviewing.
+- Every generation uses the existing local destination projection, strict Ollama client, prompt byte limit and conversation constraint guard. For fresh paired calls both configured tags must keep distinct, stable local digests on every observed inventory, including each worker's own lookup. These observations do not lock the Ollama process against a concurrent model replacement.
 - Fact review refuses missing, ambiguous, partial, document or shortened evidence. The host maps integer selections to the original rows and validates citations. It rechecks the matching fact set during review and inside the existing storage guard before saving the answer. This protects against newly matching facts as well as edits to selected sources. Document retrieval takes place only at the initial lookup.
 - The ordinary conversation store retains the user message, accepted answer, message kind and applicable source references. Some refusals retain the user's question. Per-stage roles, model names and prompt byte counts are in the response only. No fact, model preference or permission is written from a model answer.
 - Use Start or Resume before sending to another conversation. Navigation clears one-message choices. Delayed chat replies, history loads and checkpoint responses cannot replace the new conversation's view. Requests already sent can still finish and save results to the original conversation.

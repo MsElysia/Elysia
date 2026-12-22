@@ -20,6 +20,7 @@ from project_guardian.restricted_runtime_adapter import (
 
 STATEMENT = "Client selected water-based deck finish."
 QUESTION = "Which coating did we decide on?"
+TAG_ONLY = "Which coating?"  # one concept, no independent related-vocabulary match
 TAG = {"concept": "#finish_choice", "aliases": ["coating"], "state": "selected_existing"}
 CANDIDATE = {**TAG, "state": "candidate_proposed"}
 
@@ -79,16 +80,76 @@ def test_tag_recall_survives_reopen_with_source_identity_and_no_model_history(st
     assert row["recall_reasons"][0]["concept"] == "finish_choice"
     assert row["recall_reasons"][0]["matched_alias"] == "coating"
     assert bundle(store, "Which enamel did we decide on?")["evidence"] == []
+    assert_approved_alias(store, fact_id)
+
+
+def assert_approved_alias(store, fact_id, *, statement=STATEMENT, revision=1, project=None):
+    rows = bundle(store, TAG_ONLY)["evidence"]
+    assert len(rows) == 1, "current approval failed to recall its alias"
+    row = rows[0]
+    assert_source(row, fact_id, statement, revision)
+    assert row["matched_tokens"] == [] and "related_terms" not in row
+    assert row["recall_reasons"] == [{
+        "type": "approved_semantic_tag", "concept": "finish_choice",
+        "matched_alias": "coating", "project_id": project,
+        "method": "authenticated_operator", "rule_version": "restricted-fact-tags-v1",
+    }]
+    if project is None:
+        assert "project_ids" not in row and "project_id" not in row
+    else:
+        assert row["project_ids"] == [project] and row["project_id"] == project
+
+
+def assert_source(row, fact_id, statement, revision):
+    assert row["source_id"] == row["chunk_id"] == fact_id
+    assert row["revision"] == revision
+    assert row["source_sha256"] == hashlib.sha256(statement.encode()).hexdigest()
+    assert row["highlights"] == [{
+        "highlight_id": f"{fact_id}:r{revision}", "text": statement,
+    }]
+
+
+def assert_no_tag_match(store, fact_id, *, statement=STATEMENT, revision=1):
+    # The one-concept question exclusively exercises approval, whereas the
+    # two-concept question independently matches choose + coating vocabulary.
+    assert bundle(store, TAG_ONLY)["evidence"] == [], "unapproved alias recalled a fact"
+    result = bundle(store, QUESTION)
+    rows = result["evidence"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert_source(row, fact_id, statement, revision)
+    assert row["related_terms"] == ["choose", "coating"]
+    assert row["matched_tokens"] == []
+    assert not {"recall_reasons", "project_id", "project_ids", "review_peer_ids"} & row.keys()
+    assert "project_ambiguity" not in result
+    return row
+
+
+def assert_unapproved_snapshot(store, fact_ids):
+    path, _, reopen = store
+    before = path.read_bytes()
+    current = {row["fact_id"]: row for row in reopen().current_fact_snapshots(verify_primary=True)}
+    assert set(current) == set(fact_ids)
+    assert all("approved_semantic_links_v1" not in row for row in current.values())
+    assert path.read_bytes() == before
 
 
 def test_candidate_quarantine_and_missing_explicit_approval(store):
     _, headers, open_adapter = store
     adapter = open_adapter()
     candidate = save(adapter, headers, links=[CANDIDATE])
+    # Observe the candidate alone before a duplicate could hide its provenance.
+    assert_no_tag_match(store, candidate)
+    assert_unapproved_snapshot(store, [candidate])
     untagged = save(adapter, headers)
     assert candidate != untagged
-    assert bundle(store, QUESTION)["evidence"] == []
-    assert len(bundle(store, "What deck finish was selected?")["evidence"]) >= 1
+    assert_unapproved_snapshot(store, [candidate, untagged])
+    # Identical unscoped text deduplicates deterministically; no approval merges.
+    assert_no_tag_match(store, min(candidate, untagged))
+    row, = bundle(store, "What deck finish was selected?")["evidence"]
+    assert_source(row, min(candidate, untagged), STATEMENT, 1)
+    assert row["matched_tokens"] and "recall_reasons" not in row
+    assert "related_terms" not in row
 
 
 @pytest.mark.parametrize("bad", [
@@ -127,11 +188,11 @@ def test_unauthorized_alias_save_cannot_write(store):
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("corruption", ["source_sha256", "fact_id", "revision", "approving_actor", "boolean_revision", "boolean_confidence"])
-def test_tampered_persisted_association_fails_closed(store, corruption):
-    _, headers, open_adapter = store
-    adapter = open_adapter()
-    save(adapter, headers, links=[TAG])
+CORRUPTIONS = ["source_sha256", "fact_id", "revision", "approving_actor",
+               "boolean_revision", "boolean_confidence"]
+
+
+def corrupt_link(adapter, corruption):
     adapter.memory.load_if_needed()
     entry = next(e for e in adapter.memory.memory_log
                  if isinstance(e, dict) and e.get("category") == "restricted_fact")
@@ -145,7 +206,175 @@ def test_tampered_persisted_association_fails_closed(store, corruption):
                             "fact_0000000000000000" if corruption == "fact_id" else
                             99 if corruption == "revision" else "forged-actor")
     adapter.memory._save()  # synthetic corruption; same existing primary store
+
+
+@pytest.mark.parametrize("project", [None, "larkspur"])
+@pytest.mark.parametrize("corruption", CORRUPTIONS)
+def test_tampered_persisted_association_fails_closed(store, corruption, project):
+    _, headers, open_adapter = store
+    adapter = open_adapter()
+    source = save(adapter, headers, links=[dict(TAG, project_id=project)])
+    assert_approved_alias(store, source, project=project)
+    corrupt_link(adapter, corruption)
+    assert_unapproved_snapshot(store, [source])
+    assert_no_tag_match(store, source)
+    literal, = bundle(store, "What deck finish was selected?")["evidence"]
+    assert_source(literal, source, STATEMENT, 1)
+    assert literal["matched_tokens"]
+    assert not {"related_terms", "recall_reasons", "project_id", "project_ids"} & literal.keys()
+    if project:
+        scoped = bundle(store, "Which coating for project Larkspur?")
+        assert scoped["evidence"] == []
+        assert scoped["project_ambiguity"] == {
+            "requires_clarification": True, "project_ids": [],
+            "unknown_project_hints": ["larkspur"],
+        }
+
+
+@pytest.mark.parametrize("kind", ["untagged", "candidate", "tampered"])
+def test_quarantined_related_only_and_model_payload_no_tool_permission(store, monkeypatch, kind):
+    from project_guardian.local_memory_chat import LocalOllama, ManualAuthorization, converse_bundle
+
+    path, headers, reopen = store
+    adapter = reopen()
+    links = None if kind == "untagged" else [CANDIDATE if kind == "candidate" else TAG]
+    source = save(adapter, headers, links=links)
+    if kind == "tampered":
+        corrupt_link(adapter, "source_sha256")
+    row = assert_no_tag_match(store, source)
+    assert_unapproved_snapshot(store, [source])
+    before = path.read_bytes()
+    captured = []
+
+    def fake_generate(model, messages, *, json_mode=False):
+        captured.append(json.loads(messages[-1]["content"]))
+        return json.dumps({"answer": "Synthetic reply; no tools invoked."})
+
+    monkeypatch.setattr(LocalOllama, "generate", fake_generate)
+    for question in (QUESTION, TAG_ONLY):
+        memory = bundle(store, question)
+        response = converse_bundle(memory, question, ManualAuthorization(
+            "req-synthetic-quarantine", True, True, frozenset({"local.chat", "memory.read"})
+        ), LocalOllama("fixture-model"), recent=())
+        assert response["tools_executed"] == [] and response["memory_written"] is False
+    assert captured[0]["context_bundle"]["evidence"] == [row]
+    assert captured[1]["context_bundle"]["evidence"] == []
+    assert all(payload["recent_conversation"] == [] for payload in captured)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("query", [
+    "Which enamel did we decide on?",
+    "Which exterior coating did we decide on?",
+    "Which coating did we decide on for project Larkspur?",
+])
+def test_unapproved_related_vocabulary_requires_context_and_qualifiers(store, query):
+    _, headers, reopen = store
+    source = save(reopen(), headers, links=[dict(CANDIDATE, project_id="larkspur")])
+    assert_no_tag_match(store, source)
+    assert bundle(store, query)["evidence"] == []
+
+
+@pytest.mark.parametrize("statement", [
+    "Selected a chair. Deck finish is amber.",
+    "Client selected the finish line.",
+    "Client considered water-based deck finish.",
+])
+def test_unapproved_related_vocabulary_requires_two_concepts_in_same_context(store, statement):
+    _, headers, reopen = store
+    save(reopen(), headers, statement, [CANDIDATE])
     assert bundle(store, QUESTION)["evidence"] == []
+    assert bundle(store, TAG_ONLY)["evidence"] == []
+
+
+def test_candidate_scope_cannot_displace_real_projects_or_create_ambiguity(store):
+    _, headers, reopen = store
+    adapter = reopen()
+    candidate = save(adapter, headers, STATEMENT, [dict(CANDIDATE, project_id="juniper")])
+    approved = save(adapter, headers, "Client selected oil deck finish.", [dict(TAG, project_id="larkspur")])
+    assert_approved_alias(store, approved, statement="Client selected oil deck finish.", project="larkspur")
+    two = bundle(store, QUESTION)
+    by_id = {row["source_id"]: row for row in two["evidence"]}
+    assert set(by_id) == {candidate, approved}
+    assert by_id[candidate]["related_terms"] == ["choose", "coating"]
+    assert not {"project_id", "project_ids", "recall_reasons"} & by_id[candidate].keys()
+    assert by_id[approved]["project_ids"] == ["larkspur"]
+    assert "project_ambiguity" not in two
+    scoped = bundle(store, "Which coating for project Larkspur?")
+    assert [row["source_id"] for row in scoped["evidence"]] == [approved]
+    unknown = bundle(store, "Which coating for project Juniper?")
+    assert unknown["project_ambiguity"] == {
+        "requires_clarification": True, "project_ids": ["larkspur"],
+        "unknown_project_hints": ["juniper"],
+    }
+    assert [row["source_id"] for row in unknown["evidence"]] == [approved]
+    second = save(adapter, headers, "Client selected satin deck finish.", [dict(TAG, project_id="juniper")])
+    ambiguous = bundle(store, TAG_ONLY)
+    assert {row["source_id"] for row in ambiguous["evidence"]} == {approved, second}
+    assert ambiguous["project_ambiguity"] == {
+        "requires_clarification": True, "project_ids": ["juniper", "larkspur"],
+    }
+
+
+def test_correction_retains_only_current_related_evidence_until_alias_reapproved(store):
+    _, headers, reopen = store
+    adapter = reopen()
+    source = save(adapter, headers, links=[TAG])
+    assert_approved_alias(store, source)
+    endpoint = f"/api/restricted/v1/facts/{source}/corrections"
+    revised = "Client selected oil deck finish."
+    corrected = adapter.handle("POST", endpoint, headers=headers, body={"statement": revised})
+    assert corrected.status == 200
+    assert_unapproved_snapshot(store, [source])
+    assert_no_tag_match(store, source, statement=revised, revision=2)
+    reapproved = adapter.handle("POST", endpoint, headers=headers, body={
+        "statement": "Client selected satin deck finish.", "approved_semantic_links_v1": [TAG],
+    })
+    assert reapproved.status == 200
+    assert_approved_alias(store, source, statement="Client selected satin deck finish.", revision=3)
+
+
+@pytest.mark.parametrize("defect", ["candidate", *CORRUPTIONS])
+def test_quarantine_assertion_detects_real_verification_bypass(store, monkeypatch, defect):
+    from project_guardian import restricted_runtime_adapter as runtime
+
+    path, headers, reopen = store
+    adapter = reopen()
+    source = save(adapter, headers, links=[CANDIDATE if defect == "candidate" else TAG])
+    if defect != "candidate":
+        corrupt_link(adapter, defect)
+    assert_no_tag_match(store, source)
+    before = path.read_bytes()
+
+    # Mutate only the shared validation boundary, in memory: both verified
+    # adapter snapshots and the final ranker would now accept the bad association.
+    # This is a sensitivity control, never a change to production approval logic.
+    def broken_validator(links, **binding):
+        return [dict(link, state="selected_existing") for link in links or []]
+
+    with monkeypatch.context() as mutation:
+        mutation.setattr(runtime, "validated_approved_semantic_links", broken_validator)
+        assert bundle(store, TAG_ONLY)["evidence"][0]["source_id"] == source
+        with pytest.raises(AssertionError, match="unapproved alias recalled a fact"):
+            assert_no_tag_match(store, source)
+    assert_no_tag_match(store, source)
+    assert path.read_bytes() == before
+
+
+def test_approved_positive_assertion_detects_disabled_verification(store, monkeypatch):
+    from project_guardian import restricted_runtime_adapter as runtime
+
+    path, headers, reopen = store
+    source = save(reopen(), headers, links=[TAG])
+    assert_approved_alias(store, source)
+    before = path.read_bytes()
+    with monkeypatch.context() as mutation:
+        mutation.setattr(runtime, "validated_approved_semantic_links", lambda *a, **kw: [])
+        with pytest.raises(AssertionError, match="current approval failed"):
+            assert_approved_alias(store, source)
+        assert_no_tag_match(store, source)
+    assert_approved_alias(store, source)
+    assert path.read_bytes() == before
 
 
 def test_correction_invalidates_old_revision_tag_until_reapproved(store):

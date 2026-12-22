@@ -131,7 +131,7 @@ def test_rendered_telemetry_uses_existing_credentials_and_effective_status(tmp_p
     assert 'src="https://cdn.jsdelivr.net' not in html
     assert re.search(r'<button[^>]*onclick="suggestNextAction\(\)"[^>]*disabled', html)
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
-    assert "(!CONTAINED_DASHBOARD && typeof io" in script
+    assert "(!HTTP_ONLY_DASHBOARD && typeof io" in script
     assert script.count("dashboardTelemetryFetch('/api/status'") == 3
     assert "fetch('/api/status'" not in script
     functions = []
@@ -230,8 +230,13 @@ function fetch(url, options) {
     assert.ok(url.startsWith('/'), 'same origin only');
     if (url !== '/api/status') return Promise.resolve({ok: true, json: async () => ({configured:false})});
     assert.equal(options.method, 'GET');
-    assert.equal(options.headers['X-Elysia-Identity'], identity);
-    assert.equal(options.headers['X-Elysia-Token'], token);
+    if (scenario === 'credentialed-legacy-poll') {
+        assert.equal(options.headers['X-Elysia-Identity'], undefined);
+        assert.equal(options.headers['X-Elysia-Token'], undefined);
+    } else {
+        assert.equal(options.headers['X-Elysia-Identity'], identity);
+        assert.equal(options.headers['X-Elysia-Token'], token);
+    }
     assert.ok(options.signal);
     if (scenario === 'startup-timeout') assert.equal(options.cache, 'no-store');
     const response = deferred(), body = deferred();
@@ -265,6 +270,12 @@ const context = vm.createContext({
     localStorage:{getItem:()=>null}, console, setTimeout:(f,d)=>schedule(f,d),
     clearTimeout:clear, setInterval:(f,d)=>schedule(f,d,true), clearInterval:clear,
 });
+let socketCalls = 0;
+if (scenario.startsWith('credentialed-')) {
+    // Even if a Socket.IO global already exists, credentialed pages must not
+    // instantiate it. No actual socket or network transport is available.
+    context.io = () => { socketCalls++; return {on(){}, connected:false}; };
+}
 vm.runInContext(script, context);
 vm.runInContext('let statusRenderCalls = 0; const originalUpdateDashboard = updateDashboard; ' +
     'updateDashboard = function(data) { statusRenderCalls++; return originalUpdateDashboard(data); };', context);
@@ -272,6 +283,25 @@ const renderCalls = () => vm.runInContext('statusRenderCalls', context);
 window.refreshDocumentLibrary = () => {};
 window.refreshConversations = () => {};
 async function main() {
+    if (scenario.startsWith('credentialed-')) {
+        assert.equal(socketCalls, 0, 'credential-bearing page attempted Socket.IO');
+        assert.equal(vm.runInContext('restrictedReady()', context), true);
+        assert.equal(vm.runInContext('restrictedHeaders()["X-Elysia-Token"]', context) === token, true);
+        listeners.DOMContentLoaded();
+        await advance(100);
+        assert.equal(requests.length, 1);
+        await success(0, status);
+        const expected = scenario === 'credentialed-contained-poll' ? 'Running (reported)' : 'Running';
+        assert.equal(element('status-text').textContent, expected);
+        assert.equal(element('queue-size').textContent, status.loop.queue_size);
+        await advance(2000);
+        assert.equal(requests.length, 2);
+        await success(1, recovery);
+        assert.equal(element('status-text').textContent, expected);
+        assert.equal(element('queue-size').textContent, recovery.loop.queue_size);
+        assert.equal(socketCalls, 0);
+        return;
+    }
     if (scenario === 'legacy-security') {
         context.legacySnapshot = status;
         vm.runInContext('updateDashboard(legacySnapshot)', context);
@@ -1285,3 +1315,123 @@ def test_security_truth_policy_presence_not_enforcement(tmp_path):
     for policy in panel.orchestrator.trust_policy.policies.values():
         policy.enabled = False
     assert _security_status(panel)["security"]["policy_loaded"] is True
+
+# Actual HTML resource declarations, not source-condition assertions. Explicit
+# user-clickable external documentation anchors are not automatic loads.
+def _automatic_external_resources(html):
+    from html.parser import HTMLParser
+    from urllib.parse import urlsplit
+
+    def external(value):
+        value = value.strip()
+        return bool(urlsplit(value).netloc or urlsplit(value).scheme in {"http", "https"})
+
+    class Parser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.resources = []
+
+        def handle_starttag(self, tag, attrs):
+            a = dict(attrs)
+            for key in ("src", "srcset", "poster", "data", "background"):
+                if key in a and a[key]:
+                    values = a[key].split(",") if key == "srcset" else [a[key]]
+                    for value in values:
+                        url = value.strip().split()[0] if value.strip() else ""
+                        if external(url):
+                            self.resources.append((tag, key, url))
+            if tag in {"link", "base"} and external(a.get("href") or ""):
+                self.resources.append((tag, "href", a["href"]))
+            if tag == "meta" and (a.get("http-equiv") or "").lower() == "refresh":
+                self.resources.append((tag, "refresh", "automatic-navigation"))
+
+    parser = Parser()
+    parser.feed(html)
+    # Styles, not inline code strings or user-clickable links.
+    for css in re.findall(r"<style[^>]*>(.*?)</style>", html, re.S | re.I):
+        for url in re.findall(r"url\(\s*['\"]?([^)'\" ]+)", css, re.I):
+            if external(url):
+                parser.resources.append(("style", "url", url))
+        assert not re.search(r"@import\b", css, re.I)
+    return parser.resources
+
+
+@pytest.mark.parametrize("contained", [False, True])
+@pytest.mark.parametrize("bind,peer,host", [
+    ("127.0.0.1", "127.0.0.1", "127.0.0.1:5000"),
+    ("::1", "::1", "[::1]:5000"),
+    ("localhost", "127.0.0.1", "localhost"),
+    ("127.0.0.1", "::ffff:127.0.0.1", "LOCALHOST:5000"),
+    ("::1", "::1", "[::1]"),
+])
+def test_credentialed_dashboard_no_automatic_external_resources(monkeypatch, contained, bind, peer, host):
+    monkeypatch.setenv("ELYSIA_DASHBOARD_OPERATOR_TOKEN", "synthetic-test-dashboard-credential")
+    panel = _panel(None, host=bind, config={"contained_startup": contained})
+    page = panel.app.test_client().get("/", headers={"Host": host}, environ_overrides={"REMOTE_ADDR":peer})
+    assert page.status_code == 200
+    assert page.headers["Cache-Control"] == "no-store"
+    html = page.get_data(as_text=True)
+    assert ("synthetic-test-dashboard-credential" in html) is True
+    assert ("dashboard-operator" in html) is True
+    assert _automatic_external_resources(html) == []
+
+
+@pytest.mark.parametrize("contained", [False, True])
+@pytest.mark.parametrize("peer,host", [
+    ("192.0.2.9", "localhost"), ("127.0.0.1", "example.invalid"),
+    ("2001:db8::1", "[::1]"), ("127.0.0.1", "192.0.2.9"),
+])
+def test_credentialed_dashboard_denied_requests_no_provision(monkeypatch, contained, peer, host, caplog):
+    monkeypatch.setenv("ELYSIA_DASHBOARD_OPERATOR_TOKEN", "synthetic-test-dashboard-credential")
+    panel = _panel(None, config={"contained_startup": contained})
+    page = panel.app.test_client().get("/", headers={"Host":host, "X-Forwarded-For":"127.0.0.1"},
+                                       environ_overrides={"REMOTE_ADDR":peer})
+    assert page.status_code == 403
+    assert ("synthetic-test-dashboard-credential" in page.get_data(as_text=True)) is False
+    assert panel._dashboard_operator_token_value is None
+    assert ("synthetic-test-dashboard-credential" in caplog.text) is False
+
+
+@pytest.mark.parametrize("contained", [False, True])
+def test_credential_free_nonlocal_bind_unchanged(monkeypatch, contained):
+    monkeypatch.setenv("ELYSIA_DASHBOARD_OPERATOR_TOKEN", "synthetic-test-dashboard-credential")
+    panel = _panel(None, host="0.0.0.0", config={"contained_startup":contained})
+    page = panel.app.test_client().get("/", headers={"Host":"example.invalid"},
+                                       environ_overrides={"REMOTE_ADDR":"192.0.2.9"})
+    assert page.status_code == (403 if contained else 200)
+    assert ("synthetic-test-dashboard-credential" in page.get_data(as_text=True)) is False
+    assert panel._dashboard_operator_token_value is None
+    if not contained:
+        assert page.headers["Cache-Control"] == "no-store"
+        assert len(_automatic_external_resources(page.get_data(as_text=True))) == 2
+
+
+@pytest.mark.parametrize("contained", [False, True])
+def test_credentialed_dashboard_real_http_poll_without_socket(monkeypatch, contained, caplog):
+    import json
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required for rendered dashboard polling")
+    monkeypatch.setenv("ELYSIA_DASHBOARD_OPERATOR_TOKEN", "synthetic-test-dashboard-credential")
+    panel = _panel(None, config={"contained_startup":contained})
+    panel.orchestrator._initialized = panel.orchestrator._running = True
+    panel.orchestrator.elysia_loop = SimpleNamespace(running=True, paused=False, queue_size=3)
+    client = panel.app.test_client()
+    auth = _auth(panel)
+    page = client.get("/")
+    html = page.get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    # Use the route's real response shape, including the contained credential
+    # requirement and legacy uncredentialed HTTP status behavior.
+    headers = auth if contained else {}
+    status = client.get("/api/status", headers=headers).get_json()
+    panel.orchestrator.elysia_loop.queue_size = 7
+    recovery = client.get("/api/status", headers=headers).get_json()
+    result = subprocess.run([node, "-e", _STATUS_POLL_HARNESS], input=json.dumps({
+        "script":script, "status":status, "recovery":recovery,
+        "scenario":"credentialed-contained-poll" if contained else "credentialed-legacy-poll",
+        "identity":auth["X-Elysia-Identity"], "token":auth["X-Elysia-Token"],
+    }), capture_output=True, text=True, encoding="utf-8", timeout=15)
+    # Never emit the credential even on an unexpected diagnostic.
+    assert (auth["X-Elysia-Token"] in result.stdout + result.stderr + caplog.text) is False
+    assert result.returncode == 0, result.stderr.replace(auth["X-Elysia-Token"], "[redacted]")

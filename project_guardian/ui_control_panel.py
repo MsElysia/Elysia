@@ -70,7 +70,7 @@ CONTROL_PANEL_TEMPLATE = """
     <title>Elysia Control Panel</title>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    {% if not contained_dashboard %}
+    {% if not http_only_dashboard|default(true) %}
     <script src="https://cdn.socket.io/4.5.4/socket.io.min.js" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" crossorigin="anonymous"></script>
     {% endif %}
@@ -1161,6 +1161,7 @@ CONTROL_PANEL_TEMPLATE = """
         var RESTRICTED_IDENTITY = {{ restricted_identity|tojson }};
         var RESTRICTED_TOKEN = {{ restricted_token|tojson }};
         var CONTAINED_DASHBOARD = {{ contained_dashboard|default(false)|tojson }};
+        var HTTP_ONLY_DASHBOARD = {{ http_only_dashboard|default(true)|tojson }};
 
         // Define addLog function FIRST so it's available immediately
         function addLog(message, level) {
@@ -1237,7 +1238,7 @@ CONTROL_PANEL_TEMPLATE = """
                 window.refreshCapabilities();
         };
         
-        const socket = (!CONTAINED_DASHBOARD && typeof io !== 'undefined') ? io() : null;
+        const socket = (!HTTP_ONLY_DASHBOARD && typeof io !== 'undefined') ? io() : null;
         let updateInterval;
         let initialized = false;
 
@@ -1313,7 +1314,7 @@ CONTROL_PANEL_TEMPLATE = """
                     var input = label.parentElement.querySelector('input[id], select[id], textarea[id]');
                     if (input && !label.htmlFor && !label.querySelector('input')) label.htmlFor = input.id;
                 });
-                addLog('Control Panel loaded at ' + window.location.href, 'info');
+                addLog(HTTP_ONLY_DASHBOARD ? 'Local dashboard loaded' : 'Control Panel loaded at ' + window.location.href, 'info');
                 const spinner = document.getElementById('loading-spinner');
                 if (spinner) spinner.style.display = 'none';
                 const statusTextEl = document.getElementById('status-text');
@@ -1326,7 +1327,7 @@ CONTROL_PANEL_TEMPLATE = """
                         'status-indicator' : 'status-indicator status-connected';
                 }
                 if (!socket) {
-                    addLog(CONTAINED_DASHBOARD ? 'Contained dashboard: HTTP polling only' : 'Socket.IO CDN not loaded - using HTTP polling only', CONTAINED_DASHBOARD ? 'info' : 'warning');
+                    addLog(HTTP_ONLY_DASHBOARD ? 'Local dashboard: HTTP polling only' : 'Socket.IO CDN not loaded - using HTTP polling only', HTTP_ONLY_DASHBOARD ? 'info' : 'warning');
                 }
                 setTimeout(function() {
                     try { startUpdates(); } catch (e) {
@@ -1362,7 +1363,7 @@ CONTROL_PANEL_TEMPLATE = """
         // Fallback: if socket doesn't connect within 2 seconds, start HTTP polling
         setTimeout(function() {
             if (!initialized && (!socket || !socket.connected)) {
-                addLog('Socket.IO not connected, using HTTP polling mode', 'info');
+                addLog(HTTP_ONLY_DASHBOARD ? 'Local dashboard: starting HTTP polling' : 'Socket.IO not connected, using HTTP polling mode', 'info');
                 startUpdates();
             }
         }, 2000);
@@ -5460,7 +5461,8 @@ class UIControlPanel:
             identity = ""
             token = ""
             local_bind = self._restricted_routes_enabled()
-            if local_bind or self._contained_startup_active():
+            contained = self._contained_startup_active()
+            if local_bind or contained:
                 # Never provision the process credential to a nonlocal peer
                 # or a request addressed to a nonloopback host.
                 try:
@@ -5475,7 +5477,11 @@ class UIControlPanel:
                 CONTROL_PANEL_TEMPLATE,
                 restricted_identity=identity,
                 restricted_token=token,
-                contained_dashboard=self._contained_startup_active(),
+                contained_dashboard=contained,
+                # Any document carrying the operator credential must never
+                # load third-party executable resources. Use the existing
+                # local HTTP polling path, including for legacy loopback.
+                http_only_dashboard=contained or bool(identity or token),
             ), 200, {"Cache-Control": "no-store"}
         
         @self.app.route('/favicon.ico')

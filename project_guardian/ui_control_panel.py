@@ -552,6 +552,7 @@ CONTROL_PANEL_TEMPLATE = """
                             <label for="local-coordination-mode">For this message</label>
                             <select id="local-coordination-mode">
                                 <option value="">Ordinary chat</option>
+                                <option value="guided">Recheck saved facts (review if needed)</option>
                                 <option value="facts">Cross-check saved facts</option>
                                 <option value="draft">Write and review a draft</option>
                             </select>
@@ -1288,9 +1289,15 @@ CONTROL_PANEL_TEMPLATE = """
                             }
                             var group = document.getElementById('local-coordination');
                             var detail = document.getElementById('local-coordination-detail');
-                            if (group && detail && data.available && data.review_model) {
-                                detail.textContent = data.model + ' and ' + data.review_model +
-                                    ' use this request and saved constraints. Fact checks also share matching facts. No tools or chat history in either review mode.';
+                            if (group && detail && data.configured) {
+                                var pairReady = !!(data.available && data.review_model);
+                                var modeSelect = document.getElementById('local-coordination-mode');
+                                if (modeSelect && modeSelect.options) {
+                                    for (var opt of modeSelect.options) {
+                                        if (opt.value === 'facts' || opt.value === 'draft') opt.disabled = !pairReady;
+                                    }
+                                }
+                                detail.textContent = 'Guided checks can recheck a complete review in this runtime without a model. A fresh two-model review is required if sources or state change, or after restart. No tools or chat history are sent.';
                                 group.hidden = false;
                             }
                             var hint = document.getElementById('local-model-chat-hint');
@@ -4316,7 +4323,7 @@ CONTROL_PANEL_TEMPLATE = """
                 body.coordination = coordination;
                 body.documents_folder = null;
                 selection.value = '';
-                if (el) el.textContent = 'Waiting for the local models…';
+                if (el) el.textContent = coordination === 'guided' ? 'Checking current saved facts…' : 'Waiting for the local models…';
             }
             if (convId) body.conversation_id = convId;
             if (calculatorGrant) calculatorGrant.checked = false;
@@ -4347,7 +4354,9 @@ CONTROL_PANEL_TEMPLATE = """
                         }
                     }
                     var text = data.reply || data.error || JSON.stringify(data);
-                    if (data.coordination) {
+                    if (data.coordination && data.coordination.status === 'source_rechecked') {
+                        text += '\\n\\nRechecked current sources against a prior review on this device. No model called; not a new independent review.';
+                    } else if (data.coordination) {
                         text += '\\n\\nLocal review · ' + data.coordination.calls.map(function(call) {
                             return call.role + ' (' + call.model + ')';
                         }).join(' → ');
@@ -9484,6 +9493,7 @@ class UIControlPanel:
         # An empty string is still an ordinary chat objective to guard.
         expected_objective = None
         expected_task_progress = None
+        review_snapshot = None
         document_summary_proof = {}
         safe_update = {}
 
@@ -9574,6 +9584,21 @@ class UIControlPanel:
                 from project_guardian.intelligence_coordinator import coordinate
 
                 expected_constraints = tuple(checked_constraints(record.get("constraints")))
+                # Strict read of the same conversation snapshot only for the
+                # guided mode or eligible explicit unconstrained fact review.
+                if coordination == "guided" or (coordination == "facts" and not expected_constraints):
+                    try:
+                        strict_record = store.get_review_record(active_conversation_id)
+                        if store.review_snapshot(strict_record) != store.review_snapshot(record):
+                            raise ConstraintConflict("Current review history changed. Refresh and retry.")
+                        review_snapshot = store.review_snapshot(strict_record)
+                        record = strict_record
+                    except ConstraintConflict:
+                        if coordination == "guided":
+                            raise
+                        # Legacy paired review remains usable but does not
+                        # mint a receipt for an untrustworthy history.
+                        review_snapshot = None
                 history_fact_refs = {}
 
                 @contextmanager
@@ -9585,6 +9610,9 @@ class UIControlPanel:
                 result = coordinate(
                     mode=coordination, question=message, constraints=expected_constraints,
                     primary=model, authorization=authorization, adapter=adapter, headers=headers,
+                    **({"prior_messages": tuple(record.get("messages", ())),
+                        "receipt_matches": lambda user, answer, bundle_sha: store.review_receipt_matches(
+                            record, user, answer, bundle_sha)} if coordination == "guided" else {}),
                 )
             else:
                 bundle = build_context_from_adapter(adapter, message, headers,
@@ -9731,7 +9759,10 @@ class UIControlPanel:
                 try:
                     store.append_message(active_conversation_id, role="user", content=message,
                                          expected_objective=expected_objective,
-                                         expected_task_progress=expected_task_progress)
+                                         expected_task_progress=expected_task_progress,
+                                         **({"expected_constraints": expected_constraints,
+                                             "expected_review_snapshot": review_snapshot}
+                                            if coordination == "guided" else {}))
                 except ConstraintConflict as conflict:
                     return constraint_conflict(conflict)
                 except ContinuityError:
@@ -9768,7 +9799,8 @@ class UIControlPanel:
                 saved_user = store.append_message(
                     active_conversation_id, role="user", content=message,
                     expected_constraints=expected_constraints, expected_objective=expected_objective,
-                    expected_task_progress=expected_task_progress)
+                    expected_task_progress=expected_task_progress,
+                    **({"expected_review_snapshot": review_snapshot} if review_snapshot is not None else {}))
                 if expected_objective == "":
                     # The guarded first user append can initialize an empty
                     # objective. Carry only its returned value, never a new
@@ -9783,7 +9815,7 @@ class UIControlPanel:
                         # Do not acquire this lock over inference or user append.
                         with ExitStack() as stack:
                             try:
-                                if documents:
+                                if documents or coordination == "guided":
                                     rows, entries = stack.enter_context(adapter.verified_fact_snapshot_guard(include_entries=True))
                                 else:
                                     rows = stack.enter_context(adapter.verified_fact_snapshot_guard())
@@ -9794,7 +9826,12 @@ class UIControlPanel:
                                     "Durable fact history unavailable at reply commit; retry with current memory."
                                 ) from None
                             verify_history_fact_refs(lambda: rows, history_fact_refs)
-                            if coordination == "facts":
+                            if coordination == "guided":
+                                from project_guardian.intelligence_coordinator import verify_guided_rows, document_inventory
+                                verify_guided_rows(rows, message, selected)
+                                if document_inventory(entries) != result["_guided_document_inventory"]:
+                                    raise ChatBoundaryError("Fact review unavailable because imported documents changed. Retry with current memory.")
+                            elif coordination == "facts":
                                 from project_guardian.local_memory_chat import verify_review_fact_rows
                                 verify_review_fact_rows(rows, message, selected)
                             else:
@@ -9806,6 +9843,18 @@ class UIControlPanel:
                                 verify_selected_document_rows(adapter, entries, documents, document_proofs)
                             yield
 
+                    review_fields = {}
+                    if review_snapshot is not None:
+                        review_fields["expected_review_snapshot"] = store.review_snapshot(saved_user)
+                        if result.get("kind") == "source_rechecked":
+                            review_fields["expected_original_review"] = result["_guided_original_review"]
+                        refs = result.get("answer_sources") or []
+                        keys = ("source_id", "revision", "chunk_id", "source_sha256")
+                        if (not expected_constraints and result.get("kind") in ("source_agreement", "source_rechecked")
+                                and refs and [tuple(r[k] for k in keys) for r in refs]
+                                == [tuple(r[k] for k in keys) for r in selected]):
+                            review_fields.update(review_of=saved_user["messages"][-1]["message_id"],
+                                                 review_bundle_sha256=result["bundle_sha256"])
                     store.append_message(
                         active_conversation_id,
                         role="assistant",
@@ -9819,6 +9868,7 @@ class UIControlPanel:
                         authorize_document_summary_search=allow_documents_search,
                         document_summary_folder=documents_folder if allow_documents_search else None,
                         commit_guard=evidence_commit_guard if requires_evidence_commit else None,
+                        **review_fields,
                     )
             except ConstraintConflict as exc:
                 return constraint_conflict(exc)
@@ -9853,7 +9903,7 @@ class UIControlPanel:
             "success": True,
             "reply": result.get("answer"),
             "error": None,
-            "provider": "local-ollama",
+            "provider": "none" if result.get("kind") == "source_rechecked" else "local-ollama",
             "model": result.get("model"),
             **({"coordination": result["coordination"]} if coordination else {}),
             "kind": result.get("kind"),

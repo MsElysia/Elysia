@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import base64
 from copy import deepcopy
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 import hashlib
+import hmac
+import secrets
 import json
 import os
 import re
@@ -31,6 +34,15 @@ DEFAULT_SYSTEM_RESERVE = 400
 DEFAULT_ROLLOVER_RATIO = 0.72
 CHARS_PER_TOKEN = 4  # documented conservative estimate
 MAX_MESSAGES_RETAINED = 200
+# The local chat credential is browser-visible. Never use it as a signing key.
+# A restart deliberately expires the inference-reuse receipt, not the history.
+_REVIEW_RECEIPT_KEY = secrets.token_bytes(32)
+# A signature alone cannot distinguish a retained review from an authentic
+# pair replayed out of the archive. Only completed fresh agreements enter
+# this bounded process-local membership map. No history can reconstruct it.
+_MAX_REVIEW_CONVERSATIONS = 100
+_REVIEW_MEMBERSHIP = OrderedDict()
+_REVIEW_MEMBERSHIP_LOCK = threading.Lock()
 MAX_CHECKPOINT_BYTES = 12000
 MAX_RECENT_RAW_MESSAGES = 8
 
@@ -1012,6 +1024,115 @@ class ConversationStore:
     def get(self, conversation_id: str) -> Dict[str, Any]:
         with self._lock:
             return self._load_unlocked(conversation_id)
+
+    @staticmethod
+    def review_snapshot(record):
+        """Exact bounded record identity for a guided turn; not a tool grant."""
+        return hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=True,
+                                         separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+    def _review_record_unlocked(self, conversation_id):
+        # Strict admission is scoped to review receipts; ordinary history and
+        # checkpoint recovery keep their existing compatibility contracts.
+        try:
+            record = _decode_checkpoint_json(self._conv_path(conversation_id).read_text(encoding="utf-8"))
+            if (type(record) is not dict or record.get("schema") != SCHEMA_CONVERSATION
+                    or record.get("conversation_id") != conversation_id):
+                raise ValueError()
+            self.review_snapshot(record)
+            self._prune_review_membership(conversation_id, record.get("messages"))
+            return record
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            self._prune_review_membership(conversation_id, None)
+            raise ConstraintConflict("Current review history unavailable. Refresh and retry.") from exc
+
+    def get_review_record(self, conversation_id):
+        with self._lock:
+            return self._review_record_unlocked(conversation_id)
+
+    @staticmethod
+    def _original_review_identity(user, answer):
+        if (type(user) is not dict or type(answer) is not dict
+                or user.get("role") != "user" or user.get("kind") != "chat"
+                or answer.get("role") != "assistant" or answer.get("kind") != "source_agreement"):
+            return None
+        uid, aid, receipt = user.get("message_id"), answer.get("message_id"), answer.get("review_receipt")
+        if (type(uid) is not str or type(aid) is not str or uid == aid
+                or not re.fullmatch(r"msg_[0-9a-f]{12}", uid)
+                or not re.fullmatch(r"msg_[0-9a-f]{12}", aid)
+                or answer.get("unconstrained_review_of") != uid
+                or type(receipt) is not str or not re.fullmatch(r"[0-9a-f]{64}", receipt)):
+            return None
+        return (uid, aid, receipt)
+
+    @classmethod
+    def _retained_review_identities(cls, messages):
+        if type(messages) is not list or len(messages) > MAX_MESSAGES_RETAINED:
+            return set()
+        identities = [m.get("message_id") for m in messages if type(m) is dict]
+        if (len(identities) != len(messages) or any(type(i) is not str for i in identities)
+                or len(set(identities)) != len(identities)):
+            return set()
+        return {identity for u, a in zip(messages, messages[1:])
+                if (identity := cls._original_review_identity(u, a)) is not None}
+
+    def _review_membership_key(self, conversation_id):
+        return (str(self.root), conversation_id)
+
+    def _prune_review_membership(self, conversation_id, messages):
+        """Caller holds the existing root lock; membership may only shrink."""
+        key = self._review_membership_key(conversation_id)
+        with _REVIEW_MEMBERSHIP_LOCK:
+            members = _REVIEW_MEMBERSHIP.get(key)
+            if members is not None:
+                members.intersection_update(self._retained_review_identities(messages))
+                if not members:
+                    _REVIEW_MEMBERSHIP.pop(key, None)
+
+    def _register_original_review(self, conversation_id, user, answer, messages):
+        """Only after both existing durable writes succeed under the root lock."""
+        identity = self._original_review_identity(user, answer)
+        if identity is None or identity not in self._retained_review_identities(messages):
+            return
+        key = self._review_membership_key(conversation_id)
+        with _REVIEW_MEMBERSHIP_LOCK:
+            members = _REVIEW_MEMBERSHIP.setdefault(key, set())
+            members.add(identity)
+            # Only a fresh agreement can allocate/refresh a cache slot.
+            _REVIEW_MEMBERSHIP.move_to_end(key)
+            while len(_REVIEW_MEMBERSHIP) > _MAX_REVIEW_CONVERSATIONS:
+                _REVIEW_MEMBERSHIP.popitem(last=False)
+
+    def _original_review_is_live(self, conversation_id, identity, messages):
+        if (type(identity) is not tuple or len(identity) != 3
+                or any(type(value) is not str for value in identity)
+                or identity not in self._retained_review_identities(messages)):
+            return False
+        with _REVIEW_MEMBERSHIP_LOCK:
+            return identity in _REVIEW_MEMBERSHIP.get(self._review_membership_key(conversation_id), ())
+
+    def _review_seal(self, record, user, answer):
+        # Bind the exact adjacent turn and task state, not the mutable history
+        # tail. Root identity prevents copying receipts to another store.
+        state = {k: v for k, v in record.items() if k not in {"messages", "updated_utc"}}
+        payload = [str(self.root), state, user,
+                   {k: v for k, v in answer.items() if k != "review_receipt"}]
+        return hmac.new(_REVIEW_RECEIPT_KEY, _canonical(payload).encode(), hashlib.sha256).hexdigest()
+
+    def review_receipt_matches(self, record, user, answer, bundle_sha):
+        receipt = answer.get("review_receipt")
+        if (type(receipt) is not str or not re.fullmatch(r"[0-9a-f]{64}", receipt)
+                or answer.get("review_bundle_sha256") != bundle_sha):
+            return False
+        if not hmac.compare_digest(receipt, self._review_seal(record, user, answer)):
+            return False
+        if answer.get("kind") == "source_agreement":
+            identity = self._original_review_identity(user, answer)
+            with self._lock:
+                return self._original_review_is_live(record.get("conversation_id"), identity,
+                                                     record.get("messages"))
+        # Recheck receipts cannot register or refresh an original membership.
+        return answer.get("kind") == "source_rechecked"
 
     @staticmethod
     def _current_evidence_checker(
@@ -5059,6 +5180,10 @@ class ConversationStore:
         authorize_document_summary_search: bool = False,
         document_summary_folder: Optional[str] = None,
         commit_guard=None,
+        expected_review_snapshot=None,
+        review_of=None,
+        review_bundle_sha256=None,
+        expected_original_review=None,
     ) -> Dict[str, Any]:
         # Admit only fresh message fields, before any caller guard or storage
         # work. Exact built-in strings avoid invoking untrusted object protocols;
@@ -5078,6 +5203,7 @@ class ConversationStore:
             try:
                 record = self._load_unlocked(conversation_id)
             except (ContinuityError, ValueError, OSError) as exc:
+                self._prune_review_membership(conversation_id, None)
                 if expected_constraints is not None:
                     raise ConstraintConflict("Current chat constraints unavailable; refresh before retrying.") from exc
                 if expected_objective is not None:
@@ -5085,6 +5211,12 @@ class ConversationStore:
                 if expected_task_progress is not None:
                     raise ConstraintConflict("Current chat task progress unavailable; refresh before retrying.") from exc
                 raise
+            self._prune_review_membership(conversation_id, record.get("messages"))
+            if expected_review_snapshot is not None:
+                strict = self._review_record_unlocked(conversation_id)
+                if self.review_snapshot(strict) != expected_review_snapshot:
+                    raise ConstraintConflict("Current review history changed. Refresh and retry.")
+                record = strict
             if expected_constraints is not None:
                 if record.get("conversation_id") != conversation_id:
                     raise ConstraintConflict("Current conversation identity changed; refresh before retrying.")
@@ -5123,9 +5255,29 @@ class ConversationStore:
                          ('source_id', 'revision', 'chunk_id', 'filename', 'page', 'source_sha256') if key in row}
                         for row in list(source_references)[:6] if isinstance(row, Mapping)
                     ]
+                if review_of is not None:
+                    if (role != "assistant" or kind not in ("source_agreement", "source_rechecked")
+                            or expected_constraints != () or commit_guard is None
+                            or expected_review_snapshot is None
+                            or type(review_of) is not str or not re.fullmatch(r"msg_[0-9a-f]{12}", review_of)
+                            or type(review_bundle_sha256) is not str
+                            or not re.fullmatch(r"[0-9a-f]{64}", review_bundle_sha256)
+                            or not messages or type(messages[-1]) is not dict
+                            or messages[-1].get("role") != "user" or messages[-1].get("kind") != "chat"
+                            or messages[-1].get("message_id") != review_of):
+                        raise ConstraintConflict("Current review history changed. Refresh and retry.")
+                    msg["unconstrained_review_of"] = review_of
+                    msg["review_bundle_sha256"] = review_bundle_sha256
+                    msg["review_receipt"] = self._review_seal(record, messages[-1], msg)
                 messages.append(msg)
                 overflow = messages[:-MAX_MESSAGES_RETAINED]
                 record["messages"] = messages[-MAX_MESSAGES_RETAINED:]
+                # A recheck may publish only while the specific original
+                # agreement used by the coordinator survives both appends.
+                if kind == "source_rechecked" and (
+                        review_of is None or not self._original_review_is_live(
+                            conversation_id, expected_original_review, record["messages"])):
+                    raise ConstraintConflict("Original review expired. Retry with a fresh fact review.")
                 record["updated_utc"] = _utc_now()
                 # Prepare every overflow row before opening the append-only file.
                 # An index refusal must not create or duplicate archive entries.
@@ -5134,12 +5286,17 @@ class ConversationStore:
                 except (TypeError, ValueError, OverflowError, RecursionError) as exc:
                     raise ContinuityError("conversation archive could not be prepared") from exc
                 index = self._prepare_normal_write_unlocked(record)
+                # Retire before any overflow or durable write: even a partial
+                # persistence failure must not revive the projected old pair.
+                self._prune_review_membership(conversation_id, record["messages"])
                 if overflow:
                     archive = self._conv_dir(conversation_id) / "messages_archive.jsonl"
                     with archive.open("a", encoding="utf-8") as fh:
                         fh.write(archive_text)
                 _atomic_write_json(self._conv_path(conversation_id), record)
                 _atomic_write_json(self._index_path(), index)
+                if kind == "source_agreement" and review_of is not None:
+                    self._register_original_review(conversation_id, messages[-2], msg, record["messages"])
                 return record
 
     def write_checkpoint(

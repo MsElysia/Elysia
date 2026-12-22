@@ -159,3 +159,103 @@ def test_multiple_real_documents_keep_distinct_source_limits_and_numeric_guard(r
         assert item["source_sha256"] == sha(sources[item["source_id"]])
         assert item["highlights"] == [{"highlight_id":item["chunk_id"],"text":sources[item["source_id"]]}]
     assert source_manifest(library, rig.path) == before
+
+
+@pytest.mark.parametrize("position", [77,117,157,237,236])
+@pytest.mark.parametrize("number", ["731.29", "731,290"])
+def test_real_numeric_boundary_does_not_invent_cited_integer(rig, position, number):
+    """Independent TEST's exact one-chunk repro, with both original values."""
+    start = "Nahlia chronometer serial NX-441 "
+    end = " calibration measurement is "
+    prefix = start + ("routine inventory " * 40)[:position-len(start)-len(end)] + end
+    assert len(prefix) == position
+    text = prefix + number + " units. " + "routine inventory " * 15 + " " * (237-position) + "🧭"*420 + " Nahlia chronometer serial NX-441 east annex vault."
+    assert len(text) < 1200
+    library = DocumentLibrary(rig.panel._runtime_memory_core())
+    receipt = library.import_bytes("calibration.txt", text.encode())
+    assert receipt["status"] == "completed" and receipt["chunk_count"] == 1
+    for i in range(2):
+        rig.save(start + ("catalog entry " if i == 0 else "inspection note ") * 120)
+    before = source_manifest(library, rig.path)
+    rig.replies = [{"answer":"The measurement is 731 units.", "citations":[
+        {"source_id":receipt["source_id"],"revision":1}]}]
+    res = rig.send(None, QUESTION)
+    assert res.status_code == 200, res.json
+    assert len(rig.calls) == 1 and source_manifest(library, rig.path) == before
+    evidence = rig.calls[0][1]["context_bundle"]["evidence"]
+    assert len(chat.canonical(evidence).encode()) <= chat.EVIDENCE_BYTE_CAP
+    item = next(e for e in evidence if e["source_id"] == receipt["source_id"])
+    assert item["source_sha256"] == sha(text.strip())
+    assert "731 units" not in res.json.get("reply", ""), (res.json["reply"], item["highlights"])
+
+
+def displayed_numbers(text):
+    return {(sign.replace("−", "-"), digits) for sign, digits in chat._PRINTED_NUMBER.findall(text)}
+
+
+@pytest.mark.parametrize("number", ["731.29", "731,290", "-731.29", "+731.29", "−731.29",
+                                     "$731.29", "€731,290", "7.31e+2", "-7.31E-2",
+                                     ".731", "١٢٣٫٤٥", "١٢٣.٤٥"])
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_new_pair_cannot_fabricate_partial_printed_numbers(number, side):
+    """Exercise sample-grid and final-window offsets with original numeric grammar."""
+    q = set(chat._context_tokens("Pump VX-19 pressure"))
+    pairs = 0
+    for offset in range(30):
+        if side == "right":
+            intro = "Pump VX-19 pressure calibration value "
+            text = intro + " " * (110 + offset - len(intro)) + number + " units. " + "· " * 250
+            text += "Pump VX-19 pressure checked at annex."
+        else:
+            intro = "Pump VX-19 pressure previous audit. "
+            tail = number + " units. " + "·" * (80 + offset) + " Pump VX-19 pressure next reading."
+            text = intro + "· " * 250 + tail
+        passages = chat._distinct_document_excerpts(text, q, 120)
+        if not passages:
+            continue
+        pairs += 1
+        source_values = displayed_numbers(text)
+        for passage in passages:
+            assert displayed_numbers(passage) <= source_values, (side, number, offset, passage)
+            assert passage.removeprefix("…").removesuffix("…") in text
+    assert pairs, (number, side)
+
+
+@pytest.mark.parametrize("number", ["-731.29", "+731.29", "−731.29", "$731.29",
+                                     "731,290", "7.31e+2", "-7.31E-2"])
+def test_complete_printed_number_remains_verifiable(number):
+    text = "Pump VX-19 pressure previous audit. " + "· " * 250 + f"Pump VX-19 pressure measurement {number} units."
+    pairs = chat._distinct_document_excerpts(text, set(chat._context_tokens("Pump VX-19 pressure")), 120)
+    assert len(pairs) == 2
+    assert any(number in excerpt for excerpt in pairs)
+    refs = [{"highlights":[{"text":excerpt} for excerpt in pairs]}]
+    assert not chat._unsupported_numbers(f"The measurement is {number} units.", refs)
+    assert chat._unsupported_numbers("The measurement is 99999 units.", refs)
+
+
+@pytest.mark.parametrize("number,position,invented", [
+    ("-731.29",116,"-731"), ("+731.29",116,"+731"),
+    ("−731.29",116,"−731"), ("€731,290",116,"731"),
+    ("7.31e+2",117,"7"), ("-7.31E-2",116,"-7"),
+])
+def test_actual_signed_grouped_exponent_boundary_citations(rig, number, position, invented):
+    start = "Nahlia chronometer serial NX-441 "
+    end = " calibration measurement is "
+    prefix = start + ("routine inventory " * 40)[:position-len(start)-len(end)] + end
+    assert len(prefix) == position
+    text = prefix + number + " units. " + "routine inventory " * 15 + " " * (237-position) + "🧭"*420 + " Nahlia chronometer serial NX-441 east annex vault."
+    library = DocumentLibrary(rig.panel._runtime_memory_core())
+    receipt = library.import_bytes("calibration.txt", text.encode())
+    assert receipt["status"] == "completed" and receipt["chunk_count"] == 1
+    assert displayed_numbers(invented) - displayed_numbers(text)
+    for i in range(2):
+        rig.save(start + ("catalog entry " if i == 0 else "inspection note ") * 120)
+    before = source_manifest(library, rig.path)
+    rig.replies = [{"answer":f"The measurement is {invented} units.", "citations":[
+        {"source_id":receipt["source_id"],"revision":1}]}]
+    res = rig.send(None, QUESTION)
+    assert res.status_code == 200, res.json
+    assert f"{invented} units" not in res.json.get("reply", ""), res.json
+    assert len(rig.calls) == 1 and source_manifest(library, rig.path) == before
+    item = next(e for e in rig.calls[0][1]["context_bundle"]["evidence"] if e["source_id"] == receipt["source_id"])
+    assert all(displayed_numbers(h["text"]) <= displayed_numbers(text) for h in item["highlights"])

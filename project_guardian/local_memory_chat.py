@@ -614,6 +614,14 @@ def _distinct_document_excerpts(text: str, query_tokens: set[str], max_chars: in
     if len(text) <= 2 * max_chars or not query_tokens:
         return []
     anchors = {term for term in query_tokens if term.isdecimal()}
+    # Whole-word trimming alone can cut a printed value at punctuation:
+    # 731.29 -> 731, -731 -> 731, or 7.31E-2 -> -2. Use the same full-source
+    # numeric grammar as the citation guard and disallow *interior* cuts.
+    # Each source character contributes at most one forbidden boundary.
+    numeric_interiors = {
+        boundary for match in _PRINTED_NUMBER.finditer(text)
+        for boundary in range(match.start() + 1, match.end())
+    }
     last = len(text) - max_chars
     starts = sorted(set(range(0, last + 1, max(20, max_chars // 4))) | {last})
     candidates = []
@@ -625,7 +633,7 @@ def _distinct_document_excerpts(text: str, query_tokens: set[str], max_chars: in
         if end < len(text) and _excerpt_word_part(text[end - 1]) and _excerpt_word_part(text[end]):
             while end > start and _excerpt_word_part(text[end - 1]):
                 end -= 1
-        if start >= end:
+        if start >= end or start in numeric_interiors or end in numeric_interiors:
             continue
         words = set(_context_tokens(text[start:end]))
         hits = query_tokens & words

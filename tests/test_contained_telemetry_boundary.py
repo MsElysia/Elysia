@@ -183,7 +183,7 @@ function fetch(url, options) {
 _STATUS_POLL_HARNESS = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm');
-const {script, status, scenario, identity, token, expectedLifecycle, recovery} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {script, status, scenario, identity, token, expectedLifecycle, recovery, snapshots, expectedCounts} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const elements = {}, listeners = {}, requests = [], timers = new Map();
 let now = 0, nextId = 0;
 function element(id) {
@@ -272,6 +272,12 @@ const renderCalls = () => vm.runInContext('statusRenderCalls', context);
 window.refreshDocumentLibrary = () => {};
 window.refreshConversations = () => {};
 async function main() {
+    if (scenario === 'legacy-count') {
+        context.legacySnapshot = status;
+        vm.runInContext('updateDashboard(legacySnapshot)', context);
+        assert.equal(element('active-tasks').textContent, 19);
+        return;
+    }
     if (scenario === 'legacy-lifecycle') {
         context.legacySnapshot = status;
         vm.runInContext('updateDashboard(legacySnapshot)', context);
@@ -307,6 +313,37 @@ async function main() {
     if (scenario === 'startup') neutral();
     await advance(100);
     assert.equal(requests.length, 1);
+    if (scenario === 'count-sequence') {
+        for (let i = 0; i < snapshots.length; i++) {
+            if (i) await advance(2000);
+            await success(i, snapshots[i]);
+            if (expectedCounts[i] === null) {
+                neutral();
+                assert.equal(element('active-tasks').textContent, '-');
+            } else {
+                assert.equal(element('status-text').textContent, 'Running (reported)');
+                assert.equal(element('active-tasks').textContent, expectedCounts[i]);
+            }
+        }
+        return;
+    }
+    if (scenario === 'count-timeout') {
+        await success(0, snapshots[0]);
+        assert.equal(element('active-tasks').textContent, expectedCounts[0]);
+        await advance(2000);
+        headers(1);
+        await flush();
+        await advance(5000);
+        neutral();
+        assert.equal(element('active-tasks').textContent, '-');
+        await advance(2000);
+        await success(2, snapshots[2]);
+        assert.equal(element('active-tasks').textContent, expectedCounts[2]);
+        requests[1].body.resolve(snapshots[1]);
+        await flush();
+        assert.equal(element('active-tasks').textContent, expectedCounts[2]);
+        return;
+    }
     if (scenario.startsWith('lifecycle-')) {
         await success(0, status);
         if (expectedLifecycle === null) {
@@ -814,3 +851,171 @@ def test_noncontained_legacy_lifecycle_projection_and_renderer_unchanged():
         "identity": "", "token": "",
     }), capture_output=True, text=True, encoding="utf-8", timeout=15)
     assert result.returncode == 0, result.stderr
+
+def _count_panel(tmp_path):
+    from project_guardian.tasks import TaskEngine
+    from test_control_panel_restricted_runtime import _memory
+    memory = _memory(tmp_path / "count-memory.json")
+    panel = _panel(memory, config={"contained_startup": True})
+    host = panel.orchestrator
+    host._initialized = host._running = True
+    host.elysia_loop = SimpleNamespace(running=True, paused=False, queue_size=8)
+    host.operational_stats = {"total_tasks_processed": 19}
+    host.tasks = TaskEngine(memory)
+    return panel
+
+
+def _count_status(panel):
+    response = panel.app.test_client().get("/api/status", headers=_auth(panel))
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["system"]["running"] is True
+    assert "error" not in body["system"]
+    return body
+
+
+def _count_render(panel, snapshots, expected, scenario="count-sequence"):
+    import json
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required for rendered count")
+    auth = _auth(panel)
+    html = panel.app.test_client().get("/", headers=auth).get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    result = subprocess.run([node, "-e", _STATUS_POLL_HARNESS], input=json.dumps({
+        "script": script, "status": snapshots[0], "scenario": scenario,
+        "snapshots": snapshots, "expectedCounts": expected,
+        "identity": auth["X-Elysia-Identity"], "token": auth["X-Elysia-Token"],
+    }), capture_output=True, text=True, encoding="utf-8", timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+def _real_count_snapshots(panel):
+    engine = panel.orchestrator.tasks
+    # Actual TaskEngine lifecycle with disposable local memory. Retain completed
+    # history and one completed record in the current collection.
+    finished = engine.create_task("synthetic private name", "synthetic private description")
+    assert engine.complete_task(finished["id"])
+    engine.tasks.append(finished.copy())
+    zero = _count_status(panel)
+    first = engine.create_task("synthetic marker A", "synthetic private detail")
+    second = engine.create_task("synthetic marker B", "synthetic private detail")
+    positive = _count_status(panel)
+    assert engine.complete_task(first["id"])
+    one = _count_status(panel)
+    assert engine.complete_task(second["id"])
+    back_to_zero = _count_status(panel)
+    del panel.orchestrator.tasks
+    unavailable = _count_status(panel)
+    panel.orchestrator.tasks = engine
+    recovered = _count_status(panel)
+    assert len(engine.task_history) == 3
+    return [zero, positive, one, back_to_zero, unavailable, recovered]
+
+
+def test_active_count_real_task_engine_route(tmp_path):
+    panel = _count_panel(tmp_path)
+    snapshots = _real_count_snapshots(panel)
+    for snapshot, count in zip(snapshots, (0, 2, 1, 0, None, 0)):
+        system = snapshot["system"]
+        assert system["operational_stats"]["total_tasks_processed"] == 19
+        if count is None:
+            assert "tasks" not in system
+        else:
+            assert system["tasks"] == {"active_tasks": count}
+            assert type(system["tasks"]["active_tasks"]) is int
+
+
+def test_active_count_real_task_engine_render(tmp_path):
+    panel = _count_panel(tmp_path)
+    snapshots = _real_count_snapshots(panel)
+    _count_render(panel, snapshots, [0, 2, 1, 0, "-", 0])
+
+
+@pytest.mark.parametrize("mode", ["missing", "none", "no-method", "raising", "attribute-error",
+    "mapping", "tuple", "generator", "null", "string", "numeric", "bad-row", "missing-flag",
+    "wrong-flag", "completed-row", "mixed", "duplicate-reference", "falsey-positive", "falsey-zero"])
+def test_active_count_source_admission(tmp_path, mode):
+    panel = _count_panel(tmp_path)
+    host = panel.orchestrator
+    active = {"completed": False, "name": "synthetic private source"}
+    class Source:
+        def __bool__(self):
+            return False
+        def get_active_tasks(self):
+            if mode == "raising":
+                raise RuntimeError("synthetic private exception")
+            return {"mapping": {}, "tuple": (active,), "generator": iter([active]),
+                    "null": None, "string": "abc", "numeric": 7, "bad-row": [1],
+                    "missing-flag": [{}], "wrong-flag": [{"completed": 0}],
+                    "completed-row": [{"completed": True}], "mixed": [active, {}],
+                    "duplicate-reference": [active, active], "falsey-positive": [active],
+                    "falsey-zero": []}.get(mode)
+    if mode == "missing":
+        del host.tasks
+    elif mode == "none":
+        host.tasks = None
+    elif mode == "no-method":
+        host.tasks = object()
+    elif mode == "attribute-error":
+        class Host(SimpleNamespace):
+            @property
+            def tasks(self):
+                raise AttributeError("synthetic private descriptor")
+        panel.orchestrator = Host(**{k: v for k, v in vars(host).items() if k != "tasks"})
+    else:
+        host.tasks = Source()
+    snapshot = _count_status(panel)
+    expected = {"falsey-positive": 1, "falsey-zero": 0}.get(mode)
+    if expected is None:
+        assert "tasks" not in snapshot["system"]
+    else:
+        assert snapshot["system"]["tasks"] == {"active_tasks": expected}
+    assert "synthetic private" not in str(snapshot)
+
+
+@pytest.mark.parametrize("history", [19, 0, None])
+def test_active_count_missing_source_render(tmp_path, history):
+    panel = _count_panel(tmp_path)
+    known = _count_status(panel)
+    if history is None:
+        panel.orchestrator.operational_stats = {}
+    else:
+        panel.orchestrator.operational_stats = {"total_tasks_processed": history}
+    del panel.orchestrator.tasks
+    unavailable = _count_status(panel)
+    _count_render(panel, [known, unavailable, known], [0, "-", 0])
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, 2**53, True, False, "4", None])
+def test_active_count_invalid_injected_render(tmp_path, value):
+    panel = _count_panel(tmp_path)
+    known = _count_status(panel)
+    known["system"]["tasks"] = {"active_tasks": 3}
+    invalid = _count_status(panel)
+    invalid["system"]["tasks"] = {"active_tasks": value}
+    _count_render(panel, [known, invalid, known], [3, None, 3])
+
+
+def test_active_count_timeout_and_late_snapshot(tmp_path):
+    panel = _count_panel(tmp_path)
+    snapshots = _real_count_snapshots(panel)
+    _count_render(panel, [snapshots[1], snapshots[2], snapshots[3]], [2, 1, 0], "count-timeout")
+
+
+def test_active_count_legacy_and_denials_do_not_read_source(tmp_path):
+    panel = _count_panel(tmp_path)
+    host = panel.orchestrator
+    class Trap:
+        def get_active_tasks(self):
+            pytest.fail("unauthorized or legacy status read task source")
+    host.tasks = Trap()
+    client = panel.app.test_client()
+    assert client.get("/api/status").get_json()["detail_level"] == "minimal"
+    auth = _auth(panel)
+    assert client.get("/api/status", headers={**auth, "X-Elysia-Token": "wrong"}).status_code in (401, 403)
+    assert client.get("/api/status", headers=auth, environ_overrides={"REMOTE_ADDR": "192.0.2.8"}).status_code == 403
+    host.config = {}
+    response = client.get("/api/status")
+    assert "tasks" not in response.get_json()["system"]
+    _count_render(panel, [response.get_json()], [19], "legacy-count")

@@ -1415,7 +1415,11 @@ CONTROL_PANEL_TEMPLATE = """
                 healthy(data.system) &&
                 typeof data.system.initialized === 'boolean' && typeof data.system.running === 'boolean' &&
                 Number.isFinite(data.system.uptime) && data.system.uptime >= 0 &&
-                counts(data.system.tasks, ['active_tasks']) &&
+                (data.system.tasks === undefined ||
+                    (object(data.system.tasks) &&
+                     (!('active_tasks' in data.system.tasks) ||
+                      (Number.isSafeInteger(data.system.tasks.active_tasks) &&
+                       data.system.tasks.active_tasks >= 0)))) &&
                 counts(data.system.operational_stats, ['total_tasks_processed']) &&
                 healthy(data.loop) && typeof data.loop.running === 'boolean' &&
                 typeof data.loop.paused === 'boolean' && Number.isSafeInteger(data.loop.queue_size) &&
@@ -1694,8 +1698,16 @@ CONTROL_PANEL_TEMPLATE = """
                 }
                 const activeTasksEl = document.getElementById('active-tasks');
                 if (activeTasksEl) {
-                    const tasks = (data.system.tasks && data.system.tasks.active_tasks) || (data.system.operational_stats && data.system.operational_stats.total_tasks_processed) || 0;
-                    activeTasksEl.textContent = tasks;
+                    if (CONTAINED_DASHBOARD) {
+                        // Current non-completed Guardian tasks, not lifetime throughput.
+                        // Omitted count is unknown; a genuine zero is still evidence.
+                        const count = data.system.tasks && data.system.tasks.active_tasks;
+                        activeTasksEl.textContent = Number.isSafeInteger(count) && count >= 0 ? count : '-';
+                        activeTasksEl.title = 'Current non-completed Guardian tasks; - means unavailable';
+                    } else {
+                        const tasks = (data.system.tasks && data.system.tasks.active_tasks) || (data.system.operational_stats && data.system.operational_stats.total_tasks_processed) || 0;
+                        activeTasksEl.textContent = tasks;
+                    }
                 }
             }
             
@@ -5749,6 +5761,22 @@ class UIControlPanel:
                     system_status["operational_stats"] = convert_paths(operational_stats)
                 except:
                     pass
+                if contained:
+                    # TaskEngine's read-only current non-completed snapshot.
+                    # Do not load data, inspect history, expose rows or turn an
+                    # unavailable/malformed source into an invented zero.
+                    try:
+                        task_engine = getattr(self.orchestrator, "tasks", None)
+                        if task_engine is not None:
+                            active = task_engine.get_active_tasks()
+                            if (type(active) is list and len(active) <= 2**53 - 1
+                                    and all(type(row) is dict and row.get("completed") is False
+                                            for row in active)
+                                    and len({id(row) for row in active}) == len(active)):
+                                system_status["tasks"] = {"active_tasks": len(active)}
+                    except Exception:
+                        # Optional count only; never log task/exception details.
+                        pass
                 # Canonical operational state (deferred/vector/dashboard) - single source for UI
                 try:
                     if hasattr(self.orchestrator, 'get_startup_operational_state'):

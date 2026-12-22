@@ -497,3 +497,9 @@
 - **Smoke tests**: Added `tests/test_gateways_smoke.py` with behavioral tests (12+ tests across 3 gateways)
 - **Documentation**: Created `SPEC_MODULES/gateways.md` defining gateway contracts, context rules, security constraints
 - **Audit report**: Created `REPORTS/module_audit_gateways.md` documenting findings and gaps
+
+## Product workflow: status acceptance JSON BOM
+
+- `GET /api/status` reads `REPORTS/acceptance_last.json` with UTF-8 BOM support.
+- A BOM-prefixed last-acceptance artifact now fills `last_acceptance`, `acceptance_status`, and `acceptance_exit_code`.
+- BOM-less JSON is still reported. Invalid JSON and a missing file still leave those fields empty.

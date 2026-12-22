@@ -1120,7 +1120,7 @@ async def api_status():
     
     if acceptance_json.exists():
         try:
-            with open(acceptance_json, 'r', encoding='utf-8') as f:
+            with open(acceptance_json, 'r', encoding='utf-8-sig') as f:
                 data = json.load(f)
                 last_acceptance = data.get('timestamp')
                 acceptance_status = data.get('status', 'unknown')

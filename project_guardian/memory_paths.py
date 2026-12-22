@@ -48,8 +48,8 @@ def resolve_memory_paths(
 
     if canonical and legacy_val and str(canonical).strip() != str(legacy_val).strip():
         logger.warning(
-            "[Config] memory_filepath and %s disagree: memory_filepath=%r, %s=%r; using memory_filepath",
-            legacy_key_used, canonical, legacy_key_used, legacy_val,
+            "[Config] memory_filepath and %s disagree; using memory_filepath",
+            legacy_key_used,
         )
         resolved = str(canonical).strip()
     elif canonical:
@@ -60,8 +60,8 @@ def resolve_memory_paths(
         if key not in _compat_logged:
             _compat_logged.add(key)
             logger.info(
-                "[Config] Using legacy %s; normalized to memory_filepath: %s",
-                legacy_key_used, resolved,
+                "[Config] Using legacy %s; normalized to memory_filepath",
+                legacy_key_used,
             )
     else:
         resolved = str(proj / "guardian_memory.json")

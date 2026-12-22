@@ -1,238 +1,48 @@
-# Project Guardian / Elysia
-
-**An Autonomous AI System with Self-Modification, Trust Management, and Financial Operations**
-
-**GitHub:** [github.com/MsElysia/Elysia](https://github.com/MsElysia/Elysia)
-
-[![Status](https://img.shields.io/badge/status-production--ready-brightgreen)]()
-[![Security](https://img.shields.io/badge/security-audited-green)]()
-[![Documentation](https://img.shields.io/badge/docs-complete-blue)]()
-
----
-
-## Quick Start
-
-```bash
-# Install dependencies
-pip install -r requirements.txt
-
-# Optional: Better embeddings and semantic search (recommended)
-pip install -r requirements-optional.txt
-
-# Configure system
-python setup_guardian.py
-
-# Set API keys (secure method)
-export OPENAI_API_KEY=sk-...
-export CLAUDE_API_KEY=sk-ant-...
+# Elysia
 
-# Run system
-python -m project_guardian
-```
+**If you replaced every AI model on a project overnight, what would you want the new team to know in the morning?**
 
-**Access Web UI**: http://localhost:5000  
-**API Server**: http://localhost:8080
+Elysia is an experimental, local-first AI operating system. The idea is to give you one place to ask a question, put several models to work and get one answer you can check. Your project history stays on your computer. You decide which models can help and what each one can see.
 
-### Optional: Poetry
+[Explore the roadmap](https://github.com/MsElysia/Elysia/issues/232) · [Try the design challenge](https://github.com/MsElysia/Elysia/issues/294) · [Browse the development branch](https://github.com/MsElysia/Elysia/tree/integration/windows-canonical)
 
-The repo includes `pyproject.toml` and `poetry.lock` for a package-based install. With [Poetry](https://python-poetry.org/) installed: `poetry install`
-
----
+## Pick up where you left off
 
-## Documentation
-
-- **[User Guide](USER_GUIDE.md)** - Complete usage instructions
-- **[API Reference](API_REFERENCE.md)** - REST API documentation
-- **[Deployment Guide](DEPLOYMENT_GUIDE.md)** - Production deployment
-- **[Security Checklist](SECURITY_CHECKLIST.md)** - Pre-deployment security
-- **[Troubleshooting](TROUBLESHOOTING.md)** - Problem solving
-- **[Quick Reference](QUICK_REFERENCE.md)** - One-page cheat sheet
-
----
-
-## Features
-
-### Core Systems
-- **Event Loop**: Non-blocking async task execution
-- **Memory System**: Persistent memory with timeline logging
-- **Trust System**: Comprehensive trust scoring and evaluation
-- **Mutation System**: Safe self-modification with AI validation
-
-### Financial Operations
-- **Core Credits**: Virtual currency system
-- **Revenue Sharing**: Master-slave revenue distribution
-- **Franchise Model**: Business structure for slave operations
-- **Asset Management**: Financial tracking and management
-
-### Security & Safety
-- **Encrypted Secrets**: Secure API key management
-- **Mutation Safety**: Multi-layer validation and rollback
-- **Recovery Vault**: System snapshots and recovery
-- **Trust-Based Access**: Policy-driven access control
-
-### External Access
-- **REST API**: Complete API for system interaction
-- **Web UI**: Control panel for monitoring and control
-- **Health Monitoring**: System health and metrics
+You come back to a project a month later, choose a different AI and give it one correction.
 
----
+> We’re building nine kits now. Update the order and show me what changed.
 
-## Architecture
+The previous order was for twelve kits. Each needs three brackets. You have five loose brackets and can buy packs of four. A separate job still needs eight labels.
 
-```
-Project Guardian
-├── Foundation Layer
-│   ├── ElysiaLoopCore (event loop)
-│   ├── RuntimeLoop (task scheduling)
-│   └── SystemOrchestrator (coordination)
-├── Memory & State
-│   ├── MemoryCore (with TimelineMemory)
-│   └── MemoryVectorSearch (semantic search)
-├── Trust & Safety
-│   ├── TrustRegistry
-│   ├── TrustPolicyManager
-│   └── TrustAuditLog
-├── Mutation System
-│   ├── MutationEngine
-│   ├── AIMutationValidator
-│   ├── MutationSandbox
-│   └── RecoveryVault
-├── Financial System
-│   ├── CoreCredits
-│   ├── RevenueSharing
-│   └── FranchiseManager
-└── External Access
-    ├── APIServer (REST API)
-    └── UI Control Panel
-```
+Here’s the draft Elysia should be able to give you.
 
----
+> **Order six packs instead of eight.** Nine kits need 27 brackets. After using the five on hand, you need 22 more. Six packs supply 24, leaving two spare. The eight labels are unchanged.
 
-## Security
+You should be able to trace each number to its source. The new model should never see a private note you withdrew from sharing. You decide whether to place the order.
 
-**Security Features**:
-- Encrypted API key storage
-- Environment variable support
-- Secure authentication
-- Trust-based access control
-- Audit logging
+The arithmetic is easy. **What’s the least the next model needs to know to get all of that right?**
 
-**See**: [Security Audit Report](SECURITY_AUDIT_REPORT.md)  
-**Checklist**: [Security Checklist](SECURITY_CHECKLIST.md)
+## How Elysia is designed to work
 
----
+1. **Remember locally.** Telescope Memory is designed to let you zoom from a short summary to the original source and its latest correction.
+2. **Choose the right help.** Start with ordinary code or a local model. When specialists can help, split the work among approved models and give each only the evidence it needs.
+3. **Check the work.** Give a reviewer the original evidence. If two models repeat the same mistake from an old draft, their agreement adds no evidence.
+4. **Bring it back together.** Return one answer with sources, flag uncertainty and preserve verified work when a correction affects only part of the project.
 
-## Getting Started
+The longer-term goal is a voluntary network of independently owned Elysia systems. A team could share a method for spotting outdated estimates while keeping its customers’ records on its own devices.
 
-### Installation
+## An open challenge for engineers, researchers and AI systems
 
-1. **Clone/Navigate to project**
-   ```bash
-   git clone https://github.com/MsElysia/Elysia.git
-   cd Elysia
-   ```
+We welcome independent critiques from people and authorized AI systems, including **GPT-Ada** where its use is permitted. Start with the [proposed architecture](https://github.com/MsElysia/Elysia/issues/226). What would you remove? What would you rebuild from scratch?
 
-2. **Install dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
+Try to beat it with a short prompt containing only the latest approved facts. Give both approaches the same budget. Change one fact, switch models and repeat the handoff. Measure errors, repeated work and unnecessary disclosures. If the simpler design wins, we want to know.
 
-3. **Run setup wizard**
-   ```bash
-   python setup_guardian.py
-   ```
+**[Share a counterexample, test plan or better design →](https://github.com/MsElysia/Elysia/issues/294)**
 
-### Configuration
+## Where the project stands
 
-**Secure API Keys** (Recommended):
-```bash
-export OPENAI_API_KEY=sk-...
-export CLAUDE_API_KEY=sk-ant-...
-```
+Elysia is in development. The [offline portability test](https://github.com/MsElysia/Elysia/blob/6606ea7696008ddd682d538daf8a7036ed951156/tests/test_ea11a_offline_adapter_portability.py) checks how two model interfaces handle corrected evidence using synthetic data and simulated connections. [The engineering record](https://github.com/MsElysia/Elysia/issues/234) tracks what remains to be demonstrated with live models. No GPT-Ada participation or provider affiliation is implied.
 
-**Or use SecretsManager**:
-```python
-from project_guardian.secrets_manager import SecretsManager
-manager = SecretsManager()
-manager.set_secret("openai_api_key", "sk-...")
-```
+See the [contribution guide](https://github.com/MsElysia/Elysia/blob/integration/windows-canonical/CONTRIBUTING.md) before submitting work. While licensing is unresolved, please start with design feedback, reproducible reports or non-code test plans using public or synthetic data.
 
-### Running
-
-```bash
-# Start system
-python -m project_guardian
-
-# Start web UI
-python start_ui_panel.py
-
-# Access API
-curl http://localhost:8080/api/health
-```
-
----
-
-## Development
-
-### Project Structure
-
-```
-project_guardian/
-├── core/              # Core systems
-├── memory/            # Memory modules
-├── trust/             # Trust & safety
-├── mutation/          # Mutation system
-├── financial/         # Financial modules
-├── master_slave/      # Master-slave architecture
-└── api/               # API server
-```
-
-### Testing
-
-```bash
-# Run verification
-python verify_system.py
-
-# Manual testing
-python test_mutation_manual.py
-```
-
----
-
-## Status
-
-**System Status**: Production Ready  
-**Modules Implemented**: 44+  
-**Documentation**: Complete  
-**Security**: Audited
-
-**See**: [Project Status](PROJECT_STATUS.md)
-
----
-
-## Contributing
-
-1. Review security checklist before committing
-2. Never commit API keys or secrets
-3. Follow code style guidelines
-4. Update documentation for new features
-
----
-
-## License
-
-[Your License Here]
-
----
-
-## Quick Links
-
-- [User Guide](USER_GUIDE.md)
-- [API Reference](API_REFERENCE.md)
-- [Deployment Guide](DEPLOYMENT_GUIDE.md)
-- [Troubleshooting](TROUBLESHOOTING.md)
-- [Project Status](PROJECT_STATUS.md)
-
----
-
-**Status**: System is operational and production-ready.
+Older files on `main` describe Project Guardian, an earlier stage of Elysia. The [original setup notes](https://github.com/MsElysia/Elysia/blob/722d8e4fe85d7e42ac34066c2d651849d15e734c/README.md) are available for historical reference.

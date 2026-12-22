@@ -604,6 +604,83 @@ def _shrink_alias_item(item: dict, max_chars: int) -> dict | None:
     }]}
 
 
+def _distinct_document_excerpts(text: str, query_tokens: set[str], max_chars: int) -> list[str]:
+    """Two separate original spans, not a synthesized passage or answer score.
+
+    Sample whole-word windows, retain the earliest strongest hit, then seek
+    a nonoverlapping relevant window with different non-query vocabulary.
+    Every selected span must retain explicit numeric query anchors.
+    """
+    if len(text) <= 2 * max_chars or not query_tokens:
+        return []
+    anchors = {term for term in query_tokens if term.isdecimal()}
+    last = len(text) - max_chars
+    starts = sorted(set(range(0, last + 1, max(20, max_chars // 4))) | {last})
+    candidates = []
+    for start in starts:
+        end = start + max_chars
+        if start and _excerpt_word_part(text[start - 1]) and _excerpt_word_part(text[start]):
+            while start < end and _excerpt_word_part(text[start]):
+                start += 1
+        if end < len(text) and _excerpt_word_part(text[end - 1]) and _excerpt_word_part(text[end]):
+            while end > start and _excerpt_word_part(text[end - 1]):
+                end -= 1
+        if start >= end:
+            continue
+        words = set(_context_tokens(text[start:end]))
+        hits = query_tokens & words
+        if hits and anchors <= hits:
+            candidates.append((start, end, hits, words - query_tokens))
+    if not candidates:
+        return []
+    first = max(candidates, key=lambda row: len(row[2]))
+    alternatives = [
+        row for row in candidates
+        if (row[1] <= first[0] or row[0] >= first[1])
+        and row[3] - first[3]
+        and len(row[2]) == len(first[2])
+    ]
+    if not alternatives:
+        return []
+    # Prefer query coverage, then vocabulary diversity; stable source order
+    # breaks true ties. Numbers outside the query are retained as evidence.
+    second = max(alternatives, key=lambda row: (
+        len(row[2]), len(row[3] - first[3]), len(row[3] & first[3]),
+    ))
+    return [
+        ("…" if start else "") + text[start:end].strip() + ("…" if end < len(text) else "")
+        for start, end, _, _ in sorted((first, second))
+    ]
+
+
+def _prefer_document_passages(selected, item, query_tokens, single, original):
+    """Replace a fitted single display only if the pair fits both byte costs.
+
+    The additional per-excerpt metadata and second JSON escaping count too.
+    Thus this projection cannot enlarge the ordinary model envelope.
+    """
+    if item.get("trust") != "untrusted_document" or len(item["highlights"]) != 1:
+        return single
+    base = item["highlights"][0]
+    single_cost = len(canonical(canonical(single)).encode("utf-8"))
+    single_hits = query_tokens.intersection(_context_tokens(single["highlights"][0]["text"]))
+    for max_chars in (240, 160, 120, 80):
+        passages = _distinct_document_excerpts(original, query_tokens, max_chars)
+        if not passages or not single_hits.issubset(
+                set().union(*(_context_tokens(excerpt) for excerpt in passages))):
+            continue
+        pair = {**item, "highlights": [{
+            **base, "text": excerpt, "excerpted": True,
+            "original_chars": len(original), "excerpt_chars": len(excerpt),
+            "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+        } for excerpt in passages]}
+        if (len(canonical(selected + [pair]).encode("utf-8")) <= EVIDENCE_BYTE_CAP
+                and len(canonical(canonical(pair)).encode("utf-8")) <= single_cost
+                and len(canonical(pair).encode("utf-8")) <= len(canonical(single).encode("utf-8"))):
+            return pair
+    return single
+
+
 def _fit_evidence_item(
     selected: list[dict], item: dict, query_tokens: set[str]
 ) -> dict | None:
@@ -641,7 +718,7 @@ def _fit_evidence_item(
             "excerpt_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
         }]
         if len(canonical(selected + [shrunk]).encode("utf-8")) <= EVIDENCE_BYTE_CAP:
-            return shrunk
+            return _prefer_document_passages(selected, item, query_tokens, shrunk, original)
     return None
 
 
@@ -2030,6 +2107,15 @@ def converse_bundle(
             else ""
         )
     )
+    if any(
+        item.get("trust") == "untrusted_document" and not _approved_alias_only(item)
+        and any(h.get("excerpted") for h in item.get("highlights", []))
+        for item in bundle.get("evidence", [])
+    ):
+        instruction = instruction.replace(
+            "Selected passages are a bounded relevance sample, not an exhaustive search. ",
+            "Separate excerpts omit text; evidence is a bounded sample, not exhaustive. ",
+        )
     alias_budget_instruction = (
         " An excerpt_basis of approved_source_alias means source-level relevance only; "
         "the displayed prefix may not establish the answer. If evidence_budget.status "

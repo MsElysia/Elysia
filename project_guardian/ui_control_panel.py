@@ -10097,6 +10097,13 @@ class UIControlPanel:
         """Start one server attempt; running does not imply listening."""
         global _dashboard_started, _dashboard_owner, _dashboard_start_attempts
 
+        # Source is a short internal call-site label, not a URL, request
+        # payload, or credential. Never echo an unstructured source value.
+        if not (isinstance(source, str) and 0 < len(source) <= 80
+                and source.isascii() and source[0].isalpha()
+                and all(c.isalnum() or c in "._-" for c in source)):
+            source = "unclassified"
+
         with _dashboard_start_lock:
             _dashboard_start_attempts += 1
             attempt_num = _dashboard_start_attempts
@@ -10127,8 +10134,8 @@ class UIControlPanel:
                 with _dashboard_start_lock:
                     if not self.running or self._server_attempt != attempt or _dashboard_owner != attempt:
                         return
-                logger.info("[DASHBOARD] Server thread starting - binding to %s:%s (PID: %s)",
-                            host, port, os.getpid())
+                logger.info("[DASHBOARD] Server thread starting - binding to %s:%s (PID: %s) attempt=%d source=%s",
+                            host, port, os.getpid(), attempt_num, source)
                 self.socketio.run(
                     self.app, host=host, port=port, debug=debug,
                     use_reloader=False, allow_unsafe_werkzeug=True,

@@ -352,3 +352,176 @@ def test_slowly_retiring_optional_worker_is_joined_before_restart(rig, tmp_path,
     stub.fail_stop = None
     rt.start()
     assert stub.worker is not worker and stub.worker.is_alive()
+
+
+@pytest.mark.parametrize("entry", ["direct", "http"])
+@pytest.mark.parametrize("stop_during_read", [False, True])
+def test_status_read_overlapping_stop(rig, monkeypatch, entry, stop_during_read):
+    """Independent TEST repro: pause the reader inside the actual uptime clock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime
+    from elysia.api.server import RuntimeAPIServer
+
+    rt = rig.rt
+    rt.start()
+    assert rig.sampled.wait(2)
+    api = RuntimeAPIServer(status_provider=rt.get_status, event_bus=rt.event_bus)
+    entered, release = threading.Event(), threading.Event()
+    reader_id = None
+
+    class ControlledClock:
+        @staticmethod
+        def now(tz=None):
+            if threading.get_ident() == reader_id:
+                entered.set()
+                assert release.wait(3)
+            return datetime.now(tz)
+
+    monkeypatch.setattr(runtime_module, "datetime", ControlledClock)
+
+    def read():
+        nonlocal reader_id
+        reader_id = threading.get_ident()
+        if entry == "direct":
+            return rt.get_status()
+        response = api._app.test_client().get("/api/status")
+        assert response.status_code == 200, response.get_json()
+        return response.get_json()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(read)
+        try:
+            assert entered.wait(2)
+            if stop_during_read:
+                rt.stop()
+                assert rt.get_status()["running"] is False
+                assert not rt._heartbeat_thread.is_alive()
+        finally:
+            release.set()
+        status = pending.result(timeout=3)
+    assert isinstance(status["uptime_seconds"], (int, float))
+    assert status["uptime_seconds"] >= 0
+    if stop_during_read:
+        assert (status["running"], status["uptime_seconds"]) == (False, 0.0)
+    else:
+        assert status["running"] is True
+
+
+def test_status_pair_zero_before_start_after_failed_start_and_stop(rig):
+    rt = rig.rt
+    api = rig.optional("api")
+    def not_running():
+        status = rt.get_status()
+        assert (status["running"], status["uptime_seconds"]) == (False, 0.0)
+        assert rt.get_uptime_seconds() == 0.0
+    not_running()
+    api.fail_start = "after"
+    with pytest.raises(RuntimeError, match="api startup fault"):
+        rt.start()
+    not_running()
+    api.fail_start = None
+    rt.start()
+    assert rig.sampled.wait(2)
+    assert rt.get_status()["running"] is True
+    rt.stop()
+    not_running()
+    rt.start()
+    assert rt.get_status()["running"] is True
+    rt.stop()
+    not_running()
+
+
+def test_heartbeat_clock_paused_during_stop_retires_without_late_sample(rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime
+
+    rt = rig.rt
+    entered, release, stopping = threading.Event(), threading.Event(), threading.Event()
+    heartbeat_errors = []
+    original_hook = threading.excepthook
+    original_set = rt._heartbeat_stop.set
+
+    class ControlledClock:
+        @staticmethod
+        def now(tz=None):
+            if threading.current_thread() is rt._heartbeat_thread:
+                entered.set()
+                assert release.wait(3)
+            return datetime.now(tz)
+
+    def record_error(args):
+        if args.thread is rt._heartbeat_thread:
+            heartbeat_errors.append(args.exc_value)
+        else:
+            original_hook(args)
+
+    def set_stopping():
+        original_set()
+        stopping.set()
+
+    monkeypatch.setattr(runtime_module, "datetime", ControlledClock)
+    monkeypatch.setattr(threading, "excepthook", record_error)
+    monkeypatch.setattr(rt._heartbeat_stop, "set", set_stopping)
+    rt.start()
+    assert entered.wait(2)
+    worker = rt._heartbeat_thread
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(rt.stop)
+        try:
+            assert stopping.wait(2)
+            assert rt.get_status()["running"] is False
+            assert rt.get_status()["uptime_seconds"] == 0.0
+        finally:
+            release.set()
+        pending.result(timeout=3)
+    assert not worker.is_alive()
+    assert not heartbeat_errors
+    assert not events(rt, "heartbeat")
+    assert len(events(rt, "stopped")) == 1
+
+
+@pytest.mark.parametrize("restart_succeeds", [False, True])
+def test_status_read_across_restart_samples_new_generation(rig, monkeypatch, restart_succeeds):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timezone
+
+    rt = rig.rt
+    api = rig.optional("api")
+    rt.start()
+    assert rig.sampled.wait(2)
+    entered, release = threading.Event(), threading.Event()
+    reader_id = None
+
+    class ControlledClock:
+        @staticmethod
+        def now(tz=None):
+            if threading.get_ident() == reader_id:
+                entered.set()
+                assert release.wait(3)
+                # Deliberately old clock sample, earlier than the restarted
+                # generation. Uptime must never be negative.
+                return datetime(2000, 1, 1, tzinfo=timezone.utc)
+            return datetime.now(tz)
+
+    monkeypatch.setattr(runtime_module, "datetime", ControlledClock)
+
+    def read():
+        nonlocal reader_id
+        reader_id = threading.get_ident()
+        return rt.get_status()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(read)
+        try:
+            assert entered.wait(2)
+            rt.stop()
+            if restart_succeeds:
+                rt.start()
+            else:
+                api.fail_start = "after"
+                with pytest.raises(RuntimeError, match="api startup fault"):
+                    rt.start()
+        finally:
+            release.set()
+        status = pending.result(timeout=3)
+    assert (status["running"], status["uptime_seconds"]) == (restart_succeeds, 0.0)

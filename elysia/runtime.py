@@ -35,6 +35,9 @@ class ElysiaRuntime:
         self._heartbeat_stop = threading.Event()
         self._heartbeat_ready = threading.Event()
         self._lifecycle_lock = threading.RLock()
+        # Status readers must never acquire the lifecycle lock: shutdown can
+        # be joining a worker that is itself reading status.
+        self._status_lock = threading.Lock()
         self._transitioning = False
         self._cleanup_required = False
         self._pending_stops = []
@@ -86,7 +89,6 @@ class ElysiaRuntime:
                 if not self._initialized:
                     self.init()
 
-                self._start_time = None
                 self._heartbeat_stop.clear()
                 self._heartbeat_ready.clear()
                 watcher = getattr(self.proposal_system, "watcher", None)
@@ -117,16 +119,14 @@ class ElysiaRuntime:
                         ))
                         self.webscout.start_background_loop()
 
-                    self._start_time = datetime.now(timezone.utc)
-                    self._running = True
+                    self._set_started_at(datetime.now(timezone.utc))
                     logger.info("ElysiaRuntime started (mode=%s)", self.config.mode)
                     self.event_bus.emit("runtime", "started", {"mode": self.config.mode})
                     self._heartbeat_ready.set()
                 except BaseException:
                     # Roll back even a component that started and then raised.
                     # Keep the original startup exception, not a cleanup error.
-                    self._running = False
-                    self._start_time = None
+                    self._set_started_at(None)
                     self._cleanup_started_components()
                     raise
             finally:
@@ -189,8 +189,7 @@ class ElysiaRuntime:
             self._transitioning = True
             try:
                 logger.info("Stopping ElysiaRuntime...")
-                self._running = False
-                self._start_time = None
+                self._set_started_at(None)
                 self._cleanup_started_components()
                 if self._cleanup_required:
                     raise RuntimeError("Runtime cleanup incomplete; retry stop() before starting")
@@ -276,18 +275,20 @@ class ElysiaRuntime:
         def _loop():
             self._heartbeat_ready.wait()
             while not self._heartbeat_stop.is_set():
-                running = self._running
-                if not running:
+                running, uptime = self._status_snapshot()
+                if not running or self._heartbeat_stop.is_set():
                     break
                 payload = {
                     "running": running,
-                    "uptime": self.get_uptime_seconds(),
+                    "uptime": uptime,
                     "proposals": len(
                         self.proposal_system.list_proposals()
                     )
                     if self.proposal_system
                     else 0,
                 }
+                if self._heartbeat_stop.is_set():
+                    break
                 self.event_bus.emit("runtime", "heartbeat", payload)
                 self._heartbeat_stop.wait(timeout=60)
 
@@ -297,10 +298,28 @@ class ElysiaRuntime:
     # ------------------------------------------------------------------
     # Status helpers
     # ------------------------------------------------------------------
+    def _set_started_at(self, started_at: Optional[datetime]) -> None:
+        with self._status_lock:
+            self._start_time = started_at
+            self._running = started_at is not None
+
+    def _status_snapshot(self) -> tuple[bool, float]:
+        # Do not hold either lock across the clock read. If shutdown or a
+        # restart overlaps that read, sample the current generation afterward.
+        with self._status_lock:
+            if not self._running:
+                return False, 0.0
+        now = datetime.now(timezone.utc)
+        with self._status_lock:
+            started_at = self._start_time
+            running = self._running
+        if not running or started_at is None:
+            return False, 0.0
+        # A concurrent restart may have committed after our clock sample.
+        return True, max(0.0, (now - started_at).total_seconds())
+
     def get_uptime_seconds(self) -> float:
-        if not self._start_time:
-            return 0.0
-        return (datetime.now(timezone.utc) - self._start_time).total_seconds()
+        return self._status_snapshot()[1]
 
     def get_status(self) -> Dict[str, Any]:
         """Get runtime status - optimized for fast response (no proposal loading)."""
@@ -318,11 +337,12 @@ class ElysiaRuntime:
             except Exception as e:
                 logger.debug(f"Error counting proposals: {e}")
         
+        running, uptime = self._status_snapshot()
         return {
             "mode": self.config.mode,
             "env": self.config.env,
-            "running": self._running,
-            "uptime_seconds": self.get_uptime_seconds(),
+            "running": running,
+            "uptime_seconds": uptime,
             "components": {
                 "architect": bool(self.architect),
                 "proposal_system": bool(self.proposal_system),

@@ -1405,15 +1405,21 @@ CONTROL_PANEL_TEMPLATE = """
                 !(key in value) || typeof value[key] === 'boolean');
             const counts = (value, keys) => value === undefined ||
                 (object(value) && numbers(value, keys));
-            return object(data) && data.detail_level !== 'minimal' &&
-                !('error' in data) && data.ok !== false && data.success !== false &&
-                object(data.system) && !('error' in data.system) && !data.system.timeout &&
+            const healthy = value => object(value) && !('error' in value) &&
+                (!('timeout' in value) || value.timeout === false) &&
+                ['ok', 'success'].every(key => !(key in value) || value[key] === true);
+            // The detailed route always supplies uptime and the queue length,
+            // including legitimate zeroes. Unlike optional counters, these
+            // must never fall through to the renderer's legacy zero defaults.
+            return healthy(data) && data.detail_level !== 'minimal' &&
+                healthy(data.system) &&
                 typeof data.system.initialized === 'boolean' && typeof data.system.running === 'boolean' &&
-                numbers(data.system, ['uptime']) &&
+                Number.isFinite(data.system.uptime) && data.system.uptime >= 0 &&
                 counts(data.system.tasks, ['active_tasks']) &&
                 counts(data.system.operational_stats, ['total_tasks_processed']) &&
-                object(data.loop) && typeof data.loop.running === 'boolean' &&
-                typeof data.loop.paused === 'boolean' && numbers(data.loop, ['queue_size']) &&
+                healthy(data.loop) && typeof data.loop.running === 'boolean' &&
+                typeof data.loop.paused === 'boolean' && Number.isSafeInteger(data.loop.queue_size) &&
+                data.loop.queue_size >= 0 &&
                 object(data.memory) && numbers(data.memory, ['total_entries', 'total_memories']) &&
                 booleans(data.memory, ['vector_memory_enabled', 'vector_enabled']) &&
                 object(data.security) && numbers(data.security, ['recent_violations', 'pending_reviews']) &&

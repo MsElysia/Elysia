@@ -235,7 +235,7 @@ function fetch(url, options) {
     assert.ok(options.signal);
     if (scenario === 'startup-timeout') assert.equal(options.cache, 'no-store');
     const response = deferred(), body = deferred();
-    requests.push({response, body, signal: options.signal});
+    requests.push({response, body, signal: options.signal, bodyReads:0});
     // Intentionally permit late settlements after abort to test ownership.
     return response.promise;
 }
@@ -246,7 +246,7 @@ function payload(uptime, running=true, paused=false) {
     return value;
 }
 function headers(i, code=200) {
-    requests[i].response.resolve({ok:code===200, status:code, statusText:'synthetic', json:()=>requests[i].body.promise});
+    requests[i].response.resolve({ok:code===200, status:code, statusText:'synthetic', json:()=>{ requests[i].bodyReads++; return requests[i].body.promise; }});
 }
 async function success(i, value) { headers(i); requests[i].body.resolve(value); await flush(); }
 async function reject(i) { requests[i].response.reject(new Error('synthetic transport failure')); await flush(); }
@@ -266,6 +266,9 @@ const context = vm.createContext({
     clearTimeout:clear, setInterval:(f,d)=>schedule(f,d,true), clearInterval:clear,
 });
 vm.runInContext(script, context);
+vm.runInContext('let statusRenderCalls = 0; const originalUpdateDashboard = updateDashboard; ' +
+    'updateDashboard = function(data) { statusRenderCalls++; return originalUpdateDashboard(data); };', context);
+const renderCalls = () => vm.runInContext('statusRenderCalls', context);
 window.refreshDocumentLibrary = () => {};
 window.refreshConversations = () => {};
 async function main() {
@@ -365,10 +368,100 @@ async function main() {
         running(33);
         return;
     }
+    if (scenario === 'actual-empty' || scenario === 'actual-optional') {
+        await success(0, status);
+        assert.equal(renderCalls(), 1);
+        assert.equal(element('status-indicator').className, scenario === 'actual-empty' ?
+            'status-indicator status-connected' : 'status-indicator status-initialized');
+        assert.equal(element('uptime').textContent, '0s');
+        assert.equal(element('queue-size').textContent, 0);
+        assert.equal(element('loop-status').textContent, 'stopped');
+        return;
+    }
+    if (scenario === 'fresh-late-body-rejection' || scenario === 'fresh-delayed-headers') {
+        if (scenario === 'fresh-late-body-rejection') { headers(0); await flush(); }
+        await advance(5000);
+        neutral();
+        assert.equal(requests[0].signal.aborted, true);
+        assert.equal(renderCalls(), 0);
+        await advance(2000);
+        await success(1, payload(51));
+        if (scenario === 'fresh-late-body-rejection') requests[0].body.reject(new Error('late body'));
+        else headers(0);
+        await flush();
+        assert.equal(requests[0].bodyReads, scenario === 'fresh-late-body-rejection' ? 1 : 0);
+        assert.equal(renderCalls(), 1);
+        running(51);
+        return;
+    }
     await success(0, payload(10));
     running(10);
     await advance(2000);
     assert.equal(requests.length, 2);
+    if (scenario.startsWith('fresh-invalid-')) {
+        const value = payload(99);
+        switch (scenario.slice('fresh-invalid-'.length)) {
+        case 'missing-uptime': delete value.system.uptime; break;
+        case 'missing-queue': delete value.loop.queue_size; break;
+        case 'sparse-missing-both':
+            delete value.system.uptime; delete value.loop.queue_size;
+            value.memory = {}; value.security = {}; break;
+        case 'loop-error': value.loop.error = 'synthetic loop fault'; break;
+        case 'string-success': value.success = 'false'; break;
+        case 'uptime-null': value.system.uptime = null; break;
+        case 'uptime-string': value.system.uptime = '99'; break;
+        case 'uptime-negative': value.system.uptime = -1; break;
+        case 'uptime-nan': value.system.uptime = NaN; break;
+        case 'queue-null': value.loop.queue_size = null; break;
+        case 'queue-string': value.loop.queue_size = '99'; break;
+        case 'queue-boolean': value.loop.queue_size = true; break;
+        case 'queue-negative': value.loop.queue_size = -1; break;
+        case 'queue-fraction': value.loop.queue_size = 1.5; break;
+        case 'queue-infinity': value.loop.queue_size = Infinity; break;
+        case 'top-error': value.error = 'synthetic error'; break;
+        case 'system-error': value.system.error = ''; break;
+        case 'loop-error-null': value.loop.error = null; break;
+        case 'top-timeout': value.timeout = true; break;
+        case 'loop-timeout': value.loop.timeout = true; break;
+        case 'loop-timeout-string': value.loop.timeout = 'false'; break;
+        case 'system-timeout-null': value.system.timeout = null; break;
+        case 'ok-string': value.ok = 'true'; break;
+        case 'ok-null': value.ok = null; break;
+        case 'success-number': value.success = 1; break;
+        case 'contradictory-flags': value.ok = true; value.success = false; break;
+        case 'system-failed-flag': value.system.success = false; break;
+        case 'loop-malformed-flag': value.loop.ok = 'true'; break;
+        default: throw new Error(scenario);
+        }
+        await success(1, value);
+        neutral();
+        assert.equal(renderCalls(), 1, 'invalid response must never reach renderer');
+        assert.equal(element('status-text').textContent, 'Status unavailable — metrics unknown');
+        for (const id of ['uptime','active-tasks','loop-status','queue-size','total-memories',
+                          'vector-enabled','violations','pending-reviews','policy-loaded'])
+            assert.equal(element(id).textContent, '-', id);
+        assert.equal(requests[1].signal.aborted, true);
+        await advance(2000);
+        const recovered = payload(0);
+        recovered.system.uptime = 0.75;
+        recovered.ok = true; recovered.success = true; recovered.timeout = false;
+        recovered.system.timeout = false; recovered.loop.timeout = false;
+        recovered.memory = {}; recovered.security = {};
+        delete recovered.system.operational_stats; delete recovered.system.tasks;
+        await success(2, recovered);
+        running(0);
+        assert.equal(element('queue-size').textContent, 0);
+        assert.equal(renderCalls(), 2);
+        await advance(2000);
+        await success(3, payload(1, true, true));
+        assert.equal(element('status-text').textContent, 'Paused');
+        await advance(2000);
+        await success(4, payload(0, false, false));
+        assert.equal(element('loop-status').textContent, 'stopped');
+        assert.equal(element('uptime').textContent, '0s');
+        assert.equal(renderCalls(), 4);
+        return;
+    }
     if (scenario === 'periodic-error') await reject(1);
     else if (scenario === 'auth-error') { headers(1, 401); await flush(); }
     else if (scenario === 'malformed-json') { headers(1); requests[1].body.reject(new SyntaxError('bad JSON')); await flush(); }
@@ -446,18 +539,36 @@ main().catch(err => { console.error(err, 'requests:', requests.length, 'time:',n
     "startup-timeout", "delayed-deadline", "delayed-dom", "missing-auth",
     "invalid-null", "invalid-nested", "error-envelope", "server-timeout",
     "invalid-metric", "nonfinite-metric",
+    "fresh-invalid-missing-uptime", "fresh-invalid-missing-queue",
+    "fresh-invalid-sparse-missing-both", "fresh-invalid-loop-error",
+    "fresh-invalid-string-success", "fresh-late-body-rejection", "fresh-delayed-headers",
+    "fresh-invalid-uptime-null", "fresh-invalid-uptime-string", "fresh-invalid-uptime-negative",
+    "fresh-invalid-uptime-nan", "fresh-invalid-queue-null", "fresh-invalid-queue-string",
+    "fresh-invalid-queue-boolean", "fresh-invalid-queue-negative", "fresh-invalid-queue-fraction",
+    "fresh-invalid-queue-infinity", "fresh-invalid-top-error", "fresh-invalid-system-error",
+    "fresh-invalid-loop-error-null", "fresh-invalid-top-timeout", "fresh-invalid-loop-timeout",
+    "fresh-invalid-loop-timeout-string", "fresh-invalid-system-timeout-null",
+    "fresh-invalid-ok-string", "fresh-invalid-ok-null", "fresh-invalid-success-number",
+    "fresh-invalid-contradictory-flags", "fresh-invalid-system-failed-flag",
+    "fresh-invalid-loop-malformed-flag", "actual-empty", "actual-optional",
 ])
 def test_rendered_contained_status_poll_freshness(scenario):
     import json
     node = shutil.which("node")
     if not node:
         pytest.skip("Node required to exercise rendered status polling")
-    panel = _panel(None, config={"contained_startup": True})
+    panel = _panel(SimpleNamespace() if scenario == "actual-optional" else None,
+                   config={"contained_startup": True})
     client = panel.app.test_client()
     auth = _auth(panel)
     html = client.get("/", headers=auth).get_data(as_text=True)
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
-    status = client.get("/api/status", headers=auth).get_json()
+    response = client.get("/api/status", headers=auth)
+    assert response.status_code == 200
+    status = response.get_json()
+    assert "uptime" in status["system"] and "queue_size" in status["loop"]
+    if scenario == "actual-optional":
+        assert status["memory"] == status["security"] == {}
     result = subprocess.run(
         [node, "-e", _STATUS_POLL_HARNESS], input=json.dumps({
             "script": script, "status": status, "scenario": scenario,

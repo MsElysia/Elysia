@@ -36,16 +36,40 @@ class MemoryPathConfigDiagnosticPrivacyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.module = _load_memory_paths()
         self.module._compat_logged.clear()
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.root = Path(self.tempdir.name)
+
+        original_level = self.module.logger.level
+        original_propagate = self.module.logger.propagate
+        self.addCleanup(
+            self._restore_logger_state,
+            self.module.logger,
+            original_level,
+            original_propagate,
+        )
+
         self.handler = _RecordHandler()
+        self.addCleanup(self._remove_handler, self.module.logger, self.handler)
         self.module.logger.addHandler(self.handler)
         self.module.logger.setLevel(logging.DEBUG)
         self.module.logger.propagate = False
-        self.tempdir = tempfile.TemporaryDirectory()
-        self.root = Path(self.tempdir.name)
+        self._after_setup()
 
-    def tearDown(self) -> None:
-        self.module.logger.removeHandler(self.handler)
-        self.tempdir.cleanup()
+    @staticmethod
+    def _remove_handler(logger: logging.Logger, handler: logging.Handler) -> None:
+        if handler in logger.handlers:
+            logger.removeHandler(handler)
+
+    @staticmethod
+    def _restore_logger_state(
+        logger: logging.Logger, level: int, propagate: bool
+    ) -> None:
+        logger.setLevel(level)
+        logger.propagate = propagate
+
+    def _after_setup(self) -> None:
+        """Test hook used to verify cleanups after a partial setup failure."""
 
     def _assert_records_hide(self, *values: object) -> None:
         rendered = [record.getMessage() for record in self.handler.records]
@@ -170,6 +194,68 @@ class MemoryPathConfigDiagnosticPrivacyTests(unittest.TestCase):
             absolute_output[self.module.MEMORY_FILEPATH_KEY], str(absolute.resolve())
         )
         self.assertEqual(self.handler.records, [])
+
+
+class MemoryPathConfigDiagnosticFixtureIsolationTests(unittest.TestCase):
+    LOGGER_NAME = "memory_paths_diagnostic_privacy_under_test"
+
+    def setUp(self) -> None:
+        self.logger = logging.getLogger(self.LOGGER_NAME)
+        original_level = self.logger.level
+        original_propagate = self.logger.propagate
+        self.addCleanup(
+            MemoryPathConfigDiagnosticPrivacyTests._restore_logger_state,
+            self.logger,
+            original_level,
+            original_propagate,
+        )
+
+    def _assert_logger_state(self, expected) -> None:
+        self.assertEqual(
+            (self.logger.level, self.logger.propagate, tuple(self.logger.handlers)),
+            expected,
+        )
+
+    def test_fixture_restores_shared_logger_after_normal_and_failed_setup(
+        self,
+    ) -> None:
+        preexisting_handler = _RecordHandler()
+        self.addCleanup(
+            MemoryPathConfigDiagnosticPrivacyTests._remove_handler,
+            self.logger,
+            preexisting_handler,
+        )
+        self.logger.addHandler(preexisting_handler)
+        self.logger.setLevel(logging.ERROR)
+        self.logger.propagate = True
+        expected = (
+            logging.ERROR,
+            True,
+            tuple(self.logger.handlers),
+        )
+
+        for _ in range(2):
+            case = MemoryPathConfigDiagnosticPrivacyTests(
+                "test_non_diagnostic_resolution_cases_stay_silent_and_unchanged"
+            )
+            try:
+                case.setUp()
+                case.test_non_diagnostic_resolution_cases_stay_silent_and_unchanged()
+            finally:
+                case.doCleanups()
+            self._assert_logger_state(expected)
+
+        class _FailingSetup(MemoryPathConfigDiagnosticPrivacyTests):
+            def _after_setup(self) -> None:
+                raise RuntimeError("synthetic setup failure")
+
+        failed_case = _FailingSetup(
+            "test_non_diagnostic_resolution_cases_stay_silent_and_unchanged"
+        )
+        with self.assertRaisesRegex(RuntimeError, "synthetic setup failure"):
+            failed_case.setUp()
+        failed_case.doCleanups()
+        self._assert_logger_state(expected)
 
 
 if __name__ == "__main__":

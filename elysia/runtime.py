@@ -33,6 +33,12 @@ class ElysiaRuntime:
         self._start_time: Optional[datetime] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._heartbeat_stop = threading.Event()
+        self._heartbeat_ready = threading.Event()
+        self._lifecycle_lock = threading.RLock()
+        self._transitioning = False
+        self._cleanup_required = False
+        self._pending_stops = []
+        self._proposal_needs_restart = False
 
         self.architect = None
         self.proposal_system: Optional[ProposalSystem] = None
@@ -65,54 +71,132 @@ class ElysiaRuntime:
         )
 
     def start(self) -> None:
-        if not self._initialized:
-            self.init()
+        with self._lifecycle_lock:
+            if self._transitioning:
+                raise RuntimeError("Runtime lifecycle transition in progress")
+            if self._running:
+                logger.warning("Runtime already running")
+                return
+            if self._cleanup_required:
+                raise RuntimeError("Runtime cleanup incomplete; retry stop() before starting")
 
-        if self._running:
-            logger.warning("Runtime already running")
-            return
+            self._transitioning = True
+            try:
+                # Initialization interruption has its own recovery contract.
+                if not self._initialized:
+                    self.init()
 
-        self._start_time = datetime.now(timezone.utc)
-        self._heartbeat_stop.clear()
-        self._start_heartbeat()
+                self._start_time = None
+                self._heartbeat_stop.clear()
+                self._heartbeat_ready.clear()
+                watcher = getattr(self.proposal_system, "watcher", None)
+                try:
+                    if self.proposal_system:
+                        # The proposal watcher is already owned by successful
+                        # initialization. Stop it on rollback as on normal stop.
+                        self._pending_stops.append((
+                            "proposal system", self.proposal_system.shutdown,
+                            watcher, "_thread",
+                        ))
+                        if self._proposal_needs_restart and watcher is not None:
+                            watcher.start()
+                            self._proposal_needs_restart = False
 
-        if self.api_server:
-            self.api_server.start()
+                    # Start the worker before optionals, but do not let it
+                    # publish until all synchronous startup calls succeeded.
+                    self._start_heartbeat()
+                    if self.api_server:
+                        self._pending_stops.append((
+                            "API server", self.api_server.stop, self.api_server, "_thread",
+                        ))
+                        self.api_server.start()
 
-        if self.webscout:
-            self.webscout.start_background_loop()
+                    if self.webscout:
+                        self._pending_stops.append((
+                            "WebScout", self.webscout.stop, self.webscout, "_background_thread",
+                        ))
+                        self.webscout.start_background_loop()
 
-        self._running = True
-        logger.info("ElysiaRuntime started (mode=%s)", self.config.mode)
-        self.event_bus.emit("runtime", "started", {"mode": self.config.mode})
+                    self._start_time = datetime.now(timezone.utc)
+                    self._running = True
+                    logger.info("ElysiaRuntime started (mode=%s)", self.config.mode)
+                    self.event_bus.emit("runtime", "started", {"mode": self.config.mode})
+                    self._heartbeat_ready.set()
+                except BaseException:
+                    # Roll back even a component that started and then raised.
+                    # Keep the original startup exception, not a cleanup error.
+                    self._running = False
+                    self._start_time = None
+                    self._cleanup_started_components()
+                    raise
+            finally:
+                self._transitioning = False
 
-        # Keep the main thread alive when invoked via CLI.
-        # Callers embedding the runtime can ignore this and manage their own loop.
+    def _cleanup_started_components(self) -> None:
+        """Retire only attempted components; unresolved cleanup fences retry."""
+        self._heartbeat_stop.set()
+        self._heartbeat_ready.set()  # wake a gated, unsuccessful start
+        failed = False
+        thread = self._heartbeat_thread
+        try:
+            if thread and thread.is_alive():
+                thread.join(timeout=2)
+                if thread.is_alive():
+                    raise RuntimeError("Heartbeat worker did not stop")
+        except BaseException:
+            failed = True
+            logger.exception("Failed to stop heartbeat during runtime cleanup")
+
+        remaining = []
+        for entry in reversed(self._pending_stops):
+            name, stop, owner, thread_attr = entry
+            try:
+                if name == "proposal system" and owner is not None:
+                    # Preserve the watcher's existing restart intent even if
+                    # shutdown raises or leaves its worker alive.
+                    self._proposal_needs_restart = (
+                        self._proposal_needs_restart or getattr(owner, "_running", False)
+                    )
+                stop()
+                worker = getattr(owner, thread_attr, None)
+                # Existing optional loops may be sleeping beyond their own
+                # 2-second stop join. Allow their bounded polling interval to
+                # elapse before fencing an otherwise ordinary shutdown.
+                if worker is not None and worker.is_alive():
+                    if name == "proposal system" and not getattr(owner, "_running", False):
+                        worker.join(timeout=6)
+                    elif name == "WebScout" and not getattr(owner, "_running", False):
+                        worker.join(timeout=31)
+                if ((worker is not None and worker.is_alive())
+                        or getattr(owner, "running", False)
+                        or getattr(owner, "_running", False)):
+                    raise RuntimeError(f"{name} did not stop")
+            except BaseException:
+                remaining.append(entry)
+                failed = True
+                logger.exception("Failed to stop %s during runtime cleanup", name)
+
+        self._pending_stops = list(reversed(remaining))
+        self._cleanup_required = failed
 
     def stop(self) -> None:
-        if not self._running:
-            return
+        with self._lifecycle_lock:
+            if self._transitioning:
+                raise RuntimeError("Runtime lifecycle transition in progress")
+            if not self._running and not self._cleanup_required:
+                return
 
-        logger.info("Stopping ElysiaRuntime...")
-        self._running = False
-
-        if self.webscout:
-            self.webscout.stop()
-
-        if self.api_server:
-            self.api_server.stop()
-
-        if self.proposal_system:
+            self._transitioning = True
             try:
-                self.proposal_system.shutdown()
-            except Exception:  # pragma: no cover
-                logger.exception("Failed to shutdown proposal system")
-
-        self._heartbeat_stop.set()
-        if self._heartbeat_thread and self._heartbeat_thread.is_alive():
-            self._heartbeat_thread.join(timeout=2)
-
-        self.event_bus.emit("runtime", "stopped", {})
+                logger.info("Stopping ElysiaRuntime...")
+                self._running = False
+                self._start_time = None
+                self._cleanup_started_components()
+                if self._cleanup_required:
+                    raise RuntimeError("Runtime cleanup incomplete; retry stop() before starting")
+                self.event_bus.emit("runtime", "stopped", {})
+            finally:
+                self._transitioning = False
 
     # ------------------------------------------------------------------
     # Component initialization helpers
@@ -190,9 +274,13 @@ class ElysiaRuntime:
 
     def _start_heartbeat(self) -> None:
         def _loop():
+            self._heartbeat_ready.wait()
             while not self._heartbeat_stop.is_set():
+                running = self._running
+                if not running:
+                    break
                 payload = {
-                    "running": self._running,
+                    "running": running,
                     "uptime": self.get_uptime_seconds(),
                     "proposals": len(
                         self.proposal_system.list_proposals()

@@ -272,11 +272,39 @@ class ReviewQueue:
                     return {}
                 if not raw.strip():
                     continue
+                duplicate = False
+                last_pairs = []
+
+                def decode_object(pairs):
+                    # The decoder visits child objects before their parent.
+                    # For a JSON object at the root, the final hook therefore
+                    # retains *all* its original decoded member pairs.
+                    nonlocal duplicate, last_pairs
+                    last_pairs = pairs
+                    result = dict(pairs)
+                    if len(result) != len(pairs):
+                        duplicate = True
+                    return result
+
                 try:
-                    data = json.loads(raw)
+                    data = json.loads(raw, object_pairs_hook=decode_object)
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     if require_complete:
                         raise ValueError("Invalid review queue record") from exc
+                    continue
+                if duplicate:
+                    if require_complete:
+                        raise ValueError("Ambiguous review queue record")
+                    # Never choose a last-key-wins identity, nor interpret
+                    # identities inside context or a non-object root as owners.
+                    # Quarantine every attributable top-level ID for this fold,
+                    # including earlier and later otherwise valid events.
+                    if isinstance(data, dict):
+                        for name, value in last_pairs:
+                            if (name == "request_id" and isinstance(value, str)
+                                    and value.strip()):
+                                latest.pop(value, None)
+                                invalid.add(value)
                     continue
                 request_id = data.get("request_id") if isinstance(data, dict) else None
                 if not isinstance(request_id, str) or not request_id.strip():

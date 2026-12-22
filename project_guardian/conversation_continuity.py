@@ -133,6 +133,50 @@ def _decode_checkpoint_json(text: str) -> Any:
     return data
 
 
+def _decode_conversation_task_steps_json(text: str) -> Any:
+    """Preserve duplicate-key evidence until scoped task-step admission.
+
+    Ordinary conversation envelopes retain their existing JSON semantics.
+    Only a repeated top-level task_steps key or a repeated key in its value
+    is ambiguous here; the checkpoint decoder already has its own stricter
+    whole-document policy. Return ordinary dicts, not a projected step list.
+    """
+    duplicates = {}
+
+    def record_object(pairs):
+        result = {}
+        repeated = set()
+        for key, value in pairs:
+            if key in result:
+                repeated.add(key)
+            result[key] = value
+        if repeated:
+            # Retain the actual object until inspection. Otherwise a discarded
+            # duplicate value could be collected and its id reused by a sibling.
+            duplicates[id(result)] = (result, repeated)
+        return result
+
+    data = json.loads(text, object_pairs_hook=record_object)
+    if not duplicates or type(data) is not dict:
+        return data
+    root_duplicate = duplicates.get(id(data))
+    if root_duplicate is not None and "task_steps" in root_duplicate[1]:
+        raise ContinuityError("ambiguous task-step JSON")
+
+    # Check only the authoritative subtree, including argument/result/history
+    # objects: ambiguity is rejected, but their existing schemas are unchanged.
+    pending = [data.get("task_steps")]
+    while pending:
+        value = pending.pop()
+        if type(value) is dict:
+            if id(value) in duplicates:
+                raise ContinuityError("ambiguous task-step JSON")
+            pending.extend(value.values())
+        elif type(value) is list:
+            pending.extend(value)
+    return data
+
+
 def _checkpoint_content_sha256(checkpoint: Mapping[str, Any]) -> str:
     """The existing writer commitment; mutable metadata is deliberately excluded."""
     fields = {k: v for k, v in checkpoint.items()
@@ -5527,7 +5571,7 @@ class ConversationStore:
         path = self._conv_path(conversation_id)
         if not path.is_file():
             raise ContinuityError("conversation not found")
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = _decode_conversation_task_steps_json(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_CONVERSATION:
             raise ContinuityError("malformed conversation record")
         if data.get("conversation_id") != conversation_id:

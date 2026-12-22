@@ -596,6 +596,97 @@ def _normalize_step_capability_arguments(capability: str, raw: Any) -> Dict[str,
     raise ContinuityError("unsupported step capability")
 
 
+def _admit_task_steps(document: Mapping[str, Any], *, allow_legacy_absence: bool = False) -> None:
+    """Validate persisted structured steps without repairing or returning a projection.
+
+    A legacy conversation record may omit the structured list (the existing
+    outstanding_steps bootstrap). A committed checkpoint writer always emits
+    task_steps, including the empty list. A present list is authoritative.
+    Sparse writer/legacy rows may omit optional metadata; null is supported only
+    for nullable metadata. History rows and result/argument objects keep their
+    existing opaque, capability-specific schemas.
+    """
+    def refuse():
+        raise ContinuityError("invalid persisted task steps")
+
+    if "task_steps" not in document:
+        if allow_legacy_absence:
+            return
+        refuse()
+    rows = document["task_steps"]
+    if type(rows) is not list or len(rows) > 40:
+        refuse()
+    fields = {"step_id", "description", "status", "order", "completed_utc",
+              "completion_source", "completed_at_revision", "capability", "arguments",
+              "expected_result_type", "verification_rule", "execution_status",
+              "verification_status", "execution_receipt_id", "last_failure_category",
+              "result_reference", "execution_history", "planned_capability", "prerequisite_step_ids"}
+    ids = set()
+    for order, row in enumerate(rows):
+        if type(row) is not dict or set(row) - fields:
+            refuse()
+        sid = row.get("step_id")
+        description = row.get("description")
+        status = row.get("status")
+        if (type(sid) is not str or not re.fullmatch(r"step_[a-f0-9]{12}", sid)
+                or sid in ids or type(description) is not str
+                or not description or description != description.strip()
+                or len(description) > 400 or type(status) is not str
+                or status not in ("pending", "completed")
+                or type(row.get("order")) is not int or row["order"] != order):
+            refuse()
+        ids.add(sid)
+        for field, choices in (
+            ("execution_status", ("none", "succeeded", "failed")),
+            ("verification_status", ("none", "verified", "failed")),
+        ):
+            if field in row and (type(row[field]) is not str or row[field] not in choices):
+                refuse()
+        capability = row.get("capability")
+        if capability is not None and (type(capability) is not str
+                                       or capability not in SUPPORTED_STEP_CAPABILITIES):
+            refuse()
+        for field in ("arguments", "result_reference"):
+            if row.get(field) is not None and type(row[field]) is not dict:
+                refuse()
+        if "execution_history" in row:
+            history = row["execution_history"]
+            if type(history) is not list or len(history) > 12 or any(type(h) is not dict for h in history):
+                refuse()
+        for field in ("expected_result_type", "verification_rule", "execution_receipt_id",
+                      "last_failure_category"):
+            if row.get(field) is not None and type(row[field]) is not str:
+                refuse()
+        completed_utc = row.get("completed_utc")
+        source = row.get("completion_source")
+        revision = row.get("completed_at_revision")
+        if status == "pending":
+            if any(value is not None for value in (completed_utc, source, revision)):
+                refuse()
+        elif (type(completed_utc) is not str or not completed_utc.strip()
+              or type(source) is not str or source not in ("operator", "operator_verified_execution")
+              or type(revision) is not int or revision < 1):
+            refuse()
+        if "planned_capability" in row or "prerequisite_step_ids" in row:
+            planned = row.get("planned_capability")
+            deps = row.get("prerequisite_step_ids")
+            if (type(planned) is not str or planned not in SUPPORTED_STEP_CAPABILITIES
+                    or capability not in (None, planned) or type(deps) is not list or len(deps) > 8
+                    or any(type(dep) is not str or not re.fullmatch(r"step_[a-f0-9]{12}", dep)
+                           for dep in deps) or len(set(deps)) != len(deps)):
+                refuse()
+
+    # Reuse the writer's graph validator: planned prerequisites must exist,
+    # IDs must be unique, and both plan and bound input edges must be acyclic.
+    # Historical missing bound inputs remain subject to execution verification
+    # (unlike explicit planned prerequisites, which are structural edges).
+    from project_guardian.capability_composition import CompositionError, dependency_index
+    try:
+        dependency_index(rows)
+    except (CompositionError, TypeError, ValueError, RecursionError):
+        raise ContinuityError("invalid persisted task steps") from None
+
+
 def _normalize_task_steps(raw: Any) -> List[Dict[str, Any]]:
     steps: List[Dict[str, Any]] = []
     if not isinstance(raw, list):
@@ -709,7 +800,10 @@ def _install_plan(existing, rows):
     for step, (_, cap, deps) in zip(pending, rows):
         step.update(planned_capability=cap,
                     prerequisite_step_ids=[pending[n]["step_id"] for n in deps])
-    return done + pending
+    merged = done + pending
+    for idx, step in enumerate(merged):
+        step["order"] = idx
+    return merged
 
 
 def _same_plan(checkpoint, rows):
@@ -723,6 +817,7 @@ def _same_plan(checkpoint, rows):
 
 
 def _sync_lists_from_task_steps(record: Dict[str, Any]) -> None:
+    _admit_task_steps(record, allow_legacy_absence=True)
     steps = _normalize_task_steps(record.get("task_steps"))
     record["task_steps"] = steps
     record["outstanding_steps"] = [
@@ -794,6 +889,8 @@ def _rebuild_pending_steps(
         used_ids.add(match["step_id"])
         new_pending.append(match)
     merged = completed + new_pending
+    if len(merged) > 40:
+        raise ContinuityError("insufficient space for all task steps")
     for idx, step in enumerate(merged):
         step["order"] = idx
     return merged
@@ -1418,7 +1515,9 @@ class ConversationStore:
         checkpoint = self._get_checkpoint_unlocked(conversation_id)
         if (revision == 0 or checkpoint is None
                 or type(checkpoint.get("revision")) is not int
-                or checkpoint["revision"] != revision):
+                or checkpoint["revision"] != revision
+                or _canonical(_normalize_task_steps(record.get("task_steps")))
+                   != _canonical(_normalize_task_steps(checkpoint.get("task_steps")))):
             raise ContinuityError("plan task state unavailable")
         return record, checkpoint
 
@@ -1432,11 +1531,13 @@ class ConversationStore:
         # errors distinct so only the explicit record-only readers can degrade.
         stored = data.get("content_sha256")
         try:
-            if isinstance(stored, str) and stored == _checkpoint_content_sha256(data):
-                return data
+            committed = isinstance(stored, str) and stored == _checkpoint_content_sha256(data)
         except (TypeError, ValueError, OverflowError, RecursionError):
-            pass
-        raise CheckpointCommitmentError("checkpoint content commitment mismatch")
+            committed = False
+        if not committed:
+            raise CheckpointCommitmentError("checkpoint content commitment mismatch")
+        _admit_task_steps(data)
+        return data
 
     def _verify_checkpoint_readback_unlocked(
         self, path: Path, checkpoint: Mapping[str, Any], previous: Optional[Dict[str, Any]],
@@ -5312,6 +5413,7 @@ class ConversationStore:
         return missing
 
     def _build_checkpoint(self, record: Mapping[str, Any], *, reason: str) -> Dict[str, Any]:
+        _admit_task_steps(record, allow_legacy_absence=True)
         revision = int(record.get("checkpoint_revision") or 0) + 1
         messages = list(record.get("messages") or [])
         source_ids = [m.get("message_id") for m in messages[-12:] if isinstance(m, dict)]
@@ -5430,6 +5532,7 @@ class ConversationStore:
             raise ContinuityError("malformed conversation record")
         if data.get("conversation_id") != conversation_id:
             raise ContinuityError("conversation identity mismatch")
+        _admit_task_steps(data, allow_legacy_absence=True)
         return data
 
     def _prepare_normal_write_unlocked(self, record, checkpoint=None):
@@ -5439,6 +5542,9 @@ class ConversationStore:
         Reuse the writer's encoding, not a stricter reader/envelope policy.
         This is not rollback for subsequent filesystem errors.
         """
+        _admit_task_steps(record, allow_legacy_absence=True)
+        if checkpoint is not None:
+            _admit_task_steps(checkpoint)
         try:
             _json_write_text(record)
             if checkpoint is not None:

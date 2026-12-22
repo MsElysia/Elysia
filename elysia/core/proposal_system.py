@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import threading
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -224,6 +223,7 @@ class ProposalWatcher:
         self.check_interval = check_interval
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
         self._known_proposals: set[str] = set()
 
     def _scan_proposals(self):
@@ -257,16 +257,21 @@ class ProposalWatcher:
         if self._running:
             return
 
+        if self._thread is not None and self._thread.is_alive():
+            raise RuntimeError("Previous proposal watcher has not retired")
+        # A retired generation's cancellation must never be cleared by a
+        # later start, even if its Thread.start was interrupted.
+        stop_event = self._stop_event = threading.Event()
         self._running = True
         self._known_proposals = set()
 
         def _watch_loop():
-            while self._running:
+            while not stop_event.is_set():
                 try:
                     self._scan_proposals()
                 except Exception as e:
                     logger.exception(f"Error scanning proposals: {e}")
-                time.sleep(self.check_interval)
+                stop_event.wait(self.check_interval)
 
         self._thread = threading.Thread(target=_watch_loop, daemon=True)
         self._thread.start()
@@ -275,7 +280,9 @@ class ProposalWatcher:
     def stop(self):
         """Stop watching for proposals."""
         self._running = False
-        if self._thread:
+        self._stop_event.set()
+        # Thread.start() can fail before an actual worker exists.
+        if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2)
 
 
@@ -287,6 +294,8 @@ class ProposalSystem:
         proposals_root: Path,
         event_bus: Optional[EventBus] = None,
         enable_watcher: bool = True,
+        *,
+        defer_activation: bool = False,
     ):
         self.proposals_root = Path(proposals_root).resolve()
         self.proposals_root.mkdir(parents=True, exist_ok=True)
@@ -298,14 +307,20 @@ class ProposalSystem:
             self.proposals_root, self.validator, self.lifecycle_manager, event_bus
         ) if enable_watcher else None
 
+        # Runtime callers can acquire ownership before any worker or event
+        # callback can escape the constructor. Standalone defaults stay intact.
+        if not defer_activation:
+            self.activate()
+
+    def activate(self):
+        """Start the configured watcher and publish initialization."""
         if self.watcher:
             self.watcher.start()
-
         if self.event_bus:
             self.event_bus.emit(
                 "proposal_system",
                 "initialized",
-                {"root": str(self.proposals_root), "watcher_enabled": enable_watcher},
+                {"root": str(self.proposals_root), "watcher_enabled": self.watcher is not None},
             )
 
     def list_proposals(self, status_filter: Optional[str] = None) -> List[Dict[str, Any]]:

@@ -47,20 +47,56 @@ class ElysiaRuntime:
         self.proposal_system: Optional[ProposalSystem] = None
         self.webscout: Optional[WebScoutAgent] = None
         self.api_server: Optional[RuntimeAPIServer] = None
+        # Subscribe once, independently of the number of init attempts.
+        self._wire_event_logging()
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
     def init(self) -> None:
+        with self._lifecycle_lock:
+            if self._transitioning:
+                raise RuntimeError("Runtime lifecycle transition in progress")
+            if self._cleanup_required:
+                raise RuntimeError("Runtime cleanup incomplete; retry stop() before initializing")
+            if self._running:
+                return
+            self._transitioning = True
+            try:
+                self._initialize_owned()
+            except BaseException:
+                self._set_started_at(None)
+                self._cleanup_started_components()
+                raise
+            finally:
+                self._transitioning = False
+
+    def _own_proposal_system(self) -> None:
+        if self.proposal_system is None:
+            return
+        watcher = getattr(self.proposal_system, "watcher", None)
+        entry = ("proposal system", self.proposal_system.shutdown, watcher, "_thread")
+        if entry not in self._pending_stops:
+            self._pending_stops.append(entry)
+
+    def _initialize_owned(self) -> None:
+        """Called only during an init/start transition, with shared rollback."""
         if self._initialized:
+            self._own_proposal_system()
+            watcher = getattr(self.proposal_system, "watcher", None)
+            if self._proposal_needs_restart and watcher is not None:
+                watcher.start()
+                self._proposal_needs_restart = False
             return
 
+        # A failed initialization is retried only after cleanup established
+        # that its prior generation is retired.
+        self._proposal_needs_restart = False
         setup_logging(level=self.config.log_level)
-        self._wire_event_logging()
         self._load_api_keys()
-
         self._init_architect()
         self._init_proposal_system()
+        self._own_proposal_system()
 
         if self.config.enable_webscout:
             self._init_webscout()
@@ -68,10 +104,10 @@ class ElysiaRuntime:
         if self.config.enable_api:
             self._init_api_server()
 
-        self._initialized = True
         self.event_bus.emit(
             "runtime", "initialized", {"mode": self.config.mode, "env": self.config.env}
         )
+        self._initialized = True
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -85,24 +121,10 @@ class ElysiaRuntime:
 
             self._transitioning = True
             try:
-                # Initialization interruption has its own recovery contract.
-                if not self._initialized:
-                    self.init()
-
-                self._heartbeat_stop.clear()
-                self._heartbeat_ready.clear()
-                watcher = getattr(self.proposal_system, "watcher", None)
                 try:
-                    if self.proposal_system:
-                        # The proposal watcher is already owned by successful
-                        # initialization. Stop it on rollback as on normal stop.
-                        self._pending_stops.append((
-                            "proposal system", self.proposal_system.shutdown,
-                            watcher, "_thread",
-                        ))
-                        if self._proposal_needs_restart and watcher is not None:
-                            watcher.start()
-                            self._proposal_needs_restart = False
+                    self._initialize_owned()
+                    self._heartbeat_stop.clear()
+                    self._heartbeat_ready.clear()
 
                     # Start the worker before optionals, but do not let it
                     # publish until all synchronous startup calls succeeded.
@@ -183,7 +205,7 @@ class ElysiaRuntime:
         with self._lifecycle_lock:
             if self._transitioning:
                 raise RuntimeError("Runtime lifecycle transition in progress")
-            if not self._running and not self._cleanup_required:
+            if not self._running and not self._cleanup_required and not self._pending_stops:
                 return
 
             self._transitioning = True
@@ -236,7 +258,10 @@ class ElysiaRuntime:
                 proposals_root=Path(self.config.proposals_root),
                 event_bus=self.event_bus,
                 enable_watcher=True,
+                defer_activation=True,
             )
+            self._own_proposal_system()
+            self.proposal_system.activate()
         except Exception as exc:
             logger.error("Failed to initialize proposal system: %s", exc)
             raise

@@ -8686,12 +8686,18 @@ class GuardianCore:
             # This must happen BEFORE protected path checks or TrustMatrix gating
             invalid_paths = []
             validated_paths = {}  # Map original path -> (resolved_path, normalized_rel_path)
+            # Freeze the exact backup names for the read-only batch preflight
+            # and the later individual apply calls.
+            backup_timestamp = self.mutation._backup_timestamp()
+            planned_files = []
             
             for path in touched_paths:
                 try:
                     # Use MutationEngine's path validation
                     resolved_path, normalized_rel_path = self.mutation._validate_and_resolve_path(path)
+                    backup_path, _ = self.mutation._prepare_backup_path(normalized_rel_path, backup_timestamp)
                     validated_paths[path] = (resolved_path, normalized_rel_path)
+                    planned_files.extend((resolved_path, backup_path))
                 except MutationDeniedError as e:
                     # Path validation failed - collect for error reporting
                     invalid_paths.append({
@@ -8711,6 +8717,21 @@ class GuardianCore:
                     "invalid_paths": invalid_paths
                 }
             
+            # Reject duplicate destinations and file/parent conflicts in the
+            # whole plan before a governance decision or any mutation. A file
+            # planned as a target cannot also serve as another target's
+            # backup or parent directory.
+            if (len(changes) != len(validated_paths)
+                    or len(planned_files) != len(set(planned_files))
+                    or any(left in right.parents for left in planned_files
+                           for right in planned_files if left != right)):
+                return {
+                    "status": "denied", "task_id": task_id,
+                    "code": "MUTATION_DENIED",
+                    "detail": "conflicting_mutation_paths",
+                    "reason_code": "PATH_TRAVERSAL_BLOCKED"
+                }
+
             # STEP 2: Use normalized relative paths for protected path checks
             # Compute sorted touched_paths using normalized paths for deterministic hashing
             normalized_touched_paths = [validated_paths[p][1] for p in touched_paths]
@@ -8867,7 +8888,8 @@ class GuardianCore:
                         allow_governance_mutation=allow_governance_mutation,
                         request_id=request_id,
                         caller_identity="GuardianCore",
-                        task_id=task_id
+                        task_id=task_id,
+                        _backup_timestamp=backup_timestamp
                     )
                     
                     # Success - collect results

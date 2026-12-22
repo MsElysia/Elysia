@@ -15,6 +15,7 @@ from .memory import MemoryCore
 from .trust import TrustMatrix, TrustDecision, GOVERNANCE_MUTATION
 from .review_queue import ReviewQueue
 from .approval_store import ApprovalStore
+from .contained_startup import _admit_path, ContainedStartupError
 
 
 # Exception types for mutation outcomes
@@ -160,7 +161,7 @@ class MutationEngine:
         path = Path(rel_path)
         
         # Reject absolute paths
-        if path.is_absolute():
+        if path.is_absolute() or path.anchor:
             raise MutationDeniedError(
                 filename=rel_path,
                 reason="PATH_TRAVERSAL_BLOCKED",
@@ -187,7 +188,15 @@ class MutationEngine:
             )
         
         # Resolve candidate path relative to repo root
-        candidate = (self.repo_root / path).resolve()
+        lexical = self.repo_root / path
+        try:
+            candidate = lexical.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise MutationDeniedError(
+                filename=rel_path, reason="PATH_ALIAS_UNSAFE",
+                context={"path": rel_path, "repo_root": str(self.repo_root),
+                         "reason": "path_resolution_failed"}
+            ) from exc
         
         # Check if resolved path is within repo root
         try:
@@ -218,8 +227,49 @@ class MutationEngine:
                 }
             )
         
+        # Resolution alone cannot detect hard links or in-root redirected
+        # components. Reuse durable storage admission on the lexical path.
+        try:
+            _admit_path(self.repo_root, lexical, directory=False)
+        except ContainedStartupError as exc:
+            raise MutationDeniedError(
+                filename=rel_path, reason="PATH_ALIAS_UNSAFE",
+                context={"path": rel_path, "repo_root": str(self.repo_root),
+                         "reason": "target_storage_not_admitted"}
+            ) from exc
         return candidate, str(normalized_rel)
-    
+
+    @staticmethod
+    def _backup_timestamp() -> str:
+        return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    def _prepare_backup_path(self, normalized_rel_path: str, timestamp: str) -> tuple[Path, str]:
+        """Preflight the exact backup leaf and its parents without writing.
+
+        Refuse an occupied backup slot rather than overwrite history. The
+        caller may retry later with a new timestamp.
+        """
+        name = f"guardian_backups/{normalized_rel_path}.bak.{timestamp}"
+        path = self.repo_root / name
+        try:
+            if not re.fullmatch(r"[0-9]{8}_[0-9]{6}", timestamp):
+                raise ContainedStartupError("Invalid backup timestamp")
+            relative = Path(normalized_rel_path)
+            if relative.anchor or ".." in relative.parts:
+                raise ContainedStartupError("Invalid backup relative path")
+            target = self.repo_root / relative
+            if target == path or target in path.parents:
+                raise ContainedStartupError("Mutation target conflicts with backup directory")
+            if _admit_path(self.repo_root, path, directory=False):
+                raise ContainedStartupError("Backup slot already occupied")
+        except (ContainedStartupError, OSError, ValueError) as exc:
+            raise MutationDeniedError(
+                filename=normalized_rel_path, reason="BACKUP_PATH_UNSAFE",
+                context={"path": normalized_rel_path, "repo_root": str(self.repo_root),
+                         "reason": "backup_storage_not_admitted"}
+            ) from exc
+        return path, name
+
     def _is_protected_path(self, filename: str) -> bool:
         """
         Check if a file path is protected from mutation.
@@ -253,7 +303,9 @@ class MutationEngine:
         allow_governance_mutation: bool = False,
         request_id: Optional[str] = None,
         caller_identity: Optional[str] = None,
-        task_id: Optional[str] = None
+        task_id: Optional[str] = None,
+        *,
+        _backup_timestamp: Optional[str] = None
     ) -> MutationResult:
         """
         Apply a code mutation with automatic backup.
@@ -278,6 +330,8 @@ class MutationEngine:
         # STEP 1: Validate path safety (before any other checks or writes)
         try:
             resolved_path, normalized_rel_path = self._validate_and_resolve_path(filename)
+            timestamp = self._backup_timestamp() if _backup_timestamp is None else _backup_timestamp
+            backup_path, backup_name = self._prepare_backup_path(normalized_rel_path, timestamp)
         except MutationDeniedError:
             # Re-raise path validation errors
             raise
@@ -390,31 +444,26 @@ class MutationEngine:
         # Apply mutation (protected or not)
         # Use resolved_path (absolute, validated) for file operations
         try:
-            # Read existing code (use resolved_path)
-            if resolved_path.exists():
-                with open(resolved_path, "r", encoding="utf-8") as f:
-                    old_code = f.read()
-            else:
-                old_code = ""
-                
-            # Create backup directory (within repo root)
-            backup_dir = self.repo_root / "guardian_backups"
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            
-            # Create backup (use normalized relative path for backup name)
-            backup_name = f"guardian_backups/{normalized_rel_path}.bak.{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
-            backup_path = self.repo_root / backup_name
+            # Repeat admission after the governance decision, before writes.
+            resolved_path, normalized_rel_path = self._validate_and_resolve_path(filename)
+            backup_path, backup_name = self._prepare_backup_path(normalized_rel_path, timestamp)
+
+            # Preserve the original bytes exactly, including line endings.
+            old_bytes = resolved_path.read_bytes() if resolved_path.exists() else b""
+            old_code = old_bytes.decode("utf-8")
+
             backup_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(backup_path, "w", encoding="utf-8") as backup:
-                backup.write(old_code)
-                
-            # Ensure parent directory exists for target file
+            # Exclusive creation avoids truncating an unexpectedly occupied
+            # backup leaf (including an alias). Recheck the full path first.
+            backup_path, backup_name = self._prepare_backup_path(normalized_rel_path, timestamp)
+            with open(backup_path, "xb") as backup:
+                backup.write(old_bytes)
+
             resolved_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            # Apply mutation (use resolved_path)
+            resolved_path, normalized_rel_path = self._validate_and_resolve_path(filename)
             with open(resolved_path, "w", encoding="utf-8") as f:
                 f.write(new_code)
-                
+
             # Log mutation (use normalized relative path for logging)
             mutation_entry = {
                 "timestamp": datetime.datetime.now().isoformat(),

@@ -246,8 +246,15 @@ def check(expected):
     assert guardian.get_startup_operational_state()["dashboard_ready"] is expected
     response = client.get("/api/status", headers=headers)
     assert response.status_code == 200, response.get_json()
-    assert response.get_json()["system"]["operational_state"]["dashboard_ready"] is expected
-    assert client.get("/api/status").get_json()["detail_level"] == "minimal"
+    detail = response.get_json()
+    assert detail["system"]["operational_state"]["dashboard_ready"] is expected
+    assert detail["system"]["initialized"] is guardian._initialized is True
+    assert detail["system"]["running"] is guardian._running is True
+    assert detail["loop"]["running"] is guardian.elysia_loop.running is False
+    assert detail["loop"]["paused"] is guardian.elysia_loop.paused
+    minimal = client.get("/api/status").get_json()
+    assert minimal["detail_level"] == "minimal"
+    assert minimal["system"] == {"initialized": True, "running": True}
     assert client.get("/api/status", headers={"X-Elysia-Identity": "dashboard-operator",
         "X-Elysia-Token": "wrong"}).status_code == 401
     summary = verify_guardian_startup(guardian)

@@ -1420,6 +1420,8 @@ CONTROL_PANEL_TEMPLATE = """
                 healthy(data.loop) && typeof data.loop.running === 'boolean' &&
                 typeof data.loop.paused === 'boolean' && Number.isSafeInteger(data.loop.queue_size) &&
                 data.loop.queue_size >= 0 &&
+                (!data.system.running || data.system.initialized) &&
+                (!data.loop.running || data.system.running) &&
                 object(data.memory) && numbers(data.memory, ['total_entries', 'total_memories']) &&
                 booleans(data.memory, ['vector_memory_enabled', 'vector_enabled']) &&
                 object(data.security) && numbers(data.security, ['recent_violations', 'pending_reviews']) &&
@@ -1603,8 +1605,27 @@ CONTROL_PANEL_TEMPLATE = """
             let status = 'connected';
             let statusText = 'Connected';
             
-            // Check for errors first
-            if (data.system && data.system.error) {
+            // Contained status reports host flags, not proof of thread
+            // liveness or authority to execute. A stopped loop can retain
+            // its pause flag, memory and historical uptime.
+            if (CONTAINED_DASHBOARD) {
+                if (!validContainedStatus(data)) {
+                    showContainedStatusUnavailable();
+                    return;
+                }
+                if (!data.system.running) {
+                    status = 'stopped';
+                    statusText = data.system.initialized ?
+                        'Stopped — initialized (reported)' : 'Stopped — not initialized (reported)';
+                } else if (!data.loop.running) {
+                    status = 'initialized';
+                    statusText = 'System running — loop idle (reported)';
+                } else {
+                    status = data.loop.paused ? 'paused' : 'running';
+                    statusText = data.loop.paused ? 'Paused (reported)' : 'Running (reported)';
+                }
+            // Keep the noncontained legacy projection unchanged.
+            } else if (data.system && data.system.error) {
                 status = 'stopped';
                 statusText = 'Error: ' + (data.system.error.substring(0, 30) || 'Unknown error');
             } else if (data.system && data.system.timeout) {
@@ -5595,7 +5616,8 @@ class UIControlPanel:
         @self.app.route('/api/status')
         def get_status():
             """Get comprehensive system status - optimized for fast response."""
-            if self._contained_startup_active():
+            contained = self._contained_startup_active()
+            if contained:
                 # Preserve the local readiness probe without disclosing detailed
                 # operational state (paths, errors, memory and task statistics).
                 if not self._restricted_routes_enabled() or not _is_loopback_addr(request.remote_addr):
@@ -5616,8 +5638,10 @@ class UIControlPanel:
                 # Quick check - return fast if orchestrator is None
                 if not hasattr(self, 'orchestrator') or self.orchestrator is None:
                     return jsonify({
-                        "system": {"running": False, "initialized": False, "uptime": 0, "error": "Orchestrator not available"},
-                        "loop": {"running": False, "paused": False, "queue_size": 0},
+                        "system": {"running": None if contained else False, "initialized": None if contained else False,
+                                   "uptime": 0, "error": "Orchestrator not available"},
+                        "loop": {"running": None if contained else False, "paused": None if contained else False,
+                                 "queue_size": 0},
                         "memory": {"total_entries": 0, "total_memories": 0},
                         "security": {"policy_loaded": False, "recent_violations": 0, "pending_reviews": 0},
                         "trust": {"components": 0, "average_trust": 0},
@@ -5636,42 +5660,55 @@ class UIControlPanel:
                     else:
                         return obj
                 
-                # Get system status - use direct attribute access (fast)
-                # Check multiple indicators to determine if system is actually initialized
-                _initialized_attr = getattr(self.orchestrator, '_initialized', False)
-                _running_attr = getattr(self.orchestrator, '_running', False)
-                
-                # Additional indicators: use loaded-aware APIs (do not read memory_log directly)
-                memory_loaded = False
-                if hasattr(self.orchestrator, 'memory') and self.orchestrator.memory:
+                def reported_flag(source, name):
+                    # Missing, malformed and unreadable fields are unknown,
+                    # not evidence of a stopped or running component.
                     try:
-                        if hasattr(self.orchestrator.memory, 'get_memory_state'):
-                            st = self.orchestrator.memory.get_memory_state(load_if_needed=False)
-                            memory_loaded = bool(st.get("memory_loaded")) and ((st.get("memory_count") or 0) > 0)
-                        elif hasattr(self.orchestrator.memory, 'get_memory_count'):
-                            cnt = self.orchestrator.memory.get_memory_count(load_if_needed=False)
-                            memory_loaded = cnt is not None and cnt > 0
+                        value = getattr(source, name, None)
                     except Exception:
-                        pass
+                        return None
+                    return value if type(value) is bool else None
+
+                if contained:
+                    is_initialized = reported_flag(self.orchestrator, "_initialized")
+                    is_running = reported_flag(self.orchestrator, "_running")
+                else:
+                    # Get system status - use direct attribute access (fast)
+                    # Check multiple indicators to determine if system is actually initialized
+                    _initialized_attr = getattr(self.orchestrator, '_initialized', False)
+                    _running_attr = getattr(self.orchestrator, '_running', False)
                 
-                loop_running = False
-                if hasattr(self.orchestrator, 'elysia_loop') and self.orchestrator.elysia_loop:
-                    try:
-                        loop_running = getattr(self.orchestrator.elysia_loop, 'running', False)
-                    except:
-                        pass
+                    # Additional indicators: use loaded-aware APIs (do not read memory_log directly)
+                    memory_loaded = False
+                    if hasattr(self.orchestrator, 'memory') and self.orchestrator.memory:
+                        try:
+                            if hasattr(self.orchestrator.memory, 'get_memory_state'):
+                                st = self.orchestrator.memory.get_memory_state(load_if_needed=False)
+                                memory_loaded = bool(st.get("memory_loaded")) and ((st.get("memory_count") or 0) > 0)
+                            elif hasattr(self.orchestrator.memory, 'get_memory_count'):
+                                cnt = self.orchestrator.memory.get_memory_count(load_if_needed=False)
+                                memory_loaded = cnt is not None and cnt > 0
+                        except Exception:
+                            pass
                 
-                # System is considered initialized if:
-                # - _initialized attribute is True, OR
-                # - Memory is loaded (system has been running), OR
-                # - Loop is running, OR
-                # - Orchestrator has core components (so UI never sticks on "Initializing")
-                has_core = (
-                    (hasattr(self.orchestrator, 'elysia_loop') and self.orchestrator.elysia_loop is not None)
-                    or (hasattr(self.orchestrator, 'memory') and self.orchestrator.memory is not None)
-                )
-                is_initialized = _initialized_attr or memory_loaded or loop_running or has_core
-                is_running = _running_attr or loop_running or memory_loaded or has_core
+                    loop_running = False
+                    if hasattr(self.orchestrator, 'elysia_loop') and self.orchestrator.elysia_loop:
+                        try:
+                            loop_running = getattr(self.orchestrator.elysia_loop, 'running', False)
+                        except:
+                            pass
+
+                    # System is considered initialized if:
+                    # - _initialized attribute is True, OR
+                    # - Memory is loaded (system has been running), OR
+                    # - Loop is running, OR
+                    # - Orchestrator has core components (so UI never sticks on "Initializing")
+                    has_core = (
+                        (hasattr(self.orchestrator, 'elysia_loop') and self.orchestrator.elysia_loop is not None)
+                        or (hasattr(self.orchestrator, 'memory') and self.orchestrator.memory is not None)
+                    )
+                    is_initialized = _initialized_attr or memory_loaded or loop_running or has_core
+                    is_running = _running_attr or loop_running or memory_loaded or has_core
                 
                 system_status = {
                     "running": is_running,
@@ -5679,6 +5716,11 @@ class UIControlPanel:
                     "start_time": None,
                     "operational_stats": {}
                 }
+                if contained:
+                    if is_initialized is None or is_running is None:
+                        system_status["error"] = "Host lifecycle flags unavailable"
+                    elif is_running and not is_initialized:
+                        system_status["error"] = "Conflicting host lifecycle flags"
                 
                 # Safely get start_time
                 if hasattr(self.orchestrator, 'start_time') and self.orchestrator.start_time:
@@ -5717,26 +5759,65 @@ class UIControlPanel:
                 
                 # Get ElysiaLoopCore status - direct attribute access only (fast)
                 loop_status = {}
-                if hasattr(self.orchestrator, 'elysia_loop') and self.orchestrator.elysia_loop:
+                loop_read_failed = False
+                if contained:
                     try:
-                        loop_status["running"] = getattr(self.orchestrator.elysia_loop, 'running', False)
-                        loop_status["paused"] = getattr(self.orchestrator.elysia_loop, 'paused', False)
+                        status_loop = self.orchestrator.elysia_loop
+                    except AttributeError:
+                        # A genuinely absent optional component means no loop.
+                        # A present descriptor that raises AttributeError is
+                        # unreadable instead; do not silently report stopped.
+                        from inspect import getattr_static
+                        missing_loop = object()
+                        status_loop = None
+                        try:
+                            loop_read_failed = (getattr_static(self.orchestrator, 'elysia_loop', missing_loop)
+                                                is not missing_loop)
+                        except Exception:
+                            loop_read_failed = True
+                    except Exception:
+                        status_loop = None
+                        loop_read_failed = True
+                else:
+                    status_loop = (self.orchestrator.elysia_loop
+                                   if hasattr(self.orchestrator, 'elysia_loop') and self.orchestrator.elysia_loop
+                                   else None)
+                if status_loop is not None:
+                    try:
+                        if contained:
+                            loop_status["running"] = reported_flag(status_loop, "running")
+                            loop_status["paused"] = reported_flag(status_loop, "paused")
+                            if loop_status["running"] is None or loop_status["paused"] is None:
+                                loop_status["error"] = "Loop lifecycle flags unavailable"
+                        else:
+                            loop_status["running"] = getattr(status_loop, 'running', False)
+                            loop_status["paused"] = getattr(status_loop, 'paused', False)
                         # Get queue_size - ElysiaLoopCore uses task_queue.get_queue_size()
                         try:
-                            tq = getattr(self.orchestrator.elysia_loop, 'task_queue', None)
+                            tq = getattr(status_loop, 'task_queue', None)
                             if tq and hasattr(tq, 'get_queue_size'):
                                 loop_status["queue_size"] = tq.get_queue_size()
                             else:
-                                queue_size = getattr(self.orchestrator.elysia_loop, 'queue_size', 0)
+                                queue_size = getattr(status_loop, 'queue_size', 0)
                                 loop_status["queue_size"] = 0 if callable(queue_size) else queue_size
                         except Exception:
                             loop_status["queue_size"] = 0
                     except Exception as e:
                         logger.debug(f"Error getting loop status: {e}")
-                        loop_status = {"running": False, "paused": False, "queue_size": 0}
+                        if contained:
+                            loop_status = {"running": None, "paused": None, "queue_size": 0,
+                                           "error": "Loop lifecycle flags unavailable"}
+                        else:
+                            loop_status = {"running": False, "paused": False, "queue_size": 0}
+                elif loop_read_failed:
+                    loop_status = {"running": None, "paused": None, "queue_size": 0,
+                                   "error": "Loop lifecycle source unavailable"}
                 else:
-                    # If no elysia_loop, check if system is at least initialized
-                    loop_status = {"running": False if self._contained_startup_active() else system_status.get("initialized", False), "paused": False, "queue_size": 0}
+                    # No loop component is not active execution.
+                    loop_status = {"running": False if contained else system_status.get("initialized", False),
+                                   "paused": False, "queue_size": 0}
+                if contained and loop_status["running"] is True and is_running is False:
+                    loop_status["error"] = "Conflicting host and loop lifecycle flags"
                 
                 # Get RuntimeLoop status (quick check only)
                 runtime_status = {}
@@ -5808,14 +5889,14 @@ class UIControlPanel:
                 # Return minimal valid status even on error
                 return jsonify({
                     "system": {
-                        "running": getattr(self.orchestrator, '_running', False),
-                        "initialized": getattr(self.orchestrator, '_initialized', False),
+                        "running": None if contained else getattr(self.orchestrator, '_running', False),
+                        "initialized": None if contained else getattr(self.orchestrator, '_initialized', False),
                         "uptime": 0,
                         "error": error_msg
                     },
                     "loop": {
-                        "running": getattr(self.orchestrator, '_running', False),
-                        "paused": False,
+                        "running": None if contained else getattr(self.orchestrator, '_running', False),
+                        "paused": None if contained else False,
                         "queue_size": 0
                     },
                     "memory": {"total_entries": 0, "total_memories": 0},

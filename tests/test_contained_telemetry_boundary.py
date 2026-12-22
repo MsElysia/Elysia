@@ -183,7 +183,7 @@ function fetch(url, options) {
 _STATUS_POLL_HARNESS = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm');
-const {script, status, scenario, identity, token} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {script, status, scenario, identity, token, expectedLifecycle, recovery} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const elements = {}, listeners = {}, requests = [], timers = new Map();
 let now = 0, nextId = 0;
 function element(id) {
@@ -256,7 +256,7 @@ function neutral() {
 }
 function running(uptime) {
     assert.equal(element('status-indicator').className, 'status-indicator status-running');
-    assert.equal(element('status-text').textContent, 'Running');
+    assert.equal(element('status-text').textContent, 'Running (reported)');
     assert.equal(element('uptime').textContent, uptime+'s');
 }
 const window = {location:{href:'http://localhost/'}};
@@ -272,6 +272,14 @@ const renderCalls = () => vm.runInContext('statusRenderCalls', context);
 window.refreshDocumentLibrary = () => {};
 window.refreshConversations = () => {};
 async function main() {
+    if (scenario === 'legacy-lifecycle') {
+        context.legacySnapshot = status;
+        vm.runInContext('updateDashboard(legacySnapshot)', context);
+        assert.equal(element('status-indicator').className, 'status-indicator status-initialized');
+        assert.equal(element('status-text').textContent, 'Initialized');
+        assert.equal(element('loop-status').textContent, 'stopped');
+        return;
+    }
     if (scenario === 'delayed-dom') {
         await advance(2000);
         assert.equal(requests.length, 1);
@@ -299,6 +307,26 @@ async function main() {
     if (scenario === 'startup') neutral();
     await advance(100);
     assert.equal(requests.length, 1);
+    if (scenario.startsWith('lifecycle-')) {
+        await success(0, status);
+        if (expectedLifecycle === null) {
+            neutral();
+            assert.equal(renderCalls(), 0);
+            assert.equal(element('status-text').textContent, 'Status unavailable — metrics unknown');
+            assert.equal(element('loop-status').textContent, '-');
+        } else {
+            assert.equal(renderCalls(), 1);
+            assert.equal(element('status-indicator').className, 'status-indicator status-' + expectedLifecycle[0]);
+            assert.equal(element('status-text').textContent, expectedLifecycle[1]);
+            assert.equal(element('loop-status').textContent, expectedLifecycle[2]);
+        }
+        await advance(2000);
+        await success(1, recovery);
+        assert.equal(element('status-indicator').className, 'status-indicator status-running');
+        assert.equal(element('status-text').textContent, 'Running (reported)');
+        assert.equal(element('loop-status').textContent, 'running');
+        return;
+    }
     if (scenario === 'startup') {
         await advance(2000);
         neutral();
@@ -371,8 +399,9 @@ async function main() {
     if (scenario === 'actual-empty' || scenario === 'actual-optional') {
         await success(0, status);
         assert.equal(renderCalls(), 1);
-        assert.equal(element('status-indicator').className, scenario === 'actual-empty' ?
-            'status-indicator status-connected' : 'status-indicator status-initialized');
+        assert.equal(element('status-indicator').className, 'status-indicator status-stopped');
+        assert.equal(element('status-text').textContent, scenario === 'actual-empty' ?
+            'Stopped — not initialized (reported)' : 'Stopped — initialized (reported)');
         assert.equal(element('uptime').textContent, '0s');
         assert.equal(element('queue-size').textContent, 0);
         assert.equal(element('loop-status').textContent, 'stopped');
@@ -454,7 +483,7 @@ async function main() {
         assert.equal(renderCalls(), 2);
         await advance(2000);
         await success(3, payload(1, true, true));
-        assert.equal(element('status-text').textContent, 'Paused');
+        assert.equal(element('status-text').textContent, 'Paused (reported)');
         await advance(2000);
         await success(4, payload(0, false, false));
         assert.equal(element('loop-status').textContent, 'stopped');
@@ -517,7 +546,7 @@ async function main() {
     assert.equal(element('loop-status').textContent, '-');
     await advance(2000);
     await success(2, payload(40, true, true));
-    assert.equal(element('status-text').textContent, 'Paused');
+    assert.equal(element('status-text').textContent, 'Paused (reported)');
     assert.equal(element('status-indicator').className, 'status-indicator status-paused');
     await advance(2000);
     await success(3, payload(41, false));
@@ -559,6 +588,8 @@ def test_rendered_contained_status_poll_freshness(scenario):
         pytest.skip("Node required to exercise rendered status polling")
     panel = _panel(SimpleNamespace() if scenario == "actual-optional" else None,
                    config={"contained_startup": True})
+    panel.orchestrator._initialized = scenario == "actual-optional"
+    panel.orchestrator._running = False
     client = panel.app.test_client()
     auth = _auth(panel)
     html = client.get("/", headers=auth).get_data(as_text=True)
@@ -574,4 +605,212 @@ def test_rendered_contained_status_poll_freshness(scenario):
             "script": script, "status": status, "scenario": scenario,
             "identity": auth["X-Elysia-Identity"], "token": auth["X-Elysia-Token"],
         }), capture_output=True, text=True, encoding="utf-8", timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+
+# Test actual authenticated route independently of the rendered poll. The
+# expected flags below are observations of our synthetic host, never inferred
+# from retained data, elapsed uptime or the presence of core components.
+_LIFECYCLE_CASES = [
+    # name, host flags (initialized, running), loop flags, memory, uptime,
+    # expected header state (class, text, loop label); None = unavailable
+    ("stopped-loaded", (True, False), (False, False), "loaded", True,
+     ("stopped", "Stopped — initialized (reported)", "stopped")),
+    ("uninitialized-present", (False, False), (False, False), "present", False,
+     ("stopped", "Stopped — not initialized (reported)", "stopped")),
+    ("stopped-unloaded", (True, False), (False, True), "unloaded", True,
+     ("stopped", "Stopped — initialized (reported)", "stopped")),
+    ("empty", (False, False), None, "absent", False,
+     ("stopped", "Stopped — not initialized (reported)", "stopped")),
+    ("core-idle", (True, True), (False, False), "loaded", True,
+     ("initialized", "System running — loop idle (reported)", "stopped")),
+    ("core-idle-no-loop", (True, True), None, "absent", False,
+     ("initialized", "System running — loop idle (reported)", "stopped")),
+    ("core-idle-stale-pause", (True, True), (False, True), "present", True,
+     ("initialized", "System running — loop idle (reported)", "stopped")),
+    ("running", (True, True), (True, False), "unloaded", False,
+     ("running", "Running (reported)", "running")),
+    ("paused", (True, True), (True, True), "loaded", True,
+     ("paused", "Paused (reported)", "paused")),
+    ("contradict-host", (False, True), (False, False), "loaded", True, None),
+    ("contradict-loop", (True, False), (True, False), "loaded", True, None),
+    ("missing-host", (True, None), (False, False), "loaded", True, None),
+    ("invalid-host", (True, "false"), (False, False), "loaded", True, None),
+    ("invalid-init", (1, False), (False, False), "present", False, None),
+    ("host-read-error", (True, "raise"), (False, False), "loaded", True, None),
+    ("missing-loop", (True, True), (None, False), "loaded", True, None),
+    ("invalid-loop", (True, True), ("false", False), "loaded", True, None),
+    ("invalid-paused", (True, True), (True, 1), "loaded", True, None),
+    ("loop-read-error", (True, True), ("raise", False), "loaded", True, None),
+    ("loop-object-read-error", (True, True), "raise", "loaded", True, None),
+    ("loop-descriptor-read-error", (True, True), "raise", "loaded", True, None),
+    ("falsey-loop-running", (True, True), (True, False), "absent", False,
+     ("running", "Running (reported)", "running")),
+]
+_LIFECYCLE_IDS = [case[0] for case in _LIFECYCLE_CASES]
+
+
+def _lifecycle_fixture(case):
+    from datetime import datetime, timedelta
+    name, host_flags, loop_flags, memory_mode, historical, expected = case
+    reads = []
+
+    class Memory:
+        def get_memory_state(self, *, load_if_needed):
+            assert load_if_needed is False
+            reads.append(load_if_needed)
+            return {"memory_loaded": memory_mode == "loaded",
+                    "memory_count": 7 if memory_mode == "loaded" else None}
+
+    class Host(SimpleNamespace):
+        def __getattribute__(self, attr):
+            if (attr == "_running" and name == "host-read-error"
+                    or attr == "elysia_loop" and name == "loop-object-read-error"):
+                raise RuntimeError("synthetic unavailable lifecycle source")
+            return super().__getattribute__(attr)
+
+    class DescriptorHost(Host):
+        @property
+        def elysia_loop(self):
+            raise AttributeError("synthetic unreadable descriptor")
+
+    class Loop(SimpleNamespace):
+        def __bool__(self):
+            return name != "falsey-loop-running"
+        def __getattribute__(self, attr):
+            if attr == "running" and name == "loop-read-error":
+                raise RuntimeError("synthetic unavailable loop flag")
+            return super().__getattribute__(attr)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("status read attempted lifecycle mutation")
+
+    memory = None if memory_mode == "absent" else (
+        SimpleNamespace() if memory_mode == "present" else Memory())
+    panel = _panel(memory, config={"contained_startup": True})
+    host_type = DescriptorHost if name == "loop-descriptor-read-error" else Host
+    host = host_type(config={"contained_startup": True}, memory=memory,
+                start=forbidden, stop=forbidden, pause=forbidden, resume=forbidden)
+    for key, value in zip(("_initialized", "_running"), host_flags):
+        if value is not None and value != "raise":
+            setattr(host, key, value)
+    if historical:
+        host.start_time = datetime.now() - timedelta(seconds=120)
+    if isinstance(loop_flags, tuple):
+        loop = Loop(queue_size=4, start=forbidden, stop=forbidden,
+                    pause=forbidden, resume=forbidden)
+        for key, value in zip(("running", "paused"), loop_flags):
+            if value is not None and value != "raise":
+                setattr(loop, key, value)
+        host.elysia_loop = loop
+    panel.orchestrator = host
+    return panel, reads
+
+
+@pytest.mark.parametrize("case", _LIFECYCLE_CASES, ids=_LIFECYCLE_IDS)
+def test_contained_lifecycle_projection(case):
+    name, host_flags, loop_flags, memory_mode, historical, expected = case
+    panel, reads = _lifecycle_fixture(case)
+    client = panel.app.test_client()
+    response = client.get("/api/status", headers=_auth(panel))
+    assert response.status_code == 200
+    body = response.get_json()
+    observed = tuple(body["system"][key] for key in ("initialized", "running"))
+    expected_flags = tuple(flag if type(flag) is bool else None for flag in host_flags)
+    assert observed == expected_flags, body
+    assert all(value is expected_value for value, expected_value in zip(observed, expected_flags)), body
+    if name != "host-read-error":
+        anonymous = client.get("/api/status").get_json()
+        assert anonymous["detail_level"] == "minimal"
+        assert anonymous["system"] == dict(zip(("initialized", "running"),
+                                               (flag is True for flag in host_flags)))
+    if loop_flags == "raise":
+        expected_loop = (None, None)
+    elif loop_flags is None:
+        expected_loop = (False, False)
+    else:
+        expected_loop = tuple(flag if type(flag) is bool else None for flag in loop_flags)
+    actual_loop = (body["loop"]["running"], body["loop"]["paused"])
+    assert all(value is expected_value for value, expected_value in zip(actual_loop, expected_loop)), body
+    assert ("error" in body["system"] or "error" in body["loop"]) is (expected is None), body
+    if historical:
+        assert body["system"]["uptime"] >= 120
+    else:
+        assert body["system"]["uptime"] == 0
+    assert body["loop"]["queue_size"] == (4 if isinstance(loop_flags, tuple) else 0)
+    assert len(reads) == (1 if memory_mode in {"loaded", "unloaded"} else 0)
+    if memory_mode == "loaded":
+        assert body["memory"]["total_entries"] == 7
+    elif memory_mode == "unloaded":
+        assert body["memory"]["total_entries"] == 0
+
+
+@pytest.mark.parametrize("case", _LIFECYCLE_CASES, ids=_LIFECYCLE_IDS)
+def test_rendered_contained_lifecycle_route(case):
+    import json
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required to exercise rendered lifecycle polling")
+    panel, _ = _lifecycle_fixture(case)
+    client = panel.app.test_client()
+    auth = _auth(panel)
+    html = client.get("/", headers=auth).get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    status = client.get("/api/status", headers=auth)
+    assert status.status_code == 200
+    recovery_panel, _ = _lifecycle_fixture(next(c for c in _LIFECYCLE_CASES if c[0] == "running"))
+    recovery = recovery_panel.app.test_client().get("/api/status", headers=_auth(recovery_panel)).get_json()
+    result = subprocess.run([node, "-e", _STATUS_POLL_HARNESS], input=json.dumps({
+        "script": script, "status": status.get_json(), "scenario": "lifecycle-" + case[0],
+        "identity": auth["X-Elysia-Identity"], "token": auth["X-Elysia-Token"],
+        "expectedLifecycle": case[-1], "recovery": recovery,
+    }), capture_output=True, text=True, encoding="utf-8", timeout=15)
+    assert result.returncode == 0, result.stderr
+
+@pytest.mark.parametrize("name", ["contradict-host", "contradict-loop"])
+def test_rendered_lifecycle_conflicting_flags_without_server_error(name):
+    """Independent frontend guard, even if an invalid server forgets its error."""
+    import json
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node required to exercise rendered lifecycle polling")
+    case = next(c for c in _LIFECYCLE_CASES if c[0] == name)
+    panel, _ = _lifecycle_fixture(case)
+    client = panel.app.test_client()
+    auth = _auth(panel)
+    html = client.get("/", headers=auth).get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    status = client.get("/api/status", headers=auth).get_json()
+    status["system"].pop("error", None)
+    status["loop"].pop("error", None)
+    recovery_panel, _ = _lifecycle_fixture(next(c for c in _LIFECYCLE_CASES if c[0] == "running"))
+    recovery = recovery_panel.app.test_client().get("/api/status", headers=_auth(recovery_panel)).get_json()
+    result = subprocess.run([node, "-e", _STATUS_POLL_HARNESS], input=json.dumps({
+        "script": script, "status": status, "scenario": "lifecycle-" + name,
+        "identity": auth["X-Elysia-Identity"], "token": auth["X-Elysia-Token"],
+        "expectedLifecycle": None, "recovery": recovery,
+    }), capture_output=True, text=True, encoding="utf-8", timeout=15)
+    assert result.returncode == 0, result.stderr
+
+def test_noncontained_legacy_lifecycle_projection_and_renderer_unchanged():
+    import json
+    node = shutil.which("node")
+    panel, reads = _lifecycle_fixture(_LIFECYCLE_CASES[0])
+    panel.orchestrator.config = {}
+    client = panel.app.test_client()
+    status = client.get("/api/status").get_json()
+    assert status["system"]["running"] is True
+    assert status["system"]["initialized"] is True
+    assert status["loop"]["running"] is False
+    assert status["memory"]["total_entries"] == 7
+    assert reads == [False, False]
+    if not node:
+        pytest.skip("Node required to exercise rendered legacy status")
+    html = client.get("/").get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    result = subprocess.run([node, "-e", _STATUS_POLL_HARNESS], input=json.dumps({
+        "script": script, "status": status, "scenario": "legacy-lifecycle",
+        "identity": "", "token": "",
+    }), capture_output=True, text=True, encoding="utf-8", timeout=15)
     assert result.returncode == 0, result.stderr

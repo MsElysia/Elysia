@@ -526,10 +526,9 @@ class DocumentLibrary:
                 and parsed.utcoffset() == timezone.utc.utcoffset(None)
                 and parsed.isoformat() == value)
 
-    def _source_receipt(self, source):
-        """Classify this source's durable journal before considering any retry.
+    def _durable_records(self):
+        """Read one authoritative primary observation for this MemoryCore.
 
-        Use the existing MemoryCore generation, not a stale/filtered cache.
         A changed generation requires reload; its records cannot be combined
         with the in-memory chunk list used by import_bytes.
         """
@@ -543,7 +542,7 @@ class DocumentLibrary:
                 raw = Path(self.memory.filepath).read_bytes()
             except FileNotFoundError as exc:
                 if self.memory._primary_digest is None and not self.memory.memory_log:
-                    return None  # a genuinely new, absent primary
+                    return []  # a genuinely new, absent primary
                 raise ImportFailure(unavailable) from exc
             except OSError as exc:
                 raise ImportFailure(unavailable) from exc
@@ -557,7 +556,11 @@ class DocumentLibrary:
                     or saved != self.memory.memory_log):
                 raise ImportFailure(unavailable)
 
-        return self._journal_receipt(source, saved)
+        return saved
+
+    def _source_receipt(self, source):
+        """Classify this source's durable journal before considering any retry."""
+        return self._journal_receipt(source, self._durable_records())
 
     def _journal_receipt(self, source, saved, *, proof_rows=None):
         inconsistent = 'Saved document receipt inconsistent; recovery needed'
@@ -745,6 +748,20 @@ class DocumentLibrary:
         self._verify_passages(receipt, payload, self.memory.memory_log)
 
     @staticmethod
+    def _source_chunks(source, records):
+        """Yield passages attributable by source identity or chunk-ID prefix."""
+        for entry in records:
+            if entry.get('category') != 'document_chunk':
+                continue
+            meta = entry.get('metadata')
+            if not isinstance(meta, dict):
+                continue
+            key = meta.get('chunk_id')
+            if meta.get('source_id') == source or (
+                    isinstance(key, str) and key.startswith(source + ':')):
+                yield entry, meta, key
+
+    @staticmethod
     def _verify_passages(receipt, payload, records):
         source = receipt['source_id']
         error = 'Saved document content inconsistent; recovery needed'
@@ -759,16 +776,7 @@ class DocumentLibrary:
                      and isinstance(e.get('metadata'), dict)
                      and e['metadata'].get('source_id') == source
                      and e.get('thought') == 'Document import started'}
-        for entry in records:
-            if entry.get('category') != 'document_chunk':
-                continue
-            meta = entry.get('metadata')
-            if not isinstance(meta, dict):
-                continue
-            key = meta.get('chunk_id')
-            if meta.get('source_id') != source and not (
-                    isinstance(key, str) and key.startswith(source + ':')):
-                continue
+        for entry, meta, key in DocumentLibrary._source_chunks(source, records):
             chunk = expected.pop(key, None) if isinstance(key, str) else None
             # A retry may have preserved chunks under an earlier filename.
             # Compare all extractor fields, including position, type and trust.
@@ -894,6 +902,10 @@ class DocumentLibrary:
                 return dict(previous, duplicate=True)
             if previous and previous.get('attempt', 0) >= 3:
                 raise ImportFailure('Import retry limit reached (3 attempts)')
+            # Orphan passages cannot establish a valid prior attempt. Do not
+            # adopt them as a fresh source (including wrong-owner ID prefixes).
+            if previous is None and any(self._source_chunks(source, self.memory.memory_log)):
+                raise ImportFailure('Saved document content inconsistent; recovery needed')
             physical(self.root)
             self.root.mkdir(parents=True, exist_ok=True)
             # Best-effort free-space check before preserving source.
@@ -981,13 +993,17 @@ class DocumentLibrary:
                             f'Indexing progress {receipt["progress_pct"]}% ({index}/{total} chunks)',
                             receipt.copy(),
                         )
-                # Check durable bytes, not merely the in-process list.
-                saved = json.loads(Path(self.memory.filepath).read_text(encoding='utf-8'))
-                ids = {e.get('metadata', {}).get('chunk_id') for e in saved if e.get('category') == 'document_chunk'}
-                if not rows or not all(meta['chunk_id'] in ids for _, meta in rows):
-                    raise ImportFailure('Durable chunk verification failed')
-                receipt.update(
-                    status='completed',
+                # Bind the prospective completion to the current validated
+                # processing journal and authoritative primary bytes. A retry
+                # may have skipped existing IDs, but IDs alone prove nothing
+                # about text, provenance, uniqueness or ownership.
+                saved = self._durable_records()
+                if self._journal_receipt(source, saved) != receipt:
+                    raise ImportFailure('Saved document journal unavailable; recovery needed')
+                if self._read_original(receipt) != raw:
+                    raise ImportFailure('Saved document content inconsistent; recovery needed')
+                completed = dict(
+                    receipt, status='completed',
                     chunk_count=len(rows),
                     page_count=payload.get('page_count', 1),
                     char_count=payload.get('char_count', 0),
@@ -996,6 +1012,9 @@ class DocumentLibrary:
                     elapsed_ms=int((time.perf_counter() - started) * 1000),
                     completed_at=now(),
                 )
+                self._validate_receipt(completed, 'Document chunks persisted and verified',
+                                       None, source, 'Saved document receipt inconsistent; recovery needed')
+                self._verify_passages(completed, payload, saved)
                 if association is not None:
                     # For an approved link, require the exact durable chunk, not
                     # only an ID. Publish approval atomically with completion.
@@ -1006,7 +1025,8 @@ class DocumentLibrary:
                     if (len(matching) != 1 or matching[0].get('thought') != text
                             or matching[0].get('metadata') != dict(meta, filename=filename)):
                         raise ImportFailure('Durable approved chunk verification failed')
-                    receipt[DOCUMENT_ASSOCIATION_FIELD] = association
+                    completed[DOCUMENT_ASSOCIATION_FIELD] = association
+                receipt = completed
                 self._save('document_source', 'Document chunks persisted and verified', receipt.copy())
                 return dict(receipt, duplicate=False)
             except Exception as exc:
@@ -1018,7 +1038,12 @@ class DocumentLibrary:
                     failed_at=now(),
                     progress_pct=receipt.get('progress_pct', 0),
                 )
-                self._save('document_source', 'Document import failed', receipt.copy())
+                try:
+                    self._save('document_source', 'Document import failed', receipt.copy())
+                except Exception as marker_error:
+                    # A stale/blocked primary may also refuse the failed marker.
+                    # Do not claim completion or expose the persistence exception.
+                    raise ImportFailure('Saved document journal unavailable; recovery needed') from marker_error
                 raise ImportFailure(detail) from exc
             finally:
                 _ACTIVE_SOURCES.discard(source)

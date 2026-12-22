@@ -552,6 +552,7 @@ CONTROL_PANEL_TEMPLATE = """
                             <label for="local-coordination-mode">For this message</label>
                             <select id="local-coordination-mode">
                                 <option value="">Ordinary chat</option>
+                                <option value="guided">Check facts and reuse an unchanged review</option>
                                 <option value="facts">Cross-check saved facts</option>
                                 <option value="draft">Write and review a draft</option>
                             </select>
@@ -694,6 +695,50 @@ CONTROL_PANEL_TEMPLATE = """
                         <p id="local-model-chat-hint" style="font-size: 12px; color: var(--text-secondary); margin-top: 6px;"></p>
                     </div>
                     <div role="status" id="api-chat-result" style="margin-top: 8px; padding: 10px; background: var(--bg-dark); border-radius: 8px; font-size: 13px; min-height: 40px; white-space: pre-wrap;"></div>
+                    {% if contained_dashboard and restricted_identity and restricted_token %}
+                    <details id="inclusion-check" style="margin-top: 14px;" oninput="clearLocalTotal()" onchange="clearLocalTotal()">
+                        <summary style="cursor: pointer;">Check a total on this device</summary>
+                        <p style="margin: 10px 0;">Use this when the item is included once or left out. Use the same units for both quantities.</p>
+                        <label>Goal
+                            <select id="inclusion-method">
+                                <option value="exclude_once">Exclude the item</option>
+                                <option value="include_once">Count the item once</option>
+                            </select>
+                        </label>
+                        <div style="display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); margin: 12px 0;">
+                            <label>Total quantity <input id="inclusion-total" inputmode="decimal" maxlength="10" style="width:100%" placeholder="320" autocomplete="off"></label>
+                            <label>Item quantity <input id="inclusion-component" inputmode="decimal" maxlength="10" style="width:100%" placeholder="10" autocomplete="off"></label>
+                            <label>USD per unit <input id="inclusion-rate" inputmode="decimal" maxlength="10" style="width:100%" placeholder="20" autocomplete="off"></label>
+                        </div>
+                        <p id="inclusion-format" style="font-size: 13px;">Or cross-check a saved fact in this format — West fence | total=320 | item=10 | rate=20</p>
+                        <div id="inclusion-offer" hidden><label><input type="checkbox" style="width:auto" id="inclusion-bind" onchange="bindLocalTotal()"> <span id="inclusion-source"></span></label></div>
+                        <div style="margin: 10px 0;">
+                            <label>Already included?
+                                <select id="inclusion-present">
+                                    <option value="">Unsure</option><option value="yes">Yes</option><option value="no">No</option>
+                                </select>
+                            </label>
+                            <button type="button" onclick="checkLocalTotal()">Check total</button>
+                        </div>
+                        <div id="inclusion-result" role="status" style="white-space: pre-wrap;"></div>
+                        <details style="margin-top: 12px;">
+                            <summary style="cursor: pointer;">Review a shared method or prepare a question for another AI</summary>
+                            <p>Leave blank for the built-in method or paste a matching Elysia check or another AI’s JSON answer. Select Check total to test all three cases locally.</p>
+                            <label>Incoming method or answer (optional)
+                                <textarea id="inclusion-packet" rows="2" style="width:100%" autocomplete="off"></textarea>
+                            </label>
+                            <div id="inclusion-public" hidden>
+                                <p>Only the rule and examples appear below. Nothing is sent automatically.</p>
+                                <label>Method for another Elysia
+                                    <textarea id="inclusion-share" rows="4" style="width:100%" readonly></textarea>
+                                </label>
+                                <label>Question for a frontier model
+                                    <textarea id="inclusion-prompt" rows="3" style="width:100%" readonly></textarea>
+                                </label>
+                            </div>
+                        </details>
+                    </details>
+                    {% endif %}
                 </div>
 </div></div>
         <div id="dashboard" class="tab-content">
@@ -1002,6 +1047,14 @@ CONTROL_PANEL_TEMPLATE = """
                 </div>
                 <div id="restricted-fact-status" style="margin-top: 8px; white-space: pre-wrap;"></div>
                 <div id="restricted-fact-history" style="margin-top: 12px;"></div>
+                {% if contained_dashboard and restricted_identity and restricted_token %}
+                <details style="margin-top: 14px;">
+                    <summary style="cursor: pointer;">Take your current facts with you</summary>
+                    <p>Plaintext JSON includes current statements, revisions and approved labels. It may contain private information. Keep the file local. Chats, documents and past versions are excluded.</p>
+                    <button id="export-current-facts" type="button" onclick="downloadCurrentFacts()">Download current facts</button>
+                    <div id="export-facts-status" role="status"></div>
+                </details>
+                {% endif %}
             </div>
         </div>
 
@@ -1287,9 +1340,15 @@ CONTROL_PANEL_TEMPLATE = """
                             }
                             var group = document.getElementById('local-coordination');
                             var detail = document.getElementById('local-coordination-detail');
-                            if (group && detail && data.available && data.review_model) {
-                                detail.textContent = data.model + ' and ' + data.review_model +
-                                    ' use this request and saved constraints. Fact checks also share matching facts. No tools or chat history in either review mode.';
+                            if (group && detail && data.configured) {
+                                const pair = !!(data.available && data.review_model);
+                                group.querySelectorAll('option[value="facts"], option[value="draft"]')
+                                    .forEach(function(option) { option.disabled = !pair; });
+                                detail.textContent = pair ? data.model + ' and ' + data.review_model +
+                                    ' can review the request and saved constraints. Fact checks also use matching facts. ' +
+                                    'Reuse checks this conversation on your device first. An exact, unchanged match needs no model. ' +
+                                    'Review sends neither tools nor chat history to models.' :
+                                    'An exact repeat can reuse an unchanged full review. A new review needs two installed local models.';
                                 group.hidden = false;
                             }
                             var hint = document.getElementById('local-model-chat-hint');
@@ -2225,6 +2284,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.setDocumentReviewConversation = function(id, navigating) {
             if (navigating || window._activeConversationId !== id) {
+                if (window.resetLocalTotal) window.resetLocalTotal();
                 var selection = document.getElementById('local-coordination-mode');
                 if (selection) selection.value = '';
                 ['api-chat-result', 'chat-history'].forEach(function(key) {
@@ -2257,6 +2317,7 @@ CONTROL_PANEL_TEMPLATE = """
         var documentConversationSelect = document.getElementById('conversation-select');
         if (documentConversationSelect && documentConversationSelect.addEventListener) {
             documentConversationSelect.addEventListener('change', function() {
+                if (window.resetLocalTotal) window.resetLocalTotal();
                 window.invalidateDocumentAssociationReviews();
                 if (window._discardPlan) window._discardPlan();
             });
@@ -4242,6 +4303,117 @@ CONTROL_PANEL_TEMPLATE = """
                 });
         };
 
+        window.clearLocalTotal = function() {
+            window._totalGeneration = (window._totalGeneration || 0) + 1;
+            const result = document.getElementById('inclusion-result');
+            if (!result) return;
+            result.textContent = '';
+            document.getElementById('inclusion-public').hidden = true;
+            document.getElementById('inclusion-share').value = '';
+            document.getElementById('inclusion-prompt').value = '';
+        };
+        window.bindLocalTotal = function() {
+            const bind = document.getElementById('inclusion-bind');
+            if (!bind) return;
+            const offer = window._quantityOffer;
+            const active = !!(offer && bind.checked);
+            ['total', 'component', 'rate'].forEach(function(name) {
+                const field = document.getElementById('inclusion-' + name);
+                if (field.disabled || active) field.value = active ? offer.values[name] : '';
+                field.disabled = active;
+            });
+            document.getElementById('inclusion-present').value = '';
+            window.clearLocalTotal();
+        };
+        window.resetLocalTotal = function(offer) {
+            const section = document.getElementById('inclusion-check');
+            if (!section) return;
+            window._quantityOffer = offer || null;
+            document.getElementById('inclusion-bind').checked = false;
+            document.getElementById('inclusion-offer').hidden = !offer;
+            document.getElementById('inclusion-format').hidden = !!offer;
+            document.getElementById('inclusion-source').textContent = offer ?
+                'Use this reviewed fact (revision ' + offer.source.revision + ')' : '';
+            ['total', 'component', 'rate', 'packet'].forEach(function(name) {
+                document.getElementById('inclusion-' + name).value = '';
+            });
+            document.getElementById('inclusion-method').value = 'exclude_once';
+            if (offer) section.open = true;
+            window.bindLocalTotal();
+        };
+        window.checkLocalTotal = async function() {
+            if (!CONTAINED_DASHBOARD || !restrictedReady()) return;
+            window.clearLocalTotal();
+            const generation = window._totalGeneration;
+            const field = name => document.getElementById('inclusion-' + name);
+            const result = field('result');
+            const option = field('present').value;
+            const body = {method: field('method').value, packet: field('packet').value || null,
+                included: option === '' ? null : option === 'yes'};
+            if (field('bind').checked) {
+                const selected = document.getElementById('conversation-select');
+                if (!window._quantityOffer || !window._activeConversationId || window._chatPending ||
+                        window._chatNavigationPending || (selected && selected.value !== window._activeConversationId)) {
+                    result.textContent = 'Repeat the fact review in the active conversation.';
+                    return;
+                }
+                body.reviewed = {conversation_id: window._activeConversationId, source: window._quantityOffer.source};
+            } else {
+                ['total', 'component', 'rate'].forEach(name => { body[name] = field(name).value; });
+            }
+            result.textContent = 'Checking locally…';
+            try {
+                const response = await containedWorkflowFetch('/api/composition/check-inclusion', {
+                    method: 'POST', body: JSON.stringify(body), redirect: 'error'
+                });
+                const data = await response.json();
+                if (generation !== window._totalGeneration) return;
+                if (!response.ok || !data.review) throw new Error();
+                const lines = [data.question || ('Draft subtotal · $' + data.amount_usd)];
+                data.scenarios.forEach(row => lines.push((row.included ? 'Included' : 'Separate') +
+                    ' · ' + row.quantity + ' units · $' + row.amount_usd));
+                const origin = {built_in: 'Built-in rule', peer_format: 'Shared rule', proposal: 'Proposed rule'};
+                lines.push(origin[data.input_kind] + ' · ' + (data.source ? 'saved fact, revision ' + data.source.revision : 'entered values') +
+                    ' · ' + data.review.cases_passed + ' cases checked · no model calls');
+                result.textContent = lines.join('\\n');
+                field('share').value = data.packet;
+                field('prompt').value = data.review.frontier_prompt;
+                field('public').hidden = false;
+            } catch (_) {
+                if (generation === window._totalGeneration)
+                    result.textContent = 'No subtotal. Check the rule and values. Saved inputs require a current, unconstrained review.';
+            }
+        };
+        window.downloadCurrentFacts = async function() {
+            const button = document.getElementById('export-current-facts');
+            if (!button || button.disabled || !CONTAINED_DASHBOARD || !restrictedReady()) return;
+            const status = document.getElementById('export-facts-status');
+            status.textContent = '';
+            if (!window.confirm('Download all current facts and approved labels as a private plaintext file?')) return;
+            button.disabled = true;
+            try {
+                const response = await containedWorkflowFetch('/api/memory/export-current-facts', {
+                    method: 'POST', redirect: 'error', cache: 'no-store',
+                    body: JSON.stringify({confirm: 'download-current-facts'})
+                });
+                if (!response.ok || !response.headers.get('Content-Disposition')?.startsWith('attachment;')) throw new Error();
+                const url = URL.createObjectURL(await response.blob());
+                try {
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.download = 'elysia-current-facts.json';
+                    link.click();
+                    status.textContent = 'Download requested. Check your downloads and keep the file private.';
+                } finally {
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                }
+            } catch (_) {
+                status.textContent = 'Could not download a complete current snapshot.';
+            } finally {
+                button.disabled = false;
+            }
+        };
+
         window.lookupSavedFacts = async function() {
             if (!CONTAINED_DASHBOARD || window._chatPending || window._chatNavigationPending) return;
             const epoch = window._coordinationEpoch;
@@ -4251,6 +4423,7 @@ CONTROL_PANEL_TEMPLATE = """
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a search query first.'; return; }
             window._chatPending = true;
             try {
+                if (window.resetLocalTotal) window.resetLocalTotal();
                 const selection = document.getElementById('local-coordination-mode');
                 if (selection) selection.value = '';
                 const calculatorGrant = document.getElementById('allow-labor-calculator');
@@ -4303,6 +4476,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (el) el.textContent = 'Clear tool permissions or choose ordinary chat.';
                 return;
             }
+            if (window.resetLocalTotal) window.resetLocalTotal();
             if (el) el.textContent = 'Asking local model...';
             var body = {
                 message: msg,
@@ -4315,7 +4489,7 @@ CONTROL_PANEL_TEMPLATE = """
                 body.coordination = coordination;
                 body.documents_folder = null;
                 selection.value = '';
-                if (el) el.textContent = 'Waiting for the local models…';
+                if (el) el.textContent = coordination === 'guided' ? 'Rechecking saved sources…' : 'Waiting for the local models…';
             }
             if (convId) body.conversation_id = convId;
             if (calculatorGrant) calculatorGrant.checked = false;
@@ -4346,7 +4520,10 @@ CONTROL_PANEL_TEMPLATE = """
                         }
                     }
                     var text = data.reply || data.error || JSON.stringify(data);
-                    if (data.coordination) {
+                    const rechecked = data.coordination && data.coordination.status === 'source_rechecked';
+                    if (rechecked) {
+                        text += '\\n\\nRechecked current sources against the prior review on this device. No model called.';
+                    } else if (data.coordination) {
                         text += '\\n\\nLocal review · ' + data.coordination.calls.map(function(call) {
                             return call.role + ' (' + call.model + ')';
                         }).join(' → ');
@@ -4356,7 +4533,8 @@ CONTROL_PANEL_TEMPLATE = """
                         text += '\\n\\ntools_executed: ' + JSON.stringify(data.tools_executed, null, 2);
                     }
                     if (data.evidence_supplied && data.evidence_supplied.length) {
-                        text += '\\n\\nevidence: ' + data.evidence_supplied.length + ' item(s); model=' + (data.model || '');
+                        text += '\\n\\nevidence: ' + data.evidence_supplied.length + ' item(s)' +
+                            (data.model ? ' · model=' + data.model : '');
                         (data.answer_sources || []).forEach(function(source) {
                             text += '\\nSource: ' + (source.filename || source.source_id) +
                                 (source.revision ? ' · revision ' + source.revision : '') +
@@ -4372,8 +4550,11 @@ CONTROL_PANEL_TEMPLATE = """
                             ' · calculator auth is per-request only.';
                     }
                     var failed = !data.success || !!data.error || res.status >= 400;
+                    if (!failed && data.quantity_offer && window.resetLocalTotal)
+                        window.resetLocalTotal(data.quantity_offer);
                     if (data.conversation_id) { window.loadChatHistory(data.conversation_id); window.refreshConversations(); }
-                    addLog(failed ? ('Local model chat failed: ' + (data.error || text)) : 'Local model reply received', failed ? 'error' : 'info');
+                    addLog(failed ? ('Local model chat failed: ' + (data.error || text)) :
+                        (rechecked ? 'Current sources rechecked locally' : 'Local model reply received'), failed ? 'error' : 'info');
                 })
                 .catch(function(err) {
                     if (epoch !== window._coordinationEpoch) return;
@@ -4806,6 +4987,7 @@ CONTROL_PANEL_TEMPLATE = """
                     document.getElementById('restricted-fact-matches').textContent = '';
                     if (input && input.value.trim() === body.statement) input.value = '';
                     window.clearRestrictedFactApproval('save');
+                    if (window.resetLocalTotal) window.resetLocalTotal();
                     setRestrictedStatus('Saved ' + res.data.fact.fact_id + ' revision ' + res.data.fact.revision, false);
                     addLog('Restricted fact saved ' + res.data.fact.fact_id, 'info');
                 })
@@ -4891,6 +5073,7 @@ CONTROL_PANEL_TEMPLATE = """
                         setRestrictedStatus(detail, true);
                         return;
                     }
+                    if (window.resetLocalTotal) window.resetLocalTotal();
                     setRestrictedStatus('Corrected ' + factId + ' to revision ' + res.data.fact.revision, false);
                     document.getElementById('restricted-fact-matches').textContent = '';
                     addLog('Restricted fact corrected ' + factId, 'info');
@@ -7860,6 +8043,62 @@ class UIControlPanel:
                     "activates_tools": False,
                 }), 500
 
+        def owner_json():
+            """Admit small, unambiguous payloads only after operator admission."""
+            from project_guardian.local_memory_chat import _unique_json_object
+
+            if not request.is_json or request.query_string:
+                raise ValueError
+            raw = request.stream.read(4097)
+            if len(raw) > 4096:
+                raise ValueError
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object)
+            if type(data) is not dict:
+                raise ValueError
+            return data
+
+        @self.app.route('/api/memory/export-current-facts', methods=['POST'])
+        def export_owner_facts():
+            denial = self._contained_data_admission_failure(require_contained=True)
+            if denial is not None:
+                return denial
+            try:
+                if owner_json() != {"confirm": "download-current-facts"}:
+                    raise ValueError
+            except (ValueError, RecursionError):
+                return jsonify(error="Confirm the local download of current facts."), 400
+            from project_guardian.portable_facts import export_current_facts
+            try:
+                packet = export_current_facts(self._restricted_adapter())
+            except Exception:
+                return jsonify(error="Current facts unavailable, inconsistent or too large to export."), 503
+            return self.app.response_class(packet, mimetype="application/json", headers={
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": 'attachment; filename="elysia-current-facts.json"',
+            })
+
+        @self.app.route('/api/composition/check-inclusion', methods=['POST'])
+        def check_owner_total():
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
+            from project_guardian.conversation_continuity import ConstraintConflict
+            from project_guardian.local_checks import check_total
+            try:
+                body = owner_json()
+                if "reviewed" in body:
+                    result = check_total(body, store=self._conversation_store(), adapter=self._restricted_adapter())
+                else:
+                    result = check_total(body)
+            except ConstraintConflict:
+                return jsonify(error="The conversation changed. Review the current facts and constraints."), 409
+            except (ValueError, RecursionError):
+                return jsonify(error="Check the method, quantities and rate. For saved values, repeat the fact review."), 400
+            except Exception:
+                return jsonify(error="Local check unavailable. Review your inputs and retry."), 503
+            return jsonify(result), 200, {"Cache-Control": "private, no-store"}
+
         @self.app.route('/api/chat', methods=['POST'])
         def api_chat():
             """Chat. Contained sessions read durable restricted facts; optional local Ollama path."""
@@ -9579,6 +9818,7 @@ class UIControlPanel:
                 result = coordinate(
                     mode=coordination, question=message, constraints=expected_constraints,
                     primary=model, authorization=authorization, adapter=adapter, headers=headers,
+                    **({"prior_messages": tuple(record.get("messages", ()))} if coordination == "guided" else {}),
                 )
             else:
                 bundle = build_context_from_adapter(adapter, message, headers,
@@ -9788,7 +10028,7 @@ class UIControlPanel:
                                     "Durable fact history unavailable at reply commit; retry with current memory."
                                 ) from None
                             verify_history_fact_refs(lambda: rows, history_fact_refs)
-                            if coordination == "facts":
+                            if coordination in ("facts", "guided"):
                                 from project_guardian.local_memory_chat import verify_review_fact_rows
                                 verify_review_fact_rows(rows, message, selected)
                             else:
@@ -9806,6 +10046,8 @@ class UIControlPanel:
                         kind=result["kind"] if coordination else "chat",
                         content=str(result.get("answer")),
                         source_references=result.get("answer_sources") or [],
+                        **({"unconstrained_review_of": saved_user["messages"][-1]["message_id"]}
+                           if coordination in ("facts", "guided") and not expected_constraints else {}),
                         expected_constraints=expected_constraints,
                         expected_objective=expected_objective,
                         expected_task_progress=expected_task_progress,
@@ -9843,13 +10085,18 @@ class UIControlPanel:
 
         from project_guardian.runtime_activity import record as record_event
         record_event('Conversation turn saved')
+        offer = None
+        if coordination in ("facts", "guided") and not expected_constraints:
+            from project_guardian.local_checks import quantity_offer
+            offer = quantity_offer(result)
         return jsonify({
             "success": True,
             "reply": result.get("answer"),
             "error": None,
-            "provider": "local-ollama",
+            "provider": "none" if coordination and result.get("kind") == "source_rechecked" else "local-ollama",
             "model": result.get("model"),
             **({"coordination": result["coordination"]} if coordination else {}),
+            **({"quantity_offer": offer} if offer else {}),
             "kind": result.get("kind"),
             "evidence_supplied": result.get("evidence_supplied") or [],
             "answer_sources": result.get("answer_sources") or [],

@@ -952,8 +952,8 @@ class UnifiedElysiaSystem:
         if hasattr(memory_obj, "_save"):
             try:
                 memory_obj._save()
-            except Exception as e:
-                logger.warning(f"[Condense] Save after condensation failed: {e}")
+            except Exception:
+                logger.warning("[Condense] Save after condensation failed")
         logger.info(f"[Condense] AI condensation: {total} -> {len(new_log)} memories (condensed {to_condense} entries)")
         return True
 

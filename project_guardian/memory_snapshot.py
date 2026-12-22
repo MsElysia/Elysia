@@ -4,6 +4,7 @@
 
 import os
 import json
+import math
 import tempfile
 import shutil
 import logging
@@ -65,6 +66,36 @@ class MemorySnapshot:
         except (ContainedStartupError, OSError):
             return []
 
+    @staticmethod
+    def _read_snapshot(path: Path) -> Dict[str, Any]:
+        """Admit the exact serialized JSON before reading or publishing it."""
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    # Do not put raw field names or values in diagnostics.
+                    raise ValueError("duplicate snapshot JSON field")
+                result[key] = value
+            return result
+
+        def finite_float(value):
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("nonfinite snapshot JSON number")
+            return number
+
+        path = admit_runtime_storage_path(path, directory=False)
+        with open(path, "r", encoding="utf-8") as source:
+            data = json.load(source, object_pairs_hook=unique_object,
+                             parse_float=finite_float, parse_constant=finite_float)
+        if not isinstance(data, dict) or not isinstance(data.get("memories"), list):
+            raise ValueError("Snapshot must contain a memories list")
+        if "memory_count" in data:
+            count = data["memory_count"]
+            if type(count) is not int or count < 0 or count != len(data["memories"]):
+                raise ValueError("Snapshot memory_count must match the memories list")
+        return data
+
     def create_snapshot(
         self,
         memory_data: List[Dict[str, Any]],
@@ -102,9 +133,12 @@ class MemorySnapshot:
                                              dir=admit_runtime_storage_path(self.snapshot_dir, directory=True), suffix=".tmp",
                                              delete=False) as f:
                 staged.append(Path(f.name))
-                json.dump(snapshot_data, f, indent=2)
+                json.dump(snapshot_data, f, indent=2, allow_nan=False)
                 f.flush()
                 os.fsync(f.fileno())
+            # Check the actual closed staged artifact, not just the Python
+            # mapping: JSON key coercion can create duplicate names.
+            self._read_snapshot(staged[0])
             # Copy the serialized bytes, not the potentially mutable input.
             with tempfile.NamedTemporaryFile(mode="wb", dir=admit_runtime_storage_path(shard_dir, directory=True),
                                              suffix=".tmp", delete=False) as f:
@@ -140,7 +174,7 @@ class MemorySnapshot:
                 return str(snapshot_file)
             raise FileExistsError("Snapshot name retry limit reached")
         except Exception as e:
-            logger.error(f"Failed to create snapshot: {e}")
+            logger.error("Failed to create snapshot (%s)", type(e).__name__)
             return ""
         finally:
             for path in staged:
@@ -184,16 +218,17 @@ class MemorySnapshot:
                                              dir=admit_runtime_storage_path(self.snapshot_dir, directory=True), suffix=".tmp",
                                              delete=False) as f:
                 staged = Path(f.name)
-                json.dump(snapshot_data, f, indent=2)
+                json.dump(snapshot_data, f, indent=2, allow_nan=False)
                 f.flush()
                 os.fsync(f.fileno())
+            self._read_snapshot(staged)
             self._admit_directories()
             admit_runtime_storage_path(staged, directory=False)
             admit_runtime_storage_path(snapshot_file, directory=False)
             os.replace(staged, snapshot_file)
             staged = None
         except Exception as e:
-            logger.error(f"Failed to create daily snapshot: {e}")
+            logger.error("Failed to create daily snapshot (%s)", type(e).__name__)
             return ""
         finally:
             if staged is not None:
@@ -230,19 +265,11 @@ class MemorySnapshot:
             Snapshot data or None if failed
         """
         try:
-            path = admit_runtime_storage_path(snapshot_path, directory=False)
-            with open(path, 'r', encoding='utf-8') as f:
-                snapshot_data = json.load(f)
-            if not isinstance(snapshot_data, dict) or not isinstance(snapshot_data.get("memories"), list):
-                raise ValueError("Snapshot must contain a memories list")
-            if "memory_count" in snapshot_data:
-                count = snapshot_data["memory_count"]
-                if type(count) is not int or count < 0 or count != len(snapshot_data["memories"]):
-                    raise ValueError("Snapshot memory_count must match the memories list")
+            snapshot_data = self._read_snapshot(snapshot_path)
             logger.info(f"Snapshot loaded: {snapshot_path}")
             return snapshot_data
         except Exception as e:
-            logger.error(f"Failed to load snapshot: {e}")
+            logger.error("Failed to load snapshot (%s)", type(e).__name__)
             return None
             
     def get_latest_snapshot(self) -> Optional[str]:
@@ -363,6 +390,6 @@ class MemorySnapshot:
             return True
             
         except Exception as e:
-            logger.error(f"Failed to restore from snapshot: {e}")
+            logger.error("Failed to restore from snapshot (%s)", type(e).__name__)
             return False
 

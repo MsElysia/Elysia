@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from contextlib import contextmanager, nullcontext
 from decimal import Decimal
 import hashlib
+import hmac
+import secrets
 import json
 import os
 import re
@@ -31,6 +33,9 @@ DEFAULT_SYSTEM_RESERVE = 400
 DEFAULT_ROLLOVER_RATIO = 0.72
 CHARS_PER_TOKEN = 4  # documented conservative estimate
 MAX_MESSAGES_RETAINED = 200
+# The local chat credential is browser-visible. Never use it as a signing key.
+# A restart deliberately expires the inference-reuse receipt, not the history.
+_REVIEW_RECEIPT_KEY = secrets.token_bytes(32)
 MAX_CHECKPOINT_BYTES = 12000
 MAX_RECENT_RAW_MESSAGES = 8
 
@@ -1012,6 +1017,44 @@ class ConversationStore:
     def get(self, conversation_id: str) -> Dict[str, Any]:
         with self._lock:
             return self._load_unlocked(conversation_id)
+
+    @staticmethod
+    def review_snapshot(record):
+        """Exact bounded record identity for a guided turn; not a tool grant."""
+        return hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=True,
+                                         separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+    def _review_record_unlocked(self, conversation_id):
+        # Strict admission is scoped to review receipts; ordinary history and
+        # checkpoint recovery keep their existing compatibility contracts.
+        try:
+            record = _decode_checkpoint_json(self._conv_path(conversation_id).read_text(encoding="utf-8"))
+            if (type(record) is not dict or record.get("schema") != SCHEMA_CONVERSATION
+                    or record.get("conversation_id") != conversation_id):
+                raise ValueError()
+            self.review_snapshot(record)
+            return record
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            raise ConstraintConflict("Current review history unavailable. Refresh and retry.") from exc
+
+    def get_review_record(self, conversation_id):
+        with self._lock:
+            return self._review_record_unlocked(conversation_id)
+
+    def _review_seal(self, record, user, answer):
+        # Bind the exact adjacent turn and task state, not the mutable history
+        # tail. Root identity prevents copying receipts to another store.
+        state = {k: v for k, v in record.items() if k not in {"messages", "updated_utc"}}
+        payload = [str(self.root), state, user,
+                   {k: v for k, v in answer.items() if k != "review_receipt"}]
+        return hmac.new(_REVIEW_RECEIPT_KEY, _canonical(payload).encode(), hashlib.sha256).hexdigest()
+
+    def review_receipt_matches(self, record, user, answer, bundle_sha):
+        receipt = answer.get("review_receipt")
+        if (type(receipt) is not str or not re.fullmatch(r"[0-9a-f]{64}", receipt)
+                or answer.get("review_bundle_sha256") != bundle_sha):
+            return False
+        return hmac.compare_digest(receipt, self._review_seal(record, user, answer))
 
     @staticmethod
     def _current_evidence_checker(
@@ -5059,6 +5102,9 @@ class ConversationStore:
         authorize_document_summary_search: bool = False,
         document_summary_folder: Optional[str] = None,
         commit_guard=None,
+        expected_review_snapshot=None,
+        review_of=None,
+        review_bundle_sha256=None,
     ) -> Dict[str, Any]:
         # Admit only fresh message fields, before any caller guard or storage
         # work. Exact built-in strings avoid invoking untrusted object protocols;
@@ -5085,6 +5131,11 @@ class ConversationStore:
                 if expected_task_progress is not None:
                     raise ConstraintConflict("Current chat task progress unavailable; refresh before retrying.") from exc
                 raise
+            if expected_review_snapshot is not None:
+                strict = self._review_record_unlocked(conversation_id)
+                if self.review_snapshot(strict) != expected_review_snapshot:
+                    raise ConstraintConflict("Current review history changed. Refresh and retry.")
+                record = strict
             if expected_constraints is not None:
                 if record.get("conversation_id") != conversation_id:
                     raise ConstraintConflict("Current conversation identity changed; refresh before retrying.")
@@ -5123,6 +5174,20 @@ class ConversationStore:
                          ('source_id', 'revision', 'chunk_id', 'filename', 'page', 'source_sha256') if key in row}
                         for row in list(source_references)[:6] if isinstance(row, Mapping)
                     ]
+                if review_of is not None:
+                    if (role != "assistant" or kind not in ("source_agreement", "source_rechecked")
+                            or expected_constraints != () or commit_guard is None
+                            or expected_review_snapshot is None
+                            or type(review_of) is not str or not re.fullmatch(r"msg_[0-9a-f]{12}", review_of)
+                            or type(review_bundle_sha256) is not str
+                            or not re.fullmatch(r"[0-9a-f]{64}", review_bundle_sha256)
+                            or not messages or type(messages[-1]) is not dict
+                            or messages[-1].get("role") != "user" or messages[-1].get("kind") != "chat"
+                            or messages[-1].get("message_id") != review_of):
+                        raise ConstraintConflict("Current review history changed. Refresh and retry.")
+                    msg["unconstrained_review_of"] = review_of
+                    msg["review_bundle_sha256"] = review_bundle_sha256
+                    msg["review_receipt"] = self._review_seal(record, messages[-1], msg)
                 messages.append(msg)
                 overflow = messages[:-MAX_MESSAGES_RETAINED]
                 record["messages"] = messages[-MAX_MESSAGES_RETAINED:]

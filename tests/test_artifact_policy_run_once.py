@@ -1,185 +1,173 @@
-"""Artifact policy tests for GuardianCore.run_once()."""
+"""Artifact policy at the actual core task router AND the legacy UI receipt writer.
 
+The core returns a result; /control/run-once publishes last/history artifacts.
+Construction is isolated using the established detached task-router pattern.
+"""
 import json
-from pathlib import Path
+import re
 
-import pytest
-
-try:
-    from project_guardian.core import GuardianCore
-    from project_guardian.trust import TrustDecision, GOVERNANCE_MUTATION
-    from project_guardian.memory import MemoryCore
-    MODULES_AVAILABLE = True
-except ImportError:  # pragma: no cover - module not available in some environments
-    MODULES_AVAILABLE = False
-    pytestmark = pytest.mark.skip("Core modules not available")
+from artifact_policy_harness import (
+    CONTROL, TASK, artifact_sandbox, delta, make_core, manifest, run_ui,
+)
+from project_guardian.approval_store import ApprovalStore
+from project_guardian.memory import MemoryCore
+from project_guardian.review_queue import ReviewQueue
+from project_guardian.trust import GOVERNANCE_MUTATION
 
 
-@pytest.fixture
-def tmp_project(tmp_path):
-    """Create a minimal tmp project tree rooted at tmp_path."""
-    (tmp_path / "TASKS").mkdir()
-    (tmp_path / "MUTATIONS").mkdir()
-    (tmp_path / "REPORTS").mkdir()
-
-    control = tmp_path / "CONTROL.md"
-    control.write_text("CURRENT_TASK: TASK-0001\n")
-    return tmp_path
+def write_task(project, paths, changes, *, override, request_id=None):
+    (project / "TASKS" / f"{TASK}.md").write_text(
+        "TASK_TYPE: APPLY_MUTATION\nMUTATION_FILE: MUTATIONS/test.json\n"
+        f"ALLOW_GOVERNANCE_MUTATION: {'true' if override else 'false'}\n"
+        + (f"REQUEST_ID: {request_id}\n" if request_id else ""), encoding="utf-8")
+    (project / "MUTATIONS" / "test.json").write_text(
+        json.dumps({"touched_paths": paths, "changes": changes, "summary": "synthetic"}),
+        encoding="utf-8")
 
 
-def _make_core(tmp_project):
-    """Instantiate GuardianCore rooted at tmp_project."""
-    config = {"enable_vector_memory": False, "enable_resource_monitoring": False}
-    core = GuardianCore(
-        config=config,
-        control_path=tmp_project / "CONTROL.md",
-        tasks_dir=tmp_project / "TASKS",
-        mutations_dir=tmp_project / "MUTATIONS",
-    )
-    return core
+def receipt_paths(root, reports, result):
+    last = reports / "run_once_last.json"
+    history = list((reports / "run_once_history").iterdir())
+    assert len(history) == 1
+    assert history[0].name.endswith(f"_{result['status']}_{TASK}.json")
+    saved = json.loads(last.read_text())
+    assert set(saved) == {"timestamp", "result"}
+    assert saved["timestamp"] and saved["result"] == result
+    assert json.loads(history[0].read_text()) == saved
+    assert result["current_task"] == TASK and result["task_type"] == "APPLY_MUTATION"
+    assert result["health_checks"] == [{"status": "ok"}]
+    assert result["tasks_processed"] == 0
+    assert result["system_status"]["initialized"] and not result["system_status"]["running"]
+    return {last.relative_to(root).as_posix(), "project/REPORTS/run_once_history",
+            history[0].relative_to(root).as_posix()}
 
 
-def _write_apply_mutation_task(tmp_project, allow_gov: bool = True):
-    task_path = tmp_project / "TASKS" / "TASK-0001.md"
-    task_path.write_text(
-        "TASK_TYPE: APPLY_MUTATION\n"
-        "MUTATION_FILE: MUTATIONS/test.json\n"
-        f"ALLOW_GOVERNANCE_MUTATION: {'true' if allow_gov else 'false'}\n"
-    )
+def persisted_memory(core, storage, status, score, changed):
+    memory = MemoryCore(filepath=str(storage / "memory.json"),
+                        enable_timeline_logging=False, enable_vector_search=False)
+    assert memory.memory_log == core.memory.memory_log
+    assert core._last_execute_task_score == score
+    assert core._mistral_outcome_boost["execute_task"] == {"cycles": 3, "value": 4.0 * score}
+    assert any(row["thought"] == f"[Outcome] execute_task score={score:.2f} changed={changed} status={status}"
+               for row in memory.memory_log)
+    return memory.memory_log
 
 
-def _write_mutation_payload(tmp_project, touched_paths, changes):
-    payload = {"touched_paths": touched_paths, "changes": changes, "summary": "test"}
-    (tmp_project / "MUTATIONS" / "test.json").write_text(json.dumps(payload))
+def memory_paths():
+    # The memory lock already exists before the operation. Its bytes must not
+    # change; the whole-tree delta also fences any new, unexpected sidecars.
+    return {"project/storage/memory.json"}
 
 
-@pytest.mark.skipif(not MODULES_AVAILABLE, reason="Core not available")
 class TestArtifactPolicyRunOnce:
-    def test_run_once_review_writes_only_run_once_artifacts_and_queue(self, tmp_project, monkeypatch):
-        """APPLY_MUTATION review: only run_once artifacts + review queue allowed."""
-        _write_apply_mutation_task(tmp_project, allow_gov=True)
-        # Protected path so we go through governance path
-        _write_mutation_payload(
-            tmp_project,
-            ["CONTROL.md"],
-            [{"path": "CONTROL.md", "content": "CURRENT_TASK: NONE\n"}],
-        )
+    def test_run_once_review_writes_only_run_once_artifacts_and_queue(self, artifact_sandbox, monkeypatch):
+        root, project, reports, storage = artifact_sandbox
+        write_task(project, ["CONTROL.md"], [{"path": "CONTROL.md", "content": "CURRENT_TASK: NONE\n"}],
+                   override=True)
+        core = make_core(project, reports, storage, trust_level=0.95)
+        before = manifest(root)
+        result = run_ui(monkeypatch, core, project)
+        assert result["status"] == "needs_review" and result["outcome"] == "mutation_review_required"
+        assert result["request_id"]
+        queue = ReviewQueue(queue_file=reports / "review_queue.jsonl")
+        request = queue.get_request(result["request_id"])
+        assert request.status == "pending"
+        assert request.context == {"component": "MutationEngine", "action": GOVERNANCE_MUTATION,
+                                   "touched_paths": ["CONTROL.md"], "override_flag": True,
+                                   "caller_identity": "GuardianCore", "task_id": TASK}
+        assert not ApprovalStore(store_file=reports / "approval_store.json").is_approved(
+            request.request_id, context=request.context)
+        assert len((reports / "review_queue.jsonl").read_text().splitlines()) == 1
+        entries = persisted_memory(core, storage, "needs_review", 0.2, False)
+        assert any("Borderline trust" in r["thought"] for r in entries)
+        assert not core.mutation.mutation_log
+        assert (project / "CONTROL.md").read_bytes() == CONTROL
+        assert delta(before, manifest(root)) == receipt_paths(root, reports, result) | {
+            "project/REPORTS/review_queue.jsonl", "project/REPORTS/review_queue.jsonl.review.lock",
+        } | memory_paths()
 
-        core = _make_core(tmp_project)
 
-        # Force TrustMatrix review for GOVERNANCE_MUTATION
-        def fake_validate(component, action, context):
-            if action == GOVERNANCE_MUTATION:
-                return TrustDecision(
-                    allowed=False,
-                    decision="review",
-                    reason_code="REVIEW_REQUIRED",
-                    message="test review",
-                    risk_score=0.6,
-                )
-            return TrustDecision(True, "allow", "ALLOWED", "", 0.1)
+    def test_run_once_denied_writes_only_run_once_artifacts(self, artifact_sandbox, monkeypatch):
+        root, project, reports, storage = artifact_sandbox
+        # First preserve the original traversal case: the earlier payload
+        # validator returns a structured ERROR, not a TrustMatrix denial.
+        write_task(project, ["../evil.txt"], [{"path": "../evil.txt", "content": "malicious"}], override=True)
+        core = make_core(project, reports, storage)
+        before = manifest(root)
+        invalid = core.run_once()
+        assert invalid["status"] == "error" and invalid["code"] == "MUTATION_PAYLOAD_INVALID"
+        assert "Invalid path" in invalid["detail"]
+        assert not (reports / "run_once_last.json").exists()  # the core is not the UI writer
+        assert delta(before, manifest(root)) == memory_paths()
+        assert not core.mutation.mutation_log
 
-        core.trust.validate_trust_for_action = fake_validate
+        # Exercise an actual denied, otherwise valid protected request.
+        write_task(project, ["CONTROL.md"], [{"path": "CONTROL.md", "content": "CURRENT_TASK: NONE\n"}],
+                   override=False)
+        before = manifest(root)
+        result = run_ui(monkeypatch, core, project)
+        assert result["status"] == "denied" and result["code"] == "MUTATION_DENIED"
+        assert result["reason_code"] == "PROTECTED_PATH_WITHOUT_OVERRIDE"
+        assert not result["request_id"]
+        persisted_memory(core, storage, "denied", 0.2, False)
+        assert not core.mutation.mutation_log
+        assert (root / "evil.txt").read_bytes() == b"denied sibling sentinel"
+        assert (project / "CONTROL.md").read_bytes() == CONTROL
+        assert delta(before, manifest(root)) == receipt_paths(root, reports, result) | {"project/storage/memory.json"}
 
-        result = core.run_once()
-        assert result.get("status") == "needs_review"
 
-        reports = tmp_project / "REPORTS"
-        # Allowed run_once artifacts
-        assert (reports / "run_once_last.json").exists()
-        # history directory may or may not exist depending on retention config; if it exists, it should have at least one file
-        history_dir = reports / "run_once_history"
-        if history_dir.exists():
-            assert any(history_dir.iterdir())
-
-        # Review queue artifact allowed
-        queue_path = reports / "review_queue.jsonl"
-        assert queue_path.exists()
-        assert queue_path.read_text(encoding="utf-8").strip()  # at least one line
-
-        # Forbidden artifacts
-        assert not (reports / "acceptance_last.json").exists()
-        assert not (reports / "acceptance_last.log").exists()
-        assert not (reports / "subprocess_background.jsonl").exists()
-
-        approval_store = reports / "approval_store.json"
-        # approval store must not be written as a result of a review-only run_once
-        assert not approval_store.exists()
-
-        # No backups / file changes
-        assert not (tmp_project / "guardian_backups").exists()
-        # CONTROL.md unchanged
-        assert (tmp_project / "CONTROL.md").read_text() == "CURRENT_TASK: TASK-0001\n"
-
-    def test_run_once_denied_writes_only_run_once_artifacts(self, tmp_project, monkeypatch):
-        """APPLY_MUTATION deny: only run_once artifacts allowed, nothing else."""
-        _write_apply_mutation_task(tmp_project, allow_gov=True)
-        # Use invalid path to trigger path denial early
-        _write_mutation_payload(
-            tmp_project,
-            ["../evil.txt"],
-            [{"path": "../evil.txt", "content": "malicious"}],
-        )
-
-        core = _make_core(tmp_project)
-
-        result = core.run_once()
-        assert result.get("status") == "denied"
-
-        reports = tmp_project / "REPORTS"
-        assert (reports / "run_once_last.json").exists()
-        history_dir = reports / "run_once_history"
-        if history_dir.exists():
-            assert any(history_dir.iterdir())
-
-        # No review queue append expected for deny
-        queue_path = reports / "review_queue.jsonl"
-        if queue_path.exists():
-            # If file exists from previous runs, ensure it wasn't modified in this test by checking size is zero or content unchanged.
-            # For simplicity in isolated tmp, we expect it not to exist.
-            assert False, "review_queue.jsonl should not be created on deny"
-
-        # Forbidden artifacts
-        assert not (reports / "acceptance_last.json").exists()
-        assert not (reports / "acceptance_last.log").exists()
-        assert not (reports / "subprocess_background.jsonl").exists()
-        assert not (reports / "approval_store.json").exists()
-        assert not (tmp_project / "guardian_backups").exists()
-
-    def test_run_once_allow_mutation_creates_backups_and_changes(self, tmp_project, monkeypatch):
-        """APPLY_MUTATION allow: backups + target changes + run_once artifacts allowed."""
-        _write_apply_mutation_task(tmp_project, allow_gov=False)
-        # Non-protected, safe file
-        target = tmp_project / "safe.py"
-        target.write_text("print('old')\n")
-
-        _write_mutation_payload(
-            tmp_project,
-            ["safe.py"],
-            [{"path": "safe.py", "content": "print('new')\n"}],
-        )
-
-        core = _make_core(tmp_project)
-
-        # Ensure TrustMatrix allows (for non-governance this may not be used, but safe to stub)
-        def fake_validate(component, action, context):
-            return TrustDecision(True, "allow", "ALLOWED", "", 0.1)
-
-        core.trust.validate_trust_for_action = fake_validate
-
-        result = core.run_once()
-        assert result.get("status") == "success"
-
-        reports = tmp_project / "REPORTS"
-        assert (reports / "run_once_last.json").exists()
-        history_dir = reports / "run_once_history"
-        if history_dir.exists():
-            assert any(history_dir.iterdir())
-
-        # Backups allowed
-        backups_dir = tmp_project / "guardian_backups"
-        assert backups_dir.exists()
-        assert any(backups_dir.rglob("*.bak.*"))
-
-        # Target changed
+    def test_run_once_allow_mutation_creates_backups_and_changes(self, artifact_sandbox, monkeypatch):
+        root, project, reports, storage = artifact_sandbox
+        target = project / "safe.py"
+        target.write_text("print('old')\n", encoding="utf-8")
+        write_task(project, ["safe.py"], [{"path": "safe.py", "content": "print('new')\n"}], override=False)
+        core = make_core(project, reports, storage)
+        before = manifest(root)
+        result = run_ui(monkeypatch, core, project)
+        assert result["status"] == "ok" and result["outcome"] == "mutation_applied"
         assert target.read_text() == "print('new')\n"
+        assert (project / "CONTROL.md").read_bytes() == CONTROL
+        entry, = core.mutation.mutation_log
+        assert entry["filename"] == "safe.py" and entry["origin"] == "GuardianCore"
+        assert re.fullmatch(r"guardian_backups/safe\.py\.bak\.\d{8}_\d{6}", entry["backup"])
+        backup = project / entry["backup"]
+        assert backup.read_text() == "print('old')\n"
+        entries = persisted_memory(core, storage, "ok", 1.0, True)
+        assert any(r["category"] == "mutation" and "safe.py updated from GuardianCore" in r["thought"] for r in entries)
+        assert delta(before, manifest(root)) == receipt_paths(root, reports, result) | memory_paths() | {
+            "project/safe.py", "project/guardian_backups", backup.relative_to(root).as_posix(),
+        }
+
+    def test_run_once_rejects_mismatched_approval_without_mutation(self, artifact_sandbox, monkeypatch):
+        root, project, reports, storage = artifact_sandbox
+        core = make_core(project, reports, storage, trust_level=0.95)
+        wrong_context = {"component": "MutationEngine", "action": GOVERNANCE_MUTATION,
+                         "touched_paths": ["CONTROL.md"], "override_flag": True,
+                         "caller_identity": "GuardianCore", "task_id": "TASK-OTHER"}
+        request_id = core.review_queue.enqueue("MutationEngine", GOVERNANCE_MUTATION, wrong_context)
+        assert core.approval_store.approve(request_id, context=wrong_context, approver="tester")
+        assert core.review_queue.update_status(request_id, "approved")
+        write_task(project, ["CONTROL.md"], [{"path": "CONTROL.md", "content": "CURRENT_TASK: NONE\n"}],
+                   override=True, request_id=request_id)
+        before = manifest(root)
+        result = run_ui(monkeypatch, core, project)
+        assert result["status"] == "denied" and result["code"] == "MUTATION_DENIED"
+        assert result["reason_code"] == "APPROVAL_NOT_FOUND_OR_CONTEXT_MISMATCH"
+        persisted_memory(core, storage, "denied", 0.2, False)
+        assert not core.mutation.mutation_log
+        assert (project / "CONTROL.md").read_bytes() == CONTROL
+        assert delta(before, manifest(root)) == receipt_paths(root, reports, result) | memory_paths()
+
+    def test_run_once_low_trust_denies_protected_request(self, artifact_sandbox, monkeypatch):
+        root, project, reports, storage = artifact_sandbox
+        write_task(project, ["CONTROL.md"], [{"path": "CONTROL.md", "content": "CURRENT_TASK: NONE\n"}],
+                   override=True)
+        core = make_core(project, reports, storage, trust_level=0.1)
+        before = manifest(root)
+        result = run_ui(monkeypatch, core, project)
+        assert result["status"] == "denied" and result["code"] == "MUTATION_DENIED"
+        assert result["reason_code"] == "INSUFFICIENT_TRUST_GOVERNANCE_MUTATION"
+        persisted_memory(core, storage, "denied", 0.2, False)
+        assert not core.mutation.mutation_log
+        assert (project / "CONTROL.md").read_bytes() == CONTROL
+        assert delta(before, manifest(root)) == receipt_paths(root, reports, result) | memory_paths()

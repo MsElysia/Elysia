@@ -1,64 +1,51 @@
-"""Artifact policy tests for ReviewQueue + ApprovalStore."""
+"""Real approval route and persisted review/approval stores; entire root policy."""
+import json
 
-from pathlib import Path
-
-import pytest
-
-try:
-    from project_guardian.review_queue import ReviewQueue
-    from project_guardian.approval_store import ApprovalStore
-    MODULES_AVAILABLE = True
-except ImportError:  # pragma: no cover
-    MODULES_AVAILABLE = False
-    pytestmark = pytest.mark.skip("Review/approval modules not available")
+from artifact_policy_harness import artifact_sandbox, delta, manifest, post_ui, ui_module
+from project_guardian.approval_store import ApprovalStore
+from project_guardian.review_queue import ReviewQueue
 
 
-@pytest.fixture
-def tmp_reports(tmp_path):
-    reports = tmp_path / "REPORTS"
-    reports.mkdir()
-    return reports
-
-
-@pytest.mark.skipif(not MODULES_AVAILABLE, reason="Modules not available")
 class TestArtifactPolicyReviews:
-    def test_approve_changes_only_approval_store_and_queue_status(self, tmp_reports):
-        """Approvals may touch approval_store + review_queue status, nothing else."""
-        queue_path = tmp_reports / "review_queue.jsonl"
-
-        # Create a pending request
-        rq = ReviewQueue(queue_path=str(queue_path))
-        request_id = rq.enqueue(
-            component="SubprocessRunner",
-            action="subprocess_execution",
-            context={"example": True},
-        )
-
-        # Create ApprovalStore
-        store_path = tmp_reports / "approval_store.json"
-        approval_store = ApprovalStore(path=str(store_path))
-
-        # Approve the request
-        approval_store.approve(
-            request_id=request_id,
-            context={"component": "SubprocessRunner", "action": "subprocess_execution", "example": True},
-            approver="tester",
-            notes="ok",
-        )
-
-        # Update queue status
-        rq.update_status(request_id=request_id, new_status="approved")
-
-        # Allowed artifacts
-        assert store_path.exists()
-        assert queue_path.exists()
-
-        # Forbidden artifacts in this flow
-        # (We only assert that certain well-known ones do not appear under this tmp REPORTS tree.)
-        assert not (tmp_reports / "acceptance_last.json").exists()
-        assert not (tmp_reports / "acceptance_last.log").exists()
-        assert not (tmp_reports / "subprocess_background.jsonl").exists()
-
-        # No backups / guardian_backups created in this tree
-        root = tmp_reports.parent
-        assert not (root / "guardian_backups").exists()
+    def test_approve_changes_only_approval_store_and_queue_status(self, artifact_sandbox, monkeypatch):
+        root, project, reports, _ = artifact_sandbox
+        queue_path = reports / "review_queue.jsonl"
+        store_path = reports / "approval_store.json"
+        queue = ReviewQueue(queue_file=queue_path)
+        store = ApprovalStore(store_file=store_path)
+        context = {"example": True, "component": "SubprocessRunner", "action": "subprocess_execution"}
+        request_id = queue.enqueue("SubprocessRunner", "subprocess_execution", context)
+        pending = queue.get_request(request_id)
+        assert pending.status == "pending"
+        assert pending.context == context
+        assert not store.is_approved(request_id, context=context)
+        before = manifest(root)
+        ui = ui_module(monkeypatch, project, queue, store)
+        rejected = post_ui(ui, f"/reviews/{request_id}/approve", data={"approver": " "})
+        assert rejected.status_code == 400
+        assert manifest(root) == before
+        response = post_ui(ui, f"/reviews/{request_id}/approve", data={"approver": "tester", "notes": "ok"})
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "approved"
+        after = manifest(root)
+        assert delta(before, after) == {
+            "project/REPORTS/review_queue.jsonl", "project/REPORTS/approval_store.json",
+            "project/REPORTS/approval_store.json.approval.lock",
+        }
+        rows = [json.loads(line) for line in queue_path.read_text().splitlines()]
+        assert len(rows) == 2
+        assert rows[0]["status"] == "pending" and rows[1]["status"] == "approved"
+        assert rows[0]["request_id"] == rows[1]["request_id"] == request_id
+        reloaded_queue = ReviewQueue(queue_file=queue_path)
+        reloaded_store = ApprovalStore(store_file=store_path)
+        approved = reloaded_queue.get_request(request_id)
+        assert approved.context == context
+        assert approved.approver == "tester" and approved.notes == "ok"
+        assert reloaded_store.is_approved(request_id, context=context)
+        assert not reloaded_store.is_approved(request_id, context={**context, "example": False})
+        assert not reloaded_store.is_approved("unknown", context=context)
+        assert not reloaded_queue.update_status(request_id, "denied")
+        assert not reloaded_store.approve(request_id, context={**context, "example": False})
+        retry = post_ui(ui, f"/reviews/{request_id}/approve", data={"approver": "tester"})
+        assert retry.status_code == 400
+        assert manifest(root) == after

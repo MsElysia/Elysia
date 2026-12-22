@@ -278,3 +278,162 @@ def test_missing_store_refused_without_initialization(rig, tmp_path):
     res = rig.client.post(PROPOSE, headers=rig.headers, json=body)
     assert res.status_code == 409 and not rig.calls
     assert snapshot(tmp_path) == before
+
+
+def revisioned_review(rig, revision):
+    body = prepare(rig)
+    store = rig.panel._conversation_store()
+    cid = body["conversation_id"]
+    if revision:
+        assert store.write_checkpoint(cid, reason="operator")["revision"] == revision
+        body["expected_revision"] = revision
+    return body, store._conv_path(cid)
+
+
+def ambiguous_record(original, damage):
+    prefix = {
+        "conflict": b'"objective":"Alternate synthetic task",',
+        "equal": ('"objective":'+json.dumps(PRIVATE)+',').encode(),
+        "escaped": b'"objec\\u0074ive":"Alternate synthetic task",',
+        "nested": b'"synthetic_metadata":{"item":1,"item":2},',
+    }[damage]
+    return b'{' + prefix + original.lstrip()[1:]
+
+
+@pytest.mark.parametrize("revision", [0, 1])
+@pytest.mark.parametrize("damage", ["conflict", "equal", "escaped", "nested"])
+def test_ambiguous_record_prepare_and_receive_are_fail_closed(rig, tmp_path, revision, damage):
+    from test_conversation_store_containment import snapshot
+    body, path = revisioned_review(rig, revision)
+    original = path.read_bytes()
+    request = reply(body, send(rig, body))
+    path.write_bytes(ambiguous_record(original, damage))
+    before = snapshot(tmp_path)
+    result = rig.client.post(RETURN, headers=rig.headers, json=request)
+    assert snapshot(tmp_path) == before
+    assert result.status_code == 409 and "advice" not in result.json
+    path.write_bytes(original)
+    assert rig.client.post(RETURN, headers=rig.headers, json=request).status_code == 409
+    assert len(rig.calls) == 1
+
+    request = reply(body, send(rig, body))
+    path.write_bytes(ambiguous_record(original, damage))
+    before = snapshot(tmp_path)
+    rig.replies = [{"objective":PRIVATE,"steps":[{"capability":"local.documents.search",
+                                                  "expected_outcome":PRIVATE}]}]
+    result = rig.client.post(PROPOSE, headers=rig.headers, json=body)
+    assert snapshot(tmp_path) == before
+    assert result.status_code == 409 and "offline_review" not in result.json
+    assert result.json["planner_calls"] == result.json["review_calls"] == 0
+    assert len(rig.calls) == 2
+    path.write_bytes(original)
+    assert rig.client.post(RETURN, headers=rig.headers, json=request).status_code == 409
+    fresh = reply(body, send(rig, body))
+    assert rig.client.post(RETURN, headers=rig.headers, json=fresh).status_code == 200
+
+
+@pytest.mark.parametrize("revision", [0, 1])
+@pytest.mark.parametrize("route", ["prepare", "receive"])
+def test_conflicting_record_rejected_at_each_entry(rig, tmp_path, revision, route):
+    from test_conversation_store_containment import snapshot
+    body, path = revisioned_review(rig, revision)
+    original = path.read_bytes()
+    request = body if route == "prepare" else reply(body, send(rig, body))
+    count = len(rig.calls)
+    path.write_bytes(ambiguous_record(original, "conflict"))
+    before = snapshot(tmp_path)
+    rig.replies = [{"objective":PRIVATE,"steps":[{"capability":"local.documents.search",
+                                                  "expected_outcome":PRIVATE}]}]
+    result = rig.client.post(PROPOSE if route == "prepare" else RETURN,
+                             json=request, headers=rig.headers)
+    assert snapshot(tmp_path) == before
+    assert result.status_code == 409 and "advice" not in result.json and "offline_review" not in result.json
+    assert len(rig.calls) == count
+
+
+@pytest.mark.parametrize("revision", [0, 1])
+@pytest.mark.parametrize("stage", ["/api/tags", "/api/chat"])
+def test_ambiguous_record_reobservation_before_publication(rig, monkeypatch, revision, stage):
+    body, path = revisioned_review(rig, revision)
+    original = path.read_bytes()
+    prior = reply(body, send(rig, body))
+    request = LocalOllama._request
+    damaged = []
+    def corrupt(model, method, route, payload=None):
+        result = request(model, method, route, payload)
+        if route == stage and not damaged:
+            path.write_bytes(ambiguous_record(original, "conflict"))
+            damaged.append(True)
+        return result
+    monkeypatch.setattr(LocalOllama, "_request", corrupt)
+    rig.replies = [{"objective":PRIVATE,"steps":[{"capability":"local.documents.search",
+                                                  "expected_outcome":PRIVATE}]}]
+    result = rig.client.post(PROPOSE, headers=rig.headers, json=body)
+    assert damaged and result.status_code == 409 and "offline_review" not in result.json
+    assert len(rig.calls) == (1 if stage == "/api/tags" else 2)
+    path.write_bytes(original)
+    assert rig.client.post(RETURN, headers=rig.headers, json=prior).status_code == 409
+    fresh = reply(body, send(rig, body))
+    assert rig.client.post(RETURN, headers=rig.headers, json=fresh).status_code == 200
+
+
+@pytest.mark.parametrize("revision", [0, 1])
+@pytest.mark.parametrize("field,value", [("checkpoint_revision", True), ("constraints", "not a list"),
+                                          ("completion_condition", None), ("synthetic_metadata", float("nan"))])
+def test_malformed_record_retires_pair_without_generation(rig, tmp_path, revision, field, value):
+    from test_conversation_store_containment import snapshot
+    body, path = revisioned_review(rig, revision)
+    original = path.read_bytes()
+    prior = reply(body, send(rig, body))
+    path.write_text(json.dumps({**json.loads(original), field:value}))
+    before = snapshot(tmp_path)
+    result = rig.client.post(RETURN, headers=rig.headers, json=prior)
+    assert result.status_code == 409 and "advice" not in result.json
+    result = rig.client.post(PROPOSE, headers=rig.headers, json=body)
+    assert result.status_code == 409 and result.json["planner_calls"] == 0
+    assert snapshot(tmp_path) == before and len(rig.calls) == 1
+    path.write_bytes(original)
+    assert rig.client.post(RETURN, headers=rig.headers, json=prior).status_code == 409
+
+
+def test_concurrent_old_observer_retires_newer_pair_on_corrupt_record(rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+    body, path = revisioned_review(rig, 1)
+    original = path.read_bytes()
+    entered, release = Event(), Event()
+    calls = []
+    lock = Lock()
+    def request(model, method, route, payload=None):
+        if route == "/api/tags":
+            return {"models":rig.tags}
+        if route == "/api/show":
+            return {"model_info":{"general.architecture":"fixture"}}
+        with lock:
+            n = len(calls)
+            calls.append(n)
+        if n == 0:
+            entered.set()
+            assert release.wait(10)
+        return {"done":True, "model":model.model, "message":{"content":json.dumps({
+            "objective":PRIVATE,"steps":[{"capability":"local.documents.search",
+                                          "expected_outcome":PRIVATE}]})}}
+    monkeypatch.setattr(LocalOllama, "_request", request)
+    def ask():
+        return rig.panel.app.test_client().post(PROPOSE, headers=rig.headers, json=body)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old = pool.submit(ask)
+        assert entered.wait(10)
+        try:
+            newer = pool.submit(ask).result(10)
+            assert newer.status_code == 200
+            path.write_bytes(ambiguous_record(original, "conflict"))
+        finally:
+            release.set()
+        assert old.result(10).status_code == 409
+    # The newer registration saw healthy state, but corruption was observed
+    # later by the older in-flight request. Restoring bytes cannot revive it.
+    path.write_bytes(original)
+    pending = reply(body, newer.json["offline_review"])
+    assert rig.client.post(RETURN, headers=rig.headers, json=pending).status_code == 409
+    assert len(calls) == 2

@@ -109,8 +109,8 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 
 
-def _decode_checkpoint_json(text: str) -> Any:
-    """Decode persisted checkpoint JSON without silently discarding duplicate keys.
+def _decode_checkpoint_json(text: str, *, record_kind: str = "checkpoint") -> Any:
+    """Decode persisted JSON without silently discarding duplicate keys.
 
     Complete syntax validation first so truly undecodable predecessors retain
     their existing recovery policy. A decoded ambiguous object is instead an
@@ -129,7 +129,7 @@ def _decode_checkpoint_json(text: str) -> Any:
 
     data = json.loads(text, object_pairs_hook=unique_object)
     if ambiguous:
-        raise ContinuityError("ambiguous checkpoint JSON")
+        raise ContinuityError(f"ambiguous {record_kind} JSON")
     return data
 
 
@@ -1401,13 +1401,16 @@ class ConversationStore:
         data = _decode_checkpoint_json(path.read_text(encoding="utf-8"))
         return self._admit_checkpoint(data, conversation_id)
 
-    def _observe_plan_review_unlocked(self, conversation_id: str):
+    def _observe_plan_review_unlocked(self, conversation_id: str, *, strict_record: bool = False):
         """Read a bound review snapshot under the caller's existing store lock.
 
         Unlike record-only recovery, a positive revision requires a strictly
         admitted checkpoint. A missing file is legitimate only at revision zero.
+        Offline exchange additionally requires unambiguous record bytes; ordinary
+        readers retain their existing recovery behavior.
         """
-        record = self._load_unlocked(conversation_id)
+        record = (self._load_unlocked(conversation_id, strict_record=True)
+                  if strict_record else self._load_unlocked(conversation_id))
         revision = record.get("checkpoint_revision")
         if (type(revision) is not int or revision < 0
                 or type(record.get("objective")) is not str
@@ -5428,11 +5431,13 @@ class ConversationStore:
             total += estimate_tokens(str(msg.get("content") or "")) + 4
         return total
 
-    def _load_unlocked(self, conversation_id: str) -> Dict[str, Any]:
+    def _load_unlocked(self, conversation_id: str, *, strict_record: bool = False) -> Dict[str, Any]:
         path = self._conv_path(conversation_id)
         if not path.is_file():
             raise ContinuityError("conversation not found")
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
+        data = (_decode_checkpoint_json(raw, record_kind="conversation record")
+                if strict_record else json.loads(raw))
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_CONVERSATION:
             raise ContinuityError("malformed conversation record")
         if data.get("conversation_id") != conversation_id:

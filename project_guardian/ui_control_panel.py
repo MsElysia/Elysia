@@ -6845,7 +6845,8 @@ class UIControlPanel:
                         if opted_in:
                             with store._lock:
                                 try:
-                                    record, checkpoint = store._observe_plan_review_unlocked(cid)
+                                    record, checkpoint = (store._observe_plan_review_unlocked(cid, strict_record=True)
+                                                          if offline_requested else store._observe_plan_review_unlocked(cid))
                                     if offline_requested:
                                         from project_guardian.local_plan_review import _review_snapshot
                                         _review_snapshot(record, checkpoint)
@@ -6898,7 +6899,11 @@ class UIControlPanel:
                     return
                 with store._lock:
                     try:
-                        disk_record, disk_checkpoint = store._observe_plan_review_unlocked(cid)
+                        disk_record, disk_checkpoint = (store._observe_plan_review_unlocked(cid, strict_record=True)
+                                                        if offline_requested else store._observe_plan_review_unlocked(cid))
+                        if offline_requested:
+                            from project_guardian.local_plan_review import _review_snapshot
+                            _review_snapshot(disk_record, disk_checkpoint)
                         # JSON equality is typed: unlike Python mapping equality,
                         # it does not alias True/1 or 1.0/1 in observed snapshots.
                         current = (
@@ -6906,6 +6911,10 @@ class UIControlPanel:
                             and json.dumps(disk_checkpoint, sort_keys=True) == json.dumps(checkpoint, sort_keys=True)
                         )
                     except (ValueError, OSError, RecursionError, TypeError):
+                        # An observed corrupt record invalidates even a newer pair
+                        # for this conversation, under the same store lock.
+                        if exchange is not None:
+                            exchange.retire(cid)
                         current = False
                     if not current:
                         raise PlanReviewStale("task state changed")
@@ -7142,7 +7151,7 @@ class UIControlPanel:
             try:
                 with store._lock:
                     try:
-                        record, checkpoint = store._observe_plan_review_unlocked(cid)
+                        record, checkpoint = store._observe_plan_review_unlocked(cid, strict_record=True)
                     except (ValueError, OSError, RecursionError, TypeError):
                         exchange.retire(cid)
                         raise PlanReviewStale("task state unavailable") from None

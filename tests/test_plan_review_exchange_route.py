@@ -781,3 +781,108 @@ def test_publication_reobserves_semantic_corruption_after_validation(rig,tmp_pat
     assert len(rig.calls)==2 and before and snapshot(tmp_path)==before[0]
     path.write_bytes(original[0]);cp.write_bytes(original[1])
     assert rig.client.post(RETURN,headers=rig.headers,json=old).status_code==409
+
+
+def completed_review(rig, shape):
+    """Build an actual manual/verified completion, optionally advance or reopen."""
+    body = prepare(rig)
+    store = rig.panel._conversation_store()
+    cid = body["conversation_id"]
+    saved = store.commit_operator_task_state(cid, expected_revision=0,
+                                             outstanding_steps=["Review fictional document"])
+    sid = saved["conversation"]["task_steps"][0]["step_id"]
+    if shape.startswith("verified"):
+        store.bind_operator_step(cid, step_id=sid, expected_revision=1,
+                                 capability="calculator.labor",
+                                 arguments={"painters":1,"days":1,"hours_per_day":2,
+                                            "hourly_rate_usd":"35"})
+        cp = store.execute_verified_bound_step(cid, step_id=sid, expected_revision=2,
+                                               authorize_calculator=True,
+                                               authorize_record_completion=True)["checkpoint"]
+    else:
+        cp = store.complete_operator_step(cid, step_id=sid, expected_revision=1)["checkpoint"]
+    if shape.endswith("reopened"):
+        cp = store.reopen_operator_step(cid, step_id=sid, expected_revision=cp["revision"])["checkpoint"]
+    elif shape.endswith("advanced"):
+        cp = store.write_checkpoint(cid, reason="operator")
+    body["expected_revision"] = cp["revision"]
+    return body, store._conv_path(cid), store._checkpoint_path(cid)
+
+
+@pytest.mark.parametrize("shape,fault", [
+    ("manual", "future"), ("manual", "claimed_verified"),
+    ("verified", "future"), ("verified", "unverified"), ("verified", "failed"),
+    ("verified", "unbound"), ("verified", "no_receipt"),
+])
+@pytest.mark.parametrize("entry", ["prepare", "receive"])
+def test_matching_completion_contradictions_retired(rig, tmp_path, shape, fault, entry):
+    from test_conversation_store_containment import snapshot
+    from project_guardian.conversation_continuity import _checkpoint_content_sha256
+    body, path, cp_path = completed_review(rig, shape)
+    original = path.read_bytes(), cp_path.read_bytes()
+    old = reply(body, send(rig, body))
+    record, checkpoint = map(json.loads, original)
+    assert record["task_steps"] == checkpoint["task_steps"]
+    for row in (record["task_steps"][0], checkpoint["task_steps"][0]):
+        if fault == "future":
+            row["completed_at_revision"] = checkpoint["revision"] + 1
+        elif fault == "claimed_verified":
+            row["completion_source"] = "operator_verified_execution"
+        elif fault == "unverified":
+            row["verification_status"] = "none"
+        elif fault == "failed":
+            row["execution_status"] = "failed"
+        elif fault == "unbound":
+            row["capability"] = None
+        elif fault == "no_receipt":
+            row["execution_receipt_id"] = None
+    checkpoint["content_sha256"] = _checkpoint_content_sha256(checkpoint)
+    path.write_text(json.dumps(record))
+    cp_path.write_text(json.dumps(checkpoint))
+    before = snapshot(tmp_path)
+    if entry == "prepare":
+        rig.replies = [{"objective":PRIVATE,"steps":[{"capability":"local.documents.search",
+                                                       "expected_outcome":PRIVATE}]}]
+        res = rig.client.post(PROPOSE, headers=rig.headers, json=body)
+        # On the rejected parent, prove that fresh corrupt-state advice can
+        # actually be redeemed, not merely that a prepare response exists.
+        received = None
+        if res.status_code == 200:
+            pair = res.json["offline_review"]
+            request = {role:pair[role].splitlines()[-1] for role in ("sequencing","verification")}
+            request.update(conversation_id=body["conversation_id"],batch_id=pair["batch_id"])
+            received = rig.client.post(RETURN, headers=rig.headers, json=request).status_code
+        assert (res.status_code, received) == (409, None)
+        assert "offline_review" not in res.json
+    else:
+        res = rig.client.post(RETURN, headers=rig.headers, json=old)
+        assert res.status_code == 409 and "advice" not in res.json
+    assert snapshot(tmp_path) == before and len(rig.calls) == 1
+    path.write_bytes(original[0])
+    cp_path.write_bytes(original[1])
+    assert rig.client.post(RETURN, headers=rig.headers, json=old).status_code == 409
+    before = snapshot(tmp_path)
+    fresh = reply(body, send(rig, body))
+    assert rig.client.post(RETURN, headers=rig.headers, json=fresh).status_code == 200
+    assert snapshot(tmp_path) == before and len(rig.calls) == 2
+
+
+@pytest.mark.parametrize("shape", ["manual", "verified", "manual_advanced", "verified_advanced",
+                                   "manual_reopened", "verified_reopened"])
+def test_real_completion_history_admitted(rig, tmp_path, shape):
+    from test_conversation_store_containment import snapshot
+    body, path, cp_path = completed_review(rig, shape)
+    record, cp = json.loads(path.read_bytes()), json.loads(cp_path.read_bytes())
+    row = record["task_steps"][0]
+    assert record["task_steps"] == cp["task_steps"]
+    if shape.endswith("reopened"):
+        assert row["status"] == "pending" and row["completion_source"] is None
+        if shape.startswith("verified"):
+            assert row["execution_receipt_id"] and row["verification_status"] == "verified"
+    elif shape.endswith("advanced"):
+        assert row["completed_at_revision"] < cp["revision"]
+    else:
+        assert row["completed_at_revision"] == cp["revision"]
+    before = snapshot(tmp_path)
+    assert rig.client.post(RETURN, headers=rig.headers, json=reply(body, send(rig, body))).status_code == 200
+    assert snapshot(tmp_path) == before and len(rig.calls) == 1

@@ -76,6 +76,21 @@ def _review_snapshot(record, checkpoint):
                 or type(record["completion_condition"]) is not str
                 or (revision == 0 and steps)):
             raise ValueError
+        # A matching hash establishes equality, not a possible completion.
+        # Check active completion metadata only: reopened steps may lawfully
+        # retain historical verification evidence, and an operator completion
+        # need not be a verified execution. Do not reinterpret receipt bodies.
+        for step in steps:
+            if step["status"] != "completed":
+                continue
+            if step["completed_at_revision"] > revision:
+                raise ValueError
+            if step["completion_source"] == "operator_verified_execution" and (
+                    step.get("execution_status") != "succeeded"
+                    or step.get("verification_status") != "verified"
+                    or step.get("capability") is None
+                    or not (step.get("execution_receipt_id") or "").strip()):
+                raise ValueError
         constraints = checked_constraints(record["constraints"])
         if constraints != record["constraints"]:
             raise ValueError

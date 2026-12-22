@@ -3577,3 +3577,44 @@ python -m pytest -q
 - ✅ Tests comprehensive and passing
 - ✅ Documentation updated (CHANGELOG, AGENT_REPORT)
 - ✅ CONTROL.md reset to NONE
+
+---
+
+## Product workflow: GET /api/status acceptance JSON BOM
+
+**Status:** COMPLETED on this branch. Not integrated to `main`.
+
+**Goal:** Make `GET /api/status` report the real last-acceptance artifact when `REPORTS/acceptance_last.json` starts with a UTF-8 BOM.
+
+**Base:** `722d8e4fe85d7e42ac34066c2d651849d15e734c` (`main`)
+
+**Implementation commit:** `56657be2b0600afcd22b40cca0ca362dd67075eb`
+
+**Branch:** `cursor/product-workflow-gap-reconciliation-7e27`
+
+**Files Changed:**
+- `project_guardian/ui/app.py` - Read `REPORTS/acceptance_last.json` as `utf-8-sig` in `GET /api/status`
+- `tests/test_ui_status_acceptance_bom.py` - TestClient and live uvicorn coverage with fictional BOM JSON
+- `CHANGELOG.md` - Record the status JSON BOM change
+- `REPORTS/AGENT_REPORT.md` - This entry
+
+**Acceptance:**
+- `GET /api/status` returns HTTP 200
+- A UTF-8 BOM last-acceptance JSON fills `last_acceptance`, `acceptance_status`, and `acceptance_exit_code`
+- BOM-less JSON is still reported
+- Invalid JSON and a missing file still leave those fields empty
+
+**Commands Run:**
+- Before: live uvicorn `GET /api/status` against the checked-in BOM artifact returned HTTP 200 with empty acceptance fields. `json.load` failed with `Unexpected UTF-8 BOM`
+- After: `PYTHONPATH=/agent/repos/elysia python3 -m pytest tests/test_ui_status_acceptance_bom.py -v --tb=short` — 2 passed
+- After: live uvicorn returned the checked-in artifact as `fail` / `1` / `2025-12-16T21:55:32Z`, and a fictional BOM JSON as `fail` / `9`
+
+**Remaining limitations:**
+- `GET /` still reads `REPORTS/acceptance_last.json` as plain UTF-8, so a BOM file is treated as invalid JSON. The HTML route currently returns HTTP 500 `TypeError: unhashable type: 'dict'` on current Starlette
+- `POST /control/run-acceptance` still parses that JSON as plain UTF-8, so a BOM file is skipped for history copy
+- `GET /api/status` on this `main` checkout still follows an outside `acceptance_last.json` symlink. That containment check stays on `origin/cursor/product-workflow-queue-automation-0677` (`c4fe4d5`, handoff `51fb28e`)
+- `python -m uvicorn project_guardian.ui.app:app` still fails because `project_guardian.module_activity` is absent
+- Did not edit `project_guardian/ui_control_panel.py`. Draft PRs #235, #253, and #282 still own that panel area
+- A branch commit is not integrated product readiness
+
+**Next action:** Parse a UTF-8 BOM when `GET /` reads `REPORTS/acceptance_last.json`, without copying the Starlette page-render fix. Re-check dashboard ownership before editing `project_guardian/ui_control_panel.py`.

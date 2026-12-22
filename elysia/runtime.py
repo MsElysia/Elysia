@@ -181,10 +181,17 @@ class ElysiaRuntime:
                     )
                 stop()
                 worker = getattr(owner, thread_attr, None)
-                # Existing optional loops may be sleeping beyond their own
-                # 2-second stop join. Allow their bounded polling interval to
-                # elapse before fencing an otherwise ordinary shutdown.
-                if worker is not None and worker.is_alive():
+                # A real proposal watcher owns an independent retirement
+                # witness. A failed/interrupted join can make is_alive lie;
+                # never discard its ownership solely on that observation.
+                retirement = (getattr(owner, "wait_until_retired", None)
+                              if name == "proposal system" else None)
+                if retirement is not None:
+                    if not retirement(timeout=6):
+                        raise RuntimeError(f"{name} did not retire")
+                # Other existing optional loops (and synthetic legacy stubs)
+                # may still be sleeping beyond their own short stop join.
+                elif worker is not None and worker.is_alive():
                     if name == "proposal system" and not getattr(owner, "_running", False):
                         worker.join(timeout=6)
                     elif name == "WebScout" and not getattr(owner, "_running", False):

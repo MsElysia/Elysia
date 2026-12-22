@@ -28,6 +28,7 @@ def rig(tmp_path, monkeypatch):
     original_watcher_init = proposals.ProposalWatcher.__init__
     original_system_init = proposals.ProposalSystem.__init__
     original_runtime_init = runtime_module.ElysiaRuntime._init_proposal_system
+    original_retirement = getattr(proposals.ProposalWatcher, "wait_until_retired", None)
     real_thread = threading.Thread
 
     def make_watcher(self, *args, **kwargs):
@@ -73,6 +74,10 @@ def rig(tmp_path, monkeypatch):
         RLock=threading.RLock, current_thread=threading.current_thread))
     monkeypatch.setattr(proposals.ProposalWatcher, "__init__", make_watcher)
     monkeypatch.setattr(proposals.ProposalWatcher, "_scan_proposals", scan)
+    if original_retirement is not None:
+        def bounded_retirement(self, timeout):
+            return original_retirement(self, 0 if fault.hold and not release.is_set() else timeout)
+        monkeypatch.setattr(proposals.ProposalWatcher, "wait_until_retired", bounded_retirement)
     monkeypatch.setattr(proposals.ProposalSystem, "__init__", system_init)
     monkeypatch.setattr(runtime_module.ElysiaRuntime, "_init_proposal_system", after_proposals)
     monkeypatch.setattr(runtime_module, "setup_logging", lambda **kw: None)
@@ -253,3 +258,187 @@ def test_standalone_constructor_default_still_activates(rig, enabled):
     finally:
         system.shutdown()
     assert not alive(rig)
+
+
+@pytest.mark.parametrize("entry", ["rollback", "stop"])
+def test_false_thread_liveness_cannot_retire_held_scan(rig, monkeypatch, entry):
+    """Portable equivalent of a CPython interrupted join's false liveness."""
+    r = rig.rt
+    rig.fault.hold = True
+    old = None
+    original = r._init_proposal_system
+
+    with monkeypatch.context() as lie:
+        def acquire():
+            nonlocal old
+            original()
+            old = r.proposal_system.watcher
+            assert rig.entered.wait(2)
+            lie.setattr(old._thread, "is_alive", lambda: False)
+
+        def failed_init():
+            acquire()
+            raise failure
+
+        failure = RuntimeError("original init fault")
+        try:
+            if entry == "rollback":
+                lie.setattr(r, "_init_proposal_system", failed_init)
+                with pytest.raises(RuntimeError) as exc:
+                    r.init()
+                assert exc.value is failure
+            else:
+                lie.setattr(r, "_init_proposal_system", acquire)
+                r.init()
+                with pytest.raises(RuntimeError, match="cleanup"):
+                    r.stop()
+            assert not rig.release.is_set()
+            assert r._cleanup_required
+            assert r.proposal_system.watcher is old
+            for operation in (r.stop, r.init, r.start, old.start):
+                with pytest.raises(RuntimeError, match="cleanup|retired"):
+                    operation()
+                assert len(rig.watchers) == 1
+                assert r.proposal_system.watcher is old
+        finally:
+            rig.release.set()
+    # The real scan was released; the production retirement witness now
+    # permits normal cleanup and exactly one new generation.
+    old._thread.join(2)
+    r.stop()
+    assert not r._cleanup_required
+    r.start()
+    assert len(alive(rig)) == 1
+    r.stop()
+
+
+def test_uncertain_launch_cannot_scan_after_cancel_and_retry(rig, monkeypatch):
+    """Model a delayed native launch after Thread.start was interrupted."""
+    r = rig.rt
+    pending = []
+
+    def delayed(thread):
+        pending.append(thread)
+        raise KeyboardInterrupt("launch outcome uncertain")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(proposals.threading.Thread, "start", delayed)
+        with pytest.raises(KeyboardInterrupt, match="uncertain"):
+            r.init()
+    old, = rig.watchers
+    assert pending == [old._thread]
+    assert not r._cleanup_required
+    assert not rig.entered.is_set()
+    r.start()
+    assert rig.entered.wait(2)
+    assert len(alive(rig)) == 1
+    # Start the previously cancelled target only now. The old generation
+    # must exit without entering any scan, even though the new one is active.
+    original_scan = proposals.ProposalWatcher._scan_proposals
+    observed = []
+    def record(watcher):
+        if watcher is old:
+            observed.append(watcher)
+        original_scan(watcher)
+    monkeypatch.setattr(proposals.ProposalWatcher, "_scan_proposals", record)
+    threading.Thread.start(pending[0])
+    pending[0].join(2)
+    assert not pending[0].is_alive()
+    assert not observed
+    r.stop()
+
+
+@pytest.mark.parametrize("entry", ["rollback", "stop"])
+def test_actual_signal_interrupted_retirement_and_healthy_retry(tmp_path, monkeypatch, entry):
+    """Real OS signal in actual bounded retirement wait; no thread mocks."""
+    import signal
+    if not hasattr(signal, "setitimer") or not hasattr(signal, "SIGALRM"):
+        pytest.skip("POSIX interval timer unavailable")
+    entered, release, left, replacement = (threading.Event() for _ in range(4))
+    scans = []
+    original_scan = proposals.ProposalWatcher._scan_proposals
+
+    def scan(watcher):
+        scans.append(watcher)
+        if len(scans) == 1:
+            entered.set()
+            try:
+                assert release.wait(30)
+                original_scan(watcher)
+            finally:
+                left.set()
+        else:
+            replacement.set()
+            original_scan(watcher)
+
+    monkeypatch.setattr(proposals.ProposalWatcher, "_scan_proposals", scan)
+    monkeypatch.setattr(runtime_module, "setup_logging", lambda **kw: None)
+    monkeypatch.setattr(runtime_module.ElysiaRuntime, "_load_api_keys", lambda self: None)
+    monkeypatch.setattr(runtime_module.ElysiaRuntime, "_init_architect", lambda self: None)
+    monkeypatch.setattr("socket.socket.bind", lambda *a, **k: pytest.fail("listener prohibited"))
+    monkeypatch.setattr("socket.socket.connect", lambda *a, **k: pytest.fail("network prohibited"))
+    r = runtime_module.ElysiaRuntime(RuntimeConfig(proposals_root=tmp_path,
+                                       enable_api=False, enable_webscout=False))
+    def interrupt(signum, frame):
+        assert entered.is_set() and not left.is_set()
+        raise KeyboardInterrupt("actual bounded retirement interruption")
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    previous_timer = signal.setitimer(signal.ITIMER_REAL, 0)
+    original_init = r._init_proposal_system
+    failure = RuntimeError("original init fault")
+    old = None
+    try:
+        if entry == "rollback":
+            def fault():
+                original_init()
+                assert entered.wait(2)
+                signal.setitimer(signal.ITIMER_REAL, 0.05)
+                raise failure
+            with monkeypatch.context() as inject:
+                inject.setattr(r, "_init_proposal_system", fault)
+                with pytest.raises(RuntimeError) as exc:
+                    r.init()
+                assert exc.value is failure
+        else:
+            r.init()
+            assert entered.wait(2)
+            signal.setitimer(signal.ITIMER_REAL, 0.05)
+            with pytest.raises(RuntimeError, match="cleanup"):
+                r.stop()
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        old = r.proposal_system.watcher
+        assert r._cleanup_required and not left.is_set()
+        # This is still the actual retirement predicate; shorten only the
+        # *second* wait so a held scan cannot make the suite unnecessarily slow.
+        wait = getattr(old, "wait_until_retired", None)
+        with monkeypatch.context() as bounded:
+            if wait is not None:
+                bounded.setattr(old, "wait_until_retired", lambda timeout: wait(0))
+            with pytest.raises(RuntimeError, match="cleanup"):
+                r.stop()
+            assert r._cleanup_required and r.proposal_system.watcher is old
+            for operation in (r.init, r.start):
+                with pytest.raises(RuntimeError, match="cleanup"):
+                    operation()
+            assert not replacement.is_set() and not left.is_set()
+        release.set()
+        assert left.wait(2)
+        r.stop()
+        assert not r._cleanup_required
+        r.start()
+        assert replacement.wait(2)
+        r.stop()
+        assert not r.get_status()["running"]
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if previous_timer != (0.0, 0.0):
+            signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+        release.set()
+        if entered.is_set():
+            assert left.wait(2)
+        try:
+            r.stop()
+        except RuntimeError:
+            pass

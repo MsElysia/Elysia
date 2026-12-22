@@ -205,6 +205,31 @@ class ProposalLifecycleManager:
         return False, error or "Failed to transition status"
 
 
+class _WatcherGeneration:
+    """Admission/cancellation witness independent of Thread.is_alive()."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.retired = threading.Event()
+        self.admission_lock = threading.Lock()
+        self.admitted = False
+
+    def admit(self) -> bool:
+        with self.admission_lock:
+            if self.cancelled.is_set():
+                return False
+            self.admitted = True
+            return True
+
+    def cancel(self) -> None:
+        with self.admission_lock:
+            self.cancelled.set()
+            if not self.admitted:
+                # Even an uncertain, delayed launch can no longer enter the
+                # scan loop. An admitted worker must signal retirement itself.
+                self.retired.set()
+
+
 class ProposalWatcher:
     """Monitors proposals/ folder for new/updated proposals."""
 
@@ -224,6 +249,7 @@ class ProposalWatcher:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._generation: Optional[_WatcherGeneration] = None
         self._known_proposals: set[str] = set()
 
     def _scan_proposals(self):
@@ -257,33 +283,52 @@ class ProposalWatcher:
         if self._running:
             return
 
-        if self._thread is not None and self._thread.is_alive():
+        if (self._generation is not None and not self._generation.retired.is_set()
+                or self._thread is not None and self._thread.is_alive()):
             raise RuntimeError("Previous proposal watcher has not retired")
-        # A retired generation's cancellation must never be cleared by a
-        # later start, even if its Thread.start was interrupted.
-        stop_event = self._stop_event = threading.Event()
+        generation = self._generation = _WatcherGeneration()
+        self._stop_event = generation.cancelled
         self._running = True
         self._known_proposals = set()
 
         def _watch_loop():
-            while not stop_event.is_set():
-                try:
-                    self._scan_proposals()
-                except Exception as e:
-                    logger.exception(f"Error scanning proposals: {e}")
-                stop_event.wait(self.check_interval)
+            try:
+                if not generation.admit():
+                    return
+                while not generation.cancelled.is_set():
+                    try:
+                        self._scan_proposals()
+                    except Exception as e:
+                        logger.exception(f"Error scanning proposals: {e}")
+                    generation.cancelled.wait(self.check_interval)
+            finally:
+                # Only this target can certify that an admitted scan exited.
+                # CPython may report a thread dead after an interrupted join
+                # even while its target is still executing.
+                generation.retired.set()
 
         self._thread = threading.Thread(target=_watch_loop, daemon=True)
         self._thread.start()
         logger.info("ProposalWatcher started")
 
+    def wait_until_retired(self, timeout: float) -> bool:
+        """Wait for scan retirement before trusting normal thread liveness."""
+        generation = self._generation
+        thread = self._thread
+        if generation is not None and not generation.retired.wait(timeout):
+            return False
+        # No admitted scan can still be executing; join only after the
+        # independent witness. A never-admitted delayed launch is cancelled.
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        return thread is None or not thread.is_alive()
+
     def stop(self):
-        """Stop watching for proposals."""
+        """Cancel this generation and perform a bounded retirement wait."""
         self._running = False
-        self._stop_event.set()
-        # Thread.start() can fail before an actual worker exists.
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2)
+        if self._generation is not None:
+            self._generation.cancel()
+        self.wait_until_retired(timeout=2)
 
 
 class ProposalSystem:

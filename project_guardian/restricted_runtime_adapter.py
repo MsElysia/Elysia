@@ -370,9 +370,11 @@ class RestrictedRuntimeAdapter:
             return self._snapshot_fact_rows(records)
 
     @contextmanager
-    def verified_fact_snapshot_guard(self, *, include_entries=False):
+    def verified_fact_snapshot_guard(self, *, include_entries=False, strict_json=False):
         """Read current fact rows and optionally the same guarded primary entries."""
-        with self._lock, self.memory.verified_primary_guard() as (entries, _digest):
+        guard = (self.memory.verified_primary_guard(strict_json=True)
+                 if strict_json else self.memory.verified_primary_guard())
+        with self._lock, guard as (entries, _digest):
             rows = self._snapshot_fact_rows(self._fact_records(entries))
             yield (rows, entries) if include_entries else rows
 

@@ -1002,6 +1002,14 @@ CONTROL_PANEL_TEMPLATE = """
                 </div>
                 <div id="restricted-fact-status" style="margin-top: 8px; white-space: pre-wrap;"></div>
                 <div id="restricted-fact-history" style="margin-top: 12px;"></div>
+                {% if contained_dashboard and restricted_identity and restricted_token %}
+                <details style="margin-top: 14px;">
+                    <summary>Export current facts locally</summary>
+                    <p>Plaintext JSON contains all current statements, revisions and approved labels, including private information. Keep it local. This is not a backup, proof of identity or transferable approval. Chats, documents and earlier versions are excluded. An empty facts list means no current restricted facts were found.</p>
+                    <button id="export-current-facts" type="button" onclick="downloadCurrentFacts()">Download current facts</button>
+                    <div id="export-facts-status" role="status"></div>
+                </details>
+                {% endif %}
             </div>
         </div>
 
@@ -4241,6 +4249,40 @@ CONTROL_PANEL_TEMPLATE = """
                 .catch(function(err) {
                     window._planStatus('Apply replan failed: ' + err);
                 });
+        };
+
+        window.downloadCurrentFacts = async function() {
+            const button = document.getElementById('export-current-facts');
+            if (!button || button.disabled || !CONTAINED_DASHBOARD || !restrictedReady()) return;
+            const status = document.getElementById('export-facts-status');
+            status.textContent = '';
+            if (!window.confirm('Download all current facts and approved labels as private plaintext JSON? Keep the file local.')) return;
+            button.disabled = true;
+            try {
+                const response = await containedWorkflowFetch('/api/memory/export-current-facts', {
+                    method: 'POST', redirect: 'error', cache: 'no-store', mode: 'same-origin',
+                    body: JSON.stringify({confirm: 'download-current-facts'})
+                });
+                if (!response.ok || response.redirected ||
+                    response.headers.get('Content-Disposition') !== 'attachment; filename="elysia-current-facts.json"' ||
+                    response.headers.get('Content-Type') !== 'application/json') throw new Error();
+                const blob = await response.blob();
+                if (!blob.size || blob.size > 4 * 1024 * 1024) throw new Error();
+                const url = URL.createObjectURL(blob);
+                try {
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.download = 'elysia-current-facts.json';
+                    link.click();
+                    status.textContent = 'Download requested. Check your downloads and keep the file private.';
+                } finally {
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                }
+            } catch (_) {
+                status.textContent = 'Could not download a complete current snapshot.';
+            } finally {
+                button.disabled = false;
+            }
         };
 
         window.lookupSavedFacts = async function() {
@@ -7865,6 +7907,55 @@ class UIControlPanel:
                     "read_only": True,
                     "activates_tools": False,
                 }), 500
+
+        @self.app.after_request
+        def prevent_current_fact_export_cache(response):
+            if request.path == "/api/memory/export-current-facts":
+                response.headers["Cache-Control"] = "private, no-store"
+                response.headers["X-Content-Type-Options"] = "nosniff"
+            return response
+
+        @self.app.route('/api/memory/export-current-facts', methods=['POST'])
+        def export_owner_facts():
+            denial = self._contained_data_admission_failure(require_contained=True)
+            if denial is not None:
+                return denial
+            # The same local-host boundary used for provisioning the credential.
+            try:
+                target = urlsplit("//" + request.host)
+                local_host = (_is_loopback_addr(target.hostname)
+                              and target.username is None and target.password is None
+                              and not (target.path or target.query or target.fragment)
+                              and (target.port is None or target.port > 0))
+            except ValueError:
+                local_host = False
+            origin = request.headers.get("Origin")
+            if (not local_host or (origin is not None and origin != request.host_url.rstrip("/"))
+                    or request.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
+                return jsonify(error="Local dashboard required."), 403
+            from project_guardian.local_memory_chat import _unique_json_object
+            try:
+                if (request.mimetype != "application/json" or request.query_string
+                        or set(request.mimetype_params) - {"charset"}
+                        or request.mimetype_params.get("charset", "utf-8").lower() != "utf-8"
+                        or request.content_length is None or not 0 < request.content_length <= 4096):
+                    raise ValueError
+                raw = request.stream.read(4097)
+                if len(raw) != request.content_length:
+                    raise ValueError
+                data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object)
+                if data != {"confirm": "download-current-facts"}:
+                    raise ValueError
+            except Exception:
+                return jsonify(error="Confirm the local download of current facts."), 400
+            from project_guardian.portable_facts import export_current_facts
+            try:
+                packet = export_current_facts(self._restricted_adapter())
+            except Exception:
+                return jsonify(error="Current facts unavailable, inconsistent or too large to export."), 503
+            return self.app.response_class(packet, mimetype="application/json", headers={
+                "Content-Disposition": 'attachment; filename="elysia-current-facts.json"',
+            })
 
         @self.app.route('/api/chat', methods=['POST'])
         def api_chat():

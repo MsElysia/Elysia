@@ -138,3 +138,75 @@ test('preview and review controls cannot dispatch a second in-flight request', a
     await tick();
     assert.match(p.field('plan-review-result').textContent, /independent verification is not established/);
 });
+
+
+const batch = 'b'.repeat(32);
+const sequence = 'a'.repeat(32), verification = 'c'.repeat(32);
+const offline = {...result, review_status:'offline', planner_calls:1, review_calls:0,
+    authorization_granted:false, offline_review:{batch_id:batch,
+        sequencing:'Order question\n'+JSON.stringify({request_id:sequence,advice:{decision:'defer',step:null,reason:null}}),
+        verification:'Check question\n'+JSON.stringify({request_id:verification,advice:{decision:'defer',operation:null,check:null}})
+    }};
+const checked = {success:true, executed:false, authorization_granted:false,
+    advice:{sequencing:{status:'check',advice:'Step 1 — Check inputs.'},verification:{status:'deferred'}}};
+
+test('manual offline preparation is opt-in, bounded and invalidated on refresh', async () => {
+    const p = panel(); await p.load();
+    p.window.proposeCapabilityPlan(false,false,true);
+    const q = p.take('/api/composition/propose');
+    assert.equal(q.body.prepare_offline_review,true);
+    assert.equal(q.body.run_local_reviews,undefined);
+    assert.equal(q.body.preview_review_prompts,undefined);
+    p.window.proposeCapabilityPlan(false,false,true);
+    assert.equal(p.calls.length,0);
+    q.reply(offline); await tick();
+    assert.equal(p.field('plan-offline-review').hidden,false);
+    assert.equal(p.field('plan-offline-sequencing').value,offline.offline_review.sequencing);
+    assert.equal(p.calls.length,0);
+    p.field('plan-offline-sequencing-reply').value='manual reply';
+    await p.load(3);
+    assert.equal(p.field('plan-offline-review').hidden,true);
+    assert.equal(p.field('plan-offline-sequencing').value,'');
+    assert.equal(p.field('plan-offline-sequencing-reply').value,'');
+    assert.equal(p.window._offlinePlanPair,null);
+});
+
+test('offline reply checked only on explicit click, at most one in flight, consumed and cleared', async () => {
+    const p = panel(); await p.load();
+    p.window.proposeCapabilityPlan(false,false,true);
+    p.take('/api/composition/propose').reply(offline); await tick();
+    p.field('plan-offline-sequencing-reply').value='order reply';
+    p.field('plan-offline-verification-reply').value='check reply';
+    assert.equal(p.calls.length,0);
+    let pending=p.window.receiveOfflinePlanReviews();
+    const q=p.take('/api/composition/receive-reviews');
+    assert.deepEqual(q.body,{conversation_id:'A',batch_id:batch,sequencing:'order reply',verification:'check reply'});
+    await p.window.receiveOfflinePlanReviews();
+    assert.equal(p.calls.length,0);
+    q.reply(checked); await pending;
+    assert.match(p.field('plan-review-result').textContent,/Checked advisory only/);
+    assert.equal(p.field('plan-offline-review').hidden,true);
+    assert.equal(p.field('plan-offline-verification-reply').value,'');
+    await p.window.receiveOfflinePlanReviews();
+    assert.equal(p.calls.length,0);
+});
+
+test('invalid shape or delayed return cannot show false offline readiness', async () => {
+    const p = panel(); await p.load();
+    p.window.proposeCapabilityPlan(false,false,true);
+    p.take('/api/composition/propose').reply({...offline,offline_review:{...offline.offline_review,
+        verification:offline.offline_review.sequencing}});
+    await tick();
+    assert.equal(p.field('plan-offline-review').hidden,true);
+    assert.equal(p.window._offlinePlanPair,null);
+    p.window.proposeCapabilityPlan(false,false,true);
+    p.take('/api/composition/propose').reply(offline); await tick();
+    p.field('plan-offline-sequencing-reply').value='order reply';
+    p.field('plan-offline-verification-reply').value='check reply';
+    const pending=p.window.receiveOfflinePlanReviews();
+    const q=p.take('/api/composition/receive-reviews');
+    await p.load(4);
+    q.reply(checked); await pending;
+    assert.equal(p.field('plan-review-result').textContent,'');
+    assert.equal(p.field('plan-offline-review').hidden,true);
+});

@@ -869,6 +869,7 @@ _STORE_LOCKS_GUARD = threading.Lock()
 class ConversationStore:
     root: Path
     outcome_store: Any = None
+    open_existing: bool = False
 
     def __post_init__(self) -> None:
         # Keep the admitted lexical root. Resolving a redirected child first
@@ -888,6 +889,12 @@ class ConversationStore:
             # Preflight every shared destination and existing conversation
             # before creating even the index or the derived outcome store.
             self._admit_layout()
+            if self.open_existing:
+                # Advisory-only callers must not initialize missing conversation
+                # or outcome storage. Keep the same layout checks and root lock.
+                if not self._index_path().is_file():
+                    raise ContinuityError("conversation store unavailable")
+                return
             self.root.mkdir(parents=True, exist_ok=True)
             index = self._index_path()
             if not index.exists():

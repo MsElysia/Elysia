@@ -152,22 +152,22 @@ class TrustAuditLog:
         Returns:
             Entry ID
         """
-        entry_id = f"audit_{datetime.now().timestamp()}_{len(self.entries)}"
-        
-        entry = AuditEntry(
-            entry_id=entry_id,
-            event_type=event_type,
-            severity=severity,
-            timestamp=datetime.now(),
-            description=description,
-            actor=actor,
-            action=action,
-            policy_id=policy_id,
-            result=result,
-            metadata=metadata or {}
-        )
-        
         with self._lock:
+            entry_id = f"audit_{datetime.now().timestamp()}_{len(self.entries)}"
+
+            entry = AuditEntry(
+                entry_id=entry_id,
+                event_type=event_type,
+                severity=severity,
+                timestamp=datetime.now(),
+                description=description,
+                actor=actor,
+                action=action,
+                policy_id=policy_id,
+                result=result,
+                metadata=metadata or {}
+            )
+
             self.entries.append(entry)
             
             # Update statistics
@@ -188,7 +188,12 @@ class TrustAuditLog:
             
             # Cleanup old entries periodically
             if len(self.entries) % 100 == 0:
-                self._cleanup_old_entries()
+                self._cleanup_old_entries_locked()
+
+            # The periodic boundary and persisted snapshot belong to this
+            # mutation, not a later concurrent writer's collection length.
+            if len(self.entries) % 50 == 0:
+                self._save_locked()
         
         # Log to logger for critical events
         if severity == AuditSeverity.CRITICAL:
@@ -199,10 +204,6 @@ class TrustAuditLog:
             logger.warning(f"AUDIT WARNING: {description}")
         else:
             logger.info(f"AUDIT INFO: {description}")
-        
-        # Save periodically
-        if len(self.entries) % 50 == 0:
-            self.save()
         
         return entry_id
     
@@ -492,34 +493,40 @@ class TrustAuditLog:
     
     def _cleanup_old_entries(self):
         """Remove entries older than retention period."""
-        cutoff = datetime.now() - timedelta(days=self.retention_days)
-        
         with self._lock:
-            original_count = len(self.entries)
-            self.entries = [e for e in self.entries if e.timestamp >= cutoff]
-            removed = original_count - len(self.entries)
-            
-            if removed > 0:
-                logger.debug(f"Cleaned up {removed} old audit entries")
-    
+            self._cleanup_old_entries_locked()
+
+    def _cleanup_old_entries_locked(self):
+        """Remove retained entries; caller must hold the audit lock."""
+        cutoff = datetime.now() - timedelta(days=self.retention_days)
+        original_count = len(self.entries)
+        self.entries = [e for e in self.entries if e.timestamp >= cutoff]
+        removed = original_count - len(self.entries)
+        if removed > 0:
+            logger.debug(f"Cleaned up {removed} old audit entries")
+
     def save(self):
         """Save audit log to disk."""
         with self._lock:
-            # Save last 1000 entries
-            entries_to_save = self.entries[-1000:] if len(self.entries) > 1000 else self.entries
-            
-            data = {
-                "entries": [entry.to_dict() for entry in entries_to_save],
-                "stats": self.stats,
-                "updated_at": datetime.now().isoformat()
-            }
-            
-            try:
-                with open(self.storage_path, 'w') as f:
-                    json.dump(data, f, indent=2)
-            except Exception as e:
-                logger.error(f"Failed to save audit log: {e}")
-    
+            self._save_locked()
+
+    def _save_locked(self):
+        """Persist the audit snapshot; caller must hold its lock."""
+        # Save last 1000 entries
+        entries_to_save = self.entries[-1000:] if len(self.entries) > 1000 else self.entries
+
+        data = {
+            "entries": [entry.to_dict() for entry in entries_to_save],
+            "stats": self.stats,
+            "updated_at": datetime.now().isoformat()
+        }
+
+        try:
+            with open(self.storage_path, 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.error(f"Failed to save audit log: {e}")
+
     def load(self):
         """Load audit log from disk."""
         if not self.storage_path.exists():

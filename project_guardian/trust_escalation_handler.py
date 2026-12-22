@@ -196,7 +196,7 @@ class TrustEscalationHandler:
             self.escalations[escalation_id] = escalation
             self.stats["total_escalations"] += 1
             self.stats["pending"] += 1
-            self.save()
+            self._save_locked()
         
         # Log escalation
         if self.audit_log:
@@ -335,7 +335,7 @@ class TrustEscalationHandler:
             escalation.reviewed_by = reviewer
             escalation.reviewed_at = datetime.now()
             
-            self.save()
+            self._save_locked()
         
         # Log review decision
         if self.audit_log:
@@ -444,7 +444,7 @@ class TrustEscalationHandler:
                     expired_count += 1
             
             if expired_count > 0:
-                self.save()
+                self._save_locked()
                 logger.info(f"Expired {expired_count} escalation requests")
     
     def clear_resolved(self, days: int = 7) -> int:
@@ -479,7 +479,7 @@ class TrustEscalationHandler:
                 del self.escalations[escalation_id]
             
             if to_remove:
-                self.save()
+                self._save_locked()
                 logger.info(f"Cleared {len(to_remove)} resolved escalations")
             
             return len(to_remove)
@@ -487,21 +487,25 @@ class TrustEscalationHandler:
     def save(self):
         """Save escalation queue to disk."""
         with self._lock:
-            data = {
-                "escalations": {
-                    eid: escalation.to_dict()
-                    for eid, escalation in self.escalations.items()
-                },
-                "stats": self.stats,
-                "updated_at": datetime.now().isoformat()
-            }
-            
-            try:
-                with open(self.storage_path, 'w') as f:
-                    json.dump(data, f, indent=2)
-            except Exception as e:
-                logger.error(f"Failed to save escalation queue: {e}")
-    
+            self._save_locked()
+
+    def _save_locked(self):
+        """Persist the escalation queue snapshot; caller must hold its lock."""
+        data = {
+            "escalations": {
+                eid: escalation.to_dict()
+                for eid, escalation in self.escalations.items()
+            },
+            "stats": self.stats,
+            "updated_at": datetime.now().isoformat()
+        }
+
+        try:
+            with open(self.storage_path, 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.error(f"Failed to save escalation queue: {e}")
+
     def load(self):
         """Load escalation queue from disk."""
         if not self.storage_path.exists():

@@ -255,7 +255,7 @@ class TrustPolicyManager:
             )
             
             self.policies[policy_id] = policy
-            self.save()
+            self._save_locked()
             
             logger.info(f"Added policy: {name} ({policy_id})")
             return True
@@ -281,7 +281,7 @@ class TrustPolicyManager:
                 return False
             
             del self.policies[policy_id]
-            self.save()
+            self._save_locked()
             
             logger.info(f"Removed policy: {policy_id}")
             return True
@@ -327,7 +327,7 @@ class TrustPolicyManager:
                 policy.metadata.update(updates["metadata"])
             
             policy.updated_at = datetime.now()
-            self.save()
+            self._save_locked()
             
             logger.info(f"Updated policy: {policy_id}")
             return True
@@ -566,21 +566,25 @@ class TrustPolicyManager:
     def save(self):
         """Save policies to disk."""
         with self._lock:
-            data = {
-                "policies": {
-                    pid: policy.to_dict()
-                    for pid, policy in self.policies.items()
-                },
-                "default_deny": self.default_deny,
-                "updated_at": datetime.now().isoformat()
-            }
-            
-            try:
-                with open(self.storage_path, 'w') as f:
-                    json.dump(data, f, indent=2)
-            except Exception as e:
-                logger.error(f"Failed to save policies: {e}")
-    
+            self._save_locked()
+
+    def _save_locked(self):
+        """Persist the policy snapshot; caller must hold its lock."""
+        data = {
+            "policies": {
+                pid: policy.to_dict()
+                for pid, policy in self.policies.items()
+            },
+            "default_deny": self.default_deny,
+            "updated_at": datetime.now().isoformat()
+        }
+
+        try:
+            with open(self.storage_path, 'w') as f:
+                json.dump(data, f, indent=2)
+        except Exception as e:
+            logger.error(f"Failed to save policies: {e}")
+
     def load(self):
         """Load policies from disk."""
         if not self.storage_path.exists():

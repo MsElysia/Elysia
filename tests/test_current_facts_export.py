@@ -135,6 +135,57 @@ def test_reject_before_snapshot(tmp_path, monkeypatch, kind):
     assert files(tmp_path) == before
 
 
+@pytest.mark.parametrize("mime,expected", [
+    ("application/json", 200),
+    ("application/json; charset=utf-8", 200),
+    ('APPLICATION/JSON; Charset="UTF-8"', 200),
+    ("application/json \t;\tCHARSET=UTF-8 ", 200),
+    ("application/json; charset=latin1; charset=utf-8", 400),
+    ("application/json; charset=utf-8; charset=latin1", 400),
+    ("application/json; charset=utf-8; CHARSET=UTF-8", 400),
+    ("application/json; broken-parameter", 400),
+    ("application/json; charset", 400),
+    ("application/json;", 400),
+    ("application/json; charset=utf-8;", 400),
+    ("application/json; charset=utf-8; other=value", 400),
+    ("application/json; charset =utf-8", 400),
+    ('application/json; charset="utf-8', 400),
+    ('application/json; charset="utf-8"junk', 400),
+    ('application/json; charset="utf-8; charset=latin1"', 400),
+    ("application/json, application/json", 400),
+    ("application/json; charset=utf-8, application/json", 400),
+    ("application/json; charset=utf8", 400),
+    ("application/problem+json", 400),
+    ("", 400),
+])
+def test_export_raw_content_type_admission(tmp_path, monkeypatch, mime, expected):
+    panel, _ = setup(tmp_path)
+    fact = save(panel)
+    adapter = panel._restricted_adapter()
+    calls = []
+
+    def observed_adapter():
+        calls.append(True)
+        return adapter
+
+    monkeypatch.setattr(panel, "_restricted_adapter", observed_adapter)
+    before = files(tmp_path)
+    response = panel.app.test_client().post(
+        ROUTE, data=json.dumps(CONFIRM), content_type=mime, headers=_auth(panel))
+    assert response.status_code == expected
+    if expected == 200:
+        assert calls == [True]
+        assert response.headers["Content-Disposition"] == 'attachment; filename="elysia-current-facts.json"'
+        assert response.headers["Cache-Control"] == "private, no-store"
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert response.json["facts"][0]["fact_id"] == fact
+        assert response.json["facts"][0]["statement"] == OLD
+    else:
+        assert calls == []
+        assert_refusal(response, 400)
+    assert files(tmp_path) == before
+
+
 @pytest.mark.parametrize("kind", ["duplicate", "skip", "previous", "wrong-category", "lost-markers", "malformed-id",
     "coerced-revision", "bad-tag", "bad-proposal", "duplicate-json", "nonfinite", "overflow",
     "corrupt", "missing", "size", "count"])

@@ -7933,11 +7933,16 @@ class UIControlPanel:
             if (not local_host or (origin is not None and origin != request.host_url.rstrip("/"))
                     or request.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
                 return jsonify(error="Local dashboard required."), 403
+            import re
             from project_guardian.local_memory_chat import _unique_json_object
             try:
-                if (request.mimetype != "application/json" or request.query_string
-                        or set(request.mimetype_params) - {"charset"}
-                        or request.mimetype_params.get("charset", "utf-8").lower() != "utf-8"
+                # Parsed MIME parameters discard malformed fields and collapse
+                # duplicate names. Match the entire WSGI header value instead:
+                # JSON alone or exactly one literal UTF-8 charset parameter.
+                if (not re.fullmatch(
+                        r'[ \t]*application/json[ \t]*(?:;[ \t]*charset=(?:utf-8|"utf-8")[ \t]*)?',
+                        request.headers.get("Content-Type", ""), flags=re.IGNORECASE | re.ASCII)
+                        or request.query_string
                         or request.content_length is None or not 0 < request.content_length <= 4096):
                     raise ValueError
                 raw = request.stream.read(4097)

@@ -30,6 +30,18 @@ _MEMORY_CONDENSE_INSTRUCTIONS = """You are condensing a list of memory entries f
 5. Do not wrap JSON in markdown code fences; respond with raw JSON only."""
 
 
+class _JsonIntegerDecodeError(ValueError):
+    """A JSON integer was refused by Python's bounded integer conversion."""
+
+
+def _parse_json_integer(value: str) -> int:
+    """Preserve ``int`` safeguards while identifying only decoder conversion failure."""
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise _JsonIntegerDecodeError from exc
+
+
 def build_memory_condense_prompt_extra(chunk_text: str) -> Dict[str, Any]:
     """
     Fields consumed by unified_chat_completion / elysia_cloud_fallback via prompt_extra.
@@ -78,8 +90,12 @@ def parse_condensed_memory_json(reply: str) -> Tuple[Optional[List[Any]], Option
         return obj
 
     try:
-        arr = json.loads(text, object_pairs_hook=_track_object_pairs)
-    except json.JSONDecodeError:
+        arr = json.loads(
+            text,
+            object_pairs_hook=_track_object_pairs,
+            parse_int=_parse_json_integer,
+        )
+    except (json.JSONDecodeError, _JsonIntegerDecodeError, RecursionError):
         return None, "JSON parse failed"
     if not isinstance(arr, list):
         return None, "Response not a list"

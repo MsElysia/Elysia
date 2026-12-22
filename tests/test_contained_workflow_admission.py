@@ -14,7 +14,7 @@ ROUTES = [
     *[("POST", STEP + "/" + action) for action in ("bind", "complete", "execute", "reopen")],
     *[("POST", "/api/composition/" + action) for action in (
         "propose", "evaluate-step", "rank-capabilities", "propose-replan", "apply-replan",
-        "outcome-feedback",
+        "outcome-feedback", "check-inclusion",
     )],
     ("GET", "/api/composition/outcome-feedback"),
 ]
@@ -148,7 +148,7 @@ def test_browser_workflow_wrapper_refuses_missing_credentials(tmp_path):
         source.append(match.group())
     # Every production fetch to either workflow family goes through the wrapper.
     assert not re.search(r"\bfetch\('/api/(?:conversations|composition)", html)
-    assert len(re.findall(r"containedWorkflowFetch\('/api/(?:conversations|composition)", html)) == 27
+    assert len(re.findall(r"containedWorkflowFetch\('/api/(?:conversations|composition)", html)) == 28
     harness = r"""
 const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
 const requests = [];

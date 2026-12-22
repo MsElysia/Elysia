@@ -5,7 +5,7 @@ not hardcoded workflow modules. Verified upstream receipts remain authoritative.
 """
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -125,6 +125,57 @@ def _dec(value: Any) -> Decimal:
 
 def money_str(value: Decimal) -> str:
     return format(value.quantize(Decimal("0.01")), "f")
+
+
+def evaluate_inclusion(
+    *, packet: str, total: str, component: str, rate: str, included: bool | None
+) -> Dict[str, Any]:
+    """Apply an inclusion check to one local subtotal, asking only if cents differ.
+
+    Total and component must use the same units. The component occurs either
+    once or never. The packet carries no amounts, permissions or executable code.
+    """
+    from .cooperation import review_method
+
+    review = review_method(packet, included=included)
+    target = {"exclude_once": 0, "include_once": 1}.get(review["method"])
+    if target is None:
+        raise CompositionError("Unknown inclusion check.")
+    # The host derives each quantity from the intended count, independently
+    # of the packet's proposed operation.
+    operation = {-1: "subtract", 0: "keep", 1: "add"}
+    expected = "ask" if included is None else operation[target - int(included)]
+    if review["decision"] != expected:
+        raise CompositionError("Inconsistent inclusion check.")
+    values = (total, component, rate)
+    if any(type(v) is not str or len(v) > 10 or v != v.strip() for v in values):
+        raise CompositionError("Use plain decimal quantities and rate.")
+
+    # At most 19 significant digits in the product. Round at the final cent,
+    # independent of callers changing precision or rounding in their context.
+    with localcontext(Context(prec=24, rounding=ROUND_HALF_EVEN)):
+        base, part, unit_price = map(_dec, values)
+        scenarios = []
+        for present in ((True, False) if included is None else (included,)):
+            if present and part > base:
+                raise CompositionError("Included quantity cannot exceed the original total.")
+            quantity = base + (target - int(present)) * part
+            amount = _dec(quantity * unit_price)
+            if amount >= 10_000_000:
+                raise CompositionError("Rounded USD amount out of range.")
+            scenarios.append({"included": present, "quantity": format(quantity.normalize(), "f"),
+                              "amount_usd": money_str(amount)})
+
+    ask = scenarios[0]["amount_usd"] != scenarios[-1]["amount_usd"]
+    return {
+        "review": review,
+        "status": "needs_input" if ask else "calculated",
+        "question": review["guidance"] if ask else None,
+        "amount_usd": None if ask else scenarios[0]["amount_usd"],
+        "scenarios": scenarios,
+    }
+
+
 
 
 def extract_amount_usd_from_required(required_substring: Optional[str]) -> Optional[str]:

@@ -694,6 +694,26 @@ CONTROL_PANEL_TEMPLATE = """
                         <p id="local-model-chat-hint" style="font-size: 12px; color: var(--text-secondary); margin-top: 6px;"></p>
                     </div>
                     <div role="status" id="api-chat-result" style="margin-top: 8px; padding: 10px; background: var(--bg-dark); border-radius: 8px; font-size: 13px; min-height: 40px; white-space: pre-wrap;"></div>
+                    {% if contained_dashboard and restricted_identity and restricted_token %}
+                    <details id="inclusion-check" oninput="clearLocalTotal()" onchange="clearLocalTotal()">
+                        <summary>Check a total on this device</summary>
+                        <p>Both quantities must use the same units. The item occurs zero or one times in the total. Enter USD per unit. This is an advisory subtotal, not factual verification or approval.</p>
+                        <label>Goal <select id="inclusion-method"><option value="exclude_once">Exclude the item</option><option value="include_once">Count the item once</option></select></label>
+                        <label>Total quantity <input id="inclusion-total" inputmode="decimal" maxlength="10" autocomplete="off"></label>
+                        <label>Item quantity <input id="inclusion-component" inputmode="decimal" maxlength="10" autocomplete="off"></label>
+                        <label>USD per unit <input id="inclusion-rate" inputmode="decimal" maxlength="10" autocomplete="off"></label>
+                        <label>Already included? <select id="inclusion-present"><option value="">Unsure</option><option value="yes">Yes</option><option value="no">No</option></select></label>
+                        <label>Optional peer method or JSON answer <textarea id="inclusion-packet" maxlength="512" rows="3" autocomplete="off"></textarea></label>
+                        <button type="button" onclick="checkLocalTotal()">Check total</button>
+                        <button type="button" onclick="clearLocalTotal()">Cancel check</button>
+                        <div id="inclusion-result" role="status" style="white-space: pre-wrap;"></div>
+                        <div id="inclusion-public" hidden>
+                            <p>Generic rule and question only. Copy manually if desired; nothing is sent automatically. Matching a format does not establish peer identity.</p>
+                            <label>Rule <textarea id="inclusion-share" rows="4" readonly></textarea></label>
+                            <label>Question <textarea id="inclusion-prompt" rows="4" readonly></textarea></label>
+                        </div>
+                    </details>
+                    {% endif %}
                 </div>
 </div></div>
         <div id="dashboard" class="tab-content">
@@ -4282,6 +4302,84 @@ CONTROL_PANEL_TEMPLATE = """
                 status.textContent = 'Could not download a complete current snapshot.';
             } finally {
                 button.disabled = false;
+            }
+        };
+
+
+        window.clearLocalTotal = function() {
+            window._totalGeneration = (window._totalGeneration || 0) + 1;
+            const result = document.getElementById('inclusion-result');
+            if (!result) return;
+            result.textContent = '';
+            document.getElementById('inclusion-public').hidden = true;
+            document.getElementById('inclusion-share').value = '';
+            document.getElementById('inclusion-prompt').value = '';
+        };
+        window.checkLocalTotal = async function() {
+            if (!CONTAINED_DASHBOARD || !restrictedReady()) return;
+            window.clearLocalTotal();
+            const generation = window._totalGeneration;
+            const field = name => document.getElementById('inclusion-' + name);
+            const result = field('result');
+            const option = field('present').value;
+            const body = {method: field('method').value, packet: field('packet').value || null,
+                included: option === '' ? null : option === 'yes'};
+            ['total', 'component', 'rate'].forEach(name => { body[name] = field(name).value; });
+            const signature = JSON.stringify(body);
+            const current = () => {
+                const selected = field('present').value;
+                return generation === window._totalGeneration && signature === JSON.stringify({
+                    method: field('method').value, packet: field('packet').value || null,
+                    included: selected === '' ? null : selected === 'yes',
+                    total: field('total').value, component: field('component').value, rate: field('rate').value
+                });
+            };
+            result.textContent = 'Checking locally…';
+            try {
+                const response = await containedWorkflowFetch('/api/composition/check-inclusion', {
+                    method: 'POST', body: signature, redirect: 'error', cache: 'no-store'
+                });
+                const data = await response.json();
+                if (!current()) return;
+                const amount = v => typeof v === 'string' && /^[0-9]{1,7}\\.[0-9]{2}$/.test(v);
+                const quantity = v => typeof v === 'string' && /^[0-9]{1,8}(?:\\.[0-9]{1,2})?$/.test(v);
+                const origin = {built_in: 'Built-in rule', peer_format: 'Shared rule format', proposal: 'Proposed rule'};
+                const states = body.included === null ? [true, false] : [body.included];
+                if (!response.ok || !data || !data.review || data.review.method !== body.method ||
+                        data.review.cases_passed !== 3 || !Object.hasOwn(origin, data.input_kind) ||
+                        !Array.isArray(data.scenarios) || data.scenarios.length !== states.length ||
+                        !data.scenarios.every((row, i) => row && row.included === states[i] &&
+                            amount(row.amount_usd) && quantity(row.quantity))) throw new Error();
+                const different = data.scenarios[0].amount_usd !== data.scenarios.at(-1).amount_usd;
+                if (different ? (data.status !== 'needs_input' || data.amount_usd !== null ||
+                        data.question !== 'Does the current total already include the item?') :
+                        (data.status !== 'calculated' || data.question !== null ||
+                        data.amount_usd !== data.scenarios[0].amount_usd)) throw new Error();
+                const exclude = body.method === 'exclude_once';
+                if (!exclude && body.method !== 'include_once') throw new Error();
+                const count = exclude ? 0 : 1;
+                const check = exclude ? 'Exclude the item from the final total.' : 'Count the item exactly once in the final total.';
+                const expectedPacket = JSON.stringify({
+                    cases: [true, false, null].map(state => ({expected_count: state === null ? null : count, included: state})),
+                    format: 'elysia.check', method: body.method, version: 1,
+                    when: {included: exclude ? 'subtract' : 'keep', separate: exclude ? 'keep' : 'add', unknown: 'ask'}
+                });
+                const expectedPrompt = (exclude ? 'What should be confirmed before deducting an excluded item from a total?' :
+                    'What should be confirmed before adding an item to avoid counting it twice?') +
+                    ' ' + check + ' The item occurs zero or one times. For each possible starting state choose one action from add, subtract, keep, ask. ' +
+                    'Return JSON only with exactly these keys: {"included":"...","separate":"...","unknown":"..."}. Use ask for missing information.';
+                if (data.packet !== expectedPacket || data.review.frontier_prompt !== expectedPrompt) throw new Error();
+                const lines = [different ? data.question : ('Draft subtotal · $' + data.amount_usd)];
+                if (body.included === null && !different) lines.push('Inclusion remains unknown; rounded subtotal is the same.');
+                data.scenarios.forEach(row => lines.push((row.included ? 'Included' : 'Separate') +
+                    ' · ' + row.quantity + ' units · $' + row.amount_usd));
+                lines.push(origin[data.input_kind] + ' · 3 hypothetical cases checked · no model calls');
+                result.textContent = lines.join('\\n');
+                field('share').value = data.packet;
+                field('prompt').value = data.review.frontier_prompt;
+                field('public').hidden = false;
+            } catch (_) {
+                if (current()) result.textContent = 'No subtotal. Check the rule and manually entered values.';
             }
         };
 
@@ -7910,16 +8008,12 @@ class UIControlPanel:
 
         @self.app.after_request
         def prevent_current_fact_export_cache(response):
-            if request.path == "/api/memory/export-current-facts":
+            if request.path in ("/api/memory/export-current-facts", "/api/composition/check-inclusion"):
                 response.headers["Cache-Control"] = "private, no-store"
                 response.headers["X-Content-Type-Options"] = "nosniff"
             return response
 
-        @self.app.route('/api/memory/export-current-facts', methods=['POST'])
-        def export_owner_facts():
-            denial = self._contained_data_admission_failure(require_contained=True)
-            if denial is not None:
-                return denial
+        def local_owner_host():
             # The same local-host boundary used for provisioning the credential.
             try:
                 target = urlsplit("//" + request.host)
@@ -7932,24 +8026,35 @@ class UIControlPanel:
             origin = request.headers.get("Origin")
             if (not local_host or (origin is not None and origin != request.host_url.rstrip("/"))
                     or request.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
-                return jsonify(error="Local dashboard required."), 403
+                return False
+            return True
+
+        def local_owner_json():
             import re
             from project_guardian.local_memory_chat import _unique_json_object
+            # Parsed MIME parameters discard malformed fields and collapse
+            # duplicate names. Match the entire WSGI header value instead:
+            # JSON alone or exactly one literal UTF-8 charset parameter.
+            if (not re.fullmatch(
+                    r'[ \t]*application/json[ \t]*(?:;[ \t]*charset=(?:utf-8|"utf-8")[ \t]*)?',
+                    request.headers.get("Content-Type", ""), flags=re.IGNORECASE | re.ASCII)
+                    or request.query_string
+                    or request.content_length is None or not 0 < request.content_length <= 4096):
+                raise ValueError
+            raw = request.stream.read(4097)
+            if len(raw) != request.content_length:
+                raise ValueError
+            return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object)
+
+        @self.app.route('/api/memory/export-current-facts', methods=['POST'])
+        def export_owner_facts():
+            denial = self._contained_data_admission_failure(require_contained=True)
+            if denial is not None:
+                return denial
+            if not local_owner_host():
+                return jsonify(error="Local dashboard required."), 403
             try:
-                # Parsed MIME parameters discard malformed fields and collapse
-                # duplicate names. Match the entire WSGI header value instead:
-                # JSON alone or exactly one literal UTF-8 charset parameter.
-                if (not re.fullmatch(
-                        r'[ \t]*application/json[ \t]*(?:;[ \t]*charset=(?:utf-8|"utf-8")[ \t]*)?',
-                        request.headers.get("Content-Type", ""), flags=re.IGNORECASE | re.ASCII)
-                        or request.query_string
-                        or request.content_length is None or not 0 < request.content_length <= 4096):
-                    raise ValueError
-                raw = request.stream.read(4097)
-                if len(raw) != request.content_length:
-                    raise ValueError
-                data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object)
-                if data != {"confirm": "download-current-facts"}:
+                if local_owner_json() != {"confirm": "download-current-facts"}:
                     raise ValueError
             except Exception:
                 return jsonify(error="Confirm the local download of current facts."), 400
@@ -7961,6 +8066,26 @@ class UIControlPanel:
             return self.app.response_class(packet, mimetype="application/json", headers={
                 "Content-Disposition": 'attachment; filename="elysia-current-facts.json"',
             })
+
+
+        @self.app.route('/api/composition/check-inclusion', methods=['POST'])
+        def check_owner_total():
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
+            if not local_owner_host():
+                return jsonify(error="Local dashboard required."), 403
+            from project_guardian.local_checks import check_total
+            try:
+                body = local_owner_json()
+            except Exception:
+                return jsonify(error="Check the method and manual quantities and rate."), 400
+            try:
+                return jsonify(check_total(body))
+            except (ValueError, RecursionError):
+                return jsonify(error="Check the method and manual quantities and rate."), 400
+            except Exception:
+                return jsonify(error="Local check unavailable."), 503
 
         @self.app.route('/api/chat', methods=['POST'])
         def api_chat():

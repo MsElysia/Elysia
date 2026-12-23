@@ -284,8 +284,18 @@ class MemoryCleanup:
                         metadata_after = vector_metrics.get("metadata_after", metadata_before)
                         faiss_after = vector_metrics.get("faiss_after", faiss_before)
                         vector_rebuild_status, vector_error = _vector_rebuild_diagnostics(
-                            vector_metrics, kept_count, VECTOR_REBUILD_SAFE_MAX, default_status="rebuilt")
-                        vector_rebuild_success = vector_metrics.get("vector_rebuild_success") is True
+                            vector_metrics, kept_count, VECTOR_REBUILD_SAFE_MAX, default_status="failed")
+                        # The sanitized status, success flag and diagnostic must agree.
+                        # Missing/rejected status or an error cannot certify a rebuild.
+                        vector_rebuild_success = (
+                            vector_rebuild_status in ("rebuilt", "not_applicable")
+                            and vector_metrics.get("vector_rebuild_success") is True
+                            and vector_error is None
+                        )
+                        if not vector_rebuild_success and vector_rebuild_status in ("rebuilt", "not_applicable"):
+                            vector_rebuild_status = "failed"
+                        if vector_rebuild_status == "failed" and vector_error is None:
+                            vector_error = "Vector rebuild not confirmed"
                     else:
                         vector_error = "Unknown vector memory implementation; cannot reconcile safely"
                         vector_rebuild_status = "failed"

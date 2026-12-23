@@ -303,3 +303,96 @@ def test_unrecognized_metric_diagnostics_are_not_forwarded(recovery, monkeypatch
         result = MemoryCleanup(memory)._reconcile_vector(v, memory.memory_log)
         assert not result["vector_rebuild_success"]
     clean(caplog, capsys, None, result, v.last_rebuild_reason, v.last_rebuild_error)
+
+
+def _cleanup_pair(recovery):
+    """Create an old removable primary row and a recent retained row."""
+    memory = recovery.memory
+    primary = memory.json_memory
+    primary.memory_log[0]["time"] = (datetime.now() - timedelta(days=100)).isoformat()
+    primary.memory_log[0]["priority"] = 0.1
+    assert primary._save() is True
+    memory.remember(NEW, "fact", 0.9)
+    assert memory.vector_memory._compatible_space()
+    return memory, memory.vector_memory
+
+
+@pytest.mark.parametrize("case", [
+    "invalid", "private_status", "exception_status", "missing_status",
+    "failed_true", "deferred_true", "rebuilt_false", "not_applicable_false",
+    "rebuilt_private_error", "not_applicable_private_error",
+])
+def test_cleanup_rejects_contradictory_diagnostic_success(recovery, monkeypatch, caplog, capsys, case):
+    memory, v = _cleanup_pair(recovery)
+    before = state(v)
+    fault = PrivateFault()
+    metrics = {"vector_rebuild_status": "invalid",
+               "vector_rebuild_success": True, "error": PAYLOAD,
+               "metadata_after": 2, "faiss_after": 2}
+    if case == "private_status":
+        metrics["vector_rebuild_status"] = PAYLOAD
+    elif case == "exception_status":
+        metrics["vector_rebuild_status"] = fault
+    elif case == "missing_status":
+        del metrics["vector_rebuild_status"]
+        metrics["error"] = None
+    elif case in ("failed_true", "deferred_true"):
+        metrics["vector_rebuild_status"] = case.removesuffix("_true")
+    elif case in ("rebuilt_false", "not_applicable_false"):
+        metrics.update(vector_rebuild_status=case.removesuffix("_false"),
+                       vector_rebuild_success=False, error=None)
+    elif case.endswith("_private_error"):
+        metrics["vector_rebuild_status"] = case.removesuffix("_private_error")
+
+    monkeypatch.setattr(v, "_reconcile_with_memories", lambda *a: metrics)
+    result = memory.consolidate(max_memories=1, keep_recent_days=30)
+    assert result["persisted"] and result["removed"] == 1
+    assert result["metadata_before"] == result["metadata_after"] == 2
+    assert result["faiss_before"] == result["faiss_after"] == 2
+    assert state(v) == before
+    assert recovery.reopen().memory_log == memory.memory_log
+    assert memory.memory_log[0]["thought"] == NEW
+    expected = "deferred" if case == "deferred_true" else "failed"
+    assert result["vector_rebuild_status"] == expected
+    assert result["vector_rebuild_success"] is False
+    assert result["error"]
+    assert v.degraded
+    assert v.rebuild_pending is (expected == "deferred")
+    assert v._generation_verified  # Original bytes were not republished.
+    assert not memory.get_memory_state()["vector_count_authoritative"]
+    assert memory.search_memories(NEW)[0]["search_method"] == "keyword"
+    clean(caplog, capsys, fault, result, v.last_rebuild_reason, v.last_rebuild_error)
+
+
+@pytest.mark.parametrize("mode", ["rebuilt", "not_applicable", "deferred"])
+def test_cleanup_legitimate_diagnostic_outcomes(recovery, monkeypatch, caplog, capsys, mode):
+    memory, v = _cleanup_pair(recovery)
+    before = state(v)
+    with monkeypatch.context() as patch:
+        if mode == "not_applicable":
+            patch.setattr(mv, "FAISS_AVAILABLE", False)
+        elif mode == "deferred":
+            patch.setattr(mv, "VECTOR_REBUILD_SAFE_MAX", 0)
+        result = memory.consolidate(max_memories=1, keep_recent_days=30)
+    assert result["persisted"] and result["removed"] == 1
+    assert result["vector_rebuild_status"] == mode
+    assert result["vector_rebuild_success"] is (mode != "deferred")
+    assert recovery.reopen().memory_log == memory.memory_log
+    if mode == "rebuilt":
+        assert result["error"] is None
+        assert result["metadata_before"] == result["faiss_before"] == 2
+        assert result["metadata_after"] == result["faiss_after"] == 1
+        assert v._compatible_space() and not v.degraded and not v.rebuild_pending
+        reopened = recovery.reopen()
+        assert reopened.vector_memory._compatible_space()
+        assert reopened.semantic_search(NEW)[0]["thought"] == NEW
+    else:
+        assert state(v) == before
+        assert result["metadata_before"] == result["metadata_after"] == 2
+        assert result["faiss_before"] == result["faiss_after"] == 2
+        if mode == "deferred":
+            assert v.degraded and v.rebuild_pending
+            assert result["error"] == "kept set exceeded safe rebuild threshold (1>0); rebuild deferred"
+        else:
+            assert result["error"] is None and not v.degraded and not v.rebuild_pending
+    clean(caplog, capsys, None, result, v.last_rebuild_reason, v.last_rebuild_error)

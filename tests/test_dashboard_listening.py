@@ -1,188 +1,226 @@
-"""
-Tests for dashboard server listening and port fallback.
-
-Tests:
-1. Server starts and port is listening before browser open
-2. Port fallback works when 5000 is occupied
-3. Server error propagation works
-"""
-
-import pytest
+"""Dashboard port selection, attempt-bound readiness and worker error capture."""
+from contextlib import contextmanager
 import socket
 import threading
-import time
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock
 
-# Add project root to path
-import sys
-from pathlib import Path
-project_root = Path(__file__).parent.parent
-sys.path.insert(0, str(project_root))
-sys.path.insert(0, str(project_root / "project_guardian"))
+import pytest
+
+from test_control_panel_restricted_runtime import _memory, _panel
+from test_dashboard_readiness_lifecycle import _stall, _finish
+from project_guardian import ui_control_panel as ui
+
+
+MARKER = "X-Elysia-Dashboard-Attempt"
+PROBE = {"X-Elysia-Readiness-Probe": "1", "Connection": "close"}
+
+
+def _assert_inactive(panel):
+    assert panel._server_thread is None or not panel._server_thread.is_alive()
+    assert not panel.running
+    assert not panel.is_ready()
+    assert not panel._server_ready.is_set()
+    assert panel._server_attempt is None
+    assert not ui._dashboard_started and ui._dashboard_owner is None
+
+
+@pytest.fixture
+def listening_panel(tmp_path, monkeypatch):
+    # Do not hide a leak from a preceding test by resetting a live guard.
+    assert not ui._dashboard_started and ui._dashboard_owner is None
+    assert not any(t.name == "UIControlPanel-Server" for t in threading.enumerate())
+    ui.reset_dashboard_guard()
+    panel = _panel(_memory(tmp_path / "memory.json"))
+
+    class RefusedConnection:
+        def __init__(self, host, port, timeout):
+            assert host == "127.0.0.1" and port == panel.port
+            assert 0 < timeout <= 0.5
+
+        def request(self, method, path, headers):
+            assert method == "GET" and path == "/api/ping" and headers == PROBE
+            raise ConnectionRefusedError("synthetic unavailable listener")
+
+        def close(self):
+            pass
+
+    # Never contact a real HTTP listener, including during an error race.
+    monkeypatch.setattr(ui.http.client, "HTTPConnection", RefusedConnection)
+    try:
+        yield panel
+    finally:
+        thread = panel._server_thread
+        if thread is not None:
+            thread.join(5)
+        _assert_inactive(panel)
+        assert not any(t.name == "UIControlPanel-Server" for t in threading.enumerate())
+        ui.reset_dashboard_guard()
+
+
+@pytest.fixture
+def occupied_port():
+    # Ask the OS for an isolated loopback port; don't assume 5000 or a
+    # particular high port is free on an operator's machine.
+    for _ in range(10):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            if port > 65526:
+                continue  # Reserve room for the ten-port fallback range.
+            listener.listen(1)
+            yield port
+            return
+    pytest.fail("could not reserve a loopback port with room for fallback")
+
+
+@contextmanager
+def _held_server(panel, monkeypatch):
+    entered, release, calls = _stall(panel, monkeypatch)
+    try:
+        yield entered, release, calls
+    finally:
+        _finish(panel, release)
+
+
+def _probe_transport(panel, monkeypatch, entered, release, *, wrong_first=False):
+    """Only substitute HTTP transport; positive proof comes from the real ping."""
+    observed = []
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            assert host == "127.0.0.1" and port == panel._actual_port == panel.port
+            assert 0 < timeout <= 0.5
+
+        def request(self, method, path, headers):
+            assert method == "GET" and path == "/api/ping" and headers == PROBE
+            assert entered.wait(5) and not release.is_set()
+            attempt = panel._server_attempt
+            assert attempt and ui._dashboard_owner == attempt and panel.running
+            # Every probe before the verified response must see unready state.
+            assert not panel._server_ready.is_set()
+            client = panel.app.test_client()
+            assert client.get(path).headers.get(MARKER) is None
+            self.result = client.get(path, headers=headers)
+            assert self.result.status_code == 200
+            assert self.result.headers.get(MARKER) == attempt
+            self.marker = ("unrelated-listener" if wrong_first and not observed
+                           else self.result.headers[MARKER])
+            observed.append((attempt, self.marker))
+
+        def getresponse(self):
+            self.status = self.result.status_code
+            return self
+
+        def getheader(self, name):
+            assert name == MARKER
+            return self.marker
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(ui.http.client, "HTTPConnection", Connection)
+    return observed
+
+
+def _start_and_join(panel, monkeypatch):
+    """Port tests exercise real start selection, not fabricated readiness."""
+    run = Mock()
+    monkeypatch.setattr(panel.socketio, "run", run)
+    panel.start(debug=False, source="test")
+    panel._server_thread.join(5)
+    run.assert_called_once_with(panel.app, host=panel.host, port=panel.port,
+                                debug=False, use_reloader=False,
+                                allow_unsafe_werkzeug=True)
+    assert panel._server_error is None
+    _assert_inactive(panel)
 
 
 class TestDashboardListening:
-    """Test dashboard server listening behavior."""
-    
-    def test_port_fallback_when_5000_occupied(self):
-        """Test that port fallback works when port 5000 is occupied."""
-        from project_guardian.ui_control_panel import UIControlPanel
-        
-        # Create a socket to occupy port 5000
-        occupied_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            occupied_socket.bind(('127.0.0.1', 5000))
-            occupied_socket.listen(1)
-            
-            # Create UI panel (mock orchestrator)
-            mock_orchestrator = Mock()
-            ui_panel = UIControlPanel(orchestrator=mock_orchestrator, host='127.0.0.1', port=5000)
-            
-            # Mock socketio.run to avoid actually starting server
-            with patch.object(ui_panel, 'socketio') as mock_socketio:
-                mock_socketio.run = Mock()
-                
-                # Mock _wait_for_server_ready to return True (simulate success)
-                with patch.object(ui_panel, '_wait_for_server_ready', return_value=True):
-                    # Start should find alternative port
-                    ui_panel.start(debug=False, source="test")
-                    
-                    # Verify port was changed
-                    assert ui_panel.port != 5000, "Port should have been changed from 5000"
-                    assert ui_panel.port >= 5001, "Port should be >= 5001"
-                    assert ui_panel._actual_port == ui_panel.port, "Actual port should match"
-                    
-        finally:
-            occupied_socket.close()
-    
-    def test_server_ready_before_browser_open(self):
-        """Test that server is listening before browser open is called."""
-        from project_guardian.ui_control_panel import UIControlPanel
-        
-        mock_orchestrator = Mock()
-        ui_panel = UIControlPanel(orchestrator=mock_orchestrator, host='127.0.0.1', port=5000)
-        
-        # Mock socketio.run
-        with patch.object(ui_panel, 'socketio') as mock_socketio:
-            mock_socketio.run = Mock()
-            
-            # Mock _wait_for_server_ready to simulate server becoming ready
-            ready_called = []
-            def mock_wait(timeout):
-                ready_called.append(time.time())
-                return True
-            
-            with patch.object(ui_panel, '_wait_for_server_ready', side_effect=mock_wait):
-                # Mock _check_port_available to return True (port available)
-                with patch.object(ui_panel, '_check_port_available', return_value=True):
-                    ui_panel.start(debug=False, source="test")
-                    
-                    # Verify _wait_for_server_ready was called
-                    assert len(ready_called) > 0, "_wait_for_server_ready should have been called"
-                    
-                    # Verify _server_ready event is set
-                    assert ui_panel._server_ready.is_set(), "Server ready event should be set"
-    
-    def test_server_error_propagation(self):
-        """Test that server errors are properly captured and propagated."""
-        from project_guardian.ui_control_panel import UIControlPanel
-        
-        mock_orchestrator = Mock()
-        ui_panel = UIControlPanel(orchestrator=mock_orchestrator, host='127.0.0.1', port=5000)
-        
-        # Mock socketio.run to raise an error
-        error_msg = "Port already in use"
-        def mock_run(*args, **kwargs):
-            raise OSError(error_msg)
-        
-        with patch.object(ui_panel, 'socketio') as mock_socketio:
-            mock_socketio.run = mock_run
-            
-            # Mock _check_port_available to return True
-            with patch.object(ui_panel, '_check_port_available', return_value=True):
-                # Mock _wait_for_server_ready to return False (server didn't start)
-                with patch.object(ui_panel, '_wait_for_server_ready', return_value=False):
-                    # Start should raise RuntimeError with server error
-                    with pytest.raises(RuntimeError) as exc_info:
-                        ui_panel.start(debug=False, source="test")
-                    
-                    # Give thread time to set error
-                    time.sleep(0.5)
-                    
-                    # Verify error was captured
-                    assert ui_panel._server_error is not None, "Server error should be set"
-                    assert error_msg in ui_panel._server_error or "already in use" in ui_panel._server_error.lower()
-    
-    def test_actual_port_stored_correctly(self):
-        """Test that _actual_port is stored correctly."""
-        from project_guardian.ui_control_panel import UIControlPanel
-        
-        mock_orchestrator = Mock()
-        ui_panel = UIControlPanel(orchestrator=mock_orchestrator, host='127.0.0.1', port=5000)
-        
-        # Mock socketio.run
-        with patch.object(ui_panel, 'socketio') as mock_socketio:
-            mock_socketio.run = Mock()
-            
-            # Mock _check_port_available to return True
-            with patch.object(ui_panel, '_check_port_available', return_value=True):
-                # Mock _wait_for_server_ready to return True
-                with patch.object(ui_panel, '_wait_for_server_ready', return_value=True):
-                    ui_panel.start(debug=False, source="test")
-                    
-                    # Verify _actual_port is set
-                    assert ui_panel._actual_port is not None, "_actual_port should be set"
-                    assert ui_panel._actual_port == ui_panel.port, "_actual_port should match port"
-    
-    def test_port_availability_check(self):
-        """Test that _check_port_available works correctly."""
-        from project_guardian.ui_control_panel import UIControlPanel
-        
-        mock_orchestrator = Mock()
-        ui_panel = UIControlPanel(orchestrator=mock_orchestrator, host='127.0.0.1', port=5000)
-        
-        # Test with available port (should return True)
-        # Use a high port that's unlikely to be in use
-        available = ui_panel._check_port_available('127.0.0.1', 65530)
-        assert available == True, "Available port should return True"
-        
-        # Test with occupied port
-        occupied_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            occupied_socket.bind(('127.0.0.1', 5000))
-            occupied_socket.listen(1)
-            
-            # Small delay to ensure socket is bound
-            time.sleep(0.1)
-            
-            available = ui_panel._check_port_available('127.0.0.1', 5000)
-            assert available == False, "Occupied port should return False"
-        finally:
-            occupied_socket.close()
-    
-    def test_find_available_port(self):
-        """Test that _find_available_port finds an available port."""
-        from project_guardian.ui_control_panel import UIControlPanel
-        
-        mock_orchestrator = Mock()
-        ui_panel = UIControlPanel(orchestrator=mock_orchestrator, host='127.0.0.1', port=5000)
-        
-        # Occupy port 5000
-        occupied_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            occupied_socket.bind(('127.0.0.1', 5000))
-            occupied_socket.listen(1)
-            time.sleep(0.1)
-            
-            # Find available port
-            available_port = ui_panel._find_available_port(5000, max_attempts=10)
-            
-            # Verify it's different from 5000 and available
-            assert available_port != 5000, "Should find different port"
-            assert available_port >= 5001, "Should be >= 5001"
-            assert ui_panel._check_port_available('127.0.0.1', available_port), "Found port should be available"
-        finally:
-            occupied_socket.close()
+    def test_port_fallback_when_requested_port_occupied(self, listening_panel,
+                                                       occupied_port, monkeypatch):
+        panel = listening_panel
+        panel.port = occupied_port
+        _start_and_join(panel, monkeypatch)
+        assert panel.port != occupied_port
+        assert occupied_port + 1 <= panel.port <= occupied_port + 9
+        assert panel._actual_port == panel.port
+        assert panel._check_port_available(panel.host, panel.port)
+
+    def test_server_ready_only_after_verified_current_attempt(self, listening_panel,
+                                                             monkeypatch):
+        panel = listening_panel
+        monkeypatch.setattr(panel, "_check_port_available", lambda *_: True)
+        with _held_server(panel, monkeypatch) as (entered, release, calls):
+            observed = _probe_transport(panel, monkeypatch, entered, release,
+                                        wrong_first=True)
+            panel.start(debug=False, source="test")
+            attempt = panel._server_attempt
+            assert attempt and ui._dashboard_owner == attempt and ui._dashboard_started
+            assert entered.is_set() and len(calls) == 1
+            assert panel._server_thread.is_alive() and panel.running
+            # A mismatched marker must cause another probe, not readiness.
+            assert observed == [(attempt, "unrelated-listener"), (attempt, attempt)]
+            assert panel.is_ready() and panel._server_ready.is_set()
+            assert panel._server_error is None
+        _assert_inactive(panel)
+        assert panel._server_error is None
+
+    def test_server_error_captured_and_retry(self, listening_panel, monkeypatch):
+        panel = listening_panel
+        monkeypatch.setattr(panel, "_check_port_available", lambda *_: True)
+        failed_attempts = []
+
+        def fail(*args, **kwargs):
+            failed_attempts.append(panel._server_attempt)
+            raise OSError("Port already in use")
+
+        monkeypatch.setattr(panel.socketio, "run", fail)
+        # Worker errors are captured asynchronously, not raised from start().
+        panel.start(debug=False, source="test")
+        failed_thread = panel._server_thread
+        failed_thread.join(5)
+        assert len(failed_attempts) == 1 and failed_attempts[0]
+        assert panel._server_error == "Port already in use"
+        _assert_inactive(panel)
+
+        with _held_server(panel, monkeypatch) as (entered, release, calls):
+            observed = _probe_transport(panel, monkeypatch, entered, release)
+            panel.start(debug=False, source="test_retry")
+            attempt = panel._server_attempt
+            assert attempt and attempt != failed_attempts[0]
+            assert ui._dashboard_started and ui._dashboard_owner == attempt
+            assert panel._server_thread is not failed_thread and panel._server_thread.is_alive()
+            assert entered.is_set() and len(calls) == 1
+            assert observed == [(attempt, attempt)]
+            assert panel.running and panel.is_ready() and panel._server_ready.is_set()
+            assert panel._server_error is None
+        _assert_inactive(panel)
+        assert panel._server_error is None
+
+    def test_actual_port_stored_correctly(self, listening_panel, monkeypatch):
+        panel = listening_panel
+        monkeypatch.setattr(panel, "_check_port_available", lambda *_: True)
+        _start_and_join(panel, monkeypatch)
+        assert panel._actual_port is not None
+        assert panel._actual_port == panel.port == 5000
+
+    def test_port_availability_check(self, listening_panel):
+        panel = listening_panel
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+            listener.listen(1)
+            assert panel._check_port_available("127.0.0.1", port) is False
+        # The same OS-selected port is no longer listening after close.
+        assert panel._check_port_available("127.0.0.1", port) is True
+
+    def test_find_available_port(self, listening_panel, occupied_port):
+        panel = listening_panel
+        assert panel._check_port_available(panel.host, occupied_port) is False
+        available = panel._find_available_port(occupied_port, max_attempts=10)
+        assert available != occupied_port
+        assert occupied_port + 1 <= available <= occupied_port + 9
+        assert panel._check_port_available(panel.host, available) is True
 
 
 if __name__ == "__main__":

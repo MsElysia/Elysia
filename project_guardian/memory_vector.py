@@ -34,6 +34,30 @@ VECTOR_REBUILD_SAFE_MAX = 250
 LOCAL_EMBEDDING_SPACE = "sentence-transformers/all-MiniLM-L6-v2:exact-dimension:v1"
 
 
+_VECTOR_PERSIST_ERROR = "Vector generation publication failed"
+_VECTOR_EMBEDDING_ERROR = "Required local embedding unavailable or invalid"
+
+
+def _vector_rebuild_diagnostics(metrics, kept_count, safe_max, *, default_status):
+    """Expose only the fixed rebuild outcomes and trusted numeric threshold.
+
+    Do not format or propagate arbitrary backend error details. The explicit
+    record_rebuild_outcome API remains available for caller-owned metadata.
+    """
+    status = metrics.get("vector_rebuild_status", default_status)
+    if type(status) is not str or status not in ("rebuilt", "failed", "deferred", "not_applicable"):
+        status = "failed"
+    error = metrics.get("error")
+    if error is None or (type(error) is str and not error):
+        return status, None
+    deferred = (
+        f"kept set exceeded safe rebuild threshold ({kept_count}>{safe_max}); rebuild deferred"
+    )
+    if type(error) is str and error in (_VECTOR_PERSIST_ERROR, _VECTOR_EMBEDDING_ERROR, deferred):
+        return status, error
+    return status, "Vector rebuild error details unavailable"
+
+
 def _decode_vector_json(text):
     """A generation hash binds bytes, not an ambiguous JSON interpretation."""
     def unique_object(pairs):
@@ -248,7 +272,7 @@ class VectorMemory:
                         "metadata_before": metadata_before, "metadata_after": metadata_before,
                         "faiss_before": faiss_before, "faiss_after": faiss_before,
                         "vector_rebuild_status": "failed", "vector_rebuild_success": False,
-                        "error": "Required local embedding unavailable or invalid",
+                        "error": _VECTOR_EMBEDDING_ERROR,
                     }
 
             try:
@@ -274,12 +298,11 @@ class VectorMemory:
                     "vector_rebuild_success": True,
                     "error": None,
                 }
-            except Exception as e:
+            except Exception:
                 self.degraded = True
                 self.rebuild_pending = True
 
-                err_msg = str(e)[:200] if str(e) else "unknown"
-                self._set_rebuild_status("failed", "persist failed", err_msg)
+                self._set_rebuild_status("failed", "persist failed", _VECTOR_PERSIST_ERROR)
                 return {
                     "metadata_before": metadata_before,
                     "metadata_after": metadata_before,
@@ -287,7 +310,7 @@ class VectorMemory:
                     "faiss_after": faiss_before,
                     "vector_rebuild_status": "failed",
                     "vector_rebuild_success": False,
-                    "error": str(e),
+                    "error": _VECTOR_PERSIST_ERROR,
                 }
 
     def rebuild_from_memories(
@@ -307,15 +330,16 @@ class VectorMemory:
         if FAISS_AVAILABLE and os.path.exists(self.index_path):
             try:
                 index = faiss.read_index(self.index_path)
-                logger.info(f"Loaded existing FAISS index from {self.index_path}")
+                logger.info("Loaded existing FAISS index")
                 return index
-            except Exception as e:
+            except Exception:
                 # Loading is not authorization to move or replace persisted data.
-                logger.warning("Failed to load FAISS index; preserving original: %s", e)
+                logger.warning("Failed to load FAISS index; preserving original")
                 self._pair_decode_failed = True
                 self.degraded = True
                 self.rebuild_pending = True
-                self._set_rebuild_status("failed", "faiss_index_corrupt_or_unreadable", str(e))
+                self._set_rebuild_status("failed", "faiss_index_corrupt_or_unreadable",
+                                         "FAISS index load failed; original preserved")
                 
         # Create new index
         if FAISS_AVAILABLE:
@@ -332,14 +356,15 @@ class VectorMemory:
                 with open(self.metadata_path, 'r', encoding='utf-8') as f:
                     self.metadata = _decode_vector_metadata(f.read())
                 logger.info(f"Loaded {len(self.metadata)} metadata entries")
-            except Exception as e:
+            except Exception:
                 # Preserve the exact original bytes and fence the derived store.
-                logger.warning("Failed to load metadata; preserving original: %s", e)
+                logger.warning("Failed to load metadata; preserving original")
                 self._pair_decode_failed = True
                 self.metadata = []
                 self.degraded = True
                 self.rebuild_pending = True
-                self._set_rebuild_status("failed", "metadata_corrupt_or_unreadable", str(e))
+                self._set_rebuild_status("failed", "metadata_corrupt_or_unreadable",
+                                         "Vector metadata load failed; original preserved")
         else:
             self.metadata = []
 
@@ -403,8 +428,8 @@ class VectorMemory:
                     except Exception:
                         pass
                     return
-                except Exception as e:
-                    logger.error("Failed to save metadata (attempt %s): %s", attempt + 1, e)
+                except Exception:
+                    logger.error("Failed to save metadata (attempt %s)", attempt + 1)
                     _time.sleep(0.05 * (attempt + 1))
 
     def _save_index(self):
@@ -412,9 +437,9 @@ class VectorMemory:
         if FAISS_AVAILABLE and self.index is not None:
             try:
                 self._atomic_write_faiss(self.index_path, self.index)
-                logger.debug(f"Saved FAISS index to {self.index_path}")
-            except Exception as e:
-                logger.error(f"Failed to save FAISS index: {e}")
+                logger.debug("Saved FAISS index")
+            except Exception:
+                logger.error("Failed to save FAISS index")
 
     @staticmethod
     def _file_sha256(path: str) -> str:
@@ -748,12 +773,12 @@ class VectorMemory:
                 # Save (atomic writes to reduce startup corruption risk)
                 self._persist_vector_state()
             
-                logger.debug(f"Added memory {memory_id} to vector store")
+                logger.debug("Added memory to vector store")
                 return memory_id
             
-            except Exception as e:
+            except Exception:
                 self._generation_failed()
-                logger.error(f"Failed to add memory to index: {e}")
+                logger.error("Failed to add memory to index")
                 return None
             
     def search(
@@ -834,8 +859,8 @@ class VectorMemory:
             
                 return results
             
-            except Exception as e:
-                logger.error(f"Vector search failed: {e}")
+            except Exception:
+                logger.error("Vector search failed")
                 return []
             
     def get_by_id(self, memory_id: int) -> Optional[Dict[str, Any]]:
@@ -998,10 +1023,10 @@ class EnhancedMemoryCore:
                 else:
                     # A usable model and index do not certify a current primary match.
                     st["vector_recall_status"] = "query_verification_required"
-        except Exception as exc:
+        except Exception:
             st.update(vector_memory_count=None, vector_count_authoritative=False,
                       vector_recall_status="unavailable")
-            logger.warning("Optional vector status unavailable: %s", type(exc).__name__)
+            logger.warning("Optional vector status unavailable")
         return st
 
     def consolidate(
@@ -1054,10 +1079,10 @@ class EnhancedMemoryCore:
                     metadata=receipt["metadata"],
                     primary_time=receipt["time"]
                 )
-            except Exception as exc:
+            except Exception:
                 # The authoritative primary already committed; do not turn an
                 # optional vector failure into a failed primary write.
-                logger.warning("Memory committed; optional vector add failed: %s", type(exc).__name__)
+                logger.warning("Memory committed; optional vector add failed")
 
     def _keyword_recall(self, query: str, limit: int, category: Optional[str] = None) -> List[Dict[str, Any]]:
         """Use only current authoritative JSON and filter before limiting."""
@@ -1124,8 +1149,8 @@ class EnhancedMemoryCore:
                                 normalized.append(result)
                             else:
                                 return normalized[:limit]
-            except Exception as exc:
-                logger.warning("Optional vector recall unavailable: %s", type(exc).__name__)
+            except Exception:
+                logger.warning("Optional vector recall unavailable")
         return [dict(row, search_method="keyword") for row in self._keyword_recall(query, limit, category)]
 
     def search_memories(
@@ -1169,8 +1194,8 @@ class EnhancedMemoryCore:
                         json_stats["vector_" + key] = value
                     else:
                         json_stats.setdefault(key, value)
-            except Exception as exc:
-                logger.warning("Optional vector statistics unavailable: %s", type(exc).__name__)
+            except Exception:
+                logger.warning("Optional vector statistics unavailable")
         json_stats.update(self.get_memory_state(load_if_needed=False))
         if not json_stats["vector_count_authoritative"]:
             json_stats["vector_total_memories"] = None

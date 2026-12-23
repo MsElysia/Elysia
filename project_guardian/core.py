@@ -7688,7 +7688,8 @@ class GuardianCore:
         """Bounded automatic recovery; never infer empty or migrate unverified history."""
         from copy import deepcopy
         from .memory import MemoryCore
-        from .memory_vector import VectorMemory, VECTOR_REBUILD_SAFE_MAX
+        from .memory_vector import (VectorMemory, VECTOR_REBUILD_SAFE_MAX,
+                                    _vector_rebuild_diagnostics)
         from .startup_runtime_guard import (
             startup_memory_thin_mode_active, defer_sentence_transformers_for_embed,
         )
@@ -7755,14 +7756,15 @@ class GuardianCore:
                             and not vm.degraded and not vm.rebuild_pending):
                         result.update(success=True, reason="rebuilt")
                     else:
-                        result.update(reason=metrics.get("vector_rebuild_status") or "failed",
-                                      error=metrics.get("error") or "rebuild not confirmed")
+                        reason, error = _vector_rebuild_diagnostics(
+                            metrics, len(kept), VECTOR_REBUILD_SAFE_MAX, default_status="failed")
+                        result.update(reason=reason, error=error or "rebuild not confirmed")
                         if result["reason"] == "rebuilt":
                             result["reason"] = "rebuild not confirmed"
                         vm.record_rebuild_outcome("failed", result["reason"], result["error"])
-        except Exception as exc:
-            result.update(reason="exception", error=str(exc).strip()[:300])
-            vm.record_rebuild_outcome("failed", "exception", str(exc)[:200])
+        except Exception:
+            result.update(reason="exception", error="Vector rebuild recovery failed")
+            vm.record_rebuild_outcome("failed", "exception", result["error"])
         return result
 
     def _check_and_cleanup_memory(self) -> None:

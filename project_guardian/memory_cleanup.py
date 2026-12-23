@@ -264,7 +264,7 @@ class MemoryCleanup:
             vector_rebuild_status = "deferred"
             vector_rebuild_success = False
             try:
-                from .memory_vector import VECTOR_REBUILD_SAFE_MAX
+                from .memory_vector import VECTOR_REBUILD_SAFE_MAX, _vector_rebuild_diagnostics
                 # Before metrics
                 try:
                     metadata_before = len(getattr(vector_mem, "metadata", []) or [])
@@ -283,9 +283,9 @@ class MemoryCleanup:
                         vector_metrics = vector_mem._reconcile_with_memories(memories_to_keep, VECTOR_REBUILD_SAFE_MAX)
                         metadata_after = vector_metrics.get("metadata_after", metadata_before)
                         faiss_after = vector_metrics.get("faiss_after", faiss_before)
-                        vector_rebuild_status = vector_metrics.get("vector_rebuild_status", "rebuilt")
+                        vector_rebuild_status, vector_error = _vector_rebuild_diagnostics(
+                            vector_metrics, kept_count, VECTOR_REBUILD_SAFE_MAX, default_status="rebuilt")
                         vector_rebuild_success = vector_metrics.get("vector_rebuild_success") is True
-                        vector_error = vector_metrics.get("error")
                     else:
                         vector_error = "Unknown vector memory implementation; cannot reconcile safely"
                         vector_rebuild_status = "failed"
@@ -316,9 +316,9 @@ class MemoryCleanup:
                         vector_mem.record_rebuild_outcome(
                             "skipped", f"kept set exceeded safe threshold ({kept_count}>{VECTOR_REBUILD_SAFE_MAX})", None
                         )
-            except Exception as e:
+            except Exception:
                 # Vector reconciliation failed; mark degraded but keep JSON cleanup
-                vector_error = str(e)
+                vector_error = "Vector cleanup reconciliation failed"
                 vector_rebuild_status = "failed"
                 vector_rebuild_success = False
                 metadata_after = metadata_before
@@ -330,7 +330,7 @@ class MemoryCleanup:
                     pass
                 try:
                     if hasattr(vector_mem, "record_rebuild_outcome"):
-                        vector_mem.record_rebuild_outcome("failed", "exception", str(e)[:200])
+                        vector_mem.record_rebuild_outcome("failed", "exception", vector_error)
                 except Exception:
                     pass
 

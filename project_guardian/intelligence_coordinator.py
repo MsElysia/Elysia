@@ -17,7 +17,7 @@ _INVALID = "Local review returned an invalid response. No answer was accepted."
 
 
 def _check_phrase_coverage(rows, selected):
-    """Agreement on a subset cannot resolve a shared approved phrase."""
+    """Agreement on a subset cannot resolve shared phrase or label coverage."""
     included, omitted = set(), set()
     chosen_ids = {rows[i - 1]["source_id"] for i in selected}
     for index, row in enumerate(rows, 1):
@@ -27,7 +27,7 @@ def _check_phrase_coverage(rows, selected):
     if included & omitted or any(
             peer not in chosen_ids for i in selected for peer in rows[i - 1].get("review_peer_ids", ())):
         raise chat.ChatBoundaryError(
-            "Other saved facts match the same approved phrase. "
+            "Other saved facts match the same approved phrase or exact question-matched label. "
             "Specify a project or review the matching facts together.")
 
 

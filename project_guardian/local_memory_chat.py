@@ -78,7 +78,7 @@ _PUBLIC_CHAT_FAILURES = frozenset({
     'Nonzero values must be at least 0.000000000001 in magnitude.',
     'Only numbers, parentheses and + - * / are allowed.',
     'Operator constraints must be non-empty strings.',
-    'Other saved facts match the same approved phrase. Specify a project or review the matching facts together.',
+    'Other saved facts match the same approved phrase or exact question-matched label. Specify a project or review the matching facts together.',
     'Provide at most 12 operator constraints as a list.',
     'Saved facts no longer support this selection. Review the matching facts together.',
     'Second local model unavailable. Configure a distinct reviewer.',
@@ -659,13 +659,19 @@ def _approved_phrase_matches(question, link):
         if f" {phrase} " in f" {query} ":
             yield phrase, None
 
+    alias = _attribute_of_subject(question, link.get("project_id"))
+    if alias in link["aliases"]:
+        yield alias, "attribute_of_subject"
+
+
+def _attribute_of_subject(question, project=None):
+    """Rotate one complete attribute/subject pair; do not drop qualifiers."""
     # Keep punctuation, qualifiers and project cues from silently disappearing.
     # One 'of' separates two contiguous spans. Preserve order within each.
     text = question.strip().lower().removesuffix("?").strip()
     if not re.fullmatch(r"[a-z0-9 ]+", text):
-        return
+        return None
     text = " ".join(text.split())
-    project = link.get("project_id")
     if project:
         text = text.removesuffix(" for project " + project.replace("_", " "))
     for prefix in ("what is ", "what are ", "tell me ", "which "):
@@ -676,9 +682,10 @@ def _approved_phrase_matches(question, link):
     attribute = attribute.removeprefix("the ")
     subject = subject.removeprefix("the ")
     alias = f"{subject} {attribute}"
-    if (sep and attribute and subject and alias in link["aliases"]
+    if (sep and attribute and subject
             and not {"of", "or", "and", "not", "no", "for", "project"} & set(alias.split())):
-        yield alias, "attribute_of_subject"
+        return alias
+    return None
 
 
 def _verified_fact_rows(adapter: Any) -> list:
@@ -791,12 +798,63 @@ def build_context_from_adapter(
     return bundle
 
 
-def _bind_review_peers(ranked, review_phrases, cited_ids, tagged_ids):
+def _leading_fact_label(statement):
+    """Return the existing full leading assignment label and a nonempty value."""
+    text = " ".join(statement.casefold().split())
+    return re.match(r"^(.+?)(?: is | are | ?[:=] ?)(.+)", text)
+
+
+def _question_label(statement, literal_query, rotated):
+    match = _leading_fact_label(statement)
+    if not match or not any(char.isalnum() for char in match.group(2)):
+        return None
+    label = match.group(1).removeprefix("the ")
+    # As for approved phrases, require a whole label and at least two
+    # distinct content words. No token-overlap or fuzzy label matching.
+    if (re.fullmatch(r"[a-z0-9]+(?: [a-z0-9]+)*", label)
+            and len(set(_context_tokens(label))) >= 2
+            and (f" {label} " in literal_query or label in rotated)):
+        return label
+    return None
+
+
+def _label_query(question):
+    return " " + " ".join(re.findall(r"[a-z0-9]+", question.casefold())) + " "
+
+
+def _plain_citation_may_need_coverage(facts, question, cited_ids):
+    """Cheap preflight for unlinked rows; only rank a possible omitted peer.
+
+    The preflight is not evidence admission. Existing ranking must still
+    establish eligibility, including subject filtering and the score threshold.
+    """
+    literal = _label_query(question)
+    rotated = {_attribute_of_subject(question)}
+    cited_labels = {}
+    for row in facts:
+        if row.get("fact_id") in cited_ids:
+            statement = row["statement"]
+            label = _question_label(statement, literal, rotated)
+            if label:
+                cited_labels.setdefault(label, set()).add(statement)
+    if not cited_labels:
+        return False
+    prefixes = tuple(prefix + label for label in cited_labels for prefix in ("", "the "))
+    for row in facts:
+        if row.get("fact_id") not in cited_ids:
+            statement = row["statement"]
+            # The cheap prefix test skips the label regex for unrelated rows.
+            if not " ".join(statement.casefold().split()).startswith(prefixes):
+                continue
+            label = _question_label(statement, literal, rotated)
+            if label in cited_labels and statement not in cited_labels[label]:
+                return True
+    return False
+
+
+def _bind_review_peers(question, ranked, review_phrases, cited_ids, tagged_ids):
     """Bind only already eligible facts. A label never grants recall or citation."""
     facts = {source_id: item for _, document, source_id, _, item, _ in ranked if not document}
-    if cited_ids and not review_phrases and not tagged_ids and cited_ids.issubset(facts):
-        # No matching approvals. The original citations are still eligible.
-        return
     groups = {}
     for source_id, item in facts.items():
         text = item["highlights"][0]["text"]
@@ -810,15 +868,29 @@ def _bind_review_peers(ranked, review_phrases, cited_ids, tagged_ids):
     # A plain saved statement can answer the same question as an approved
     # alias. Require a full leading label and a value, not a passing mention.
     approved = set().union(*groups.values())
+    literal = _label_query(question)
+    rotated_by_scope = {}
     for source_id, item in facts.items():
-        text = " ".join(item["highlights"][0]["text"].casefold().split())
-        match = re.match(r"^(.+?)(?: is | are | ?[:=] ?).", text)
+        statement = item["highlights"][0]["text"]
+        match = _leading_fact_label(statement)
         if not match:
             continue
         label = match.group(1)
         for phrase in (label, label.removeprefix("the ")):
             if phrase in approved and len(set(_context_tokens(phrase))) >= 2:
                 groups[source_id].add(phrase)
+
+        # Plain labels provide coverage only, not an approved alias or a
+        # project association. Use the exact existing scope and a separate
+        # key from approvals; distinct-text deduplication has already run.
+        scope = tuple(item.get("project_ids", ()))
+        if scope not in rotated_by_scope:
+            rotated_by_scope[scope] = {
+                _attribute_of_subject(question, project) for project in scope or (None,)
+            }
+        plain = _question_label(statement, literal, rotated_by_scope[scope])
+        if plain:
+            groups[source_id].add((plain, scope))
 
     if cited_ids:
         # Ordinary chat may have more eligible facts than prompt slots.
@@ -1174,8 +1246,8 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
                        str(item["chunk_id"]), item, tokens))
     # Above the cap, complete review already refuses the entire set.
     # Bind before byte fitting so dispatch and commit compare the same peers.
-    if cited_ids or (review_phrases and 1 < len(ranked) <= EVIDENCE_ITEM_CAP):
-        _bind_review_peers(ranked, review_phrases, cited_ids, tagged_ids)
+    if cited_ids or (require_complete and 1 < len(ranked) <= EVIDENCE_ITEM_CAP):
+        _bind_review_peers(question, ranked, review_phrases, cited_ids, tagged_ids)
     # Decide ambiguity from every eligible, validated, relevant current
     # source BEFORE four-slot/byte-cap selection can hide another project.
     eligible_project_ids = {
@@ -1272,7 +1344,7 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
 
 
 def verify_cited_phrase_coverage(facts, question, evidence, sources):
-    """Recheck approved fact citations against a detached primary snapshot."""
+    """Recheck question-matched fact coverage against a detached primary snapshot."""
     from .restricted_runtime_adapter import SEMANTIC_LINKS_FIELD
     cited = {source["source_id"] for source in sources if _FACT_ID.fullmatch(source["source_id"])}
     tagged = {row["source_id"] for row in evidence
@@ -1281,7 +1353,8 @@ def verify_cited_phrase_coverage(facts, question, evidence, sources):
                       for reason in row.get("recall_reasons", ()))}
     # A plain citation may have a tagged counterpart outside the prompt,
     # including a new approval added while the model was answering.
-    if cited and (tagged or any(row.get(SEMANTIC_LINKS_FIELD) for row in facts)):
+    if cited and (tagged or any(row.get(SEMANTIC_LINKS_FIELD) for row in facts)
+                  or _plain_citation_may_need_coverage(facts, question, cited)):
         _rank_context(question, _context_tokens(question), facts,
                       require_complete=True, cited_ids=cited, tagged_ids=tagged)
 

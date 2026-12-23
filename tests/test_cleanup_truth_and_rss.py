@@ -299,21 +299,17 @@ def test_cleanup_handles_missing_psutil():
         assert len(fake_memory.memory_log) <= 3000
 
 
-def test_force_trim_reduces_to_max():
-    """Test that _force_trim_memory reduces count to exactly max_memories."""
+def test_force_trim_refuses_unsupported_fake():
+    """A list-only fake has no durable commit authority."""
     from project_guardian.monitoring import SystemMonitor
-    
+
     fake_memory = FakeMemoryCore(initial_memories=5000)
-    fake_guardian = Mock()
-    
-    monitor = SystemMonitor(fake_memory, fake_guardian)
-    
-    # Force trim
-    max_memories = 2000
-    monitor._force_trim_memory(fake_memory, max_memories)
-    
-    # Verify exact count
-    assert len(fake_memory.memory_log) == max_memories
+    monitor = SystemMonitor(fake_memory, Mock())
+    original = list(fake_memory.memory_log)
+    receipt = monitor._force_trim_memory(fake_memory, 2000)
+    assert receipt["success"] is False and receipt["attempted"] is False
+    assert receipt["no_op_reason"] == "unsupported_primary"
+    assert fake_memory.memory_log == original
 
 
 def test_cleanup_calls_gc_collect():

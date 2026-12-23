@@ -97,36 +97,24 @@ def test_cleanup_never_increases_count():
             os.unlink(temp_file)
 
 
-def test_force_trim_reduces_to_max():
-    """Test that force_trim reduces memory to exactly max_memories"""
-    import tempfile
-    import os
+def test_force_trim_reduces_to_max(tmp_path):
+    """Confirm the exact recent rows in a valid, reopened durable primary."""
+    import json
     from project_guardian.monitoring import SystemMonitor
     from project_guardian.memory import MemoryCore
-    
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as f:
-        temp_file = f.name
-    
-    try:
-        memory = MemoryCore(filepath=temp_file)
-        memory.memory_log = []
-        guardian = Mock()
-        
-        # Add many memories
-        for i in range(200):
-            memory.remember(f"Test {i}", category="test", priority=0.3)
-        
-        assert len(memory.memory_log) == 200
-        
-        # Create monitor and force trim
-        monitor = SystemMonitor(memory, guardian)
-        monitor._force_trim_memory(memory, max_memories=100)
-        
-        # Should be exactly 100 (most recent)
-        assert len(memory.memory_log) == 100
-    finally:
-        if os.path.exists(temp_file):
-            os.unlink(temp_file)
+
+    path = tmp_path / "primary.json"
+    rows = [{"time": datetime.datetime.now().isoformat(), "thought": f"Synthetic retained row {i}",
+             "category": "test", "priority": 0.9, "metadata": {}}
+            for i in range(200)]
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    memory = MemoryCore(filepath=str(path), enable_vector_search=False)
+    monitor = SystemMonitor(memory, Mock())
+    receipt = monitor._force_trim_memory(memory, max_memories=100)
+    assert receipt["success"] and receipt["persisted"] is True
+    assert receipt["removed"] == 100 and receipt["memory_after"] == 100
+    assert memory.memory_log == rows[-100:]
+    assert MemoryCore(filepath=str(path), enable_vector_search=False).memory_log == rows[-100:]
 
 
 def test_max_memories_cap_enforced():

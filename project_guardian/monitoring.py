@@ -901,10 +901,29 @@ class SystemMonitor:
                 memory_obj = self.memory.json_memory
             
             metrics_before = self._get_cleanup_metrics()
-            memory_count_before = metrics_before["memory_count"]
+            memory_count_before = (metrics_before["memory_count"]
+                                   if metrics_before["memory_count_authoritative"] else None)
             rss_before_mb = metrics_before.get("rss_mb")
             result["memory_before"] = memory_count_before
             result["rss_before_mb"] = rss_before_mb
+            if memory_count_before is None:
+                # Cache/RSS reclamation is still safe without primary authority.
+                # Do not infer zero rows or use the count to select a deletion.
+                result["attempted"] = True
+                try:
+                    result["caches_cleared"] = bool(self._clear_caches(memory_obj))
+                    import gc
+                    gc.collect()
+                    result["gc_ran"] = True
+                    result["rss_after_mb"] = self._get_cleanup_metrics().get("rss_mb")
+                except Exception:
+                    pass
+                result["no_op_reason"] = "primary_count_unavailable"
+                result["error"] = "Primary memory count unavailable"
+                _log_terminal(CLEANUP_OUTCOME_FAILED,
+                              f"[Auto-Cleanup #{cleanup_id}] Primary memory count unavailable",
+                              "warning")
+                return result
             
             consol_thresh = consolidation_threshold if consolidation_threshold is not None else memory_threshold
             
@@ -1195,6 +1214,9 @@ class SystemMonitor:
                     self._pressure_skipped_small_delta_count = 0
             
             if consol_result.get("action") == "error":
+                result.update(action_taken=False, consolidation_persisted=False, removed=0)
+                if isinstance(memory_obj, MemoryCore) and memory_obj.persistence_blocked:
+                    result["memory_after"] = None
                 _log_terminal(
                     CLEANUP_OUTCOME_FAILED,
                     f"[Auto-Cleanup #{cleanup_id}] Failed: reason={reason}, outcome={CLEANUP_OUTCOME_FAILED}, "
@@ -1203,28 +1225,63 @@ class SystemMonitor:
                 )
                 return result
             
-            # Handle count increase (critical) and over-threshold
+            # Track confirmed reductions separately from the optional fallback.
+            prior_commit = consol_result.get("persisted") is True
+            result["consolidation_persisted"] = prior_commit
+            result["removed"] = consol_result.get("removed", 0) if prior_commit else 0
+            if result["action_taken"] and not prior_commit:
+                result.update(action_taken=False, no_op_reason="consolidation_unconfirmed",
+                              error="Primary consolidation not confirmed", memory_after=None)
+                _log_terminal(CLEANUP_OUTCOME_FAILED,
+                              f"[Auto-Cleanup #{cleanup_id}] Primary consolidation not confirmed",
+                              "warning")
+                return result
+            if prior_commit:
+                result["memory_before"] = consol_result.get("original_count", memory_count_before)
+
+            # Handle count increase (critical) and over-threshold. The fallback
+            # owns its locked count/commit receipt, not a post-hoc live count.
             memory_count_after = result["memory_after"]
-            if memory_count_after > memory_count_before:
+            if memory_count_after is not None and memory_count_after > memory_count_before:
                 logger.error(
                     f"[Auto-Cleanup #{cleanup_id}] CRITICAL: Memory count increased during cleanup! "
                     f"BEFORE: {memory_count_before} AFTER: {memory_count_after}"
                 )
-                self._force_trim_memory(memory_obj, memory_threshold)
-                metrics_after = self._get_cleanup_metrics()
-                result["memory_after"] = metrics_after["memory_count"]
-                result["rss_after_mb"] = metrics_after.get("rss_mb")
-            elif memory_count_after is not None and memory_count_after > memory_threshold:
-                self._force_trim_memory(memory_obj, memory_threshold)
-                metrics_after = self._get_cleanup_metrics()
-                result["memory_after"] = metrics_after["memory_count"]
-                result["rss_after_mb"] = metrics_after.get("rss_mb")
-            
+            if memory_count_after is not None and (
+                    memory_count_after > memory_count_before or memory_count_after > memory_threshold):
+                trim = self._force_trim_memory(memory_obj, memory_threshold)
+                result["force_trim"] = trim
+                result["memory_after"] = trim["memory_after"]
+                result["removed"] += trim["removed"]
+                result["action_taken"] = (result["action_taken"] and prior_commit) or trim["action_taken"]
+                try:
+                    result["rss_after_mb"] = self._get_cleanup_metrics().get("rss_mb")
+                except Exception:
+                    result["rss_after_mb"] = None
+                if not trim["success"]:
+                    result["no_op_reason"] = trim["no_op_reason"]
+                    result["error"] = trim["error"]
+                    _log_terminal(
+                        CLEANUP_OUTCOME_FAILED,
+                        f"[Auto-Cleanup #{cleanup_id}] Force trim failed; "
+                        f"earlier consolidation committed={prior_commit}, "
+                        f"confirmed removed={result['removed']}",
+                        "warning",
+                    )
+                    return result
+                if trim["action_taken"]:
+                    result["no_op_reason"] = None
+                    result["error"] = None
+                    if reason == CLEANUP_REASON_SYSTEM_MEMORY_PRESSURE:
+                        self._pressure_no_op_count = 0
+                        self._pressure_skipped_small_delta_count = 0
+                        self._pressure_no_op_cooldown_until = None
+
             # Single terminal log for consolidation path
             if result["action_taken"]:
-                orig = consol_result.get("original_count", memory_count_before)
+                orig = result["memory_before"]
                 final = result["memory_after"]
-                removed = consol_result.get("removed", (orig or 0) - (final or 0))
+                removed = result["removed"]
                 _log_terminal(
                     CLEANUP_OUTCOME_CONSOLIDATED,
                     f"[Auto-Cleanup #{cleanup_id}] Consolidated: reason={reason}, "
@@ -1270,31 +1327,90 @@ class SystemMonitor:
                     "(min_trim_delta prevents thrash when slight refill)"
                 )
     
-    def _force_trim_memory(self, memory_obj, max_memories: int) -> None:
-        """Force trim to max_memories by keeping most recent. Uses load_if_needed then internal trim."""
-        if hasattr(memory_obj, "load_if_needed"):
+    def _force_trim_memory(self, memory_obj, max_memories: int) -> Dict[str, Any]:
+        """Keep the most recent rows only after an authoritative durable commit."""
+        from .memory_cleanup import automatic_consolidation_allowed
+
+        result = {
+            "success": False, "attempted": False, "action_taken": False,
+            "persisted": False, "memory_before": None, "memory_after": None,
+            "removed": 0, "no_op_reason": None, "error": None,
+        }
+
+        def refuse(reason, message):
+            result.update(no_op_reason=reason, error=message)
+            logger.warning("[Auto-Cleanup] %s", message)
+            return result
+
+        if not automatic_consolidation_allowed(self.memory) or type(memory_obj) is not MemoryCore:
+            return refuse("unsupported_primary", "Force trim requires authoritative primary memory")
+        if type(max_memories) is not int or max_memories <= 0:
+            return refuse("invalid_trim_target", "Force trim target invalid")
+
+        try:
+            # Same ordering as MemoryCore writes: load before acquiring the save lock.
             memory_obj.load_if_needed()
-        if not hasattr(memory_obj, 'memory_log'):
-            return
-        current_count = len(memory_obj.memory_log)
-        if current_count <= max_memories:
-            return
-        # Keep only the most recent max_memories (internal trim; load already done)
-        memory_obj.memory_log = memory_obj.memory_log[-max_memories:]
-        
-        # Explicitly delete old references
-        import gc
-        gc.collect()
-        
-        logger.info(f"[Auto-Cleanup] Force trimmed memory: {current_count} -> {len(memory_obj.memory_log)}")
-        
-        # Save if possible
-        if hasattr(memory_obj, '_save'):
-            try:
-                memory_obj._save()
-            except:
-                pass
-        
+            with memory_obj._save_file_lock:
+                if memory_obj.persistence_blocked:
+                    return refuse("primary_count_unavailable", "Primary memory writes are fenced")
+                memory_obj._assert_primary_unchanged()
+                count = memory_obj.get_memory_count()
+                if count is None or count != len(memory_obj.memory_log):
+                    return refuse("primary_count_unavailable", "Primary memory count unavailable")
+                result.update(memory_before=count, memory_after=count)
+                if count <= max_memories:
+                    result.update(success=True, persisted=None, no_op_reason="already_within_target")
+                    return result
+
+                previous = memory_obj.memory_log
+                previous_digest = memory_obj._primary_digest
+                replacement = previous[-max_memories:]
+                result["attempted"] = True
+                committed = False
+                try:
+                    committed = memory_obj._save(replacement_log=replacement) is True
+                except Exception:
+                    pass
+
+                if (not committed or memory_obj.memory_log is not replacement
+                        or memory_obj._primary_digest == previous_digest
+                        or memory_obj.persistence_blocked):
+                    # A failed return is not a rollback promise. Re-observe the
+                    # original generation, or fence an uncertain publication.
+                    if not memory_obj.persistence_blocked:
+                        try:
+                            memory_obj._assert_primary_unchanged()
+                        except Exception:
+                            if not memory_obj.persistence_blocked:
+                                memory_obj.persistence_blocked = True
+                                memory_obj.last_load_error = "Force trim commit unconfirmed; explicit reload required"
+                    if (committed or memory_obj.memory_log is not previous
+                            or memory_obj._primary_digest != previous_digest):
+                        memory_obj.persistence_blocked = True
+                        memory_obj.last_load_error = "Force trim commit unconfirmed; explicit reload required"
+                    if memory_obj.persistence_blocked:
+                        result.update(persisted=None, memory_after=None)
+                        return refuse("force_trim_commit_unconfirmed", "Force trim commit unconfirmed")
+                    return refuse("force_trim_save_failed", "Force trim durable save failed")
+
+                result.update(success=True, action_taken=True, persisted=True,
+                              memory_after=len(replacement), removed=count - len(replacement))
+                del previous
+        except Exception:
+            # Never expose filesystem or backend exception details from this path.
+            result["memory_after"] = None
+            return refuse("primary_count_unavailable", "Force trim primary unavailable")
+
+        # A successful commit cannot be converted into failure by optional GC.
+        try:
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+        logger.info("[Auto-Cleanup] Force trimmed memory: %s -> %s",
+                    result["memory_before"], result["memory_after"])
+        return result
+
     def check_critical_conditions(self) -> List[str]:
         """
         Check for critical system conditions.

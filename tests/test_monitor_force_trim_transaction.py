@@ -417,3 +417,138 @@ def test_monitor_fallback_without_prior_commit(tmp_path, monkeypatch, fail):
         assert result["no_op_reason"] is None and result["error"] is None
         assert result["removed"] == 40 and result["memory_after"] == 20
         assert _open(path).memory_log == core.memory_log == rows[-20:]
+
+
+@pytest.mark.parametrize("mode", ["false_after_commit", "raise_after_commit", "readback",
+                                  "false_before_commit", "raise_before_commit"])
+def test_failed_monitor_fallback_retains_or_confirms_queue(tmp_path, monkeypatch, caplog, capsys, mode):
+    """A real prior consolidation and fallback cannot discard queued observations."""
+    path, rows, core, monitor = _seed(tmp_path)
+    original_consolidate, original_save, original_digest = (
+        core.consolidate, core._save, core._current_primary_digest)
+    actual_load = core.load
+    queued = "Synthetic queued observation must survive failed fallback"
+    metadata = {"synthetic": ["preserved", 7]}
+    prior, saves = [], []
+    fault = PrivateFault()
+
+    def consolidate(*args, **kwargs):
+        monitor._queue_or_write_memory(queued, category="fact", priority=0.9, metadata=metadata)
+        result = original_consolidate(max_memories=40, keep_recent_days=30)
+        assert result["persisted"] is True
+        prior.append(path.read_bytes())
+        return result
+
+    def save(*args, **kwargs):
+        saves.append(True)
+        if len(saves) == 2:
+            if mode == "false_before_commit":
+                return False
+            if mode == "raise_before_commit":
+                raise fault
+            if mode == "false_after_commit":
+                assert original_save(*args, **kwargs) is True
+                return False
+            if mode == "raise_after_commit":
+                assert original_save(*args, **kwargs) is True
+                raise fault
+        return original_save(*args, **kwargs)
+
+    def digest():
+        if prior and path.read_bytes() != prior[0]:
+            raise fault
+        return original_digest()
+
+    caplog.set_level(logging.INFO, logger=monitoring.__name__)
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "consolidate", consolidate)
+        patch.setattr(core, "_save", save)
+        patch.setattr(core, "load", lambda: pytest.fail("cleanup must not automatically reload"))
+        if mode == "readback":
+            patch.setattr(core, "_current_primary_digest", digest)
+        result = monitor._perform_cleanup(20)
+    persisted = _open(path).memory_log
+    retained = monitor._pending_memory_writes
+    # Exact independent counterexample: observation must be on disk OR in queue.
+    assert any(x["thought"] == queued for x in persisted + retained)
+    assert result["outcome"] == "failed" and result["removed"] == 20
+    assert result["action_taken"] and result["consolidation_persisted"] is True
+    assert monitor._post_cleanup_quiet_until is None and not monitor._cleanup_in_progress
+    assert "Consolidated:" not in caplog.text
+    if mode in ("false_before_commit", "raise_before_commit"):
+        assert not core.persistence_blocked and result["memory_after"] == 40
+        assert len(persisted) == 41 and persisted[-1]["thought"] == queued
+        assert persisted[-1]["metadata"] == metadata and not retained
+        assert result["queued_writes_processed"] == 1 and result["queued_writes_pending"] == 0
+        assert len(saves) == 3
+    else:
+        assert core.persistence_blocked and result["memory_after"] is None
+        assert len(persisted) == 20 and all(x["thought"] != queued for x in persisted)
+        assert retained == [{"thought": queued, "category": "fact", "priority": 0.9,
+                             "metadata": metadata}]
+        assert result["queued_writes_processed"] == 0 and result["queued_writes_pending"] == 1
+        assert "Processed 1 memory writes successfully" not in caplog.text
+        assert "Confirmed 1 queued memory writes" not in caplog.text
+        assert len(saves) == 2
+        blocked_bytes = path.read_bytes()
+        assert monitor._process_pending_memory_writes() == 0
+        assert path.read_bytes() == blocked_bytes and len(retained) == 1
+        # Explicit legitimate recovery of the same disposable primary.
+        actual_load()
+        assert not core.persistence_blocked
+        retry = monitor._perform_cleanup(100)
+        assert retry["queued_writes_processed"] == 1 and retry["queued_writes_pending"] == 0
+        assert monitor._process_pending_memory_writes() == 0
+        reopened = _open(path).memory_log
+        assert len(reopened) == 21 and reopened[:-1] == persisted
+        assert reopened[-1]["thought"] == queued and reopened[-1]["metadata"] == metadata
+        assert not retained
+    _clean(caplog, capsys, fault, result)
+
+
+@pytest.mark.parametrize("mode", ["false_save", "raise_save", "suppressed"])
+def test_queue_drain_removes_only_confirmed_prefix(tmp_path, monkeypatch, caplog, capsys, mode):
+    path, rows, core, monitor = _seed(tmp_path, count=4)
+    thoughts = [f"Synthetic queued observation number {i}" for i in range(3)]
+    monitor._cleanup_in_progress = True
+    for i, thought in enumerate(thoughts):
+        monitor._queue_or_write_memory(thought, category="fact", priority=0.8,
+                                       metadata={"ordinal": i})
+    monitor._cleanup_in_progress = False
+    original_save = core._save
+    attempts = []
+    fault = PrivateFault()
+
+    def save(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) == 2:
+            if mode == "false_save":
+                return False
+            if mode == "raise_save":
+                raise fault
+        return original_save(*args, **kwargs)
+
+    from project_guardian import startup_runtime_guard
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "_save", save)
+        if mode == "suppressed":
+            patch.setattr(startup_runtime_guard, "should_skip_nonessential_remember",
+                          lambda category, priority, thought: thought == thoughts[1])
+        caplog.set_level(logging.INFO, logger=monitoring.__name__)
+        confirmed = monitor._process_pending_memory_writes()
+    assert confirmed == 1
+    assert len(attempts) == (1 if mode == "suppressed" else 2)
+    assert _open(path).memory_log == core.memory_log
+    assert [r["thought"] for r in core.memory_log] == [r["thought"] for r in rows] + thoughts[:1]
+    assert [r["thought"] for r in monitor._pending_memory_writes] == thoughts[1:]
+    assert not core.persistence_blocked
+    assert "Processed 3 memory writes successfully" not in caplog.text
+    assert "Confirmed 1 queued memory writes" in caplog.text
+    _clean(caplog, capsys, fault, {"confirmed": confirmed})
+    assert monitor._process_pending_memory_writes() == 2
+    assert monitor._process_pending_memory_writes() == 0
+    assert not monitor._pending_memory_writes
+    reopened = _open(path).memory_log
+    assert reopened[:-3] == rows
+    assert [(r["thought"], r["metadata"]) for r in reopened[-3:]] == [
+        (thought, {"ordinal": i}) for i, thought in enumerate(thoughts)]

@@ -625,7 +625,7 @@ class SystemMonitor:
             metadata: Optional metadata
         """
         if self._cleanup_in_progress:
-            # Queue the write for processing after cleanup
+            # Queue the write for processing after cleanup.
             with self._pending_writes_lock:
                 self._pending_memory_writes.append({
                     "thought": thought,
@@ -633,42 +633,48 @@ class SystemMonitor:
                     "priority": priority,
                     "metadata": metadata or {}
                 })
-            logger.debug(f"[MemoryQueue] Queued memory write during cleanup: {thought[:50]}...")
+            logger.debug("[MemoryQueue] Queued memory write during cleanup")
         else:
-            # Write directly if cleanup not in progress
             self.memory.remember(thought, category=category, priority=priority, metadata=metadata)
-    
+
     def _process_pending_memory_writes(self) -> int:
-        """
-        Process all pending memory writes queued during cleanup.
-        
-        Returns:
-            Number of writes processed
+        """Remove only the confirmed committed prefix of the pending queue.
+
+        A refused or unconfirmed write stays in memory together with the
+        remaining suffix, for a later drain after legitimate recovery.
         """
         with self._pending_writes_lock:
             if not self._pending_memory_writes:
                 return 0
-            
+
             count = len(self._pending_memory_writes)
-            logger.info(f"[MemoryQueue] Processing {count} queued memory writes after cleanup")
-            
-            # Process all queued writes
+            # The public remember() returns None even for suppressed writes.
+            # Only the authoritative primary's existing outcome can confirm
+            # that a queued observation has actually been committed.
+            if type(self.memory) is not MemoryCore or self.memory.persistence_blocked:
+                logger.warning("[MemoryQueue] Primary unavailable; retained %d queued memory writes", count)
+                return 0
+
+            confirmed = 0
             for write in self._pending_memory_writes:
                 try:
-                    self.memory.remember(
-                        write["thought"],
-                        category=write["category"],
-                        priority=write["priority"],
-                        metadata=write.get("metadata")
-                    )
-                except Exception as e:
-                    logger.error(f"[MemoryQueue] Failed to process queued write: {e}")
-            
-            # Clear the queue
-            self._pending_memory_writes.clear()
-            logger.info(f"[MemoryQueue] Processed {count} memory writes successfully")
-            return count
-    
+                    if self.memory._remember_with_outcome(
+                        write["thought"], write["category"], write["priority"], write.get("metadata")
+                    ) is not True:
+                        break
+                except Exception:
+                    # Do not disclose exception bodies or bypass the primary fence.
+                    break
+                confirmed += 1
+
+            del self._pending_memory_writes[:confirmed]
+            remaining = len(self._pending_memory_writes)
+            if confirmed:
+                logger.info("[MemoryQueue] Confirmed %d queued memory writes", confirmed)
+            if remaining:
+                logger.warning("[MemoryQueue] Write not confirmed; retained %d queued memory writes", remaining)
+            return confirmed
+
     def _get_cleanup_metrics(self) -> Dict[str, Any]:
         """Get metrics for cleanup logging (single source of truth)."""
         # Get the underlying memory object
@@ -1320,12 +1326,9 @@ class SystemMonitor:
         finally:
             self._cleanup_in_progress = False
             processed_count = self._process_pending_memory_writes()
-            if processed_count > 0:
+            with self._pending_writes_lock:
                 result["queued_writes_processed"] = processed_count
-                logger.info(
-                    f"[Auto-Cleanup #{cleanup_id}] Processed {processed_count} queued memory writes after cleanup "
-                    "(min_trim_delta prevents thrash when slight refill)"
-                )
+                result["queued_writes_pending"] = len(self._pending_memory_writes)
     
     def _force_trim_memory(self, memory_obj, max_memories: int) -> Dict[str, Any]:
         """Keep the most recent rows only after an authoritative durable commit."""

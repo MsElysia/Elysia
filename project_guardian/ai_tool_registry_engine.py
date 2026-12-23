@@ -4,8 +4,10 @@
 #
 # SECURITY: Direct API keys are runtime-only and are never serialized to the
 # registry JSON or exported configuration. Persist only the environment variable
-# name when a secret must survive restart. Historical files may contain old
-# plaintext keys and require a separate operator-controlled cleanup.
+# name when a secret must survive restart. Explicitly named credential fields
+# in free-form metadata, rate limits and capabilities are also omitted from
+# persisted projections. URL contents, arbitrary strings and historical files
+# are not screened by this policy; historical cleanup requires operator control.
 # All network operations route through WebReader gateway.
 
 import logging
@@ -18,6 +20,98 @@ import importlib
 import inspect
 
 logger = logging.getLogger(__name__)
+
+
+# Match complete field names after case folding and removal of punctuation,
+# never substrings. Token accounting, auth requirements/configuration and
+# environment-reference names are not credentials merely because their names
+# contain words such as "token" or "secret". New names need explicit review.
+_NAMED_CREDENTIAL_FIELDS = frozenset({
+    "authorization", "proxyauthorization", "authorizationheader",
+    "apikey", "xapikey", "apikeys",
+    "token", "apitoken", "xapitoken", "accesstoken", "refreshtoken",
+    "idtoken", "sessiontoken", "authtoken", "authorizationtoken",
+    "oauthtoken", "oauthaccesstoken", "oauthrefreshtoken",
+    "xauthtoken", "xaccesstoken",
+    "accesstokens", "refreshtokens",
+    "bearer", "bearertoken", "bearertokens",
+    "password", "passwords", "passphrase",
+    "clientsecret", "clientsecrets", "secret", "secrets", "secretkey",
+    "privatekey", "privatekeys", "secretaccesskey", "accesskeysecret",
+    "credential", "credentials",
+})
+_REGISTRY_METADATA_MAX_DEPTH = 24
+
+
+def _credential_field(name: str) -> bool:
+    normalized = "".join(c for c in name.casefold() if c.isalnum())
+    return normalized in _NAMED_CREDENTIAL_FIELDS
+
+
+def _registry_json_scalar(value: Any) -> Any:
+    """Accept JSON's scalar types (also valid JSON object keys).
+
+    Use the base scalar operations rather than formatting arbitrary objects.
+    Unknown types are refused with a fixed, nonsecret diagnostic.
+    """
+    kind = type(value)
+    if value is None or kind is bool:
+        return value
+    if issubclass(kind, str):
+        return str.__str__(value)
+    if issubclass(kind, int):
+        return int.__int__(value)
+    if issubclass(kind, float):
+        return float.__float__(value)
+    raise ValueError("registry metadata contains an unsupported JSON type")
+
+
+def _safe_registry_value(value: Any, *, depth: int = 0,
+                         ancestors: Optional[set[int]] = None) -> Any:
+    """Build a detached JSON-compatible projection of retained branches.
+
+    Dict/list/tuple structures (including their built-in subclasses) are
+    supported, and tuples project as JSON arrays. An explicitly credential-
+    named key omits its entire subtree. Retained environment-reference
+    fields are copied as names, not resolved. Arbitrary strings, including
+    URLs, are not inspected. Cycles and depth beyond the fixed bound in
+    retained data are refused; shared acyclic containers are allowed.
+    """
+    if depth > _REGISTRY_METADATA_MAX_DEPTH:
+        raise ValueError("registry metadata nesting exceeds the serialization limit")
+    kind = type(value)
+    if not issubclass(kind, (dict, list, tuple)):
+        return _registry_json_scalar(value)
+
+    if ancestors is None:
+        ancestors = set()
+    identity = id(value)
+    if identity in ancestors:
+        raise ValueError("registry metadata contains a cyclic container")
+    ancestors.add(identity)
+    try:
+        if issubclass(kind, dict):
+            projected = {}
+            for original_key, child in dict.items(value):
+                key = _registry_json_scalar(original_key)
+                if type(key) is str and _credential_field(key):
+                    continue
+                projected[key] = _safe_registry_value(child, depth=depth + 1,
+                                                       ancestors=ancestors)
+            return projected
+        children = list.__iter__(value) if issubclass(kind, list) else tuple.__iter__(value)
+        return [_safe_registry_value(child, depth=depth + 1, ancestors=ancestors)
+                for child in children]
+    finally:
+        ancestors.remove(identity)
+
+
+def _encode_registry_document(data: Dict[str, Any]) -> str:
+    """Finish JSON encoding before any existing destination is opened."""
+    try:
+        return json.dumps(data, indent=2)
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        raise ValueError("registry metadata could not be encoded as JSON") from None
 
 
 @dataclass
@@ -46,6 +140,8 @@ class ToolMetadata:
 
         Direct api_key values are deliberately ephemeral. Reloads must obtain
         credentials from api_key_env or an explicit host-provided runtime input.
+        The free-form fields use detached named-credential projections; this is
+        not arbitrary string or URL secret detection.
         """
         return {
             "name": self.name,
@@ -53,8 +149,8 @@ class ToolMetadata:
             "provider": self.provider,
             "api_endpoint": self.api_endpoint,
             "api_key_env": self.api_key_env,
-            "capabilities": self.capabilities,
-            "rate_limit": self.rate_limit,
+            "capabilities": _safe_registry_value(self.capabilities),
+            "rate_limit": _safe_registry_value(self.rate_limit),
             "cost_per_request": self.cost_per_request,
             "adapter_class": self.adapter_class,
             "adapter_path": self.adapter_path,
@@ -63,7 +159,7 @@ class ToolMetadata:
             "usage_count": self.usage_count,
             "success_count": self.success_count,
             "failure_count": self.failure_count,
-            "metadata": self.metadata
+            "metadata": _safe_registry_value(self.metadata)
         }
     
     @classmethod
@@ -471,8 +567,9 @@ class ToolRegistry:
             "exported_at": datetime.now().isoformat()
         }
         
+        encoded = _encode_registry_document(data)
         with open(path, 'w') as f:
-            json.dump(data, f, indent=2)
+            f.write(encoded)
         
         logger.info(f"Exported {len(self.tools)} tools to {path}")
         return str(path)
@@ -484,8 +581,9 @@ class ToolRegistry:
             "updated_at": datetime.now().isoformat()
         }
         
+        encoded = _encode_registry_document(data)
         with open(self.storage_path, 'w') as f:
-            json.dump(data, f, indent=2)
+            f.write(encoded)
     
     def load(self):
         """Load tool registry from disk."""

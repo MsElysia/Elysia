@@ -6,8 +6,10 @@
 # registry JSON or exported configuration. Persist only the environment variable
 # name when a secret must survive restart. Explicitly named credential fields
 # in free-form metadata, rate limits and capabilities are also omitted from
-# persisted projections. URL contents, arbitrary strings and historical files
-# are not screened by this policy; historical cleanup requires operator control.
+# persisted projections. Complete HTTP(S) URL values also project without
+# authority userinfo or explicitly named query/parameter-fragment credentials.
+# Unknown/ambiguous names, paths, opaque fragments, prose and historical
+# files are not general secret detection; historical cleanup requires operator control.
 # All network operations route through WebReader gateway.
 
 import logging
@@ -18,6 +20,9 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 import importlib
 import inspect
+import re
+import unicodedata
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +48,181 @@ _NAMED_CREDENTIAL_FIELDS = frozenset({
 _REGISTRY_METADATA_MAX_DEPTH = 24
 
 
+# URL-specific authentication parameter names, in addition to the existing
+# exact named-credential policy. Generic key/code/sig/signature names can be
+# legitimate settings and are intentionally not inferred to be credentials.
+_URL_CREDENTIAL_FIELDS = frozenset({
+    "xamzsignature", "xamzcredential", "xamzsecuritytoken",
+    "xgoogsignature", "xgoogcredential", "xgoogsecuritytoken",
+    "oauthsignature", "oauthverifier",
+})
+_HTTP_SCHEME = re.compile(r"^[\x00-\x20\x7f\s]*(https?):", re.IGNORECASE)
+_BAD_PERCENT = re.compile(r"%(?![0-9a-fA-F]{2})")
+_URL_REFUSAL = "registry URL has malformed or unsupported HTTP(S) syntax"
+
+
+def _normalized_field_name(name: str) -> str:
+    return "".join(c for c in name.casefold() if c.isalnum())
+
+
 def _credential_field(name: str) -> bool:
-    normalized = "".join(c for c in name.casefold() if c.isalnum())
-    return normalized in _NAMED_CREDENTIAL_FIELDS
+    return _normalized_field_name(name) in _NAMED_CREDENTIAL_FIELDS
+
+
+def _url_credential_field(name: str) -> bool:
+    normalized = _normalized_field_name(name)
+    return normalized in _NAMED_CREDENTIAL_FIELDS or normalized in _URL_CREDENTIAL_FIELDS
+
+
+def _url_control_or_space(char: str) -> bool:
+    return char.isspace() or unicodedata.category(char) == "Cc"
+
+
+def _project_url_parameters(component: str) -> Optional[str]:
+    """Filter an ampersand-separated parameter form without re-encoding.
+
+    The first literal '=' separates a name from its value; bare names and
+    empty segments are legal. Decode names once as UTF-8 form names. Literal
+    semicolons are unsupported (ambiguous separator/value); percent-encoded
+    delimiters or a second percent layer in names are ambiguous and refused.
+    Values and retained segments are never decoded, normalized or reordered.
+    None means every segment was removed, distinct from a retained empty one.
+    """
+    if ";" in component:
+        raise ValueError(_URL_REFUSAL)
+    retained = []
+    for segment in component.split("&"):
+        name = unquote_plus(segment.partition("=")[0], encoding="utf-8", errors="strict")
+        if any(c in "&;=#?%\\" or unicodedata.category(c) == "Cc" for c in name):
+            raise ValueError(_URL_REFUSAL)
+        if not _url_credential_field(name):
+            retained.append(segment)
+    return "&".join(retained) if retained else None
+
+
+def _valid_authority_char(char: str, *, userinfo: bool = False) -> bool:
+    # RFC 3986 unreserved/sub-delimiters, plus percent escapes (validated
+    # separately). Allow non-ASCII IRI glyphs except whitespace/control.
+    if ord(char) > 127:
+        return not _url_control_or_space(char)
+    allowed = "-._~!$&'()*+,;=%" + (":" if userinfo else "")
+    return char.isalnum() or char in allowed
+
+
+def _validate_url_authority(value: str, authority: str, hostport: str) -> None:
+    """Validate supported HTTP authority syntax without reconstructing it."""
+    if not authority or authority.count("@") > 1 or not hostport:
+        raise ValueError(_URL_REFUSAL)
+    if "@" in authority:
+        userinfo = authority.rsplit("@", 1)[0]
+        if not all(_valid_authority_char(c, userinfo=True) for c in userinfo):
+            raise ValueError(_URL_REFUSAL)
+    # urllib validates brackets/IPv6, NFKC authority delimiters, and port
+    # syntax/range. Use only for validation, not its normalized reconstruction.
+    parts = urlsplit(value)
+    if parts.netloc != authority or not parts.hostname:
+        raise ValueError(_URL_REFUSAL)
+    _ = parts.port
+
+    if hostport.startswith("["):
+        closing = hostport.find("]")
+        if closing < 0:
+            raise ValueError(_URL_REFUSAL)
+        literal = hostport[1:closing]
+        tail = hostport[closing + 1:]
+        if tail and not re.fullmatch(r":[0-9]*", tail):
+            raise ValueError(_URL_REFUSAL)
+        # RFC-style IPv6 zone identifiers use an encoded percent delimiter;
+        # refuse ambiguous escaped delimiters or malformed zone identifiers.
+        if "%" in literal:
+            _, separator, zone = literal.partition("%25")
+            if not separator or not re.fullmatch(r"(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+", zone):
+                raise ValueError(_URL_REFUSAL)
+            decoded_zone = unquote(zone, encoding="utf-8", errors="strict")
+            if any(c in "/\\?#@:[]%;=&" or _url_control_or_space(c)
+                   for c in unicodedata.normalize("NFKC", decoded_zone)):
+                raise ValueError(_URL_REFUSAL)
+        return
+
+    if "[" in hostport or "]" in hostport or hostport.count(":") > 1:
+        raise ValueError(_URL_REFUSAL)
+    host, separator, port = hostport.partition(":")
+    if separator and not re.fullmatch(r"[0-9]*", port):
+        raise ValueError(_URL_REFUSAL)
+    if not all(_valid_authority_char(c) for c in host):
+        raise ValueError(_URL_REFUSAL)
+    decoded_host = unicodedata.normalize("NFKC", unquote(host, encoding="utf-8", errors="strict"))
+    # Encoded structural delimiters and nested encoding in the authority can
+    # change parser interpretation. Accept encoded ordinary host characters,
+    # but never reinterpret potentially hidden authority syntax.
+    if not decoded_host or any(c in "/\\?#@:[]%;=&" or _url_control_or_space(c)
+                               or not _valid_authority_char(c) for c in decoded_host):
+        raise ValueError(_URL_REFUSAL)
+
+
+def _safe_registry_url(value: Any) -> Any:
+    """Project a complete, supported HTTP(S) URL without touching the runtime.
+
+    Apparent HTTP(S) schemes at the start of a value require an absolute
+    authority; ordinary prose (including embedded URLs) and other schemes
+    are not searched. Raw whitespace/control/backslash and invalid percent
+    escapes in apparent URLs are refused rather than normalized by a parser.
+    Remove userinfo, and explicitly named credentials in query and parameter-
+    form fragment. A fragment with a literal '=' is parameter form unless
+    it is an opaque client route (leading '/'/'!' or a route '?' before the
+    first '='; an initial '?' alone is a supported parameter prefix).
+    Ordinary anchors/opaque fragments, unknown/ambiguous parameter names,
+    paths and arbitrary text are outside detection. Keep all retained raw
+    spelling, including empty query/fragment delimiters and safe ordering.
+    """
+    if not issubclass(type(value), str):
+        return value
+    value = str.__str__(value)
+    match = _HTTP_SCHEME.match(value)
+    if not match:
+        return value
+    after_scheme = value[match.end():]
+    # 'HTTP: explanation' is ordinary prose, not an apparent absolute URL.
+    if (after_scheme and after_scheme[0].isspace()
+            and not after_scheme.lstrip().startswith(("/", "\\"))):
+        return value
+    try:
+        if (match.start(1) != 0 or not after_scheme.startswith("//")
+                or any(_url_control_or_space(c) or c == "\\" for c in value)
+                or _BAD_PERCENT.search(value)):
+            raise ValueError(_URL_REFUSAL)
+
+        remainder = after_scheme[2:]
+        boundary = re.search(r"[/\?#]", remainder)
+        stop = boundary.start() if boundary else len(remainder)
+        authority, tail = remainder[:stop], remainder[stop:]
+        hostport = authority.rsplit("@", 1)[-1]
+        _validate_url_authority(value, authority, hostport)
+
+        before_fragment, fragment_sep, fragment = tail.partition("#")
+        path, query_sep, query = before_fragment.partition("?")
+        result = value[:match.end() + 2] + hostport + path
+        if query_sep:
+            projected_query = _project_url_parameters(query)
+            if projected_query is not None:
+                result += "?" + projected_query
+        if fragment_sep:
+            prefix = "?" if fragment.startswith("?") else ""
+            component = fragment[len(prefix):]
+            first_equal = component.find("=")
+            parameter_form = (first_equal >= 0 and not component.startswith(("/", "!"))
+                              and "?" not in component[:first_equal])
+            if not parameter_form:
+                result += "#" + fragment
+            else:
+                projected_fragment = _project_url_parameters(component)
+                if projected_fragment is not None:
+                    result += "#" + prefix + projected_fragment
+        return result
+    except (ValueError, OverflowError):
+        # urllib's validation and Unicode decoder errors can contain raw
+        # input. Expose only the fixed diagnostic, never their bodies.
+        raise ValueError(_URL_REFUSAL) from None
 
 
 def _registry_json_scalar(value: Any) -> Any:
@@ -73,15 +250,17 @@ def _safe_registry_value(value: Any, *, depth: int = 0,
     Dict/list/tuple structures (including their built-in subclasses) are
     supported, and tuples project as JSON arrays. An explicitly credential-
     named key omits its entire subtree. Retained environment-reference
-    fields are copied as names, not resolved. Arbitrary strings, including
-    URLs, are not inspected. Cycles and depth beyond the fixed bound in
+    fields are copied as names, not resolved. Complete HTTP(S) string values
+    use the URL projection; arbitrary prose is not searched. Cycles and depth
+    beyond the fixed bound in
     retained data are refused; shared acyclic containers are allowed.
     """
     if depth > _REGISTRY_METADATA_MAX_DEPTH:
         raise ValueError("registry metadata nesting exceeds the serialization limit")
     kind = type(value)
     if not issubclass(kind, (dict, list, tuple)):
-        return _registry_json_scalar(value)
+        scalar = _registry_json_scalar(value)
+        return _safe_registry_url(scalar) if type(scalar) is str else scalar
 
     if ancestors is None:
         ancestors = set()
@@ -140,14 +319,15 @@ class ToolMetadata:
 
         Direct api_key values are deliberately ephemeral. Reloads must obtain
         credentials from api_key_env or an explicit host-provided runtime input.
-        The free-form fields use detached named-credential projections; this is
-        not arbitrary string or URL secret detection.
+        The free-form fields use detached named-credential projections and
+        supported HTTP(S) URL values omit userinfo and recognized credential
+        parameters. This is not arbitrary text/URL secret detection.
         """
         return {
             "name": self.name,
             "description": self.description,
             "provider": self.provider,
-            "api_endpoint": self.api_endpoint,
+            "api_endpoint": _safe_registry_url(self.api_endpoint),
             "api_key_env": self.api_key_env,
             "capabilities": _safe_registry_value(self.capabilities),
             "rate_limit": _safe_registry_value(self.rate_limit),

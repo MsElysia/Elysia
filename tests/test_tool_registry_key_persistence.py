@@ -476,3 +476,205 @@ def test_projection_depth_boundary_and_omitted_subtree(tmp_path):
     with pytest.raises(ValueError, match="registry metadata nesting"):
         registry.save()
     assert registry.storage_path.read_bytes() == before
+
+
+def test_url_credentials_registration_usage_export_and_reopen(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from project_guardian.capability_execution import execute_capability_kind
+    from project_guardian.capability_registry import CapabilityRegistry
+
+    path = tmp_path / "registry.json"
+    endpoint = (
+        f"HTTPS://user:{SENTINEL}@[2001:db8::1]:8443/a%2Fb?"
+        f"keep=%2f+%20&%41PI_%4bEY={SENTINEL}&keep=%2F&flag&&blank=&=empty"
+        f"&x-amz-signature={SENTINEL}&key=public&code=public&sig=public"
+        f"#access_token={SENTINEL}&state=A%20B&state=&anchor"
+    )
+    clean_endpoint = (
+        "HTTPS://[2001:db8::1]:8443/a%2Fb?keep=%2f+%20&keep=%2F&flag&&blank=&=empty"
+        "&key=public&code=public&sig=public#state=A%20B&state=&anchor"
+    )
+    nested_url = f"https://{SENTINEL}@example.invalid:443/v1?ToKeN={SENTINEL}&mode=fast#docs"
+    clean_nested = "https://example.invalid:443/v1?mode=fast#docs"
+    signed = (f"https://example.invalid?X-Amz-Credential={SENTINEL}&X-Amz-Security-Token={SENTINEL}"
+              f"&X-Amz-Signature={SENTINEL}&X-Amz-Expires=30&X-Amz-SignedHeaders=host")
+    safe_signed = "https://example.invalid?X-Amz-Expires=30&X-Amz-SignedHeaders=host"
+    metadata = {"links": (nested_url, {"url": signed}), "ordinary": "see https://example.invalid#docs",
+                "token_count": 2, "api_key_env": ENV_NAME, "headers": {"Authorization": SENTINEL}}
+    rate = {"docs": nested_url, "max_tokens": 5}
+    caps = ["analysis", {"routes": [nested_url, {"endpoint": signed}]}]
+    original = deepcopy((metadata, rate, caps))
+    monkeypatch.setenv(ENV_NAME, ENV_VALUE)
+    registry = ToolRegistry(str(path))
+    registry.register_tool("url_example", "synthetic", "example", endpoint,
+                           api_key=SENTINEL, api_key_env=ENV_NAME,
+                           metadata=metadata, rate_limit=rate, capabilities=caps)
+    _register(registry, key=None)  # an unrelated safe peer
+    meta = registry.get_tool_metadata("url_example")
+    adapter = registry.get_tool("url_example")
+    assert adapter.metadata is meta and adapter.api_key == SENTINEL
+    assert meta.api_endpoint == endpoint and (metadata, rate, caps) == original
+
+    def verify(row):
+        assert SENTINEL not in json.dumps(row) and ENV_VALUE not in json.dumps(row)
+        assert row["api_endpoint"] == clean_endpoint and row["api_key_env"] == ENV_NAME
+        assert row["metadata"] == {"links": [clean_nested, {"url": safe_signed}],
+                                   "ordinary": "see https://example.invalid#docs",
+                                   "token_count": 2, "api_key_env": ENV_NAME, "headers": {}}
+        assert row["rate_limit"] == {"docs": clean_nested, "max_tokens": 5}
+        assert row["capabilities"] == ["analysis", {"routes": [clean_nested, {"endpoint": safe_signed}]}]
+        assert "api_key" not in row
+
+    verify(meta.to_dict())
+    for dest in (path, registry.export_config(), registry.export_config(str(tmp_path / "explicit.json"))):
+        rows = _read_projection(dest)
+        verify(rows[0])
+        assert rows[1] == registry.get_tool_metadata("example").to_dict()
+
+    # Exercise the actual registry/capability caller with a purely local fake
+    # adapter callback. Neither a provider nor the URL is ever contacted.
+    guardian = SimpleNamespace(_modules={"tool_registry": registry})
+    caps_registry = CapabilityRegistry(tmp_path / "cap_registry")
+    assert any(row["name"] == "url_example" for row in caps_registry._build_capability_entries(guardian, {}))
+    def local_call(method, **payload):
+        assert adapter.metadata.api_endpoint == endpoint
+        assert adapter.api_key == SENTINEL and method == "execute"
+        return {"success": True, "data": payload["value"]}
+    monkeypatch.setattr(adapter, "call", local_call)
+    result = execute_capability_kind(guardian, "tool", "url_example", {"value": 42})
+    assert result == {"success": True, "result": {"success": True, "data": 42}}
+    row = _read_projection(path)[0]
+    verify(row)
+    assert row["usage_count"] == row["success_count"] == 1
+    assert meta.api_endpoint == endpoint and (metadata, rate, caps) == original
+    reopened = ToolRegistry(str(path))
+    assert reopened.get_tool("url_example").api_key == ENV_VALUE
+    assert reopened.get_tool_metadata("url_example").to_dict() == row
+    # Persisted auth-bearing URLs require host reconfiguration; this is
+    # synthetic local caller/reopen evidence, not provider connectivity.
+
+
+@pytest.mark.parametrize(("original", "expected"), [
+    (f"https://user:{SENTINEL}@example.invalid", "https://example.invalid"),
+    (f"http://{SENTINEL}@127.0.0.1:8080?token={SENTINEL}", "http://127.0.0.1:8080"),
+    (f"https://example.invalid/p?api-key={SENTINEL}&", "https://example.invalid/p?"),
+    (f"https://example.invalid/p?&api_key={SENTINEL}&&flag&", "https://example.invalid/p?&&flag&"),
+    (f"https://example.invalid/p?%74oken={SENTINEL}&ToKeN={SENTINEL}&tOkEn&safe=", "https://example.invalid/p?safe="),
+    (f"https://example.invalid/p?api+key={SENTINEL}&safe=one%26two%3Bthree%3Dfour", "https://example.invalid/p?safe=one%26two%3Bthree%3Dfour"),
+    (f"https://example.invalid/p#refresh_token={SENTINEL}", "https://example.invalid/p"),
+    (f"https://example.invalid/p#?access_token={SENTINEL}&state=x&state=", "https://example.invalid/p#?state=x&state="),
+    (f"https://example.invalid/p#anchor&private%5Fkey={SENTINEL}&blank=&", "https://example.invalid/p#anchor&blank=&"),
+    (f"https://example.invalid/p?X-Goog-Signature={SENTINEL}&X-Goog-Credential={SENTINEL}&X-Goog-Expires=30#oauth_signature={SENTINEL}&state=2",
+     "https://example.invalid/p?X-Goog-Expires=30#state=2"),
+    ("HTTPS://EXAMPLE.invalid:443/a%2Fb?name=a+b&name=a%20b&&blank=&flag&=empty#Docs", "HTTPS://EXAMPLE.invalid:443/a%2Fb?name=a+b&name=a%20b&&blank=&flag&=empty#Docs"),
+    ("http://[2001:db8::1]:8080/path?#", "http://[2001:db8::1]:8080/path?#"),
+    ("https://example.invalid?x=%3B&key=k&code=c&sig=s&signature=s&token_count=2", "https://example.invalid?x=%3B&key=k&code=c&sig=s&signature=s&token_count=2"),
+    ("https://example.invalid/path#chapter-2", "https://example.invalid/path#chapter-2"),
+    ("https://example.invalid/path#ordinary&anchor", "https://example.invalid/path#ordinary&anchor"),
+    ("https://example.invalid/path#state=a%2Bb&flag&empty=", "https://example.invalid/path#state=a%2Bb&flag&empty="),
+    ("local://llm?mode=fast#anchor", "local://llm?mode=fast#anchor"),
+    ("HTTP: ordinary explanation", "HTTP: ordinary explanation"),
+    ("https://example.invalid:/path?mode=fast", "https://example.invalid:/path?mode=fast"),
+    ("ordinary description with https://example.invalid/?token=public embedded", "ordinary description with https://example.invalid/?token=public embedded"),
+    ("https://%65xample.invalid/path?literal=%2f%2F&unicode=%E2%98%83", "https://%65xample.invalid/path?literal=%2f%2F&unicode=%E2%98%83"),
+    ("http://[fe80::1%25eth0]:80/p?mode=fast", "http://[fe80::1%25eth0]:80/p?mode=fast"),
+])
+def test_url_projection_preserves_exact_retained_spelling(original, expected):
+    meta = ToolMetadata("url", "synthetic", "local", original,
+                        metadata={"url": original}, rate_limit={"url": original},
+                        capabilities=[original])
+    row = meta.to_dict()
+    assert row["api_endpoint"] == row["metadata"]["url"] == row["rate_limit"]["url"] == row["capabilities"][0] == expected
+    assert meta.api_endpoint == original and meta.metadata["url"] == original
+    assert ToolMetadata.from_dict(row).to_dict() == row  # projection idempotent
+
+
+def test_url_scope_does_not_rewrite_opaque_or_prose_or_unknown_names():
+    # These synthetic markers intentionally remain outside the recognized
+    # policy; this is a limitation control, not a claim of comprehensive safety.
+    values = [
+        f"local://llm?token={SENTINEL}",
+        f"prose containing https://example.invalid/?token={SENTINEL}",
+        f"https://example.invalid/path/{SENTINEL}#opaque-{SENTINEL}",
+        f"https://example.invalid/#/client?token={SENTINEL}",
+        f"https://example.invalid/#section?token={SENTINEL}",
+        f"https://example.invalid/?key={SENTINEL}&code={SENTINEL}&sig={SENTINEL}&custom={SENTINEL}",
+    ]
+    meta = ToolMetadata("url", "synthetic", "local", values[0], metadata={"values": values})
+    assert meta.to_dict()["metadata"]["values"] == values
+
+
+@pytest.mark.parametrize("malformed", [
+    f"https://user:{SENTINEL}@/path",
+    f"https://user:{SENTINEL}@@example.invalid/path",
+    f"https://user:{SENTINEL}@bad|host.invalid/path",
+    f"https://user:{SENTINEL}@bad%7Chost.invalid/path",
+    f"https://user|name:{SENTINEL}@example.invalid/path",
+    f"https: //user:{SENTINEL}@example.invalid/path",
+    f"https://user:{SENTINEL}@example.invalid:bad/path",
+    f"https://user:{SENTINEL}@example.invalid:99999/path",
+    f"https://user:{SENTINEL}@[2001:db8::1/path",
+    f"https://user:{SENTINEL}@[2001:db8::1]junk/path",
+    f"https://user:{SENTINEL}@example.invalid\\other/path",
+    f"https://user:{SENTINEL}@example.invalid/p?good=1;api_key={SENTINEL}",
+    f"https://example.invalid/p#good=1;token={SENTINEL}",
+    f"https://example.invalid/p?api%ZZkey={SENTINEL}",
+    f"https://example.invalid/p?%FF={SENTINEL}",
+    f"https://example.invalid/p?safe%26api_key={SENTINEL}",
+    f"https://example.invalid/p?%2561pi_key={SENTINEL}",
+    f"https://example.invalid/p?%00token={SENTINEL}",
+    f"https://example.invalid%40{SENTINEL}/p",
+    f" https://user:{SENTINEL}@example.invalid",
+    f"https://user:{SENTINEL}@example.invalid/p\n?x=1",
+    f"https:/user:{SENTINEL}@example.invalid",
+])
+def test_malformed_url_refuses_before_existing_outputs(tmp_path, caplog, malformed):
+    path, explicit = tmp_path / "registry.json", tmp_path / "explicit.json"
+    registry = ToolRegistry(str(path))
+    _register(registry, key=None)
+    default = Path(registry.export_config())
+    registry.export_config(str(explicit))
+    originals = {p: p.read_bytes() for p in (path, explicit, default)}
+    meta = registry.get_tool_metadata("example")
+    for field in ("api_endpoint", "metadata", "rate_limit", "capabilities"):
+        old = getattr(meta, field)
+        setattr(meta, field, malformed if field == "api_endpoint" else
+                [malformed] if field == "capabilities" else {"url": malformed})
+        for op in (meta.to_dict, registry.save, registry.export_config,
+                   lambda: registry.export_config(str(explicit))):
+            with pytest.raises(ValueError, match="registry URL") as caught:
+                op()
+            assert SENTINEL not in str(caught.value)
+            assert all(p.read_bytes() == before for p, before in originals.items())
+        setattr(meta, field, old)
+    assert SENTINEL not in caplog.text
+
+
+def test_legacy_url_load_export_and_explicit_save(tmp_path, monkeypatch):
+    path = tmp_path / "legacy.json"
+    endpoint = f"https://user:{SENTINEL}@example.invalid:8443/api?token={SENTINEL}&region=west#docs"
+    clean = "https://example.invalid:8443/api?region=west#docs"
+    raw = {"tools": [{"name": "old", "description": "synthetic historical", "provider": "local",
+                      "api_endpoint": endpoint, "api_key_env": ENV_NAME,
+                      "metadata": {"endpoint": endpoint}, "rate_limit": {"docs": endpoint},
+                      "capabilities": [{"url": endpoint}]}]}
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    before = path.read_bytes()
+    monkeypatch.setenv(ENV_NAME, ENV_VALUE)
+    registry = ToolRegistry(str(path))
+    meta = registry.get_tool_metadata("old")
+    assert meta.api_endpoint == endpoint and path.read_bytes() == before
+    projected = meta.to_dict()
+    assert projected["api_endpoint"] == clean
+    assert projected["metadata"] == {"endpoint": clean}
+    assert projected["rate_limit"] == {"docs": clean}
+    assert projected["capabilities"] == [{"url": clean}]
+    for target in (registry.export_config(), registry.export_config(str(tmp_path / "explicit.json"))):
+        assert _read_projection(target) == [projected] and path.read_bytes() == before
+    registry.save()
+    assert _read_projection(path) == [projected]
+    assert meta.api_endpoint == endpoint
+    reopened = ToolRegistry(str(path))
+    assert reopened.get_tool_metadata("old").to_dict() == projected
+    assert reopened.get_tool("old").api_key == ENV_VALUE

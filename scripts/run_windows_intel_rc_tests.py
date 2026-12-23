@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 RC_REQUIRED = [
+    "tests/test_tool_registry_key_persistence.py",
     "tests/test_retrieval_independent_review.py",
     "tests/test_retrieval_evidence_ranking.py",
     "tests/test_memory_integrity_windows.py",

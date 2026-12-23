@@ -92,6 +92,16 @@ def checked_objective(value: str) -> str:
         raise ContinuityError(str(exc)) from exc
 
 
+def checked_completion_condition(value: str) -> str:
+    """Preserve the complete operator condition within the plan/checkpoint bound."""
+    if not isinstance(value, str):
+        raise ContinuityError("completion_condition must be a string")
+    cleaned = value.strip()
+    if len(cleaned) > 800:
+        raise ContinuityError("completion_condition must be at most 800 characters")
+    return cleaned
+
+
 def checked_constraints(value: Optional[Sequence[str]]) -> List[str]:
     from project_guardian.capability_composition import CompositionError, checked_plan_constraints
 
@@ -1116,7 +1126,7 @@ class ConversationStore:
             "conversation_id": conversation_id,
             "title": _safe_title(title or objective or "Conversation"),
             "objective": checked_objective(objective or ""),
-            "completion_condition": (completion_condition or "").strip()[:400],
+            "completion_condition": checked_completion_condition(completion_condition),
             "constraints": checked_constraints(constraints),
             "confirmed_facts": [],
             "assumptions": [],
@@ -1615,6 +1625,8 @@ class ConversationStore:
         require_chat_checkpoint_admission: bool = False,
     ) -> Dict[str, Any]:
         """Host-side field merge. Operator-locked next/outstanding cannot be overwritten here."""
+        completion = (checked_completion_condition(updates["completion_condition"])
+                      if "completion_condition" in updates else None)
         with self._lock:
             record = self._load_unlocked(conversation_id)
             if require_chat_checkpoint_admission:
@@ -1622,9 +1634,10 @@ class ConversationStore:
                 # under the same lock before merging or persisting chat fields.
                 self._get_checkpoint_unlocked(conversation_id)
             ops = record.get("operator_task_state") if isinstance(record.get("operator_task_state"), dict) else {}
+            if completion is not None:
+                record["completion_condition"] = completion
             for key in (
                 "objective",
-                "completion_condition",
                 "next_safe_action",
                 "status",
                 "title",

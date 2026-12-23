@@ -7355,8 +7355,16 @@ class UIControlPanel:
             denial = self._contained_workflow_admission_failure()
             if denial is not None:
                 return denial
-            from project_guardian.conversation_continuity import ContinuityError
+            from project_guardian.conversation_continuity import ContinuityError, checked_completion_condition
 
+            if request.method == "POST":
+                data = request.get_json(silent=True) or {}
+                # Store construction itself can initialize durable files.
+                if isinstance(data, dict) and "completion_condition" in data:
+                    try:
+                        checked_completion_condition(data["completion_condition"])
+                    except ContinuityError as exc:
+                        return jsonify({"success": False, "error": str(exc)}), 400
             try:
                 store = self._conversation_store()
             except ContinuityError as exc:
@@ -7370,12 +7378,11 @@ class UIControlPanel:
                     "conversations": store.list_conversations(),
                     "authorization_note": "No tool authorization is stored with conversations.",
                 })
-            data = request.get_json(silent=True) or {}
             try:
                 record = store.create(
                     title=str(data.get("title") or ""),
                     objective=str(data.get("objective") or ""),
-                    completion_condition=str(data.get("completion_condition") or ""),
+                    completion_condition=data.get("completion_condition", ""),
                     constraints=data.get("constraints"),
                 )
             except ContinuityError as exc:
@@ -7391,8 +7398,17 @@ class UIControlPanel:
             denial = self._contained_workflow_admission_failure()
             if denial is not None:
                 return denial
-            from project_guardian.conversation_continuity import ContinuityError, CheckpointCommitmentError
+            from project_guardian.conversation_continuity import (
+                ContinuityError, CheckpointCommitmentError, checked_completion_condition,
+            )
 
+            if request.method == "PATCH":
+                data = request.get_json(silent=True) or {}
+                if isinstance(data, dict) and "completion_condition" in data:
+                    try:
+                        checked_completion_condition(data["completion_condition"])
+                    except ContinuityError as exc:
+                        return jsonify({"success": False, "error": str(exc)}), 400
             try:
                 store = self._conversation_store()
                 if request.method == "GET":
@@ -7412,7 +7428,6 @@ class UIControlPanel:
                         "calculator_learning_feedback": store.calculator_learning_feedback(conversation_id, record, checkpoint),
                         "authorization_inherited": False,
                     })
-                data = request.get_json(silent=True) or {}
                 # Never accept authorization or credential fields into durable state.
                 from project_guardian.conversation_continuity import checked_objective, checked_constraints
                 try:
@@ -9559,6 +9574,7 @@ class UIControlPanel:
         from project_guardian.conversation_continuity import (
             ConstraintConflict, ContinuityError, IndexPreparationError,
             checked_objective, checked_constraints, checked_conversation_id,
+            checked_completion_condition,
         )
         from project_guardian.local_memory_chat import (
             LOCAL_MODEL_ENV,
@@ -9590,6 +9606,17 @@ class UIControlPanel:
         # Reject deterministic input errors before loading any adapter/store,
         # creating a conversation, applying task fields, or entering the
         # runtime-failure handler that saves an already-admitted user turn.
+        if task_update and "completion_condition" in task_update:
+            try:
+                checked_completion_condition(task_update["completion_condition"])
+            except ContinuityError as exc:
+                # The validator emits only fixed messages, not submitted data.
+                return jsonify({
+                    "success": False, "reply": None,
+                    "error": str(exc),
+                    "provider": "none", "memory_written": False,
+                    "tools_executed": [], "authorization_inherited": False,
+                }), 400
         try:
             if coordination == "draft":
                 checked_objective(message)

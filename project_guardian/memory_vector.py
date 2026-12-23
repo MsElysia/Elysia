@@ -4,6 +4,7 @@
 
 import os
 import json
+import math
 import hashlib
 import logging
 import threading
@@ -31,6 +32,47 @@ logger = logging.getLogger(__name__)
 
 VECTOR_REBUILD_SAFE_MAX = 250
 LOCAL_EMBEDDING_SPACE = "sentence-transformers/all-MiniLM-L6-v2:exact-dimension:v1"
+
+
+def _decode_vector_json(text):
+    """A generation hash binds bytes, not an ambiguous JSON interpretation."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate vector JSON field")
+            result[key] = value
+        return result
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("nonfinite vector JSON number")
+        return number
+
+    return json.loads(text, object_pairs_hook=unique_object,
+                      parse_float=finite_float, parse_constant=finite_float)
+
+
+def _decode_vector_metadata(text):
+    metadata = _decode_vector_json(text)
+    if not isinstance(metadata, list) or any(not isinstance(row, dict) for row in metadata):
+        raise ValueError("vector metadata must be a JSON list of records")
+    return metadata
+
+
+def _normalize_vector_metadata(metadata):
+    # Keep the existing JSON writer's supported types (e.g. tuple values and
+    # noncolliding numeric keys), while refusing lossy key collisions/nonfinite
+    # numbers. Use the decoded representation in memory as well as on disk.
+    return _decode_vector_metadata(json.dumps(metadata, allow_nan=False))
+
+
+def _same_vector_json(left, right):
+    # Python dict/list equality conflates booleans and integers, and integers
+    # and floats. Compare the normalized JSON representations instead.
+    return (json.dumps(left, sort_keys=True, allow_nan=False)
+            == json.dumps(right, sort_keys=True, allow_nan=False))
 
 
 class VectorMemory:
@@ -210,7 +252,7 @@ class VectorMemory:
                     }
 
             try:
-                self._publish_vector_pair(new_index, new_metadata)
+                new_metadata = self._publish_vector_pair(new_index, new_metadata)
                 self.index = new_index
                 self.metadata = new_metadata
                 self.degraded = False
@@ -288,9 +330,7 @@ class VectorMemory:
         if os.path.exists(self.metadata_path):
             try:
                 with open(self.metadata_path, 'r', encoding='utf-8') as f:
-                    self.metadata = json.load(f)
-                if not isinstance(self.metadata, list):
-                    raise ValueError(f"metadata payload must be a list, got {type(self.metadata).__name__}")
+                    self.metadata = _decode_vector_metadata(f.read())
                 logger.info(f"Loaded {len(self.metadata)} metadata entries")
             except Exception as e:
                 # Preserve the exact original bytes and fence the derived store.
@@ -305,11 +345,13 @@ class VectorMemory:
 
     def _atomic_write_json(self, path: str, payload: Any) -> None:
         """Atomically write JSON with flush+fsync to reduce corruption risk."""
+        serialized = json.dumps(payload, indent=2, allow_nan=False)
+        _decode_vector_json(serialized)  # Reject key collisions before replacing a file.
         parent = os.path.dirname(path) or "."
         fd, tmp_path = tempfile.mkstemp(prefix="vec-meta-", suffix=".tmp", dir=parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
+                f.write(serialized)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, path)
@@ -425,8 +467,9 @@ class VectorMemory:
             if any(digest is None for digest in after):
                 raise ValueError("Unverified legacy or incomplete vector generation")
             with open(self.generation_path, "r", encoding="utf-8") as stream:
-                receipt = json.load(stream)
-            if (receipt != self._generation_receipt(self.index, self.metadata, after[0], after[1])
+                receipt = _decode_vector_json(stream.read())
+            if (not self._receipt_matches(receipt, self._generation_receipt(
+                    self.index, self.metadata, after[0], after[1]))
                     or self._pair_identity() != after):
                 raise ValueError("Vector generation checksum or shape mismatch")
             self._generation_verified = True
@@ -435,11 +478,19 @@ class VectorMemory:
             self._set_rebuild_status("failed", "vector_generation_unverified")
 
     def _generation_receipt(self, index, metadata, index_hash, metadata_hash):
-        if (index.d != self.vector_dim or index.ntotal != len(metadata)):
+        if (type(self.vector_dim) is not int or self.vector_dim <= 0
+                or index.d != self.vector_dim or index.ntotal != len(metadata)):
             raise ValueError("Vector generation dimension or row count mismatch")
         return {"schema": "elysia.vector_generation.local.v1",
                 "vector_dim": self.vector_dim, "count": len(metadata),
                 "index_sha256": index_hash, "metadata_sha256": metadata_hash}
+
+    @staticmethod
+    def _receipt_matches(receipt, expected):
+        # Exact five-field schema and types; True/1 and 1.0/1 are not aliases.
+        return (type(receipt) is dict and receipt.keys() == expected.keys()
+                and all(type(receipt[key]) is type(value) and receipt[key] == value
+                        for key, value in expected.items()))
 
     def _publish_vector_pair(self, index, metadata):
         """Stage both files, then publish their exact-byte receipt last.
@@ -447,6 +498,9 @@ class VectorMemory:
         If any replacement is interrupted, the old receipt cannot certify a
         mixed pair. No receipt is inferred from whatever files happen to exist.
         """
+        # Validate before crossing a publication or changing the confirmed
+        # generation's state. A failed input is not a torn publication.
+        metadata = _normalize_vector_metadata(metadata)
         self._generation_verified = False
         staged = []
         try:
@@ -458,20 +512,29 @@ class VectorMemory:
             index_stage, metadata_stage = staged
             self._atomic_write_faiss(index_stage, index)
             self._atomic_write_json(metadata_stage, metadata)
+            # Bind the receipt to the very bytes whose strict decoding succeeded.
+            # A malformed or altered staged record must not replace a good pair.
+            with open(metadata_stage, "rb") as stream:
+                raw_metadata = stream.read()
+            staged_metadata = _decode_vector_metadata(raw_metadata.decode("utf-8"))
+            if not _same_vector_json(staged_metadata, metadata):
+                raise ValueError("Vector metadata staging unconfirmed")
             receipt = self._generation_receipt(index, metadata, self._file_sha256(index_stage),
-                                                self._file_sha256(metadata_stage))
+                                                hashlib.sha256(raw_metadata).hexdigest())
             os.replace(metadata_stage, self.metadata_path)
             os.replace(index_stage, self.index_path)
             self._atomic_write_json(self.generation_path, receipt)
             # A successful call certifies only the exact staged generation.
             with open(self.generation_path, "r", encoding="utf-8") as stream:
-                persisted = json.load(stream)
-            if (persisted != receipt or self._file_sha256(self.index_path) != receipt["index_sha256"]
+                persisted = _decode_vector_json(stream.read())
+            if (not self._receipt_matches(persisted, receipt)
+                    or self._file_sha256(self.index_path) != receipt["index_sha256"]
                     or self._file_sha256(self.metadata_path) != receipt["metadata_sha256"]):
                 raise RuntimeError("Vector generation publication unconfirmed")
             self._generation_verified = True
             self.degraded = False
             self.rebuild_pending = False
+            return metadata
         except Exception:
             self._generation_failed()
             raise
@@ -487,7 +550,7 @@ class VectorMemory:
     def _persist_vector_state(self) -> None:
         """Publish the current pair using the same durable receipt as rebuild."""
         with self._metadata_io_lock:
-            self._publish_vector_pair(self.index, self.metadata)
+            self.metadata = self._publish_vector_pair(self.index, self.metadata)
 
     def _automatic_rebuild_generation_eligible(self) -> bool:
         """Automatic recovery may only replace an intact, verified local generation.
@@ -500,19 +563,27 @@ class VectorMemory:
         try:
             identity = self._pair_identity()
             if identity == (None, None, None):
-                return self.index.ntotal == 0 and not self.metadata
-            if any(digest is None for digest in identity):
-                return False
-            with open(self.generation_path, "r", encoding="utf-8") as stream:
-                receipt = json.load(stream)
-            with open(self.metadata_path, "r", encoding="utf-8") as stream:
-                persisted_metadata = json.load(stream)
-            return (persisted_metadata == self.metadata
-                    and receipt == self._generation_receipt(
-                        self.index, self.metadata, identity[0], identity[1])
-                    and self._pair_identity() == identity)
+                valid = self.index.ntotal == 0 and not self.metadata
+            elif any(digest is None for digest in identity):
+                valid = False
+            else:
+                with open(self.generation_path, "r", encoding="utf-8") as stream:
+                    receipt = _decode_vector_json(stream.read())
+                with open(self.metadata_path, "r", encoding="utf-8") as stream:
+                    persisted_metadata = _decode_vector_metadata(stream.read())
+                valid = (_same_vector_json(persisted_metadata, self.metadata)
+                         and self._receipt_matches(receipt, self._generation_receipt(
+                             self.index, self.metadata, identity[0], identity[1]))
+                         and self._pair_identity() == identity)
+            if valid:
+                return True
         except Exception:
-            return False
+            pass
+        # An authoritative re-observation failed. Do not keep advertising the
+        # earlier verification or allow subsequent vector operations to use it.
+        self._generation_failed()
+        self._set_rebuild_status("failed", "vector_generation_unverified")
+        return False
 
     def _embedding_unavailable(self, reason):
         self.embedding_status = {"available": False, "reason": reason}
@@ -644,31 +715,34 @@ class VectorMemory:
             # The old optional precomputed argument supplies no model provenance.
             if embedding is not None:
                 return self._embedding_unavailable("unverified_precomputed_embedding")
+            # Reject an invalid new record before embedding or mutating the
+            # confirmed index.
+            memory_id = len(self.metadata)
+            try:
+                memory_entry = _normalize_vector_metadata([{
+                    "id": memory_id,
+                    "text": text,
+                    "category": category,
+                    "priority": priority,
+                    "timestamp": primary_time if primary_time is not None else datetime.now().isoformat(),
+                    "metadata": metadata or {},
+                    "embedding_space": LOCAL_EMBEDDING_SPACE
+                }])[0]
+            except Exception:
+                logger.warning("Vector add refused invalid JSON metadata")
+                return None
+
             embedding = self.generate_embedding(text)
             if not self._valid_embedding(embedding):
                 return None
 
             # Reshape for FAISS (needs to be 2D)
             embedding = embedding.reshape(1, -1)
-        
+
             # Add to index
             try:
-                from copy import deepcopy
-                detached_metadata = deepcopy(metadata or {})
                 self._generation_verified = False
                 self.index.add(embedding)
-                memory_id = len(self.metadata)
-            
-                # Store metadata
-                memory_entry = {
-                    "id": memory_id,
-                    "text": text,
-                    "category": category,
-                    "priority": priority,
-                    "timestamp": primary_time if primary_time is not None else datetime.now().isoformat(),
-                    "metadata": detached_metadata,
-                    "embedding_space": LOCAL_EMBEDDING_SPACE
-                }
                 self.metadata.append(memory_entry)
             
                 # Save (atomic writes to reduce startup corruption risk)

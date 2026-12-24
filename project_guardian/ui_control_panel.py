@@ -651,6 +651,7 @@ CONTROL_PANEL_TEMPLATE = """
                                     <div style="margin-bottom: 8px;">
                                         <button type="button" id="plan-review-preview-run" onclick="proposeCapabilityPlan(false, true)">Preview review prompts (no extra calls)</button>
                                         <button type="button" id="plan-review-run" onclick="proposeCapabilityPlan(true, true)">Propose and review locally</button>
+                                        <button type="button" id="plan-review-offline-run" onclick="proposeCapabilityPlan(false, false, true)">Prepare two offline reviews</button>
                                         <label for="plan-review-checker">Checker</label>
                                         <select id="plan-review-checker"><option value="">Configured planner (same model)</option></select>
                                         <button type="button" id="plan-review-list" onclick="loadPlanCheckers()">List installed models</button>
@@ -661,6 +662,15 @@ CONTROL_PANEL_TEMPLATE = """
                                             <textarea id="plan-order-prompt" readonly rows="5" style="width:100%"></textarea>
                                             <label for="plan-check-prompt">Verification prompt</label>
                                             <textarea id="plan-check-prompt" readonly rows="5" style="width:100%"></textarea>
+                                        </details>
+                                        <details id="plan-offline-review" hidden>
+                                            <summary>Manually exchange two review questions</summary>
+                                            <p>Even generic plan structure can reveal what you are doing. Inspect each question before manually copying it. Nothing is sent or copied automatically. Request IDs match replies, not reviewer identities. Advice never authorizes work.</p>
+                                            <label>Sequencing question<textarea id="plan-offline-sequencing" readonly rows="5" style="width:100%"></textarea></label>
+                                            <label>Verification question<textarea id="plan-offline-verification" readonly rows="5" style="width:100%"></textarea></label>
+                                            <label>Sequencing JSON reply<textarea id="plan-offline-sequencing-reply" maxlength="768" rows="3" style="width:100%"></textarea></label>
+                                            <label>Verification JSON reply<textarea id="plan-offline-verification-reply" maxlength="768" rows="3" style="width:100%"></textarea></label>
+                                            <button type="button" id="plan-offline-receive" onclick="receiveOfflinePlanReviews()">Check both replies locally</button>
                                         </details>
                                     </div>
                                     <div id="plan-ranking-view" style="font-size: 12px; margin-bottom: 8px; white-space: pre-wrap;"></div>
@@ -3728,6 +3738,17 @@ CONTROL_PANEL_TEMPLATE = """
         window._clearPlanReview = function(keepChecker) {
             ++window._checkerRequestGeneration;
             window._reviewRequest = null;
+            window._offlinePlanPair = null;
+            window._offlineReceiveRequest = null;
+            var offline = document.getElementById('plan-offline-review');
+            if (offline) { offline.hidden = true; offline.open = false; }
+            ['plan-offline-sequencing', 'plan-offline-verification',
+                'plan-offline-sequencing-reply', 'plan-offline-verification-reply'].forEach(function(id) {
+                var el = document.getElementById(id);
+                if (el) { el.value = ''; el.disabled = false; }
+            });
+            var receive = document.getElementById('plan-offline-receive');
+            if (receive) receive.disabled = false;
             var preview = document.getElementById('plan-review-preview');
             if (preview) { preview.hidden = true; preview.open = false; }
             ['plan-order-prompt', 'plan-check-prompt'].forEach(function(id) {
@@ -3736,7 +3757,7 @@ CONTROL_PANEL_TEMPLATE = """
             });
             var result = document.getElementById('plan-review-result');
             if (result) result.textContent = '';
-            ['plan-review-run', 'plan-review-preview-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+            ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                 var el = document.getElementById(id);
                 if (el) el.disabled = false;
             });
@@ -3844,8 +3865,8 @@ CONTROL_PANEL_TEMPLATE = """
             window._planStatus('Selected step ' + (window._selectedPlanStepId || 'none') + ' for evaluate/replan.');
         };
 
-        window.proposeCapabilityPlan = function(runReview, previewReview) {
-            if (window._reviewRequest) return;
+        window.proposeCapabilityPlan = function(runReview, previewReview, offlineReview) {
+            if (window._reviewRequest || window._offlineReceiveRequest) return;
             var checker = (document.getElementById('plan-review-checker') || {}).value;
             var goalEl = document.getElementById('plan-goal-input');
             var objEl = document.getElementById('task-state-objective');
@@ -3873,11 +3894,15 @@ CONTROL_PANEL_TEMPLATE = """
                 window._planStatus('Load the active conversation task state before proposing.');
                 return;
             }
+            if (offlineReview === true && !owner.id) {
+                window._planStatus('Load an active conversation before preparing offline reviews.');
+                return;
+            }
             var body = {goal: goal};
             if (owner.id) {
                 body.conversation_id = owner.id;
                 body.constraints = snapshot.constraints || [];
-                if (runReview === true || previewReview === true) {
+                if (runReview === true || previewReview === true || offlineReview === true) {
                     body.expected_revision = owner.revision;
                     body.completion_condition = owner.completionCondition;
                 }
@@ -3886,14 +3911,15 @@ CONTROL_PANEL_TEMPLATE = """
                 body.run_local_reviews = true;
                 if (checker) body.checker_model = checker;
             }
-            if (runReview === true || previewReview === true) {
+            if (runReview === true || previewReview === true || offlineReview === true) {
                 window._reviewRequest = owner;
-                ['plan-review-run', 'plan-review-preview-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                     var el = document.getElementById(id);
                     if (el) el.disabled = true;
                 });
             }
             if (previewReview === true) body.preview_review_prompts = true;
+            if (offlineReview === true) body.prepare_offline_review = true;
             window._planStatus('Proposing plan via local model (not an execution grant)...');
             if (view) view.textContent = 'Working...';
             containedWorkflowFetch('/api/composition/propose', {
@@ -3913,6 +3939,45 @@ CONTROL_PANEL_TEMPLATE = """
                     }
                     window._planValidated = data.validated || null;
                     window._displayPlanReview(data);
+                    if (offlineReview === true && data.review_status === 'offline') {
+                        var offline = data.offline_review;
+                        var valid = offline && typeof offline.batch_id === 'string' &&
+                            /^[0-9a-f]{32}$/.test(offline.batch_id) && data.review_calls === 0 &&
+                            data.planner_calls === 1 && data.authorization_granted === false &&
+                            ['sequencing', 'verification'].every(function(role) {
+                                return typeof offline[role] === 'string' && offline[role].length > 0 &&
+                                    new TextEncoder().encode(offline[role]).length <= 4096 &&
+                                    !offline[role].includes(offline.batch_id);
+                            });
+                        if (valid) {
+                            try {
+                                var envelopes = ['sequencing','verification'].map(function(role) {
+                                    return JSON.parse(offline[role].split('\\n').at(-1));
+                                });
+                                var ids = envelopes.map(function(envelope, i) {
+                                    var advice = envelope.advice;
+                                    var keys = i === 0 ? ['step','reason'] : ['operation','check'];
+                                    if (!envelope || Object.keys(envelope).length !== 2 ||
+                                        typeof envelope.request_id !== 'string' || !/^[0-9a-f]{32}$/.test(envelope.request_id) ||
+                                        !advice || Object.keys(advice).length !== 3 || advice.decision !== 'defer' ||
+                                        !keys.every(function(key) {return advice[key] === null;})) throw new Error();
+                                    return envelope.request_id;
+                                });
+                                valid = ids[0] !== ids[1] && !offline.sequencing.includes(ids[1]) &&
+                                    !offline.verification.includes(ids[0]);
+                            } catch (_) { valid = false; }
+                        }
+                        if (valid) {
+                            window._offlinePlanPair = {owner: owner, batch: offline.batch_id};
+                            document.getElementById('plan-offline-sequencing').value = offline.sequencing;
+                            document.getElementById('plan-offline-verification').value = offline.verification;
+                            document.getElementById('plan-offline-review').hidden = false;
+                            document.getElementById('plan-offline-review').open = true;
+                        } else {
+                            var status = document.getElementById('plan-review-result');
+                            if (status) status.textContent = 'Offline review unavailable; prepare a new pair.';
+                        }
+                    }
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
                     lines.push('Executable: ' + String((data.validated || {}).executable === true));
@@ -3954,11 +4019,81 @@ CONTROL_PANEL_TEMPLATE = """
                 .finally(function() {
                     if (window._reviewRequest !== owner) return;
                     window._reviewRequest = null;
-                    ['plan-review-run', 'plan-review-preview-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                    ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                         var el = document.getElementById(id);
                         if (el) el.disabled = false;
                     });
                 });
+        };
+
+
+        window.receiveOfflinePlanReviews = async function() {
+            var pair = window._offlinePlanPair;
+            if (!pair || window._offlineReceiveRequest || !window._planIsCurrent(pair.owner)) return;
+            var field = function(role) { return document.getElementById('plan-offline-' + role + '-reply'); };
+            var button = document.getElementById('plan-offline-receive');
+            var status = document.getElementById('plan-review-result');
+            var body = {conversation_id: pair.owner.id, batch_id: pair.batch,
+                sequencing: field('sequencing').value, verification: field('verification').value};
+            if (!body.sequencing || !body.verification ||
+                ['sequencing','verification'].some(function(role) {return new TextEncoder().encode(body[role]).length > 768;})) {
+                status.textContent = 'Paste both bounded JSON replies.';
+                return;
+            }
+            window._offlineReceiveRequest = pair;
+            button.disabled = true;
+            field('sequencing').disabled = field('verification').disabled = true;
+            var current = function() {
+                return window._offlineReceiveRequest === pair && window._offlinePlanPair === pair &&
+                    window._planIsCurrent(pair.owner);
+            };
+            status.textContent = 'Checking both replies locally…';
+            try {
+                var response = await containedWorkflowFetch('/api/composition/receive-reviews', {
+                    method: 'POST', body: JSON.stringify(body), cache: 'no-store', redirect: 'error'
+                });
+                var data = await response.json();
+                if (!current()) return;
+                if (field('sequencing').value !== body.sequencing || field('verification').value !== body.verification) {
+                    window._clearPlanReview(true);
+                    status.textContent = 'Replies changed; prepare a new pair.';
+                    return;
+                }
+                if (response.status === 400) {
+                    status.textContent = 'Invalid replies. Correct both JSON replies while this pair is current.';
+                    return;
+                }
+                var valid = response.ok && data && data.success === true && data.executed === false &&
+                    data.authorization_granted === false && data.advice &&
+                    ['sequencing','verification'].every(function(role) {
+                        var entry = data.advice[role];
+                        return entry && (entry.status === 'deferred' ||
+                            (entry.status === 'check' && typeof entry.advice === 'string' && entry.advice.length <= 512));
+                    });
+                if (!valid) {
+                    window._clearPlanReview(true);
+                    status.textContent = 'Offline review unavailable. Prepare a new pair.';
+                    return;
+                }
+                var advice = ['Checked advisory only; no authorization, execution or reviewer identity verification.'];
+                ['sequencing','verification'].forEach(function(role) {
+                    var entry = data.advice[role];
+                    advice.push(role + ': ' + (entry.status === 'deferred' ? 'deferred' : entry.advice));
+                });
+                window._clearPlanReview(true);
+                status.textContent = advice.join('\\n');
+            } catch (_) {
+                if (current()) {
+                    window._clearPlanReview(true);
+                    status.textContent = 'Review result unavailable. Prepare a new pair.';
+                }
+            } finally {
+                if (window._offlineReceiveRequest === pair) {
+                    window._offlineReceiveRequest = null;
+                    button.disabled = false;
+                    field('sequencing').disabled = field('verification').disabled = false;
+                }
+            }
         };
 
         window.rankCapabilitiesForGoal = function() {
@@ -6599,6 +6734,44 @@ class UIControlPanel:
                 "folder_label": result.get("folder_label"),
             })
 
+        offline_exchange_lock = threading.Lock()
+        offline_exchange_instance = None
+
+        def offline_exchange():
+            nonlocal offline_exchange_instance
+            with offline_exchange_lock:
+                if offline_exchange_instance is None:
+                    from project_guardian.local_plan_review import OfflinePlanExchange
+                    offline_exchange_instance = OfflinePlanExchange()
+                return offline_exchange_instance
+
+        # Serialize offline observations, including failures before a store root
+        # lock can be acquired. The existing guarded send is included, but not
+        # connection setup or inference. Root lock precedes exchange lock.
+        offline_observation_lock = threading.Lock()
+
+        from contextlib import contextmanager as _offline_contextmanager
+
+        @_offline_contextmanager
+        def offline_observed(cid, store=None):
+            from project_guardian.local_plan_review import PlanReviewStale
+            exchange = offline_exchange()
+            with offline_observation_lock:
+                if store is None:
+                    try:
+                        store = self._conversation_store(initialize=False)
+                    except (ValueError, OSError, RecursionError, TypeError):
+                        exchange.retire(cid)
+                        raise PlanReviewStale("task state unavailable") from None
+                with store._lock:
+                    try:
+                        record, checkpoint = store._observe_plan_review_unlocked(cid, strict_record=True)
+                        exchange.observe(cid, record, checkpoint)
+                    except (ValueError, OSError, RecursionError, TypeError):
+                        exchange.retire(cid)
+                        raise PlanReviewStale("task state unavailable") from None
+                    yield store, record, checkpoint
+
         @self.app.route('/api/composition/propose', methods=['POST'])
         def api_composition_propose():
             """Model proposes a capability plan; trusted runtime validates against registry."""
@@ -6608,6 +6781,29 @@ class UIControlPanel:
             data = request.get_json(silent=True) or {}
             if type(data) is not dict:
                 return jsonify({"success": False, "error": "invalid_plan_request"}), 400
+            offline_requested = "prepare_offline_review" in data
+            if offline_requested:
+                if not local_owner_host():
+                    return jsonify({"success": False, "error": "local_dashboard_required"}), 403
+                try:
+                    data = local_owner_json(cached=True)
+                    if (type(data) is not dict or set(data) != {
+                            "conversation_id", "goal", "constraints", "completion_condition",
+                            "expected_revision", "prepare_offline_review"}
+                            or data["prepare_offline_review"] is not True
+                            or type(data["conversation_id"]) is not str
+                            or type(data["goal"]) is not str
+                            or type(data["constraints"]) is not list
+                            or any(type(item) is not str for item in data["constraints"])
+                            or type(data["completion_condition"]) is not str
+                            or type(data["expected_revision"]) is not int
+                            or data["expected_revision"] < 0):
+                        raise ValueError
+                    from project_guardian.conversation_continuity import checked_conversation_id
+                    checked_conversation_id(data["conversation_id"])
+                except Exception:
+                    return jsonify({"success": False, "error": "invalid_offline_review_options",
+                                    "authorization_granted": False}), 400
             goal = str(data.get("goal") or "").strip()
             if not goal:
                 return jsonify({"success": False, "error": "goal required"}), 400
@@ -6634,7 +6830,9 @@ class UIControlPanel:
             checker = data.get("checker_model")
             run_review = data.get("run_local_reviews") is True
             preview_review = data.get("preview_review_prompts") is True
-            opted_in = run_review or preview_review
+            opted_in = run_review or preview_review or offline_requested
+            exchange = offline_exchange() if offline_requested else None
+            reservation = None
             attempts = []
             planner = None
 
@@ -6642,11 +6840,15 @@ class UIControlPanel:
                 return int(planner is not None and planner.last_generation_attempted)
 
             def rejected(error, status=400):
+                if exchange is not None and reservation is not None:
+                    exchange.retire(cid, reservation)
                 return jsonify({"success": False, "error": error,
                                 "review_status": "invalid_options" if status == 400 else "unavailable",
                                 "review_calls": len(attempts), "planner_calls": planner_calls(),
                                 "authorization_granted": False}), status
             def stale():
+                if exchange is not None and reservation is not None:
+                    exchange.retire(cid, reservation)
                 body = {"success": False, "error": "plan_task_state_stale",
                         "authorization_granted": False}
                 if opted_in:
@@ -6668,19 +6870,23 @@ class UIControlPanel:
                     from project_guardian.conversation_continuity import ContinuityError
                     try:
                         cid = str(data["conversation_id"])
-                        store = (self._conversation_store(initialize=False) if opted_in
-                                 else self._conversation_store())
-                        if opted_in:
-                            with store._lock:
-                                record, checkpoint = store._observe_plan_review_unlocked(cid)
+                        if offline_requested:
+                            with offline_observed(cid) as (store, record, checkpoint):
+                                pass
                         else:
-                            # Keep ordinary proposal's existing record-only path.
-                            record = store.get(cid)
+                            store = (self._conversation_store(initialize=False) if opted_in
+                                     else self._conversation_store())
+                            if opted_in:
+                                with store._lock:
+                                    record, checkpoint = store._observe_plan_review_unlocked(cid)
+                            else:
+                                # Keep ordinary proposal's existing record-only path.
+                                record = store.get(cid)
                     except ContinuityError as exc:
                         if opted_in:
                             return stale()
                         return jsonify({"success": False, "error": str(exc)}), 400
-                    except (ValueError, OSError, RecursionError):
+                    except (PlanReviewStale, ValueError, OSError, RecursionError):
                         if opted_in:
                             return stale()
                         raise
@@ -6712,15 +6918,22 @@ class UIControlPanel:
                 if not opted_in or cid is None:
                     yield
                     return
+                def same(disk_record, disk_checkpoint):
+                    # JSON equality is typed, unlike Python mapping equality.
+                    return (json.dumps(disk_record, sort_keys=True) == json.dumps(record, sort_keys=True)
+                            and json.dumps(disk_checkpoint, sort_keys=True) == json.dumps(checkpoint, sort_keys=True))
+                if offline_requested:
+                    with offline_observed(cid, store) as (_, disk_record, disk_checkpoint):
+                        if not same(disk_record, disk_checkpoint):
+                            raise PlanReviewStale("task state changed")
+                        if reservation is not None:
+                            exchange.require_current(cid, reservation)
+                        yield
+                    return
                 with store._lock:
                     try:
                         disk_record, disk_checkpoint = store._observe_plan_review_unlocked(cid)
-                        # JSON equality is typed: unlike Python mapping equality,
-                        # it does not alias True/1 or 1.0/1 in observed snapshots.
-                        current = (
-                            json.dumps(disk_record, sort_keys=True) == json.dumps(record, sort_keys=True)
-                            and json.dumps(disk_checkpoint, sort_keys=True) == json.dumps(checkpoint, sort_keys=True)
-                        )
+                        current = same(disk_record, disk_checkpoint)
                     except (ValueError, OSError, RecursionError, TypeError):
                         current = False
                     if not current:
@@ -6736,7 +6949,8 @@ class UIControlPanel:
             if opted_in:
                 try:
                     with task_guard():
-                        pass
+                        if exchange is not None:
+                            reservation = exchange.begin(record, checkpoint)
                 except PlanReviewStale:
                     return stale()
 
@@ -6790,10 +7004,13 @@ class UIControlPanel:
                 if isinstance(data.get("task_class"), str) and data.get("task_class").strip()
                 else None
             )
-            try:
-                outcome_store = (store if opted_in else self._conversation_store()).outcome_store
-            except Exception:
-                outcome_store = None
+            # The explicitly manual exchange uses suitability only; never
+            # inspect outcome history merely to construct external questions.
+            if not offline_requested:
+                try:
+                    outcome_store = (store if opted_in else self._conversation_store()).outcome_store
+                except Exception:
+                    outcome_store = None
             strategy_context = (
                 data.get("strategy_context")
                 if isinstance(data.get("strategy_context"), dict)
@@ -6857,6 +7074,8 @@ class UIControlPanel:
             def plan_failure(body):
                 try:
                     with task_guard():
+                        if exchange is not None and reservation is not None:
+                            exchange.retire(cid, reservation)
                         if opted_in:
                             body.update(review_status="unavailable", review_calls=0,
                                         planner_calls=planner_calls(), authorization_granted=False)
@@ -6920,11 +7139,55 @@ class UIControlPanel:
                     result.update(review_previews=drafts, review_status="preview" if drafts else "unsupported",
                                   review_calls=0)
                 with task_guard():
+                    if exchange is not None:
+                        pair = exchange.prepare(proposed, validated, record, checkpoint,
+                                                reservation=reservation)
+                        result.update(offline_review=pair, review_status="offline" if pair else "unsupported",
+                                      review_calls=0)
                     if opted_in:
                         result["planner_calls"] = planner_calls()
                     return jsonify(result)
             except PlanReviewStale:
                 return stale()
+
+        @self.app.route('/api/composition/receive-reviews', methods=['POST'])
+        def receive_offline_reviews():
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
+            if not local_owner_host():
+                return jsonify({"success": False, "error": "local_dashboard_required"}), 403
+            from project_guardian.local_plan_review import PlanReviewStale
+            from project_guardian.conversation_continuity import checked_conversation_id
+            import re
+            try:
+                body = local_owner_json()
+                if (type(body) is not dict or set(body) != {
+                        "conversation_id", "batch_id", "sequencing", "verification"}
+                        or type(body["conversation_id"]) is not str
+                        or type(body["batch_id"]) is not str
+                        or not re.fullmatch(r"[0-9a-f]{32}", body["batch_id"])
+                        or any(type(body[role]) is not str or len(body[role]) > 768
+                               or len(body[role].encode()) > 768
+                               for role in ("sequencing", "verification"))):
+                    raise ValueError
+                cid = checked_conversation_id(body["conversation_id"])
+            except Exception:
+                return jsonify({"success": False, "error": "invalid_offline_review_reply"}), 400
+            exchange = offline_exchange()
+            try:
+                with offline_observed(cid) as (_, record, checkpoint):
+                    advice = exchange.receive(body["batch_id"], body["sequencing"],
+                                              body["verification"], record, checkpoint)
+                    return jsonify({"success": True, "advice": advice, "executed": False,
+                                    "authorization_granted": False})
+            except PlanReviewStale:
+                return jsonify({"success": False, "error": "offline_review_unavailable"}), 409
+            except (ValueError, RecursionError, TypeError):
+                return jsonify({"success": False, "error": "invalid_offline_review_reply"}), 400
+            except Exception:
+                exchange.retire(cid)
+                return jsonify({"success": False, "error": "offline_review_unavailable"}), 503
 
         @self.app.route('/api/composition/evaluate-step', methods=['POST'])
         def api_composition_evaluate_step():
@@ -8032,7 +8295,8 @@ class UIControlPanel:
 
         @self.app.after_request
         def prevent_current_fact_export_cache(response):
-            if request.path in ("/api/memory/export-current-facts", "/api/composition/check-inclusion"):
+            if request.path in ("/api/memory/export-current-facts", "/api/composition/check-inclusion",
+                                "/api/composition/propose", "/api/composition/receive-reviews"):
                 response.headers["Cache-Control"] = "private, no-store"
                 response.headers["X-Content-Type-Options"] = "nosniff"
             return response
@@ -8053,7 +8317,7 @@ class UIControlPanel:
                 return False
             return True
 
-        def local_owner_json():
+        def local_owner_json(*, cached=False):
             import re
             from project_guardian.local_memory_chat import _unique_json_object
             # Parsed MIME parameters discard malformed fields and collapse
@@ -8065,7 +8329,7 @@ class UIControlPanel:
                     or request.query_string
                     or request.content_length is None or not 0 < request.content_length <= 4096):
                 raise ValueError
-            raw = request.stream.read(4097)
+            raw = request.get_data(cache=True) if cached else request.stream.read(4097)
             if len(raw) != request.content_length:
                 raise ValueError
             return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object)

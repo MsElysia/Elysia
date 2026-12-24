@@ -36,6 +36,8 @@ RC_REQUIRED = [
     "tests/test_conversation_persisted_message_admission.py",
     "tests/test_plan_review_calculator_completion_admission.py",
     "tests/test_plan_review_read_only_storage.py",
+    "tests/test_offline_plan_exchange.py",
+    "tests/test_plan_review_exchange_route.py",
     "tests/test_operator_task_state.py",
     "tests/test_task_step_completion.py",
     "tests/test_document_task_execution.py",

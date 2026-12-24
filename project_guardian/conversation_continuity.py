@@ -119,7 +119,7 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 
 
-def _decode_checkpoint_json(text: str) -> Any:
+def _decode_checkpoint_json(text: str, *, record_kind: str = "checkpoint") -> Any:
     """Decode persisted checkpoint JSON without silently discarding duplicate keys.
 
     Complete syntax validation first so truly undecodable predecessors retain
@@ -139,7 +139,7 @@ def _decode_checkpoint_json(text: str) -> Any:
 
     data = json.loads(text, object_pairs_hook=unique_object)
     if ambiguous:
-        raise ContinuityError("ambiguous checkpoint JSON")
+        raise ContinuityError(f"ambiguous {record_kind} JSON")
     return data
 
 
@@ -303,6 +303,33 @@ def _normalize_labor_arguments(raw: Any) -> Dict[str, Any]:
             raise ContinuityError(f"{key} out of range")
         args[key] = num
     return args
+
+
+def _admit_review_calculator_completions(record: Mapping[str, Any]) -> None:
+    # Agreement with a committed checkpoint is necessary, but cannot
+    # establish that a calculator completion has writer-consistent metadata.
+    # Scope this to opt-in review, not ordinary proposals or receipt recovery.
+    for step in record.get("task_steps", []):
+        if (step.get("capability") != "calculator.labor"
+                or step["status"] != "completed"
+                or step.get("completion_source") != "operator_verified_execution"):
+            continue
+        args = step.get("arguments")
+        if (type(args) is not dict or type(args.get("hourly_rate_usd")) is not str
+                or any(type(args.get(key)) is not int
+                       for key in ("painters", "days", "hours_per_day"))
+                or step.get("expected_result_type") != "usd_total"
+                or step.get("verification_rule") != "deterministic_recompute"
+                or step.get("execution_status") != "succeeded"
+                or step.get("verification_status") != "verified"
+                or step.get("last_failure_category") is not None):
+            raise ContinuityError("plan task state unavailable")
+        try:
+            normalized = _normalize_labor_arguments(args)
+        except ContinuityError:
+            raise ContinuityError("plan task state unavailable") from None
+        if args != normalized:
+            raise ContinuityError("plan task state unavailable")
 
 
 def _normalize_documents_search_arguments(raw: Any) -> Dict[str, Any]:
@@ -1605,13 +1632,20 @@ class ConversationStore:
         data = _decode_checkpoint_json(path.read_text(encoding="utf-8"))
         return self._admit_checkpoint(data, conversation_id)
 
-    def _observe_plan_review_unlocked(self, conversation_id: str):
+    def _observe_plan_review_unlocked(self, conversation_id: str, *, strict_record: bool = False):
         """Read a bound review snapshot under the caller's existing store lock.
 
         Unlike record-only recovery, a positive revision requires a strictly
         admitted checkpoint. A missing file is legitimate only at revision zero.
         """
-        record = self._load_unlocked(conversation_id)
+        if strict_record:
+            # Offline redemption binds to an existing admitted task, not a
+            # newly initialized index or a permissively decoded record.
+            self._admit_layout()
+            if not self._index_path().is_file():
+                raise ContinuityError("plan task state unavailable")
+        record = (self._load_unlocked(conversation_id, strict_record=True)
+                  if strict_record else self._load_unlocked(conversation_id))
         revision = record.get("checkpoint_revision")
         if (type(revision) is not int or revision < 0
                 or type(record.get("objective")) is not str
@@ -1619,30 +1653,7 @@ class ConversationStore:
                 or type(record.get("constraints")) is not list
                 or any(type(item) is not str for item in record["constraints"])):
             raise ContinuityError("plan task state unavailable")
-        # Agreement with a committed checkpoint is necessary, but cannot
-        # establish that a calculator completion has writer-consistent metadata.
-        # Scope this to opt-in review, not ordinary proposals or receipt recovery.
-        for step in record.get("task_steps", []):
-            if (step.get("capability") != "calculator.labor"
-                    or step["status"] != "completed"
-                    or step.get("completion_source") != "operator_verified_execution"):
-                continue
-            args = step.get("arguments")
-            if (type(args) is not dict or type(args.get("hourly_rate_usd")) is not str
-                    or any(type(args.get(key)) is not int
-                           for key in ("painters", "days", "hours_per_day"))
-                    or step.get("expected_result_type") != "usd_total"
-                    or step.get("verification_rule") != "deterministic_recompute"
-                    or step.get("execution_status") != "succeeded"
-                    or step.get("verification_status") != "verified"
-                    or step.get("last_failure_category") is not None):
-                raise ContinuityError("plan task state unavailable")
-            try:
-                normalized = _normalize_labor_arguments(args)
-            except ContinuityError:
-                raise ContinuityError("plan task state unavailable") from None
-            if args != normalized:
-                raise ContinuityError("plan task state unavailable")
+        _admit_review_calculator_completions(record)
         path = self._checkpoint_path(conversation_id)
         try:
             path.lstat()
@@ -5664,11 +5675,13 @@ class ConversationStore:
             total += estimate_tokens(str(msg.get("content") or "")) + 4
         return total
 
-    def _load_unlocked(self, conversation_id: str) -> Dict[str, Any]:
+    def _load_unlocked(self, conversation_id: str, *, strict_record: bool = False) -> Dict[str, Any]:
         path = self._conv_path(conversation_id)
         if not path.is_file():
             raise ContinuityError("conversation not found")
-        data = _decode_conversation_json(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
+        data = (_decode_checkpoint_json(raw, record_kind="conversation record")
+                if strict_record else _decode_conversation_json(raw))
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_CONVERSATION:
             raise ContinuityError("malformed conversation record")
         if data.get("conversation_id") != conversation_id:

@@ -49,34 +49,114 @@ def _own_worktree(root: Path) -> tuple[str, str | None, bool]:
     branch = gitutil.run_git(root, ["branch", "--show-current"],
                              isolated_env=True).stdout.strip() or None
     porcelain = gitutil.run_git(
-        root, ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
+        root, ["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
         isolated_env=True,
     ).stdout
     return sha, branch, bool(porcelain.strip())
 
 
-def _fetch_tracking_ref(root: Path) -> None:
-    # Fetch the intended branch explicitly. A successful generic fetch may
-    # leave this tracking ref stale if origin's configured refspec excludes it.
-    # The plus applies ONLY to the remote-tracking ref (not a local branch).
-    refspec = f"+refs/heads/{CANONICAL_BRANCH}:refs/remotes/{REMOTE_NAME}/{CANONICAL_BRANCH}"
-    gitutil.run_git(
-        root, ["fetch", "--prune", "--no-tags", "--no-recurse-submodules",
-               "--refmap=", REMOTE_NAME, refspec],
-        timeout=180.0, isolated_env=True,
-    )
+def _index_masked(root: Path) -> bool:
+    """Read index flags without changing them. Git status can hide these paths."""
+    raw = gitutil.run_git(root, ["ls-files", "-v", "-z"], isolated_env=True).stdout
+    return any(entry[:1] == "S" or entry[:1].islower()
+               for entry in raw.split("\0") if entry)
+
+
+def _tracking_ref() -> str:
+    return f"refs/remotes/{REMOTE_NAME}/{CANONICAL_BRANCH}"
 
 
 def _tracking_sha(root: Path) -> str | None:
-    ref = f"refs/remotes/{REMOTE_NAME}/{CANONICAL_BRANCH}"
-    result = gitutil.run_git(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"],
+    ref = _tracking_ref()
+    # Do not follow a symbolic tracking ref, even when it resolves to a commit.
+    symbolic = gitutil.run_git(root, ["symbolic-ref", "--quiet", "--no-recurse", ref],
+                               check=False, isolated_env=True)
+    if symbolic.returncode != 1:
+        raise gitutil.GitError("canonical tracking ref is symbolic or unavailable")
+    result = gitutil.run_git(root, ["rev-parse", "--verify", ref],
                              check=False, isolated_env=True)
     if result.returncode != 0:
         return None
     sha = result.stdout.strip()
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise gitutil.GitError("invalid canonical tracking ref")
+    # Tracking refs must identify commits directly, not peeled tag/blob aliases.
+    if gitutil.run_git(root, ["cat-file", "-t", sha], isolated_env=True).stdout.strip() != "commit":
+        raise gitutil.GitError("canonical tracking ref is not a commit")
     return sha
+
+
+def _guard_local_heads(root: Path) -> None:
+    # In addition to no destination dereference, refuse checked-out HEADs
+    # pointing outside local branches and unusual symbolic local branch aliases.
+    head = gitutil.run_git(root, ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
+                           check=False, isolated_env=True)
+    if head.returncode not in (0, 1) or (
+        head.returncode == 0 and not head.stdout.strip().startswith("refs/heads/")
+    ):
+        raise gitutil.GitError("HEAD is not a local branch or detached commit")
+    aliases = gitutil.run_git(root, ["for-each-ref", "--format=%(symref)", "refs/heads/"],
+                              isolated_env=True).stdout
+    if aliases.strip():
+        raise gitutil.GitError("symbolic local branch aliases are unsupported")
+
+
+def _fetch_head_path(root: Path) -> Path:
+    git_dir = Path(gitutil.run_git(root, ["rev-parse", "--absolute-git-dir"],
+                                   isolated_env=True).stdout.strip())
+    path = Path(gitutil.run_git(root, ["rev-parse", "--git-path", "FETCH_HEAD"],
+                                isolated_env=True).stdout.strip())
+    if not path.is_absolute():
+        path = root / path
+    if path.parent.resolve() != git_dir.resolve() or path.name != "FETCH_HEAD":
+        raise gitutil.GitError("unexpected FETCH_HEAD location")
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        raise gitutil.GitError("unsafe FETCH_HEAD file")
+    return path
+
+
+def _fetch_tracking_ref(root: Path, old_sha: str | None) -> str:
+    """Fetch one source into FETCH_HEAD, then safely refresh the direct cache.
+
+    Never give Git fetch a destination ref. Even an explicit remote-tracking
+    destination can be a symbolic alias to a local/checked-out branch.
+    No-refmap and no-prune/no-tag switches prohibit opportunistic ref updates.
+    The only explicit ref write is no-deref compare-and-swap on the tracking
+    ref; if it races with another writer, fail closed rather than follow it.
+    """
+    _guard_local_heads(root)
+    fetch_head = _fetch_head_path(root)
+    gitutil.run_git(
+        root, ["fetch", "--no-prune", "--no-prune-tags", "--no-tags",
+               "--no-recurse-submodules", "--refmap=", "--write-fetch-head",
+               REMOTE_NAME, f"refs/heads/{CANONICAL_BRANCH}"],
+        timeout=180.0, isolated_env=True,
+    )
+    # One source, one FETCH_HEAD record; reject missing/mixed observations.
+    if _fetch_head_path(root) != fetch_head:
+        raise gitutil.GitError("FETCH_HEAD moved")
+    rows = fetch_head.read_bytes().splitlines()
+    if len(rows) != 1:
+        raise gitutil.GitError("canonical fetch evidence is ambiguous")
+    parts = rows[0].split(b"\t", 2)
+    label = f"branch '{CANONICAL_BRANCH}' of ".encode("utf-8")
+    if (len(parts) != 3 or parts[1] not in (b"", b"not-for-merge")
+            or not parts[2].startswith(label)
+            or not re.fullmatch(rb"[0-9a-f]{40}", parts[0])):
+        raise gitutil.GitError("canonical fetch evidence is invalid")
+    fresh = parts[0].decode("ascii")
+    if gitutil.run_git(root, ["cat-file", "-t", fresh], isolated_env=True).stdout.strip() != "commit":
+        raise gitutil.GitError("fetched canonical object is not a commit")
+    if _tracking_sha(root) != old_sha:
+        raise gitutil.GitError("canonical tracking ref changed during fetch")
+    _guard_local_heads(root)
+    # --no-deref remains mandatory even after the symbol check: a concurrent
+    # symbolic replacement must not cause the write to follow a local branch.
+    gitutil.run_git(root, ["update-ref", "--no-deref", _tracking_ref(),
+                           fresh, old_sha or "0" * 40], isolated_env=True)
+    if _tracking_sha(root) != fresh:
+        raise gitutil.GitError("canonical tracking cache not established")
+    return fresh
 
 
 def _history_counts(root: Path, local: str, remote: str) -> tuple[int, int]:
@@ -103,6 +183,8 @@ def read_release_identity(root: Path) -> tuple[str | None, str, bool | None]:
         if not root.is_dir():
             return None, "unavailable", None
         sha, _, dirty = _own_worktree(root)
+        if _index_masked(root):
+            return sha, "git_checkout_index_masked", None
         return sha, "git_checkout", dirty
     except (gitutil.GitError, OSError, ValueError):
         pass
@@ -154,6 +236,7 @@ def build_status(*, do_fetch: bool) -> dict:
         "running_runtime_verification": "not_checked",
         "dev_branch": None,
         "dev_dirty": None,
+        "dev_index_masked": None,
         "ahead": None,
         "behind": None,
         "divergence": "unknown",
@@ -170,7 +253,10 @@ def build_status(*, do_fetch: bool) -> dict:
             "restorable_operational_backup": "not_tested_by_this_check",
         },
         "last_successful_check_utc": None,
-        "notes": [],
+        "notes": [
+            "Git status observes ordinary checkout state only; ignored files and index masking "
+            "are not full-byte content attestation; active process was not verified"
+        ],
         "errors": [],
     }
 
@@ -193,6 +279,15 @@ def build_status(*, do_fetch: bool) -> dict:
         status["local_development_sha"] = local_sha
         status["dev_branch"] = branch
         status["dev_dirty"] = dev_dirty
+        status["dev_index_masked"] = _index_masked(dev)
+        if status["dev_index_masked"]:
+            status["dev_dirty"] = True if dev_dirty else None
+            status["notes"].append("dev index has assume-unchanged or skip-worktree flags; content unverified")
+            status["errors"].append("dev index masking prevents a reliable comparison")
+            status["synchronization_status"] = "blocked"
+            status["pending_updates"] = True
+            save_json(status_path(), status)
+            return status
         if dev_dirty:
             status["notes"].append("dev worktree has uncommitted changes; integrate will refuse auto-merge")
     except (gitutil.GitError, OSError, ValueError):
@@ -202,10 +297,27 @@ def build_status(*, do_fetch: bool) -> dict:
         save_json(status_path(), status)
         return status
 
+    # Cache admission precedes any fetch. Never use a symbolic or malformed
+    # tracking ref as evidence. Missing direct refs can be safely created.
+    try:
+        old_sha = _tracking_sha(dev)
+    except (gitutil.GitError, OSError, ValueError):
+        if do_fetch:
+            status["fetch_error"] = "canonical tracking ref unsafe or unavailable"
+        status["errors"].append("cannot read canonical tracking ref")
+        status["synchronization_status"] = "degraded"
+        status["pending_updates"] = True
+        save_json(status_path(), status)
+        return status
+
     if do_fetch:
         status["fetch_attempted"] = True
         try:
-            _fetch_tracking_ref(dev)
+            remote_sha = _fetch_tracking_ref(dev, old_sha)
+            if (not isinstance(remote_sha, str)
+                    or not re.fullmatch(r"[0-9a-f]{40}", remote_sha)
+                    or _tracking_sha(dev) != remote_sha):
+                raise gitutil.GitError("canonical fetch evidence not established")
         except (gitutil.GitError, OSError, ValueError):
             # Git diagnostics may contain remote credentials or paths.
             status["fetch_error"] = "canonical branch fetch failed"
@@ -215,22 +327,9 @@ def build_status(*, do_fetch: bool) -> dict:
             save_json(status_path(), status)
             return status
     else:
-        # Without fetch, origin/* is only the locally cached tracking ref.
-        # Do not mark the latest remote check as successful.
+        remote_sha = old_sha
         status["notes"].append("fetch skipped; GitHub SHA is cached and not freshly verified")
 
-    try:
-        remote_sha = _tracking_sha(dev)
-        if remote_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", remote_sha):
-            raise gitutil.GitError("invalid tracking ref")
-    except (gitutil.GitError, OSError, ValueError):
-        if do_fetch:
-            status["fetch_error"] = "canonical tracking ref not established"
-        status["errors"].append("cannot read canonical tracking ref")
-        status["synchronization_status"] = "degraded"
-        status["pending_updates"] = True
-        save_json(status_path(), status)
-        return status
     status["github_sha"] = remote_sha
     if remote_sha is None:
         if do_fetch:
@@ -301,6 +400,10 @@ def build_status(*, do_fetch: bool) -> dict:
             "not_installed" if release_evidence == "missing" else "release_source_unavailable"
         )
         status["pending_updates"] = True
+    elif release_evidence == "git_checkout_index_masked":
+        status["release_verification_status"] = "release_source_index_masked_unverified"
+        status["pending_updates"] = True
+        status["notes"].append("release index has assume-unchanged or skip-worktree flags; content unverified")
     elif release_evidence != "git_checkout":
         status["release_verification_status"] = "release_source_unverified_marker"
         status["pending_updates"] = True
@@ -352,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"installed_runtime_sha:  {status['installed_runtime_sha']} (legacy source alias)")
         print(f"release_source_evidence: {status['release_source_evidence']}")
         print(f"release_source_dirty:   {status['release_source_dirty']}")
+        print(f"dev_index_masked:       {status['dev_index_masked']}")
         print("running_runtime_sha:    NOT VERIFIED")
         print(f"pending_updates:        {status['pending_updates']} (update or evidence attention)")
         print(f"remote_updates_pending: {status['remote_updates_pending']} (fresh comparison only)")

@@ -618,6 +618,7 @@ def sync_evidence_sandbox(monkeypatch, tmp_path):
             raise gitutil.GitError("synthetic release has no readable Git checkout")
         return state["dev"], "integration/windows-canonical", state["dirty"]
     monkeypatch.setattr(check, "_own_worktree", own_worktree)
+    monkeypatch.setattr(check, "_index_masked", lambda root: False)
     monkeypatch.setattr(check, "_tracking_sha", lambda *_: state["remote"])
     monkeypatch.setattr(check, "_history_counts",
                         lambda *_: (state["ahead"], state["behind"]))
@@ -626,6 +627,7 @@ def sync_evidence_sandbox(monkeypatch, tmp_path):
         state["fetch_calls"] += 1
         if state["fetch_failed"]:
             raise gitutil.GitError("synthetic offline fetch refused")
+        return state["remote"]
     monkeypatch.setattr(check, "_fetch_tracking_ref", fetch)
     return SimpleNamespace(
         build=lambda do_fetch=False: check.build_status(do_fetch=do_fetch),

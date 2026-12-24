@@ -33,12 +33,14 @@ def _status(monkeypatch, tmp_path, *, dirty=False, fetch=True,
     })
     monkeypatch.setattr(sync_check, "save_json", lambda path, data: saved.append(dict(data)))
     monkeypatch.setattr(sync_check, "_own_worktree", lambda path: (SHA, "integration/windows-canonical", dirty), raising=False)
+    monkeypatch.setattr(sync_check, "_index_masked", lambda path: False, raising=False)
     monkeypatch.setattr(sync_check.gitutil, "worktree_state", lambda path, **kw: SimpleNamespace(
         head=SHA, branch="integration/windows-canonical", dirty=dirty
     ))
     def fetch_remote(*args):
         if fetch_failed:
             raise gitutil.GitError("synthetic fetch failure")
+        return remote_sha
     monkeypatch.setattr(sync_check, "_fetch_tracking_ref", fetch_remote, raising=False)
     monkeypatch.setattr(sync_check.gitutil, "fetch", fetch_remote)
     monkeypatch.setattr(sync_check, "_tracking_sha", lambda *args: remote_sha, raising=False)
@@ -142,6 +144,7 @@ def test_release_identity_reads_git_checkout_dirty_bit(monkeypatch, tmp_path):
     release.mkdir()
     (release / ".git").mkdir()
     monkeypatch.setattr(sync_check, "_own_worktree", lambda path: (SHA, None, True), raising=False)
+    monkeypatch.setattr(sync_check, "_index_masked", lambda path: False, raising=False)
     monkeypatch.setattr(sync_check.gitutil, "run_git", lambda *a, **k: SimpleNamespace(stdout=str(release)))
     monkeypatch.setattr(sync_check.gitutil, "worktree_state", lambda root, **kw: SimpleNamespace(
         head=SHA, dirty=True
@@ -447,3 +450,134 @@ def test_real_stale_release_checkout_and_dirty_release_have_distinct_states(loca
     assert second["release_verification_status"] == "release_source_dirty"
     assert second["release_source_dirty"] is True
     assert second["running_runtime_sha"] is None
+
+
+def _advance_remote(ctx):
+    publisher = ctx.root / "publisher"
+    _git(ctx.dev, "worktree", "add", "--detach", str(publisher), ctx.sha)
+    new_sha = _commit(publisher, "new synthetic remote commit")
+    _git(publisher, "push", "origin", "HEAD:refs/heads/integration/windows-canonical")
+    _git(ctx.dev, "update-ref", "refs/remotes/origin/integration/windows-canonical", ctx.sha)
+    return new_sha
+
+
+def _git_file(root, name):
+    from pathlib import Path
+    path = Path(_git(root, "rev-parse", "--git-path", name))
+    return path if path.is_absolute() else root / path
+
+
+def _local_snapshot(root):
+    # --no-optional-locks prevents this observation from refreshing index bytes.
+    return {
+        "head": _git(root, "rev-parse", "HEAD"),
+        "heads": _git(root, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"),
+        "index": _git_file(root, "index").read_bytes(),
+        "working": (root / "tracked.txt").read_bytes(),
+        "porcelain": _git(root, "--no-optional-locks", "status", "--porcelain=v1"),
+    }
+
+
+@pytest.mark.parametrize("target", ["nonchecked", "checked", "chain"])
+def test_real_symbolic_tracking_destination_preserves_local_checkout(local_sync, target):
+    ctx = local_sync
+    new_sha = _advance_remote(ctx)
+    assert new_sha != ctx.sha
+    _git(ctx.dev, "branch", "nonchecked", ctx.sha)
+    ref = "refs/remotes/origin/integration/windows-canonical"
+    local_target = "refs/heads/integration/windows-canonical" if target == "checked" else "refs/heads/nonchecked"
+    if target == "chain":
+        _git(ctx.dev, "symbolic-ref", "refs/remotes/origin/alias", local_target)
+        destination = "refs/remotes/origin/alias"
+    else:
+        destination = local_target
+    _git(ctx.dev, "symbolic-ref", ref, destination)
+    before = _local_snapshot(ctx.dev)
+    result = sync_check.build_status(do_fetch=True)
+    assert _local_snapshot(ctx.dev) == before, "status check changed local branch/HEAD/index/worktree"
+    assert _git(ctx.dev, "symbolic-ref", "--no-recurse", ref) == destination
+    assert result["synchronization_status"] == "degraded"
+    assert result["github_sha"] is None and not result["fetch_ok"]
+    assert result["remote_updates_pending"] is None
+    assert result["last_successful_check_utc"] == PREVIOUS_CHECK
+    cached = sync_check.build_status(do_fetch=False)
+    assert cached["synchronization_status"] == "degraded"
+    assert cached["github_sha"] is None and not cached["fetch_ok"]
+    assert _local_snapshot(ctx.dev) == before
+
+
+def test_real_safe_fetch_updates_direct_cache_without_local_mutation(local_sync):
+    ctx = local_sync
+    fresh = _advance_remote(ctx)
+    before = _local_snapshot(ctx.dev)
+    result = sync_check.build_status(do_fetch=True)
+    assert _local_snapshot(ctx.dev) == before
+    assert result["github_sha"] == fresh and result["fetch_ok"] is True
+    assert result["behind"] == 1 and result["remote_updates_pending"] is True
+    assert _git(ctx.dev, "rev-parse", "refs/remotes/origin/integration/windows-canonical") == fresh
+    cached = sync_check.build_status(do_fetch=False)
+    assert cached["github_sha"] == fresh and not cached["fetch_ok"]
+    assert cached["remote_updates_pending"] is None
+
+
+def test_tracking_ref_appearing_between_guard_and_write_never_moves_local_branch(local_sync, monkeypatch):
+    ctx = local_sync
+    fresh = _advance_remote(ctx)
+    ref = "refs/remotes/origin/integration/windows-canonical"
+    _git(ctx.dev, "branch", "nonchecked", ctx.sha)
+    before = _local_snapshot(ctx.dev)
+    old_run = gitutil.run_git
+    raced = []
+    def replace_at_write(root, args, **kw):
+        if args[0] == "update-ref" and ref in args:
+            assert "--no-deref" in args
+            _git(root, "symbolic-ref", ref, "refs/heads/nonchecked")
+            raced.append(True)
+        return old_run(root, args, **kw)
+    monkeypatch.setattr(gitutil, "run_git", replace_at_write)
+    result = sync_check.build_status(do_fetch=True)
+    assert raced
+    assert _local_snapshot(ctx.dev) == before
+    assert _git(ctx.dev, "rev-parse", "refs/heads/nonchecked") == ctx.sha
+    # Either the CAS refused the changed symbolic ref, or the no-deref
+    # transaction replaced only the tracking alias with its own direct ref.
+    if result["fetch_ok"]:
+        assert result["github_sha"] == fresh
+    else:
+        assert result["github_sha"] is None and result["synchronization_status"] == "degraded"
+
+
+@pytest.mark.parametrize("flag", ["assume-unchanged", "skip-worktree"])
+@pytest.mark.parametrize("which", ["dev", "release"])
+def test_real_masked_index_is_unverified_without_changing_flags(local_sync, flag, which):
+    ctx = local_sync
+    root = getattr(ctx, which)
+    _git(root, "update-index", "--" + flag, "tracked.txt")
+    (root / "tracked.txt").write_text("changed but hidden by Git", encoding="utf-8")
+    before = _local_snapshot(root)
+    flags_before = _git(root, "ls-files", "-v")
+    result = sync_check.build_status(do_fetch=True)
+    assert _local_snapshot(root) == before
+    assert _git(root, "ls-files", "-v") == flags_before
+    assert result["pending_updates"] is True
+    assert result["running_runtime_sha"] is None
+    assert any("not full-byte content attestation" in note for note in result["notes"])
+    if which == "dev":
+        assert result["synchronization_status"] == "blocked"
+        assert result["dev_index_masked"] is True and result["dev_dirty"] is None
+        assert not result["fetch_attempted"] and result["github_sha"] is None
+    else:
+        assert result["release_verification_status"] == "release_source_index_masked_unverified"
+        assert result["release_source_evidence"] == "git_checkout_index_masked"
+        assert result["release_source_dirty"] is None
+
+
+def test_missing_direct_cache_can_be_recreated_without_local_mutation(local_sync):
+    ctx = local_sync
+    fresh = _advance_remote(ctx)
+    _git(ctx.dev, "update-ref", "-d", "refs/remotes/origin/integration/windows-canonical")
+    before = _local_snapshot(ctx.dev)
+    result = sync_check.build_status(do_fetch=True)
+    assert _local_snapshot(ctx.dev) == before
+    assert result["fetch_ok"] and result["github_sha"] == fresh
+    assert _git(ctx.dev, "rev-parse", "refs/remotes/origin/integration/windows-canonical") == fresh

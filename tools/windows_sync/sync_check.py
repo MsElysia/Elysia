@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,16 +31,43 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def read_release_sha(root: Path) -> str | None:
-    if not root.is_dir():
-        return None
+def read_release_identity(root: Path) -> tuple[str | None, str, bool | None]:
+    """Read source checkout identity, never claim this proves a live process.
+
+    A RELEASE_SHA.txt marker may assist legacy diagnostics, but is not trusted
+    as Git provenance. Unreadable/corrupt sources are explicitly unverified.
+    """
     try:
-        return gitutil.rev_parse(root, "HEAD")
-    except gitutil.GitError:
-        marker = root / "RELEASE_SHA.txt"
-        if marker.is_file():
-            return marker.read_text(encoding="utf-8").strip() or None
-        return None
+        if not root.exists():
+            return None, "missing", None
+        if not root.is_dir():
+            return None, "unavailable", None
+        # Git discovers enclosing repositories. Require the installed root
+        # itself to be a checkout (a linked worktree has a .git file).
+        if (root / ".git").exists():
+            top = gitutil.run_git(root, ["rev-parse", "--show-toplevel"],
+                                  isolated_env=True).stdout.strip()
+            if Path(top).resolve() == root.resolve():
+                checkout = gitutil.worktree_state(root, isolated_env=True)
+                if re.fullmatch(r"[0-9a-f]{40}", checkout.head):
+                    return checkout.head, "git_checkout", checkout.dirty
+    except (gitutil.GitError, OSError, ValueError):
+        pass
+    marker = root / "RELEASE_SHA.txt"
+    try:
+        sha = marker.read_text(encoding="utf-8").strip().lower()
+    except UnicodeError:
+        return None, "invalid_marker", None
+    except OSError:
+        return None, "unavailable", None
+    if re.fullmatch(r"[0-9a-f]{40}", sha):
+        return sha, "marker_unverified", None
+    return None, "invalid_marker", None
+
+
+def read_release_sha(root: Path) -> str | None:
+    """Compatibility API: this is installed *source*, not the running process."""
+    return read_release_identity(root)[0]
 
 
 def build_status(*, do_fetch: bool) -> dict:
@@ -56,12 +84,21 @@ def build_status(*, do_fetch: bool) -> dict:
         "operational_data_root": str(OPERATIONAL_DATA_ROOT),
         "preserved_pilot_root": str(PRESERVED_PILOT_ROOT),
         "preserved_pilot_data": str(PRESERVED_PILOT_DATA),
-        "fetch_attempted": do_fetch,
+        "fetch_requested": do_fetch,
+        "fetch_attempted": False,
         "fetch_ok": False,
         "fetch_error": None,
         "github_sha": None,
+        "github_sha_evidence": "unavailable",
         "local_development_sha": None,
+        # installed_runtime_sha is a deprecated compatibility alias for
+        # installed_release_source_sha. Neither identifies a running process.
         "installed_runtime_sha": None,
+        "installed_release_source_sha": None,
+        "release_source_evidence": "unknown",
+        "release_source_dirty": None,
+        "running_runtime_sha": None,
+        "running_runtime_verification": "not_checked",
         "dev_branch": None,
         "dev_dirty": None,
         "ahead": None,
@@ -70,9 +107,6 @@ def build_status(*, do_fetch: bool) -> dict:
         "pending_updates": False,
         "synchronization_status": "unknown",
         "release_verification_status": "unknown",
-        # This script inspects SHA identities ONLY. read_release_sha() may
-        # fall back to RELEASE_SHA.txt when the release is not a Git worktree.
-        # Neither source is evidence that an installed app actually runs.
         "release_verification_scope": "git_head_or_release_marker_comparison_only",
         "operational_verification": {
             "installed_launcher_startup": "not_tested_by_this_check",
@@ -84,8 +118,12 @@ def build_status(*, do_fetch: bool) -> dict:
         "errors": [],
     }
 
-    prev = load_json(status_path())
-    status["last_successful_check_utc"] = prev.get("last_successful_check_utc")
+    try:
+        prev = load_json(status_path())
+    except (OSError, UnicodeError):
+        prev = {}
+    if isinstance(prev, dict):
+        status["last_successful_check_utc"] = prev.get("last_successful_check_utc")
 
     if not dev.is_dir():
         status["errors"].append(f"dev_root missing: {dev}")
@@ -107,6 +145,7 @@ def build_status(*, do_fetch: bool) -> dict:
         return status
 
     if do_fetch:
+        status["fetch_attempted"] = True
         try:
             gitutil.fetch(dev, REMOTE_NAME)
             status["fetch_ok"] = True
@@ -117,26 +156,55 @@ def build_status(*, do_fetch: bool) -> dict:
             save_json(status_path(), status)
             return status
     else:
-        status["fetch_ok"] = True  # caller skipped fetch intentionally
-        status["notes"].append("fetch skipped")
+        # Without fetch, origin/* is only the locally cached tracking ref.
+        # Do not mark the latest remote check as successful.
+        status["notes"].append("fetch skipped; GitHub SHA is cached and not freshly verified")
 
-    remote_sha = gitutil.remote_ref_sha(dev, REMOTE_NAME, CANONICAL_BRANCH)
+    try:
+        remote_sha = gitutil.remote_ref_sha(dev, REMOTE_NAME, CANONICAL_BRANCH)
+        if remote_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", remote_sha):
+            raise gitutil.GitError("invalid tracking ref")
+    except (gitutil.GitError, ValueError):
+        status["errors"].append("cannot read canonical tracking ref")
+        status["synchronization_status"] = "degraded"
+        status["pending_updates"] = True
+        save_json(status_path(), status)
+        return status
     status["github_sha"] = remote_sha
     if remote_sha is None:
-        status["notes"].append(
-            f"remote branch {REMOTE_NAME}/{CANONICAL_BRANCH} not present yet — push required"
-        )
-        status["divergence"] = "local_only"
-        status["pending_updates"] = False
-        status["synchronization_status"] = "local_ahead_unpushed"
+        status["notes"].append("canonical tracking ref unavailable; remote comparison not established")
+        status["errors"].append("cannot establish canonical tracking ref")
+        status["pending_updates"] = True
+        status["synchronization_status"] = "degraded"
     else:
-        ahead, behind = gitutil.ahead_behind(dev, wt.head, remote_sha)
-        status["ahead"] = ahead
-        status["behind"] = behind
-        if ahead == 0 and behind == 0:
+        status["github_sha_evidence"] = "fetched_tracking_ref" if status["fetch_ok"] else "cached_tracking_ref"
+        try:
+            ahead, behind = gitutil.ahead_behind(dev, wt.head, remote_sha)
+        except (gitutil.GitError, ValueError):
+            ahead, behind = -1, -1
+        if ahead < 0 or behind < 0:
+            # gitutil.ahead_behind returns -1 if rev-list fails. Unknown is
+            # not divergence, and must never be reported as verified parity.
+            status["divergence"] = "unknown"
+            status["pending_updates"] = True
+            status["synchronization_status"] = "degraded"
+            status["errors"].append("cannot compare local and remote commit history")
+        else:
+            status["ahead"], status["behind"] = ahead, behind
+        if ahead < 0 or behind < 0:
+            pass
+        elif ahead == 0 and behind == 0:
             status["divergence"] = "identical"
             status["pending_updates"] = False
-            status["synchronization_status"] = "synchronized"
+            if wt.dirty:
+                status["synchronization_status"] = "local_uncommitted_changes"
+                status["notes"].append(
+                    "Commit IDs match, but uncommitted development changes are not on GitHub"
+                )
+            elif not do_fetch:
+                status["synchronization_status"] = "cached_sha_match_unverified"
+            else:
+                status["synchronization_status"] = "synchronized"
         elif ahead > 0 and behind == 0:
             status["divergence"] = "local_ahead"
             status["pending_updates"] = False
@@ -150,21 +218,45 @@ def build_status(*, do_fetch: bool) -> dict:
             status["pending_updates"] = behind > 0
             status["synchronization_status"] = "diverged"
 
-    status["installed_runtime_sha"] = read_release_sha(release)
-    if status["installed_runtime_sha"] is None:
-        status["release_verification_status"] = "not_installed"
-        status["notes"].append("release root missing — run promote_release after tests")
-    elif remote_sha and status["installed_runtime_sha"] == remote_sha and status["divergence"] == "identical":
-        status["release_verification_status"] = "matches_github_and_dev"
-    elif status["installed_runtime_sha"] == status["local_development_sha"]:
-        status["release_verification_status"] = "matches_dev"
+    release_sha, release_evidence, release_dirty = read_release_identity(release)
+    status["installed_release_source_sha"] = release_sha
+    status["installed_runtime_sha"] = release_sha  # legacy alias; not a live PID
+    status["release_source_evidence"] = release_evidence
+    status["release_source_dirty"] = release_dirty
+    # A checked-out SHA, even with clean Git status, cannot prove that the
+    # launched process is using that tree or still alive.
+    status["notes"].append(
+        "Release SHA is source checkout identity only; active process was not verified"
+    )
+    if release_sha is None:
+        status["release_verification_status"] = (
+            "not_installed" if release_evidence == "missing" else "release_source_unavailable"
+        )
+        status["pending_updates"] = True
+    elif release_evidence != "git_checkout":
+        status["release_verification_status"] = "release_source_unverified_marker"
+        status["pending_updates"] = True
+    elif release_dirty:
+        status["release_verification_status"] = "release_source_dirty"
+        status["pending_updates"] = True
+    elif remote_sha and release_sha == remote_sha and status["divergence"] == "identical":
+        if wt.dirty:
+            status["release_verification_status"] = "source_sha_matches_but_dev_dirty"
+        elif not do_fetch:
+            status["release_verification_status"] = "source_sha_matches_cached_remote"
+        else:
+            status["release_verification_status"] = "matches_github_and_dev"
+    elif release_sha == status["local_development_sha"]:
+        status["release_verification_status"] = (
+            "source_sha_matches_but_dev_dirty" if wt.dirty else "matches_dev"
+        )
         if status.get("behind"):
-            status["notes"].append("release matches dirty/outdated local tip relative to GitHub")
+            status["notes"].append("release matches local tip, but local is behind GitHub")
     else:
         status["release_verification_status"] = "stale_or_mismatch"
         status["pending_updates"] = True
 
-    if not status["errors"] and status["fetch_ok"]:
+    if not status["errors"] and do_fetch and status["fetch_ok"]:
         status["last_successful_check_utc"] = now
 
     save_json(status_path(), status)
@@ -184,11 +276,18 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"synchronization_status: {status['synchronization_status']}")
         print(f"github_sha:             {status['github_sha']}")
+        print(f"github_sha_evidence:    {status['github_sha_evidence']}")
+        print(f"fetch_attempted:        {status['fetch_attempted']}")
+        print(f"fetch_ok:               {status['fetch_ok']}")
         print(f"local_development_sha:  {status['local_development_sha']}")
-        print(f"installed_runtime_sha:  {status['installed_runtime_sha']}")
+        print(f"installed_release_source_sha: {status['installed_release_source_sha']}")
+        print(f"installed_runtime_sha:  {status['installed_runtime_sha']} (legacy source alias)")
+        print(f"release_source_evidence: {status['release_source_evidence']}")
+        print(f"release_source_dirty:   {status['release_source_dirty']}")
+        print("running_runtime_sha:    NOT VERIFIED")
         print(f"pending_updates:        {status['pending_updates']}")
         print(f"release_code_sha_status:{status['release_verification_status']}")
-        print(f"release_verification:   {status['release_verification_status']}")  # legacy key/label
+        print(f"release_verification:   {status['release_verification_status']}")  # legacy label
         print("release_check_scope:    Git SHA or release marker comparison only")
         print("NOT TESTED HERE: installed app startup; application restart/memory recovery;")
         print("                 restorable operational-data backup")

@@ -619,6 +619,7 @@ def sync_evidence_sandbox(monkeypatch, tmp_path):
         return state["dev"], "integration/windows-canonical", state["dirty"]
     monkeypatch.setattr(check, "_own_worktree", own_worktree)
     monkeypatch.setattr(check, "_index_masked", lambda root: False)
+    monkeypatch.setattr(check, "_guard_local_heads", lambda root: None)
     monkeypatch.setattr(check, "_tracking_sha", lambda *_: state["remote"])
     monkeypatch.setattr(check, "_history_counts",
                         lambda *_: (state["ahead"], state["behind"]))

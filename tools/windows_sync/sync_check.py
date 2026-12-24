@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,7 +87,140 @@ def _tracking_sha(root: Path) -> str | None:
     return sha
 
 
+# The files backend stores symbolic refs as loose files, including dangling
+# refs that for-each-ref omits. Bound all raw observations; unknown storage
+# layouts and inaccessible or malformed files are not evidence of safety.
+_MAX_REF_ENTRIES = 10000
+_MAX_REF_DEPTH = 64
+_MAX_REF_BYTES = 4096
+
+
+def _plain_storage(path: Path, *, directory: bool, missing_ok: bool = False) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return False
+        raise
+    # Windows junctions/reparse points also redirect storage. Do not follow
+    # these when auditing a verified common directory's children.
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)):
+        raise gitutil.GitError("redirected Git ref storage is unsupported")
+    if directory:
+        valid = stat.S_ISDIR(info.st_mode)
+    else:
+        valid = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if not valid:
+        raise gitutil.GitError("unexpected Git ref storage type")
+    return True
+
+
+def _read_small_ref(path: Path) -> bytes:
+    _plain_storage(path, directory=False)
+    with path.open("rb") as handle:
+        raw = handle.read(_MAX_REF_BYTES + 1)
+    if len(raw) > _MAX_REF_BYTES:
+        raise gitutil.GitError("Git ref storage exceeds audit limit")
+    return raw
+
+
+def _audit_head_file(root: Path, path: Path) -> None:
+    raw = _read_small_ref(path)
+    if re.fullmatch(rb"[0-9a-f]{40}\r?\n?", raw):
+        return  # detached checkout
+    match = re.fullmatch(rb"ref: (refs/heads/[^\r\n\x00]+)\r?\n?", raw)
+    if not match:
+        raise gitutil.GitError("unsupported worktree HEAD reference")
+    ref = match[1].decode("utf-8")
+    gitutil.run_git(root, ["check-ref-format", ref], isolated_env=True)
+
+
+def _audit_file_ref_storage(root: Path) -> None:
+    """Prove the supported files layout has no loose symbolic local heads.
+
+    Git enumeration alone is insufficient: a dangling branch alias to a
+    missing cache comes alive when update-ref creates that cache. The shared
+    common directory is authoritative even from a linked worktree. This
+    bounded read-only audit is repeated before the write, not a lock against
+    arbitrary concurrent filesystem changes.
+    """
+    backend = gitutil.run_git(root, ["rev-parse", "--show-ref-format"],
+                              isolated_env=True).stdout.strip()
+    if backend != "files":
+        raise gitutil.GitError("Git files ref backend could not be verified")
+    common = Path(gitutil.run_git(
+        root, ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        isolated_env=True,
+    ).stdout.strip())
+    if not common.is_absolute() or common.resolve(strict=True) != common:
+        raise gitutil.GitError("Git common directory could not be verified")
+    _plain_storage(common, directory=True)
+    heads = common / "refs" / "heads"
+    tracking = common / _tracking_ref()
+    for ref, expected in (("refs/heads", heads), (_tracking_ref(), tracking)):
+        actual = Path(gitutil.run_git(
+            root, ["rev-parse", "--path-format=absolute", "--git-path", ref],
+            isolated_env=True,
+        ).stdout.strip())
+        if not actual.is_absolute() or actual != expected:
+            raise gitutil.GitError("ambiguous shared Git ref storage")
+    # Packed refs in this backend are direct object IDs; Git's enumeration
+    # below also validates the normal packed-ref view. Reject redirected files.
+    _plain_storage(common / "packed-refs", directory=False, missing_ok=True)
+    # Verify every parent of the tracking destination without traversing a
+    # symlink/junction, even if the direct cache itself does not yet exist.
+    parent = common
+    for component in Path(_tracking_ref()).parts[:-1]:
+        parent = parent / component
+        if not _plain_storage(parent, directory=True, missing_ok=True):
+            break
+    else:
+        _plain_storage(tracking, directory=False, missing_ok=True)
+
+    count = 0
+    def charge() -> None:
+        nonlocal count
+        count += 1
+        if count > _MAX_REF_ENTRIES:
+            raise gitutil.GitError("Git ref storage exceeds audit limit")
+
+    if (_plain_storage(common / "refs", directory=True, missing_ok=True)
+            and _plain_storage(heads, directory=True, missing_ok=True)):
+        # Walk raw loose files, not resolved refs. Reject *any* symbolic or
+        # malformed local branch file, including nested/broken/chain aliases.
+        # No file contents or path names are emitted into status diagnostics.
+        def visit(directory: Path, depth: int) -> None:
+            if depth > _MAX_REF_DEPTH:
+                raise gitutil.GitError("Git ref storage exceeds audit depth")
+            for entry in directory.iterdir():
+                charge()
+                mode = entry.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    _plain_storage(entry, directory=True)
+                    visit(entry, depth + 1)
+                else:
+                    raw = _read_small_ref(entry)
+                    if not re.fullmatch(rb"[0-9a-f]{40}\r?\n?", raw):
+                        raise gitutil.GitError("symbolic or malformed loose local branch ref")
+                    refname = "refs/heads/" + entry.relative_to(heads).as_posix()
+                    gitutil.run_git(root, ["check-ref-format", refname], isolated_env=True)
+        visit(heads, 0)
+
+    # A checked-out HEAD in another registered worktree must not acquire an
+    # identity through cache creation either. Normal unborn local HEADs and
+    # detached Git commits are allowed; local branch aliases were refused above.
+    _audit_head_file(root, common / "HEAD")
+    linked = common / "worktrees"
+    if _plain_storage(linked, directory=True, missing_ok=True):
+        for entry in linked.iterdir():
+            charge()
+            _plain_storage(entry, directory=True)
+            _audit_head_file(root, entry / "HEAD")
+
+
 def _guard_local_heads(root: Path) -> None:
+    _audit_file_ref_storage(root)
     # In addition to no destination dereference, refuse checked-out HEADs
     # pointing outside local branches and unusual symbolic local branch aliases.
     head = gitutil.run_git(root, ["symbolic-ref", "--quiet", "--no-recurse", "HEAD"],
@@ -311,6 +445,15 @@ def build_status(*, do_fetch: bool) -> dict:
         return status
 
     if do_fetch:
+        try:
+            _guard_local_heads(dev)
+        except (gitutil.GitError, OSError, ValueError):
+            status["fetch_error"] = "canonical cache safety check failed (local ref alias or unsupported storage)"
+            status["errors"].append(status["fetch_error"])
+            status["synchronization_status"] = "degraded"
+            status["pending_updates"] = True
+            save_json(status_path(), status)
+            return status
         status["fetch_attempted"] = True
         try:
             remote_sha = _fetch_tracking_ref(dev, old_sha)

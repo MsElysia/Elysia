@@ -34,6 +34,7 @@ RC_REQUIRED = [
     "tests/test_comparable_outcome_learning.py",
     "tests/test_conversation_continuity.py",
     "tests/test_conversation_persisted_message_admission.py",
+    "tests/test_plan_review_calculator_completion_admission.py",
     "tests/test_operator_task_state.py",
     "tests/test_task_step_completion.py",
     "tests/test_document_task_execution.py",

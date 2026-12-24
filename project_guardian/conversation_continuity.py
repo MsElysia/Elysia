@@ -1614,6 +1614,30 @@ class ConversationStore:
                 or type(record.get("constraints")) is not list
                 or any(type(item) is not str for item in record["constraints"])):
             raise ContinuityError("plan task state unavailable")
+        # Agreement with a committed checkpoint is necessary, but cannot
+        # establish that a calculator completion has writer-consistent metadata.
+        # Scope this to opt-in review, not ordinary proposals or receipt recovery.
+        for step in record.get("task_steps", []):
+            if (step.get("capability") != "calculator.labor"
+                    or step["status"] != "completed"
+                    or step.get("completion_source") != "operator_verified_execution"):
+                continue
+            args = step.get("arguments")
+            if (type(args) is not dict or type(args.get("hourly_rate_usd")) is not str
+                    or any(type(args.get(key)) is not int
+                           for key in ("painters", "days", "hours_per_day"))
+                    or step.get("expected_result_type") != "usd_total"
+                    or step.get("verification_rule") != "deterministic_recompute"
+                    or step.get("execution_status") != "succeeded"
+                    or step.get("verification_status") != "verified"
+                    or step.get("last_failure_category") is not None):
+                raise ContinuityError("plan task state unavailable")
+            try:
+                normalized = _normalize_labor_arguments(args)
+            except ContinuityError:
+                raise ContinuityError("plan task state unavailable") from None
+            if args != normalized:
+                raise ContinuityError("plan task state unavailable")
         path = self._checkpoint_path(conversation_id)
         try:
             path.lstat()

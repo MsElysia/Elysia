@@ -13,6 +13,7 @@ import os
 import re
 import threading
 from pathlib import Path
+from weakref import WeakValueDictionary
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
@@ -345,6 +346,13 @@ def contexts_comparable(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
     )
 
 
+# All independently constructed stores for an admitted primary share the
+# existing writer's process-local critical section. Conversation operations
+# acquire their root lock first; feedback methods never acquire it.
+_OUTCOME_LOCKS = WeakValueDictionary()
+_OUTCOME_LOCKS_GUARD = threading.Lock()
+
+
 class OutcomeFeedbackStore:
     """Bounded durable outcome store keyed by host execution receipt ids."""
 
@@ -387,12 +395,17 @@ class OutcomeFeedbackStore:
                 else DEFAULT_MAX_OBSERVATIONS_PER_INSTANCE
             ),
         )
-        self._lock = threading.Lock()
+        with _OUTCOME_LOCKS_GUARD:
+            self._lock = _OUTCOME_LOCKS.get(self.path)
+            if self._lock is None:
+                self._lock = threading.Lock()
+                _OUTCOME_LOCKS[self.path] = self._lock
         # A surviving backup means this is not a fresh store. Do not silently
         # replace missing primary evidence with an apparently clean empty store.
-        if (initialize and not self.path.exists()
-                and not self.path.with_suffix(self.path.suffix + ".bak").exists()):
-            self._write_store(self._empty_store())
+        with self._lock:
+            if (initialize and not self.path.exists()
+                    and not self.path.with_suffix(self.path.suffix + ".bak").exists()):
+                self._write_store(self._empty_store())
 
     def _empty_store(self) -> Dict[str, Any]:
         return {
@@ -577,7 +590,7 @@ class OutcomeFeedbackStore:
                 "authorization_granted": False,
             }
 
-    def ingest_receipt(
+    def _build_receipt_entry(
         self,
         receipt: Mapping[str, Any],
         *,
@@ -590,7 +603,7 @@ class OutcomeFeedbackStore:
         conversation: Optional[Mapping[str, Any]] = None,
         require_host_path: bool = False,
     ) -> Dict[str, Any]:
-        """Ingest a host execution receipt. Rejects fabricated / model-only claims."""
+        """Build the existing host-credit row without writing storage."""
         if not isinstance(receipt, Mapping):
             raise OutcomeFeedbackError("receipt must be an object")
         # Absolute rejection of authority claims in untrusted payloads.
@@ -736,6 +749,28 @@ class OutcomeFeedbackStore:
             if generation is not None:
                 entry["generation"] = generation
 
+        return entry
+
+    def ingest_receipt(
+        self,
+        receipt: Mapping[str, Any],
+        *,
+        step: Optional[Mapping[str, Any]] = None,
+        evaluation: Optional[Mapping[str, Any]] = None,
+        conversation_id: Optional[str] = None,
+        duration_ms: Optional[int] = None,
+        task_class: Optional[str] = None,
+        strategy_context: Optional[Mapping[str, Any]] = None,
+        conversation: Optional[Mapping[str, Any]] = None,
+        require_host_path: bool = False,
+    ) -> Dict[str, Any]:
+        """Ingest a host execution receipt. Rejects fabricated / model-only claims."""
+        entry = self._build_receipt_entry(
+            receipt, step=step, evaluation=evaluation, conversation_id=conversation_id,
+            duration_ms=duration_ms, task_class=task_class, strategy_context=strategy_context,
+            conversation=conversation, require_host_path=require_host_path)
+        receipt_id, capability = entry["receipt_id"], entry["capability"]
+
         with self._lock:
             store = self._load()
             entries = [
@@ -770,6 +805,152 @@ class OutcomeFeedbackStore:
                 "entry": entry,
                 "authorization_granted": False,
             }
+
+    def reconcile_committed_synthesis_credit(
+        self, *, receipt: Mapping[str, Any], step: Mapping[str, Any],
+        conversation: Mapping[str, Any], conversation_id: str,
+        journal_present: bool, allow_insert: bool = True,
+    ) -> tuple[str, bool]:
+        """Recover only an already validated immediate committed synthesis.
+
+        The caller holds the conversation lock. Reuse ingest's exact entry
+        builder, but never invoke the ordinary mutating corruption reader or
+        evict history when proving that a retained receipt is absent.
+        """
+        def exact(a, b):
+            return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(
+                b, sort_keys=True, allow_nan=False)
+
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise OutcomeFeedbackError("ambiguous outcome evidence")
+                result[key] = value
+            return result
+
+        def utc(value):
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo is None or stamp.utcoffset() != timezone.utc.utcoffset(stamp):
+                raise OutcomeFeedbackError("invalid outcome timestamp")
+            return stamp
+
+        def read(path):
+            raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+            # Also reject overflow-to-infinity and nested nonfinite constants.
+            exact(raw, raw)
+            if (type(raw) is not dict or set(raw) != {
+                    "schema", "created_utc", "updated_utc", "min_attempts_for_reliability",
+                    "min_task_instances_for_reliability", "entries", "authorization_note"}
+                    or raw["schema"] != SCHEMA
+                    or raw["authorization_note"] !=
+                        "Outcome feedback never grants tool authorization or activates capabilities."
+                    or any(type(raw[k]) is not int or raw[k] < 1 for k in
+                           ("min_attempts_for_reliability", "min_task_instances_for_reliability"))
+                    or not _retained_outcome_identities_intact(raw["entries"])
+                    or len({e["entry_id"] for e in raw["entries"]}) != len(raw["entries"])
+                    or len({e["receipt_id"] for e in raw["entries"]}) != len(raw["entries"])
+                    or utc(raw["updated_utc"]) < utc(raw["created_utc"])):
+                raise OutcomeFeedbackError("unavailable outcome evidence")
+            # Rows may legitimately have incomplete comparison context, but
+            # never silently accept structurally damaged retained identities.
+            for row in raw["entries"]:
+                ctx = row.get("strategy_context")
+                if (type(ctx) is not dict
+                        or type(ctx.get("context_complete")) is not bool
+                        or (ctx["context_complete"] is True
+                            and not self._valid_comparable_observation(row))
+                        or row.get("provenance") != "host_verified_receipt"
+                        or row.get("host_execution_path") is not True
+                        or row.get("verification_status") not in ("verified", "failed")):
+                    raise OutcomeFeedbackError("unavailable outcome row evidence")
+                if not utc(raw["created_utc"]) <= utc(row["created_utc"]) <= utc(raw["updated_utc"]):
+                    raise OutcomeFeedbackError("unavailable outcome chronology")
+            return raw
+
+        def metadata(raw):
+            return {k: v for k, v in raw.items() if k not in ("entries", "updated_utc")}
+
+        try:
+            cap = "compose.synthesize"
+            if (receipt.get("capability") != cap or receipt.get("verified") is not True
+                    or receipt.get("generation") is None
+                    or receipt.get("outcome", {}).get("success") is not True):
+                return "unavailable", False
+            ctx = build_strategy_context(cap, step=step, conversation=conversation,
+                                         completion_condition_met=True)
+            enriched = {**receipt, "host_execution_path": True,
+                        "outcome": {**receipt["outcome"], "task_class": ctx["task_class"]}}
+            entry = self._build_receipt_entry(
+                enriched, step=step, evaluation={"met": True, "category": "verified_success"},
+                conversation_id=conversation_id, conversation=conversation,
+                strategy_context=ctx, require_host_path=True)
+            if entry["success"] is not True or entry["strategy_context"]["context_complete"] is not True:
+                return "unavailable", False
+
+            def matches(candidate):
+                return (type(candidate) is dict
+                        and utc(receipt["created_utc"]) <= utc(candidate["created_utc"])
+                        and exact({k: v for k, v in candidate.items() if k != "created_utc"},
+                                  {k: v for k, v in entry.items() if k != "created_utc"}))
+
+            def matching(rows):
+                return [e for e in rows if e["receipt_id"] == entry["receipt_id"]
+                        or e["entry_id"] == entry["entry_id"]]
+
+            with self._lock:
+                path = _admit_outcome_destination(self.path)
+                tmp = path.with_suffix(path.suffix + ".tmp")
+                backup = path.with_suffix(path.suffix + ".bak")
+                original = read(path)
+                previous = read(backup) if backup.exists() else None
+                retained = matching(original["entries"])
+                if previous is not None:
+                    # The writer retains the immediately previous primary.
+                    # A surviving conflicting/foreign backup cannot attest
+                    # absence, nor may it be promoted to manufacture identity.
+                    if (not exact(metadata(previous), metadata(original))
+                            or utc(previous["updated_utc"]) > utc(original["updated_utc"])
+                            or not (exact(previous["entries"], original["entries"])
+                                    or (original["entries"] and exact(
+                                        [*previous["entries"], original["entries"][-1]][-MAX_ENTRIES:],
+                                        original["entries"])))):
+                        return "unavailable", False
+                    prior_matches = matching(previous["entries"])
+                    if prior_matches and (not retained or len(prior_matches) != 1
+                                          or not matches(prior_matches[0])):
+                        return "unavailable", False
+                if retained:
+                    return ("recorded" if len(retained) == 1 and matches(retained[0])
+                            and not tmp.exists() else "unavailable"), False
+                if not journal_present or len(original["entries"]) >= MAX_ENTRIES:
+                    return "unavailable", False
+                if tmp.exists():
+                    pending = read(tmp)
+                    if (previous is None or backup.read_bytes() != path.read_bytes()
+                            or len(pending["entries"]) != len(original["entries"]) + 1
+                            or not matches(pending["entries"][-1])
+                            or not exact(pending["entries"][:-1], original["entries"])
+                            or not exact(metadata(pending), metadata(original))
+                            or utc(pending["updated_utc"]) < utc(original["updated_utc"])):
+                        return "unavailable", False
+                    payload = pending
+                else:
+                    payload = {**original, "entries": [*original["entries"], entry],
+                               "updated_utc": _utc_now()}
+                if not allow_insert:
+                    return "pending", False
+                original_bytes = path.read_bytes()
+                try:
+                    _atomic_write_json(path, payload)
+                except Exception:
+                    return "pending", False
+                if (tmp.exists() or not exact(read(path), payload)
+                        or not backup.is_file() or backup.read_bytes() != original_bytes):
+                    return "unavailable", False
+                return "recorded", True
+        except Exception:
+            return "unavailable", False
 
     def _independent_observations(
         self, entries: Sequence[Mapping[str, Any]]

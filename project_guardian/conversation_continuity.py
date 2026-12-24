@@ -2744,6 +2744,12 @@ class ConversationStore:
                         raise ContinuityError("compose.synthesize not authorized for this request")
                     self._validate_synthesis_replay(
                         conversation_id, clean, existing, step_id, execution_id, expected_revision + 1)
+                    if type(expected_revision) is not int:
+                        raise ContinuityError("invalid synthesis feedback revision")
+                    feedback["outcome_feedback_status"] = self._reconcile_synthesis_feedback_unlocked(
+                        conversation_id, clean, existing, step_id, execution_id, expected_revision + 1,
+                        authorize_documents_search=authorize_documents_search,
+                        documents_folder=documents_folder)
                 return {
                     "conversation": clean,
                     "checkpoint": existing,
@@ -4412,6 +4418,14 @@ class ConversationStore:
                 )
 
             if capability == CAPABILITY_SYNTHESIZE:
+                # Initial ingest stays the ordinary single host write. Inspect
+                # its result read-only; a failed write is not retried here.
+                result["outcome_feedback_status"] = self._reconcile_synthesis_feedback_unlocked(
+                    conversation_id, record, result["checkpoint"], step_id, execution_id, next_rev,
+                    authorize_documents_search=authorize_documents_search, documents_folder=documents_folder,
+                    allow_insert=False)
+                # Preserve the ordinary initial writer's existing retirement
+                # policy (including injected feedback implementations).
                 self._retire_synthesis_journal_unlocked(
                     pending_path, pending_payload, generation, success=True)
 
@@ -4677,6 +4691,206 @@ class ConversationStore:
         except Exception:
             # Never sacrifice the recovery fence to best-effort cleanup.
             pass
+
+    def _reconcile_synthesis_feedback_unlocked(
+        self, cid: str, record: Mapping[str, Any], checkpoint: Mapping[str, Any],
+        step_id: str, execution_id: str, revision: int, *,
+        authorize_documents_search: bool = False, documents_folder=None,
+        allow_insert: bool = True,
+    ) -> str:
+        """Credit only the exact immediately committed, writer-bound synthesis."""
+        def exact(a, b):
+            return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(
+                b, sort_keys=True, allow_nan=False)
+
+        def utc(value):
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo is None or stamp.utcoffset() != timezone.utc.utcoffset(stamp):
+                raise ContinuityError("invalid synthesis chronology")
+            return stamp
+
+        try:
+            from project_guardian.capability_composition import (
+                _dependency_ids, DOMAIN_TEMPLATES, resolve_upstream_evidence, verify_synthesize_output,
+            )
+            from project_guardian.composition_outcome_feedback import _synthesis_generation
+
+            # Strict recursive record/checkpoint/index evidence only here.
+            # Ordinary replay and the verified #312 constructor stay unchanged.
+            self._validate_synthesis_replay(cid, record, checkpoint, step_id, execution_id, revision)
+            if not exact(self._load_unlocked(cid, strict_record=True), record):
+                return "unavailable"
+            if not exact(self._get_checkpoint_unlocked(cid), checkpoint):
+                return "unavailable"
+            for path in (self._conv_path(cid), self._checkpoint_path(cid), self._index_path()):
+                if self._storage_present(path.with_suffix(".json.tmp")):
+                    return "unavailable"
+            index = _decode_checkpoint_json(self._index_path().read_text(encoding="utf-8"),
+                                            record_kind="conversation index")
+            if (not exact(index, self._prepare_index_unlocked(record))
+                    or type(index.get("conversations")) is not list
+                    or any(type(row) is not dict or type(row.get("conversation_id")) is not str
+                           or re.fullmatch(r"conv_[a-f0-9]{16}", row["conversation_id"]) is None
+                           or type(row.get("checkpoint_revision")) is not int
+                           or row["checkpoint_revision"] < 0
+                           or any(type(row.get(k)) is not str for k in
+                                  ("title", "objective", "status", "updated_utc"))
+                           or not utc(row["updated_utc"]) for row in index["conversations"])
+                    or len({row["conversation_id"] for row in index["conversations"]})
+                        != len(index["conversations"])):
+                return "unavailable"
+            # Match the current committed checkpoint projection, including
+            # objective/completion condition, constraints, steps and operator
+            # authorship. Rebuilding this in memory never writes anything.
+            if (type(record.get("objective")) is not str
+                    or type(record.get("completion_condition")) is not str
+                    or type(record.get("constraints")) is not list
+                    or any(type(v) is not str for v in record["constraints"])
+                    or type(record.get("advancement_needs_review")) is not bool):
+                return "unavailable"
+            expected_checkpoint = self._build_checkpoint(
+                {**record, "checkpoint_revision": revision - 1}, reason="operator_verified_execution")
+            excluded = {"created_utc", "content_sha256"}
+            extras = {"last_completed_step", "last_execution_receipt",
+                      "advanced_next_action", "advancement_needs_review"}
+            if (set(checkpoint) != set(expected_checkpoint) | extras
+                    or not exact({k: v for k, v in checkpoint.items() if k not in excluded | extras},
+                                 {k: v for k, v in expected_checkpoint.items() if k not in excluded | extras})
+                    or type(checkpoint["advanced_next_action"]) is not bool
+                    or checkpoint["advancement_needs_review"] is not record["advancement_needs_review"]
+                    or not exact(record["task_steps"], checkpoint["task_steps"])):
+                return "unavailable"
+
+            receipt = checkpoint["last_execution_receipt"]
+            step = next(s for s in record["task_steps"] if s["step_id"] == step_id)
+            steps = _normalize_task_steps(record["task_steps"])
+            _require_prerequisites(steps, step)
+            args = _normalize_compose_synthesize_arguments(step["arguments"])
+            if not exact(args, step["arguments"]):
+                return "unavailable"
+            # Recheck actual ancestors and their current bindings, not simply
+            # matching a digest/receipt label in record and checkpoint.
+            _admit_review_calculator_completions(record)
+            current = self._current_evidence_checker(
+                steps, authorize_documents_search=authorize_documents_search,
+                documents_folder=documents_folder)
+            by_id = {s["step_id"]: s for s in steps}
+            ancestors = set()
+            pending = list(_dependency_ids(args)) + list(step.get("prerequisite_step_ids", ()))
+            while pending:
+                sid = pending.pop()
+                if sid in ancestors:
+                    continue
+                source = by_id[sid]
+                if (not current(sid) or type(source.get("completed_at_revision")) is not int
+                        or not 0 < source["completed_at_revision"] < revision):
+                    return "unavailable"
+                ancestors.add(sid)
+                if source["capability"] == "calculator.labor":
+                    self._validated_calculator_receipt(
+                        cid, record, checkpoint, sid, source["execution_receipt_id"], revision)
+                pending.extend(_dependency_ids(source.get("arguments") or {}))
+                pending.extend(source.get("prerequisite_step_ids", ()))
+            tmpl = DOMAIN_TEMPLATES.get(args.get("domain_template") or "", {})
+            mode = str(args.get("mode") or tmpl.get("draft_mode") or "summary")
+            banner = str(args.get("banner") or tmpl.get("banner") or
+                         "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY")
+            draft = record["estimate_draft"]
+            evidence = [resolve_upstream_evidence(steps, sid) for sid in args["evidence_step_ids"]]
+            amounts = []
+            if args.get("aggregate_step_id"):
+                agg = resolve_upstream_evidence(steps, args["aggregate_step_id"])
+                if agg["capability"] not in ("compose.aggregate_usd", "estimate.assemble"):
+                    return "unavailable"
+                subtotal = agg["amount_usd"] or agg["result"]
+                if subtotal:
+                    amounts.append(str(subtotal))
+                amounts.extend(str(v) for v in (agg["components"] or {}).values())
+            amounts.extend(str(ev["amount_usd"]) for ev in evidence if ev["amount_usd"])
+            check = verify_synthesize_output(draft["text"], banner=banner, required_amounts=amounts,
+                                             required_phrases=args.get("required_phrases") or [])
+            digest = check["draft_sha256"]
+            generation = _synthesis_generation(receipt.get("generation"), success=True)
+            if generation is None:
+                return "unavailable"
+            stamp = receipt["created_utc"]
+            outcome = receipt["outcome"]
+            ref = step["result_reference"]
+            history = step["execution_history"]
+            if (type(revision) is not int or revision < 1
+                    or set(receipt) != {"execution_id", "step_id", "capability", "verified",
+                                       "draft_sha256", "char_count", "mode", "checkpoint_revision",
+                                       "created_utc", "verification_rule", "generation", "outcome"}
+                    or step.get("expected_result_type") != "estimate_draft"
+                    or receipt["mode"] != mode
+                    or type(receipt["char_count"]) is not int or receipt["char_count"] != check["char_count"]
+                    or receipt["draft_sha256"] != digest
+                    or not exact(receipt["generation"], generation)
+                    or step["completed_utc"] != stamp
+                    or not exact(ref, {"execution_id": execution_id, "result": "synthesize_verified",
+                        "result_type": "composed_synthesis", "draft_sha256": digest, "mode": mode,
+                        "generation": generation, "stale": False})
+                    or not history or not exact(history[-1], {"execution_id": execution_id,
+                        "result": "synthesize_verified", "draft_sha256": digest, "verified": True,
+                        "generation": generation, "created_utc": stamp, "checkpoint_revision": revision})
+                    or any(h.get("execution_id") == execution_id
+                           for other in record["task_steps"] if other["step_id"] != step_id
+                           for h in other.get("execution_history", ()))
+                    or not exact(draft, {"schema": "elysia.compose-synthesis.v1", "text": draft["text"],
+                        "draft_sha256": digest, "execution_id": execution_id, "mode": mode,
+                        "banner": banner, "approved": False, "updated_utc": stamp,
+                        "capability": "compose.synthesize", "generation": generation})
+                    or not exact(checkpoint["last_completed_step"], {"step_id": step_id,
+                        "description": step["description"], "completion_source": "operator_verified_execution",
+                        "completed_utc": stamp})
+                    or not exact(record["operator_task_state"], {"locked": True,
+                        "outstanding_steps": True, "next_safe_action": True,
+                        "updated_utc": stamp, "source": "operator"})
+                    or not exact(outcome, {"capability": "compose.synthesize",
+                        "task_class": str(args.get("domain_template") or mode or "compose"),
+                        "success": True, "failure_category": None,
+                        "recovery": "host_grounded_summary" if generation["source"] == "host_fallback" else None,
+                        "created_utc": outcome["created_utc"]})
+                    or not utc(record["created_utc"]) <= utc(stamp) <= utc(outcome["created_utc"])
+                        <= utc(checkpoint["created_utc"]) <= utc(record["updated_utc"])):
+                return "unavailable"
+            pending_path = _admit_json_destination(self._conv_dir(cid) / f"{execution_id}.pending.json")
+            expected = {
+                "schema": "elysia.execution-pending.v1", "phase": "VERIFIED_RECEIPT",
+                "conversation_id": cid, "execution_id": execution_id, "step_id": step_id,
+                "expected_revision": revision - 1, "capability": "compose.synthesize",
+                "binding_sha256": hashlib.sha256(_canonical(args).encode("utf-8")).hexdigest(),
+                "authorization_state": "request_only_not_persisted", "receipt": receipt,
+            }
+            # Do not accept another spelling on a case-sensitive volume or a
+            # contradictory alias/temp beside the exact journal. The #312
+            # missing-identity fence remains in force independently.
+            names = [p.name for p in pending_path.parent.iterdir()
+                     if p.name.lower() in (pending_path.name, pending_path.name + ".tmp")]
+            present = self._storage_present(pending_path)
+            if names != ([pending_path.name] if present else []):
+                return "unavailable"
+            if present:
+                self._require_synthesis_journal_unlocked(pending_path, expected)
+            if (self.outcome_store is None
+                    or (allow_insert and self._outcome_root is None)):
+                # An injected destination has no persisted writer/root binding.
+                # Preserve ordinary injection, but never manufacture recovered
+                # credit in an unproven destination.
+                return "unavailable"
+            status, inserted = self.outcome_store.reconcile_committed_synthesis_credit(
+                receipt=receipt, step=step, conversation=record, conversation_id=cid,
+                journal_present=present, allow_insert=allow_insert)
+            if inserted and status == "recorded":
+                # No cleanup on a read-only status or already recorded replay.
+                try:
+                    self._require_synthesis_journal_unlocked(pending_path, expected)
+                    pending_path.unlink()
+                except Exception:
+                    pass
+            return status
+        except Exception:
+            return "unavailable"
 
     @staticmethod
     def _validate_synthesis_replay(

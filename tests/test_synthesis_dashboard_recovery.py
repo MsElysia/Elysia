@@ -360,3 +360,42 @@ def test_synthesis_journal_fault_http_contract_and_exact_id_restart(session, tmp
     assert not again["executed"] and not again["saved"] and not again.get("receipt")
     assert "unresolved pending" in again["error"]
     assert len(calls) == 1 and snapshot(tmp_path) == stable
+
+
+def test_committed_synthesis_feedback_recovery_http(session, tmp_path, monkeypatch):
+    from project_guardian import composition_outcome_feedback as feedback
+    from test_conversation_store_containment import snapshot
+
+    client, replies, calls = session
+    path, execute, before = _prepare(client)
+    eid = "exec_000000000000d0c1"
+    body = {"expected_revision": before["checkpoint_revision"], "execution_id": eid, **SYNTH_AUTH}
+    outcome = tmp_path / "data" / "composition_outcome_feedback" / "store.json"
+    journal = tmp_path / "conversations" / before["conversation_id"] / (eid + ".pending.json")
+    original = feedback._atomic_write_json
+    def fault(dest, payload):
+        if dest == outcome:
+            raise OSError("synthetic feedback failure")
+        return original(dest, payload)
+    replies.append({"draft": "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY\nVerified labor: USD 1680.00"})
+    with monkeypatch.context() as m:
+        m.setattr(feedback, "_atomic_write_json", fault)
+        first = _request(client, execute, body)
+    assert first["verified"] and first["executed"] and first["outcome_feedback_status"] == "pending"
+    assert journal.is_file() and len(calls) == 1 and _entries(client) == []
+    client = _reload(tmp_path)
+    stable = snapshot(tmp_path)
+    denied = _request(client, execute, {**body, "authorize_compose_synthesize": False}, 403)
+    assert not denied["saved"] and not denied["executed"] and snapshot(tmp_path) == stable
+    recovered = _request(client, execute, body)
+    assert recovered["verified"] and recovered["idempotent"] and recovered["saved"]
+    assert not recovered["executed"] and not recovered["advanced"]
+    assert recovered["outcome_feedback_status"] == "recorded"
+    assert recovered["receipt"] == first["receipt"] and recovered["conversation"] == first["conversation"]
+    assert recovered["checkpoint"] == first["checkpoint"] and not journal.exists()
+    rows = _entries(client)
+    assert len(rows) == 1 and rows[0]["receipt_id"] == eid and rows[0]["strategy_success"] is True
+    stable = snapshot(tmp_path)
+    again = _request(_reload(tmp_path), execute, body)
+    assert again["outcome_feedback_status"] == "recorded" and not again["executed"]
+    assert len(calls) == 1 and not replies and snapshot(tmp_path) == stable

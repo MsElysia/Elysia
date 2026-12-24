@@ -355,10 +355,12 @@ class OutcomeFeedbackStore:
         min_attempts: Optional[int] = None,
         min_task_instances: Optional[int] = None,
         max_observations_per_instance: Optional[int] = None,
+        initialize: bool = True,
     ) -> None:
         self.path = _admit_outcome_destination(Path(root) / "store.json")
         self.root = self.path.parent
-        self.root.mkdir(parents=True, exist_ok=True)
+        if initialize:
+            self.root.mkdir(parents=True, exist_ok=True)
         self.min_attempts = max(
             1,
             int(
@@ -388,7 +390,8 @@ class OutcomeFeedbackStore:
         self._lock = threading.Lock()
         # A surviving backup means this is not a fresh store. Do not silently
         # replace missing primary evidence with an apparently clean empty store.
-        if not self.path.exists() and not self.path.with_suffix(self.path.suffix + ".bak").exists():
+        if (initialize and not self.path.exists()
+                and not self.path.with_suffix(self.path.suffix + ".bak").exists()):
             self._write_store(self._empty_store())
 
     def _empty_store(self) -> Dict[str, Any]:
@@ -852,7 +855,7 @@ class OutcomeFeedbackStore:
                     return [], False
                 entries = [e for e in raw["entries"] if isinstance(e, dict)]
                 return entries, True
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 return [], False
 
     def stats_for(

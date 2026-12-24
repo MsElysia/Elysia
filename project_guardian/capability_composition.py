@@ -941,6 +941,7 @@ def validate_proposed_plan(
     strategy_context: Optional[Mapping[str, Any]] = None,
     original_objective: Optional[str] = None,
     constraints: Optional[Sequence[str]] = None,
+    read_only_history: bool = False,
 ) -> Dict[str, Any]:
     """Validate a model-proposed plan against the capability registry (no execution)."""
     if not isinstance(proposal, Mapping):
@@ -987,6 +988,7 @@ def validate_proposed_plan(
         outcome_store=outcome_store,
         task_class=task_class,
         strategy_context=strategy_context,
+        read_only_history=read_only_history,
     )
     selected = ranked[0] if ranked else None
     return {
@@ -1271,6 +1273,7 @@ def rank_replan_candidates(
     outcome_store: Any = None,
     task_class: Optional[str] = None,
     strategy_context: Optional[Mapping[str, Any]] = None,
+    read_only_history: bool = False,
 ) -> List[Dict[str, Any]]:
     """Order alternatives using suitability, then measured host outcomes when sufficient.
 
@@ -1285,6 +1288,7 @@ def rank_replan_candidates(
             available_capabilities=available_capabilities or list_composable_capabilities(),
             task_class=task_class,
             strategy_context=strategy_context,
+            **({"read_only_history": True} if read_only_history else {}),
         )
         return ranked[:MAX_REPLAN_ALTERNATIVES]
 

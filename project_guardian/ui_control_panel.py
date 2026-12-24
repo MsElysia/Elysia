@@ -6668,7 +6668,8 @@ class UIControlPanel:
                     from project_guardian.conversation_continuity import ContinuityError
                     try:
                         cid = str(data["conversation_id"])
-                        store = self._conversation_store()
+                        store = (self._conversation_store(initialize=False) if opted_in
+                                 else self._conversation_store())
                         if opted_in:
                             with store._lock:
                                 record, checkpoint = store._observe_plan_review_unlocked(cid)
@@ -6739,6 +6740,12 @@ class UIControlPanel:
                 except PlanReviewStale:
                     return stale()
 
+            if opted_in and store is None:
+                try:
+                    store = self._conversation_store(initialize=False)
+                except (ValueError, OSError, RecursionError):
+                    return stale()
+
             capabilities = list_composable_capabilities()
             model_name = configured_local_model_name()
             if not model_name:
@@ -6784,7 +6791,7 @@ class UIControlPanel:
                 else None
             )
             try:
-                outcome_store = self._conversation_store().outcome_store
+                outcome_store = (store if opted_in else self._conversation_store()).outcome_store
             except Exception:
                 outcome_store = None
             strategy_context = (
@@ -6802,6 +6809,7 @@ class UIControlPanel:
                     available_capabilities=capabilities,
                     task_class=task_class,
                     strategy_context=strategy_context,
+                    **({"read_only_history": True} if opted_in else {}),
                 )[:8]
             prompt = compose_plan_prompt(goal, capabilities, constraints=constraints)
             if ranking_preview:
@@ -6873,6 +6881,7 @@ class UIControlPanel:
                     strategy_context=strategy_context,
                     original_objective=goal,
                     constraints=constraints,
+                    read_only_history=opted_in,
                 )
             except CompositionError as exc:
                 return plan_failure({
@@ -9409,7 +9418,7 @@ class UIControlPanel:
         config = getattr(self.orchestrator, "config", None)
         return isinstance(config, dict) and bool(config.get("contained_startup"))
 
-    def _conversation_store(self):
+    def _conversation_store(self, *, initialize=True):
         """Durable conversation store under the contained disposable root."""
         from project_guardian.conversation_continuity import (
             ContinuityError,
@@ -9421,7 +9430,7 @@ class UIControlPanel:
         disposable = config.get("disposable_root")
         if not disposable:
             raise ContinuityError("disposable_root required for conversation continuity")
-        return ConversationStore(resolve_conversation_root(disposable))
+        return ConversationStore(resolve_conversation_root(disposable), initialize=initialize)
 
     def _deny_privileged_control_if_blocked(self, *, kind: str):
         """

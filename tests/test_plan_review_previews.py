@@ -51,7 +51,7 @@ class ProposalCase(unittest.TestCase):
         self.client = LocalOllama
         self.panel = types.SimpleNamespace(
             _contained_workflow_admission_failure=lambda: None,
-            _conversation_store=lambda: types.SimpleNamespace(outcome_store=None))
+            _conversation_store=lambda *, initialize=True: types.SimpleNamespace(outcome_store=None))
         scope = dict(self=self.panel, jsonify=lambda x: x,
                      request=types.SimpleNamespace(get_json=lambda **kw: self.body))
         exec(self.code, scope)

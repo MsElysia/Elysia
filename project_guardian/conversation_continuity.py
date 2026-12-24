@@ -1071,6 +1071,7 @@ _STORE_LOCKS_GUARD = threading.Lock()
 class ConversationStore:
     root: Path
     outcome_store: Any = None
+    initialize: bool = True
 
     def __post_init__(self) -> None:
         # Keep the admitted lexical root. Resolving a redirected child first
@@ -1090,13 +1091,15 @@ class ConversationStore:
             # Preflight every shared destination and existing conversation
             # before creating even the index or the derived outcome store.
             self._admit_layout()
-            self.root.mkdir(parents=True, exist_ok=True)
-            index = self._index_path()
-            if not index.exists():
-                _atomic_write_json(
-                    index,
-                    {"schema": "elysia.conversation-index.v1", "conversations": []},
-                )
+            # Advisory observation has no reason to initialize missing state.
+            if self.initialize:
+                self.root.mkdir(parents=True, exist_ok=True)
+                index = self._index_path()
+                if not index.exists():
+                    _atomic_write_json(
+                        index,
+                        {"schema": "elysia.conversation-index.v1", "conversations": []},
+                    )
         # Optional durable composition outcome feedback (not personal memory).
         if self.outcome_store is None:
             try:
@@ -1104,8 +1107,10 @@ class ConversationStore:
                     OutcomeFeedbackStore,
                 )
 
-                self.outcome_store = OutcomeFeedbackStore(outcome_root)
+                self.outcome_store = OutcomeFeedbackStore(outcome_root, initialize=self.initialize)
             except Exception:
+                if not self.initialize:
+                    raise ContinuityError("plan task state unavailable") from None
                 self.outcome_store = None
 
     def _index_path(self) -> Path:

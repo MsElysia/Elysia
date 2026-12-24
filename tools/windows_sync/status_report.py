@@ -11,8 +11,9 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE.parent.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent.parent))
 
-from tools.windows_sync.paths import state_root, status_path
-from tools.windows_sync.sync_check import build_status
+from tools.windows_sync import gitutil
+from tools.windows_sync.paths import dev_root, release_root
+from tools.windows_sync.sync_check import build_status, status_path, _state_output
 
 
 def render_text(status: dict) -> str:
@@ -27,7 +28,9 @@ def render_text(status: dict) -> str:
         " Installed app startup  : NOT TESTED BY THIS CHECK",
         " Restart/memory recovery: NOT TESTED BY THIS CHECK",
         " Restorable data backup : NOT TESTED BY THIS CHECK",
-        f" Fetch attempted / OK   : {status.get('fetch_attempted')} / {status.get('fetch_ok')}",
+        f" Remote query / OK      : {status.get('fetch_attempted')} / {status.get('fetch_ok')}",
+        " Passive observation    : No DEV object downloads or tracking cache refresh",
+        f" History compare valid  : {status.get('history_comparison_verified', 'unknown (legacy status)')}",
         f" GitHub SHA evidence    : {status.get('github_sha_evidence', 'unknown (legacy status)')}",
         f" Pending updates        : {status.get('pending_updates')} (update or evidence attention)",
         f" Remote updates pending : {status.get('remote_updates_pending')} (fresh comparison only)",
@@ -63,7 +66,7 @@ def render_text(status: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Print Elysia sync status report")
-    parser.add_argument("--fetch", action="store_true", help="Fetch remotes before reporting")
+    parser.add_argument("--fetch", action="store_true", help="Query configured origin before reporting (no DEV fetch)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument(
         "--write",
@@ -78,9 +81,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(text, end="")
     if args.write:
-        (state_root() / "report.txt").write_text(text, encoding="utf-8")
-        # keep status_path already written by build_status
-        assert status_path().is_file()
+        try:
+            output = _state_output(status_path().with_name("report.txt"), dev_root(), release_root())
+            state = _state_output(status_path(), dev_root(), release_root())
+            if not state.is_file():
+                raise gitutil.GitError("status was not written")
+            output.write_text(text, encoding="utf-8")
+        except (gitutil.GitError, OSError, ValueError):
+            print("error: unsafe or unavailable report destination", file=sys.stderr)
+            return 2
     return 0 if not status.get("errors") else 2
 
 

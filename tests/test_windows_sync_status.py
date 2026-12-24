@@ -9,7 +9,7 @@ import pytest
 
 from tools.windows_sync import gitutil
 
-from tools.windows_sync import sync_check
+from tools.windows_sync import sync_check, sync_integrate
 
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
@@ -34,7 +34,6 @@ def _status(monkeypatch, tmp_path, *, dirty=False, fetch=True,
     monkeypatch.setattr(sync_check, "save_json", lambda path, data: saved.append(dict(data)))
     monkeypatch.setattr(sync_check, "_own_worktree", lambda path: (SHA, "integration/windows-canonical", dirty), raising=False)
     monkeypatch.setattr(sync_check, "_index_masked", lambda path: False, raising=False)
-    monkeypatch.setattr(sync_check, "_guard_local_heads", lambda path: None, raising=False)
     monkeypatch.setattr(sync_check.gitutil, "worktree_state", lambda path, **kw: SimpleNamespace(
         head=SHA, branch="integration/windows-canonical", dirty=dirty
     ))
@@ -42,7 +41,7 @@ def _status(monkeypatch, tmp_path, *, dirty=False, fetch=True,
         if fetch_failed:
             raise gitutil.GitError("synthetic fetch failure")
         return remote_sha
-    monkeypatch.setattr(sync_check, "_fetch_tracking_ref", fetch_remote, raising=False)
+    monkeypatch.setattr(sync_check, "_observe_remote", fetch_remote, raising=False)
     monkeypatch.setattr(sync_check.gitutil, "fetch", fetch_remote)
     monkeypatch.setattr(sync_check, "_tracking_sha", lambda *args: remote_sha, raising=False)
     monkeypatch.setattr(sync_check.gitutil, "remote_ref_sha", lambda *args: remote_sha)
@@ -174,7 +173,7 @@ def test_release_identity_marker_is_unverified_and_rejects_invalid_sha(monkeypat
 def test_fetched_history_statuses(monkeypatch, tmp_path, ahead, behind, expected, divergence):
     status = _status(monkeypatch, tmp_path, ahead=ahead, behind=behind)
     assert status["synchronization_status"] == expected and status["divergence"] == divergence
-    assert status["github_sha_evidence"] == "fetched_tracking_ref"
+    assert status["github_sha_evidence"] == "observed_remote_ref"
     assert status["pending_updates"] == (behind > 0)
 
 
@@ -308,7 +307,7 @@ def test_real_clean_fetched_positive_and_actual_report_persistence(local_sync, c
     assert result == json.loads((ctx.state / "sync_status.json").read_text(encoding="utf-8"))
     assert result["github_sha"] == result["local_development_sha"] == result["installed_release_source_sha"] == ctx.sha
     assert result["fetch_attempted"] and result["fetch_ok"]
-    assert result["github_sha_evidence"] == "fetched_tracking_ref"
+    assert result["github_sha_evidence"] == "observed_remote_ref"
     assert result["synchronization_status"] == "synchronized"
     assert result["release_verification_status"] == "matches_github_and_dev"
     assert result["release_source_evidence"] == "git_checkout"
@@ -424,7 +423,7 @@ def test_real_invalid_cached_tracking_ref_is_not_a_commit(local_sync):
 def test_real_checkout_failed_revision_count_has_no_partial_success(local_sync, monkeypatch):
     original = gitutil.run_git
     def fail_count(root, args, **kwargs):
-        if args[:2] == ["rev-list", "--count"]:
+        if ["rev-list", "--count"] == args[-3:-1]:
             assert kwargs.get("isolated_env") is True
             raise gitutil.GitError("synthetic compare failure")
         return original(root, args, **kwargs)
@@ -483,7 +482,6 @@ def _local_snapshot(root):
 def test_real_symbolic_tracking_destination_preserves_local_checkout(local_sync, target):
     ctx = local_sync
     new_sha = _advance_remote(ctx)
-    assert new_sha != ctx.sha
     _git(ctx.dev, "branch", "nonchecked", ctx.sha)
     ref = "refs/remotes/origin/integration/windows-canonical"
     local_target = "refs/heads/integration/windows-canonical" if target == "checked" else "refs/heads/nonchecked"
@@ -493,35 +491,33 @@ def test_real_symbolic_tracking_destination_preserves_local_checkout(local_sync,
     else:
         destination = local_target
     _git(ctx.dev, "symbolic-ref", ref, destination)
-    before = _local_snapshot(ctx.dev)
+    before = _full_snapshot(ctx.dev)
     result = sync_check.build_status(do_fetch=True)
-    assert _local_snapshot(ctx.dev) == before, "status check changed local branch/HEAD/index/worktree"
+    assert result["github_sha"] == new_sha and result["fetch_ok"]
+    assert _full_snapshot(ctx.dev) == before
     assert _git(ctx.dev, "symbolic-ref", "--no-recurse", ref) == destination
-    assert result["synchronization_status"] == "degraded"
-    assert result["github_sha"] is None and not result["fetch_ok"]
-    assert result["remote_updates_pending"] is None
-    assert result["last_successful_check_utc"] == PREVIOUS_CHECK
     cached = sync_check.build_status(do_fetch=False)
     assert cached["synchronization_status"] == "degraded"
     assert cached["github_sha"] is None and not cached["fetch_ok"]
-    assert _local_snapshot(ctx.dev) == before
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    assert _full_snapshot(ctx.dev) == before
 
 
-def test_real_safe_fetch_updates_direct_cache_without_local_mutation(local_sync):
+def test_real_safe_observation_keeps_direct_cache_without_local_mutation(local_sync):
     ctx = local_sync
     fresh = _advance_remote(ctx)
-    before = _local_snapshot(ctx.dev)
+    before = _full_snapshot(ctx.dev)
     result = sync_check.build_status(do_fetch=True)
-    assert _local_snapshot(ctx.dev) == before
+    assert _full_snapshot(ctx.dev) == before
     assert result["github_sha"] == fresh and result["fetch_ok"] is True
     assert result["behind"] == 1 and result["remote_updates_pending"] is True
-    assert _git(ctx.dev, "rev-parse", "refs/remotes/origin/integration/windows-canonical") == fresh
+    assert _git(ctx.dev, "rev-parse", "refs/remotes/origin/integration/windows-canonical") == ctx.sha
     cached = sync_check.build_status(do_fetch=False)
-    assert cached["github_sha"] == fresh and not cached["fetch_ok"]
+    assert cached["github_sha"] == ctx.sha and not cached["fetch_ok"]
     assert cached["remote_updates_pending"] is None
 
 
-def test_tracking_ref_appearing_between_guard_and_write_never_moves_local_branch(local_sync, monkeypatch):
+def test_tracking_ref_appearing_during_query_never_moves_local_branch(local_sync, monkeypatch):
     ctx = local_sync
     fresh = _advance_remote(ctx)
     ref = "refs/remotes/origin/integration/windows-canonical"
@@ -529,23 +525,17 @@ def test_tracking_ref_appearing_between_guard_and_write_never_moves_local_branch
     before = _local_snapshot(ctx.dev)
     old_run = gitutil.run_git
     raced = []
-    def replace_at_write(root, args, **kw):
-        if args[0] == "update-ref" and ref in args:
-            assert "--no-deref" in args
+    def replace_at_query(root, args, **kw):
+        if "ls-remote" in args:
             _git(root, "symbolic-ref", ref, "refs/heads/nonchecked")
             raced.append(True)
         return old_run(root, args, **kw)
-    monkeypatch.setattr(gitutil, "run_git", replace_at_write)
+    monkeypatch.setattr(gitutil, "run_git", replace_at_query)
     result = sync_check.build_status(do_fetch=True)
-    assert raced
+    assert raced and result["github_sha"] == fresh
     assert _local_snapshot(ctx.dev) == before
+    assert _git(ctx.dev, "symbolic-ref", "--no-recurse", ref) == "refs/heads/nonchecked"
     assert _git(ctx.dev, "rev-parse", "refs/heads/nonchecked") == ctx.sha
-    # Either the CAS refused the changed symbolic ref, or the no-deref
-    # transaction replaced only the tracking alias with its own direct ref.
-    if result["fetch_ok"]:
-        assert result["github_sha"] == fresh
-    else:
-        assert result["github_sha"] is None and result["synchronization_status"] == "degraded"
 
 
 @pytest.mark.parametrize("flag", ["assume-unchanged", "skip-worktree"])
@@ -573,15 +563,19 @@ def test_real_masked_index_is_unverified_without_changing_flags(local_sync, flag
         assert result["release_source_dirty"] is None
 
 
-def test_missing_direct_cache_can_be_recreated_without_local_mutation(local_sync):
+def test_missing_direct_cache_remains_missing_until_explicit_integration(local_sync):
     ctx = local_sync
     fresh = _advance_remote(ctx)
-    _git(ctx.dev, "update-ref", "-d", "refs/remotes/origin/integration/windows-canonical")
-    before = _local_snapshot(ctx.dev)
+    tracking = "refs/remotes/origin/integration/windows-canonical"
+    _git(ctx.dev, "update-ref", "-d", tracking)
+    before = _full_snapshot(ctx.dev)
     result = sync_check.build_status(do_fetch=True)
-    assert _local_snapshot(ctx.dev) == before
+    assert _full_snapshot(ctx.dev) == before
     assert result["fetch_ok"] and result["github_sha"] == fresh
-    assert _git(ctx.dev, "rev-parse", "refs/remotes/origin/integration/windows-canonical") == fresh
+    assert _resolve_ref(ctx.dev, tracking) is None
+    integrated = sync_integrate.integrate(allow_merge=False)
+    assert integrated["ok"] and integrated["after"] == fresh, integrated
+    assert _resolve_ref(ctx.dev, tracking) == fresh
 
 
 def _resolve_ref(root, ref):
@@ -626,34 +620,32 @@ def test_dangling_local_head_alias_cannot_acquire_identity(local_sync, monkeypat
     assert raw_alias.read_bytes() == raw_before
     assert _git(dev, "symbolic-ref", "--no-recurse", alias) == destination
     assert _resolve_ref(dev, alias) is None and _resolve_ref(dev, tracking) is None
-    assert result["synchronization_status"] == "degraded"
-    assert not result["fetch_attempted"] and not result["fetch_ok"]
-    assert result["github_sha"] is None and result["remote_updates_pending"] is None
-    assert result["pending_updates"] and result["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert result["github_sha"] == fresh and result["fetch_ok"]
+    before_full = _full_snapshot(dev)
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    assert _full_snapshot(dev) == before_full
 
 
-def test_dangling_local_alias_appearing_at_fetch_is_detected_before_cache_write(local_sync, monkeypatch):
+def test_dangling_local_alias_appearing_at_query_remains_dangling(local_sync, monkeypatch):
     ctx = local_sync
-    _advance_remote(ctx)
+    fresh = _advance_remote(ctx)
     tracking = "refs/remotes/origin/integration/windows-canonical"
     alias = "refs/heads/nested/late-dangling"
     _git(ctx.dev, "update-ref", "-d", tracking)
     before = _local_snapshot(ctx.dev)
     original = gitutil.run_git
     inserted = []
-    def insert_at_fetch(root, args, **kwargs):
-        if args[0] == "fetch":
+    def insert_at_query(root, args, **kwargs):
+        if "ls-remote" in args:
             _git(root, "symbolic-ref", alias, tracking)
             inserted.append(True)
         return original(root, args, **kwargs)
-    monkeypatch.setattr(gitutil, "run_git", insert_at_fetch)
+    monkeypatch.setattr(gitutil, "run_git", insert_at_query)
     result = sync_check.build_status(do_fetch=True)
     assert inserted and _local_snapshot(ctx.dev) == before
     assert _git(ctx.dev, "symbolic-ref", "--no-recurse", alias) == tracking
     assert _resolve_ref(ctx.dev, tracking) is None and _resolve_ref(ctx.dev, alias) is None
-    assert result["fetch_attempted"] and not result["fetch_ok"]
-    assert result["synchronization_status"] == "degraded"
-    assert result["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert result["fetch_ok"] and result["github_sha"] == fresh
 
 
 def test_packed_direct_heads_allow_safe_missing_cache_recovery(local_sync):
@@ -666,6 +658,9 @@ def test_packed_direct_heads_allow_safe_missing_cache_recovery(local_sync):
     result = sync_check.build_status(do_fetch=True)
     assert _local_snapshot(ctx.dev) == before
     assert result["fetch_ok"] and result["github_sha"] == fresh
+    assert _resolve_ref(ctx.dev, tracking) is None
+    integrated = sync_integrate.integrate(allow_merge=False)
+    assert integrated["ok"] and integrated["after"] == fresh
     assert _resolve_ref(ctx.dev, tracking) == fresh
 
 
@@ -684,7 +679,10 @@ def test_other_linked_worktree_dangling_head_is_not_blessed(local_sync):
     before = _local_snapshot(ctx.dev)
     assert _resolve_ref(other, "HEAD") is None
     result = sync_check.build_status(do_fetch=True)
-    assert result["synchronization_status"] == "degraded" and not result["fetch_attempted"]
+    assert result["fetch_ok"] and result["github_sha"] is not None
+    before_full = _full_snapshot(ctx.dev)
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    assert _full_snapshot(ctx.dev) == before_full
     assert _resolve_ref(other, "HEAD") is None and _resolve_ref(ctx.dev, tracking) is None
     assert head_file.read_bytes() == raw
     assert _local_snapshot(ctx.dev) == before
@@ -704,17 +702,293 @@ def test_unverifiable_ref_storage_refuses_cache_update(local_sync, monkeypatch, 
         bad.write_bytes(b"not a valid loose ref")
     elif hazard == "unknown_backend":
         def backend(root, args, **kw):
-            if args == ["rev-parse", "--show-ref-format"]:
+            if args[-2:] == ["rev-parse", "--show-ref-format"]:
                 return SimpleNamespace(stdout="unknown-storage")
             return original(root, args, **kw)
         monkeypatch.setattr(gitutil, "run_git", backend)
     else:
-        monkeypatch.setattr(sync_check, "_MAX_REF_ENTRIES", 0, raising=False)
+        monkeypatch.setattr(sync_integrate, "_MAX_STORAGE_ENTRIES", 0)
     before = _local_snapshot(ctx.dev)
     result = sync_check.build_status(do_fetch=True)
     assert _local_snapshot(ctx.dev) == before
     assert _resolve_ref(ctx.dev, tracking) is None
-    assert result["synchronization_status"] in ("degraded", "blocked")
-    assert not result["fetch_attempted"] and not result["fetch_ok"]
-    assert result["github_sha"] is None
+    # Passive observation is independent of mutation admission. Malformed
+    # storage can still prevent local Git reads, but must never be changed.
+    before_full = _full_snapshot(ctx.dev)
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    assert _full_snapshot(ctx.dev) == before_full
+
+
+def _full_snapshot(root):
+    """All Git files (including shared object/reflog storage) and checkout bytes."""
+    import os
+    from pathlib import Path
+    common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    def tree(directory):
+        result = {}
+        for path in directory.rglob("*"):
+            name = path.relative_to(directory).as_posix()
+            if path.is_symlink():
+                result[name] = ("link", os.readlink(path))
+            elif path.is_file():
+                result[name] = ("file", path.read_bytes())
+            elif path.is_dir():
+                result[name] = ("dir",)
+        return result
+    return tree(common), tree(root)
+
+
+def _advance_external(ctx):
+    publisher = ctx.root / "independent-publisher"
+    _git(ctx.root, "clone", "--no-local", "--branch", "integration/windows-canonical",
+         str(ctx.remote), str(publisher))
+    fresh = _commit(publisher, "external update")
+    _git(publisher, "push", "origin", "HEAD:refs/heads/integration/windows-canonical")
+    assert gitutil.run_git(ctx.dev, ["cat-file", "-t", fresh], check=False).returncode != 0
+    return fresh
+
+
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize("target", ["tracked", "index", "outside"])
+def test_redirected_tracking_reflog_is_never_written(local_sync, present, target):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    ref = "refs/remotes/origin/integration/windows-canonical"
+    if not present:
+        _git(ctx.dev, "update-ref", "-d", ref)
+    canary = ctx.root / "outside-canary"
+    canary.write_bytes(b"synthetic outside canary")
+    destination = {"tracked": ctx.dev / "tracked.txt",
+                   "index": _git_file(ctx.dev, "index"), "outside": canary}[target]
+    log = _git_file(ctx.dev, "logs/" + ref)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.unlink(missing_ok=True)
+    try:
+        log.symlink_to(destination)
+    except OSError:
+        pytest.skip("host cannot create symlink fixture")
+    before = _full_snapshot(ctx.dev)
+    target_bytes = destination.read_bytes()
+    result = sync_check.build_status(do_fetch=True)
+    assert result["fetch_ok"] and result["github_sha"] == fresh
+    assert result["ahead"] is result["behind"] is None
+    assert result["remote_updates_pending"] is None
+    assert result["synchronization_status"] == "degraded"
     assert result["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert _full_snapshot(ctx.dev) == before and destination.read_bytes() == target_bytes
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    assert _full_snapshot(ctx.dev) == before and destination.read_bytes() == target_bytes
+
+
+def test_direct_dangling_oid_does_not_acquire_object(local_sync):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    ref = _git_file(ctx.dev, "refs/heads/sentinel")
+    ref.write_text(fresh + "\n", encoding="ascii")
+    before = _full_snapshot(ctx.dev)
+    result = sync_check.build_status(do_fetch=True)
+    assert result["github_sha"] == fresh and result["behind"] is None
+    assert _full_snapshot(ctx.dev) == before
+    assert gitutil.run_git(ctx.dev, ["cat-file", "-t", fresh], check=False).returncode != 0
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    assert _full_snapshot(ctx.dev) == before
+
+
+@pytest.mark.parametrize("present", [False, True])
+def test_remote_advance_observation_and_exact_integration_collision(local_sync, present):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    ref = "refs/remotes/origin/integration/windows-canonical"
+    if not present:
+        _git(ctx.dev, "update-ref", "-d", ref)
+    _git(ctx.dev, "branch", "origin/integration/windows-canonical", ctx.sha)
+    before = _full_snapshot(ctx.dev)
+    result = sync_check.build_status(do_fetch=True)
+    assert result["fetch_ok"] and result["github_sha"] == fresh
+    assert result["github_sha_evidence"] == "observed_remote_ref"
+    assert result["synchronization_status"] == "degraded"
+    assert result["ahead"] is result["behind"] is None
+    assert result["history_comparison_verified"] is False
+    assert result["tracking_cache_refreshed"] is False
+    assert result["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert _full_snapshot(ctx.dev) == before
+    cached = sync_check.build_status(do_fetch=False)
+    assert cached["github_sha"] == (ctx.sha if present else None)
+    assert _full_snapshot(ctx.dev) == before
+    integrated = sync_integrate.integrate(allow_merge=False)
+    assert integrated["ok"] and integrated["action"] == "fast_forward", integrated
+    assert integrated["after"] == fresh == _resolve_ref(ctx.dev, ref)
+    assert _resolve_ref(ctx.dev, "refs/heads/origin/integration/windows-canonical") == ctx.sha
+    assert (ctx.state / "last_integrate.json").is_file()
+    assert sync_check.build_status(do_fetch=True)["synchronization_status"] == "synchronized"
+
+
+@pytest.mark.parametrize("kind", ["dirty", "masked", "branch"])
+def test_explicit_integrate_preflight_refuses_without_git_mutation(local_sync, kind):
+    ctx = local_sync
+    _advance_external(ctx)
+    if kind == "dirty":
+        (ctx.dev / "tracked.txt").write_text("synthetic dirty", encoding="utf-8")
+    elif kind == "masked":
+        _git(ctx.dev, "update-index", "--assume-unchanged", "tracked.txt")
+    else:
+        _git(ctx.dev, "checkout", "-b", "other")
+    before = _full_snapshot(ctx.dev)
+    result = sync_integrate.integrate(allow_merge=False)
+    assert not result["ok"]
+    assert _full_snapshot(ctx.dev) == before
+
+
+def test_linked_canonical_explicit_integration_refreshes_pinned_tracking(local_sync, monkeypatch):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    _git(ctx.dev, "checkout", "-b", "other")
+    linked = ctx.root / "actual-linked-canonical"
+    _git(ctx.dev, "worktree", "add", str(linked), "integration/windows-canonical")
+    monkeypatch.setenv("ELYSIA_DEV_ROOT", str(linked))
+    before = _full_snapshot(linked)
+    result = sync_check.build_status(do_fetch=True)
+    assert result["github_sha"] == fresh and result["behind"] is None
+    assert _full_snapshot(linked) == before
+    integrated = sync_integrate.integrate(allow_merge=False)
+    assert integrated["ok"] and integrated["after"] == fresh, integrated
+    assert _git(ctx.dev, "rev-parse", "HEAD") == ctx.sha
+    assert _git(linked, "rev-parse", "refs/remotes/origin/integration/windows-canonical") == fresh
+
+
+@pytest.mark.parametrize("shape", ["duplicate", "wrong_ref", "invalid_sha", "zero", "empty"])
+def test_remote_query_rejects_ambiguous_or_invalid_advertisement(local_sync, monkeypatch, shape):
+    ctx = local_sync
+    ref = "refs/heads/integration/windows-canonical"
+    valid = ctx.sha + "\t" + ref + "\n"
+    invalid = {"duplicate": valid + valid, "wrong_ref": valid.replace(ref, "refs/heads/other"),
+               "invalid_sha": valid.replace(ctx.sha, "not-a-sha"), "zero": valid.replace(ctx.sha, "0"*40),
+               "empty": ""}[shape]
+    original = gitutil.run_git
+    def query(root, args, **kwargs):
+        if "ls-remote" in args:
+            return SimpleNamespace(stdout=invalid, returncode=0)
+        return original(root, args, **kwargs)
+    monkeypatch.setattr(gitutil, "run_git", query)
+    before = _full_snapshot(ctx.dev)
+    result = sync_check.build_status(do_fetch=True)
+    assert result["fetch_attempted"] and not result["fetch_ok"]
+    assert result["github_sha"] is None and result["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert _full_snapshot(ctx.dev) == before
+
+
+@pytest.mark.parametrize("kind", ["inside_dev", "temp_link", "report_link"])
+def test_separate_state_destination_does_not_write_into_dev(local_sync, monkeypatch, capsys, kind):
+    from tools.windows_sync import status_report
+    ctx = local_sync
+    tracked = ctx.dev / "tracked.txt"
+    if kind == "inside_dev":
+        monkeypatch.setenv("ELYSIA_SYNC_STATE_ROOT", str(ctx.dev / "should-not-be-created"))
+    else:
+        target = ctx.state / ("sync_status.json.tmp" if kind == "temp_link" else "report.txt")
+        try:
+            target.symlink_to(tracked)
+        except OSError:
+            pytest.skip("host cannot create symlink fixture")
+    before = _full_snapshot(ctx.dev)
+    assert status_report.main(["--fetch", "--write"]) == 2
+    capsys.readouterr()
+    assert _full_snapshot(ctx.dev) == before
+
+
+def test_explicit_integration_ignores_configured_destination_refspec(local_sync):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    _git(ctx.dev, "config", "--replace-all", "remote.origin.fetch",
+         "+refs/heads/integration/windows-canonical:refs/heads/unrelated")
+    _git(ctx.dev, "branch", "unrelated", ctx.sha)
+    raw_before = _git_file(ctx.dev, "refs/heads/unrelated").read_bytes()
+    fetch_head = _git_file(ctx.dev, "FETCH_HEAD")
+    fetch_head.write_bytes(b"synthetic prior FETCH_HEAD\n")
+    result = sync_integrate.integrate(allow_merge=False)
+    assert result["ok"] and result["after"] == fresh, result
+    assert _git_file(ctx.dev, "refs/heads/unrelated").read_bytes() == raw_before
+    assert fetch_head.read_bytes() == b"synthetic prior FETCH_HEAD\n"
+
+
+def test_explicit_noop_refreshes_missing_tracking_ref(local_sync):
+    ctx = local_sync
+    ref = "refs/remotes/origin/integration/windows-canonical"
+    _git(ctx.dev, "update-ref", "-d", ref)
+    status = sync_check.build_status(do_fetch=True)
+    assert status["synchronization_status"] == "synchronized"
+    assert _resolve_ref(ctx.dev, ref) is None
+    result = sync_integrate.integrate(allow_merge=False)
+    assert result["ok"] and result["action"] == "noop_already_up_to_date", result
+    assert result["after"] == ctx.sha == _resolve_ref(ctx.dev, ref)
+
+
+def test_explicit_diverged_merge_requires_flag_and_exact_parents(local_sync):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    (ctx.dev / "local-only.txt").write_text("local change", encoding="utf-8")
+    _git(ctx.dev, "add", "local-only.txt")
+    _git(ctx.dev, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+         "commit", "-m", "local divergence")
+    local = _git(ctx.dev, "rev-parse", "HEAD")
+    ref = "refs/remotes/origin/integration/windows-canonical"
+    refused = sync_integrate.integrate(allow_merge=False)
+    assert not refused["ok"]
+    assert _resolve_ref(ctx.dev, ref) == ctx.sha and _git(ctx.dev, "rev-parse", "HEAD") == local
+    _git(ctx.dev, "config", "user.name", "Synthetic")
+    _git(ctx.dev, "config", "user.email", "synthetic@example.invalid")
+    result = sync_integrate.integrate(allow_merge=True)
+    assert result["ok"] and result["action"] == "merge", result
+    assert _git(ctx.dev, "rev-parse", "HEAD^1") == local
+    assert _git(ctx.dev, "rev-parse", "HEAD^2") == fresh
+    assert _resolve_ref(ctx.dev, ref) == fresh
+
+
+def test_explicit_remote_moving_after_pinned_fetch_refuses_before_tracking_write(local_sync, monkeypatch):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    ref = "refs/remotes/origin/integration/windows-canonical"
+    original = gitutil.run_git
+    moved = []
+    def move_after_fetch(root, args, **kw):
+        result = original(root, args, **kw)
+        if "fetch" in args and root == ctx.dev:
+            assert fresh in args
+            _git(ctx.remote, "update-ref", "refs/heads/integration/windows-canonical", ctx.sha)
+            moved.append(True)
+        return result
+    monkeypatch.setattr(gitutil, "run_git", move_after_fetch)
+    result = sync_integrate.integrate(allow_merge=False)
+    assert moved and not result["ok"]
+    assert _resolve_ref(ctx.dev, ref) == ctx.sha
+    assert _git(ctx.dev, "rev-parse", "HEAD") == ctx.sha
+    assert (ctx.dev / "tracked.txt").read_text(encoding="utf-8") == "synthetic initial"
+
+
+def test_configured_filter_and_fsmonitor_do_not_execute_during_passive_status(local_sync):
+    ctx = local_sync
+    canary = ctx.root / "not-created"
+    # No external command should execute: active clean filters are refused
+    # and filesystem monitoring is disabled.
+    # Add attributes before configuring the driver.
+    (ctx.dev / ".gitattributes").write_text("tracked.txt filter=synthetic\n", encoding="utf-8")
+    _git(ctx.dev, "config", "filter.synthetic.clean", f"touch {canary}")
+    _git(ctx.dev, "config", "core.fsmonitor", f"touch {canary}")
+    before = _full_snapshot(ctx.dev)
+    result = sync_check.build_status(do_fetch=True)
+    assert result["synchronization_status"] == "blocked"
+    assert _full_snapshot(ctx.dev) == before and not canary.exists()
+
+
+
+def test_unused_configured_filter_does_not_block_normal_integration(local_sync):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    # Git for Windows often has globally configured but unused LFS filters.
+    _git(ctx.dev, "config", "filter.synthetic.clean", "nonexistent-test-filter")
+    _git(ctx.dev, "config", "filter.synthetic.process", "nonexistent-test-filter")
+    _git(ctx.dev, "config", "filter.synthetic.smudge", "nonexistent-test-filter")
+    status = sync_check.build_status(do_fetch=True)
+    assert status["fetch_ok"] and status["github_sha"] == fresh
+    integrated = sync_integrate.integrate(allow_merge=False)
+    assert integrated["ok"] and integrated["after"] == fresh, integrated

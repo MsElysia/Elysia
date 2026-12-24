@@ -619,7 +619,6 @@ def sync_evidence_sandbox(monkeypatch, tmp_path):
         return state["dev"], "integration/windows-canonical", state["dirty"]
     monkeypatch.setattr(check, "_own_worktree", own_worktree)
     monkeypatch.setattr(check, "_index_masked", lambda root: False)
-    monkeypatch.setattr(check, "_guard_local_heads", lambda root: None)
     monkeypatch.setattr(check, "_tracking_sha", lambda *_: state["remote"])
     monkeypatch.setattr(check, "_history_counts",
                         lambda *_: (state["ahead"], state["behind"]))
@@ -629,7 +628,7 @@ def sync_evidence_sandbox(monkeypatch, tmp_path):
         if state["fetch_failed"]:
             raise gitutil.GitError("synthetic offline fetch refused")
         return state["remote"]
-    monkeypatch.setattr(check, "_fetch_tracking_ref", fetch)
+    monkeypatch.setattr(check, "_observe_remote", fetch)
     return SimpleNamespace(
         build=lambda do_fetch=False: check.build_status(do_fetch=do_fetch),
         check=check, dev=dev, release=release, marker=marker,

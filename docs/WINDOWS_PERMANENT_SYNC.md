@@ -31,8 +31,8 @@ GitHub `main` remains protected. This workflow **does not** auto-merge `main`.
 ## Sync tooling
 
 ```text
-tools/windows_sync/sync_check.py       # fetch + status (startup / hourly)
-tools/windows_sync/sync_integrate.py   # FF (or --merge) into Dev; refuses dirty trees
+tools/windows_sync/sync_check.py       # passive remote query + status (startup / hourly)
+tools/windows_sync/sync_integrate.py   # explicit pinned fetch + FF (or --merge) into Dev
 tools/windows_sync/promote_release.py  # backup + tested promote to release install
 tools/windows_sync/status_report.py    # operator-facing report
 tools/windows_sync/install_hourly_task.ps1
@@ -40,8 +40,10 @@ tools/windows_sync/install_hourly_task.ps1
 
 Safety rules encoded in tooling:
 
-- Fetch is automatic; **never** `reset --hard` or discard uncommitted work.
-- Integrate refuses dirty worktrees.
+- Startup/hourly status queries the configured origin's exact canonical branch without downloading objects, writing FETCH_HEAD, changing tracking refs, or refreshing the DEV index. Network failure or missing history is degraded evidence, not synchronization.
+- Only explicit `sync_integrate.py` obtains pinned objects in DEV, refreshes its fully qualified canonical tracking ref and integrates by exact commit SHA. It refuses dirty/masked or noncanonical checkouts, redirected/ambiguous Git storage (including reflogs), dangling local refs, incomplete history, unsupported backends/configuration and changed identity. A conflict or incomplete operation requires inspection; no automatic reset/discard. The bounded files-backend admission is not a sandbox against arbitrary concurrent Git/filesystem changes or executable transport configuration.
+- Integration uses Git with `--no-lazy-fetch` and verified files-backend support; older Git without these capabilities fails closed. Active external clean/smudge/process filters, custom merge drivers, submodules, redirected tracked destinations, partial/shallow repositories and external object pools are conservatively refused for integration. Passive status also refuses active external clean/process filters or submodules rather than executing unverified nested behavior. Unused globally configured filters do not block ordinary repositories.
+- Promotion's existing preflight still requires the pinned canonical tracking ref and its own live remote validation: run explicit integration when safe before seeking promotion authorization. A fresh status query alone does not refresh the tracking ref or authorize release.
 - Promote refuses secret-scan hits and failed intel-slice tests (unless explicitly skipped).
 - Operational memory/credentials/settings/databases are never overwritten with repository copies.
 - Previous release source tree is copied under `guardian_backups\elysia-release-versions` before update.
@@ -50,9 +52,10 @@ Safety rules encoded in tooling:
 
 `status_report.py` / `Elysia-Sync-State\sync_status.json` expose:
 
-- GitHub SHA, local development SHA, installed runtime SHA
-- synchronization status, last successful check, pending updates
-- release verification status, divergence (identical / local_ahead / remote_ahead / diverged)
+- GitHub SHA (configured origin advertisement, not independent origin authentication), local development SHA, installed release source SHA. `installed_runtime_sha` is a legacy source alias, not a live process.
+- `fetch_requested`, `fetch_attempted`, `fetch_ok` are legacy remote-query fields; `fetch_ok=true` means an exact tip advertisement, not an object fetch, cache refresh, comparison, or integration. `github_sha_evidence=observed_remote_ref` identifies fresh observation; `cached_tracking_ref` applies only to no-fetch and is not fresh evidence.
+- `history_comparison_verified`, ahead/behind, divergence and remote updates pending: when complete direct local commit history is unavailable, counts and remote update state are null, divergence unknown, status degraded, and prior last-successful timestamp preserved. No-fetch does not set fresh remote updates pending. `tracking_cache_refreshed` is always false for passive status.
+- Synchronization status describes source identities and checkout evidence only, not actual integration, installed app startup, memory recovery or operational backup. `pending_updates` includes evidence needing attention.
 
 ## Hourly + startup checks
 
@@ -66,6 +69,6 @@ PRs that introduce parallel GuardianCore task/calculator stacks (historically #1
 ## Round-trip verification checklist
 
 1. Local commit on Dev → push → GitHub SHA visible via `sync_check --json`
-2. Fresh fetch on Dev → SHAs match
+2. Passive status observes exact remote tip; explicit safe integration obtains missing commits and refreshes pinned tracking ref → SHAs match
 3. `promote_release.py` → installed runtime SHA equals GitHub/Dev SHA
 4. `elysia1` launches release install; restart recovers; ops data untouched

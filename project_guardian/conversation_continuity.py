@@ -143,13 +143,13 @@ def _decode_checkpoint_json(text: str) -> Any:
     return data
 
 
-def _decode_conversation_task_steps_json(text: str) -> Any:
-    """Preserve duplicate-key evidence until scoped task-step admission.
+def _decode_conversation_json(text: str) -> Any:
+    """Preserve duplicate-key evidence until scoped persisted admission.
 
-    Ordinary conversation envelopes retain their existing JSON semantics.
-    Only a repeated top-level task_steps key or a repeated key in its value
-    is ambiguous here; the checkpoint decoder already has its own stricter
-    whole-document policy. Return ordinary dicts, not a projected step list.
+    Task-step ambiguity retains its existing subtree policy. For messages,
+    only the list key, row core and replay-relevant provenance are
+    authoritative here. Opaque metadata retains legacy JSON semantics.
+    The checkpoint decoder has its own stricter whole-document policy.
     """
     duplicates = {}
 
@@ -184,7 +184,58 @@ def _decode_conversation_task_steps_json(text: str) -> Any:
             pending.extend(value.values())
         elif type(value) is list:
             pending.extend(value)
+
+    if root_duplicate is not None and "messages" in root_duplicate[1]:
+        raise ContinuityError("malformed conversation record")
+    messages = data.get("messages")
+    if type(messages) is list:
+        for row in messages:
+            if type(row) is not dict:
+                continue  # Core shape is checked by _admit_persisted_messages.
+            repeated = duplicates.get(id(row))
+            # A repeated source_references key can silently turn a cited
+            # historical answer into uncited dialogue before replay review.
+            if repeated is not None and repeated[1] & {
+                    "role", "content", "message_id", "source_references"}:
+                raise ContinuityError("malformed conversation record")
+            references = row.get("source_references")
+            if type(references) is list:
+                for reference in references:
+                    if type(reference) is not dict:
+                        continue
+                    repeated = duplicates.get(id(reference))
+                    if repeated is not None and repeated[1] & {
+                            "source_id", "revision", "chunk_id", "source_sha256"}:
+                        raise ContinuityError("malformed conversation record")
     return data
+
+
+def _admit_persisted_messages(document: Mapping[str, Any]) -> None:
+    """Admit the retained history core without normalizing legacy rows.
+
+    Existing readers treat an absent list as empty and checkpoint source
+    IDs deliberately omit identity-less legacy turns. Preserve those
+    omissions and arbitrary nonblank string IDs. A present list/row core
+    must be usable, and present identities must be unique among retained
+    turns. Kind, timestamps, text lengths and opaque metadata are not new
+    persisted schema requirements; provenance shapes still use replay review.
+    """
+    if "messages" not in document:
+        return
+    messages = document["messages"]
+    if type(messages) is not list:
+        raise ContinuityError("malformed conversation record")
+    seen_ids = set()
+    for row in messages:
+        if (type(row) is not dict or type(row.get("role")) is not str
+                or row["role"] not in ("user", "assistant", "system")
+                or type(row.get("content")) is not str):
+            raise ContinuityError("malformed conversation record")
+        if "message_id" in row:
+            identity = row["message_id"]
+            if type(identity) is not str or not identity.strip() or identity in seen_ids:
+                raise ContinuityError("malformed conversation record")
+            seen_ids.add(identity)
 
 
 def _checkpoint_content_sha256(checkpoint: Mapping[str, Any]) -> str:
@@ -1536,6 +1587,10 @@ class ConversationStore:
 
     def get_checkpoint(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
+            # Checkpoint-only access is still a view of an authoritative
+            # conversation; an invalid record cannot be recovered by exposing
+            # its healthy (or absent) checkpoint. Internal callers already load.
+            self._load_unlocked(conversation_id)
             return self._get_checkpoint_unlocked(conversation_id)
 
     def _get_checkpoint_unlocked(self, conversation_id: str) -> Optional[Dict[str, Any]]:
@@ -5584,12 +5639,13 @@ class ConversationStore:
         path = self._conv_path(conversation_id)
         if not path.is_file():
             raise ContinuityError("conversation not found")
-        data = _decode_conversation_task_steps_json(path.read_text(encoding="utf-8"))
+        data = _decode_conversation_json(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("schema") != SCHEMA_CONVERSATION:
             raise ContinuityError("malformed conversation record")
         if data.get("conversation_id") != conversation_id:
             raise ContinuityError("conversation identity mismatch")
         _admit_task_steps(data, allow_legacy_absence=True)
+        _admit_persisted_messages(data)
         return data
 
     def _prepare_normal_write_unlocked(self, record, checkpoint=None):
@@ -5600,6 +5656,7 @@ class ConversationStore:
         This is not rollback for subsequent filesystem errors.
         """
         _admit_task_steps(record, allow_legacy_absence=True)
+        _admit_persisted_messages(record)
         if checkpoint is not None:
             _admit_task_steps(checkpoint)
         try:

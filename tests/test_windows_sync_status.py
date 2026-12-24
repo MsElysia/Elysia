@@ -992,3 +992,266 @@ def test_unused_configured_filter_does_not_block_normal_integration(local_sync):
     assert status["fetch_ok"] and status["github_sha"] == fresh
     integrated = sync_integrate.integrate(allow_merge=False)
     assert integrated["ok"] and integrated["after"] == fresh, integrated
+
+
+# Split-index reads can change mtime even when all file bytes stay unchanged.
+# Use actual Git fixtures, fixed old mtime, both metadata and byte snapshots,
+# and trace the implementation's Git commands (not the fixture commands).
+def _split_fixture(root, outside, kind):
+    import os
+    from pathlib import Path
+    _git(root, "update-index", "--split-index")
+    own = Path(_git(root, "rev-parse", "--absolute-git-dir"))
+    shared = list(own.glob("sharedindex.*"))
+    assert len(shared) == 1, shared
+    index = shared[0]
+    target = index
+    if kind != "ordinary":
+        outside.write_bytes(index.read_bytes())
+        index.unlink()
+        try:
+            if kind == "symlink":
+                index.symlink_to(outside)
+            else:
+                os.link(outside, index)
+        except OSError:
+            pytest.skip("host cannot create redirected shared-index fixture")
+        target = outside
+    os.utime(target, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    return target
+
+
+def _mtime_snapshot(root):
+    from pathlib import Path
+    common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    def tree(base):
+        return {p.relative_to(base).as_posix(): p.lstat().st_mtime_ns
+                for p in base.rglob("*")}
+    return tree(common), tree(root)
+
+
+def _trace_index_calls(monkeypatch):
+    calls = []
+    original = gitutil.run_git
+    def trace(root, args, **kwargs):
+        calls.append((root, tuple(args)))
+        return original(root, args, **kwargs)
+    monkeypatch.setattr(gitutil, "run_git", trace)
+    return calls
+
+
+def _no_index_calls(calls, root):
+    forbidden = {"ls-files", "status", "check-attr", "update-index", "fetch", "update-ref", "merge"}
+    assert not [args for actual, args in calls if actual == root and
+                (forbidden.intersection(args) or "--verify" in args)], calls
+
+
+@pytest.mark.parametrize("fetch", [True, False])
+@pytest.mark.parametrize("kind", ["ordinary", "symlink", "hardlink"])
+def test_split_index_metadata_passive_refused_before_read(local_sync, monkeypatch, fetch, kind):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    target = _split_fixture(ctx.dev, ctx.root / "outside-shared-index", kind)
+    before_bytes = _full_snapshot(ctx.dev)
+    before_mtime = _mtime_snapshot(ctx.dev)
+    target_before = target.read_bytes(), target.stat().st_mtime_ns
+    calls = _trace_index_calls(monkeypatch)
+    result = sync_check.build_status(do_fetch=fetch)
+    assert (target.read_bytes(), target.stat().st_mtime_ns) == target_before
+    assert _mtime_snapshot(ctx.dev) == before_mtime
+    assert _full_snapshot(ctx.dev) == before_bytes
+    assert gitutil.run_git(ctx.dev, ["cat-file", "-t", fresh], check=False).returncode != 0
+    _no_index_calls(calls, ctx.dev)
+    assert result["synchronization_status"] == "blocked"
+    assert result["github_sha"] is result["local_development_sha"] is None
+    assert not result["fetch_attempted"] and not result["fetch_ok"]
+    assert result["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert any("index metadata" in message for message in result["errors"])
+    assert json.loads((ctx.state / "sync_status.json").read_text(encoding="utf-8")) == result
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "symlink", "hardlink"])
+def test_split_index_metadata_explicit_refused_before_read(local_sync, monkeypatch, kind):
+    ctx = local_sync
+    fresh = _advance_external(ctx)
+    target = _split_fixture(ctx.dev, ctx.root / "outside-shared-index", kind)
+    before_bytes = _full_snapshot(ctx.dev)
+    before_mtime = _mtime_snapshot(ctx.dev)
+    target_before = target.read_bytes(), target.stat().st_mtime_ns
+    calls = _trace_index_calls(monkeypatch)
+    result = sync_integrate.integrate(allow_merge=False)
+    assert (target.read_bytes(), target.stat().st_mtime_ns) == target_before
+    assert _mtime_snapshot(ctx.dev) == before_mtime
+    assert _full_snapshot(ctx.dev) == before_bytes
+    assert gitutil.run_git(ctx.dev, ["cat-file", "-t", fresh], check=False).returncode != 0
+    _no_index_calls(calls, ctx.dev)
+    assert not result["ok"] and result["phase"] == "admission"
+    assert result["before"] is result["after"] is None
+    assert "index metadata" in result["error"]
+    assert not (ctx.state / "last_integrate.json").exists()
+
+
+@pytest.mark.parametrize("fetch", [True, False])
+def test_linked_dev_split_index_refusal(local_sync, monkeypatch, fetch):
+    ctx = local_sync
+    _git(ctx.dev, "checkout", "-b", "other")
+    linked = ctx.root / "linked-canonical"
+    _git(ctx.dev, "worktree", "add", str(linked), "integration/windows-canonical")
+    monkeypatch.setenv("ELYSIA_DEV_ROOT", str(linked))
+    target = _split_fixture(linked, ctx.root / "outside-linked-index", "ordinary")
+    before = _full_snapshot(linked), _mtime_snapshot(linked)
+    target_before = target.read_bytes(), target.stat().st_mtime_ns
+    calls = _trace_index_calls(monkeypatch)
+    status = sync_check.build_status(do_fetch=fetch)
+    integrated = sync_integrate.integrate(allow_merge=False)
+    assert not integrated["ok"] and status["synchronization_status"] == "blocked"
+    assert (target.read_bytes(), target.stat().st_mtime_ns) == target_before
+    assert (_full_snapshot(linked), _mtime_snapshot(linked)) == before
+    _no_index_calls(calls, linked)
+
+
+@pytest.mark.parametrize("fetch", [True, False])
+@pytest.mark.parametrize("kind", ["ordinary", "symlink", "hardlink"])
+def test_linked_release_split_index_is_not_marker_fallback(local_sync, monkeypatch, fetch, kind):
+    ctx = local_sync
+    # A matching legacy marker must not conceal unsafe checkout metadata.
+    (ctx.release / "RELEASE_SHA.txt").write_text(ctx.sha, encoding="utf-8")
+    target = _split_fixture(ctx.release, ctx.root / "outside-release-index", kind)
+    before = _full_snapshot(ctx.release), _mtime_snapshot(ctx.release)
+    target_before = target.read_bytes(), target.stat().st_mtime_ns
+    calls = _trace_index_calls(monkeypatch)
+    status = sync_check.build_status(do_fetch=fetch)
+    assert (target.read_bytes(), target.stat().st_mtime_ns) == target_before
+    assert (_full_snapshot(ctx.release), _mtime_snapshot(ctx.release)) == before
+    _no_index_calls(calls, ctx.release)
+    assert status["installed_release_source_sha"] is None
+    assert status["release_source_evidence"] == "git_checkout_index_unsupported"
+    assert status["release_verification_status"] == "release_source_index_unsupported"
+    assert status["pending_updates"]
+    assert status["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert status["synchronization_status"] == ("synchronized" if fetch else "cached_sha_match_unverified")
+
+
+@pytest.mark.parametrize("kind", ["stale", "dangling", "directory", "configured"])
+def test_ambiguous_sharedindex_metadata_refused_without_index_read(local_sync, monkeypatch, kind):
+    ctx = local_sync
+    entry = ctx.dev / ".git" / "sharedindex.invalid"
+    if kind == "stale":
+        entry.write_bytes(b"synthetic malformed stale shared index")
+    elif kind == "dangling":
+        try:
+            entry.symlink_to(ctx.root / "missing-shared-index")
+        except OSError:
+            pytest.skip("host cannot create dangling symlink fixture")
+    elif kind == "directory":
+        entry.mkdir()
+    else:
+        _git(ctx.dev, "config", "core.splitIndex", "true")
+    before = _full_snapshot(ctx.dev), _mtime_snapshot(ctx.dev)
+    calls = _trace_index_calls(monkeypatch)
+    result = sync_check.build_status(do_fetch=False)
+    assert result["synchronization_status"] == "blocked"
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    _no_index_calls(calls, ctx.dev)
+    assert (_full_snapshot(ctx.dev), _mtime_snapshot(ctx.dev)) == before
+
+
+def test_linked_dev_checks_common_sharedindex_before_index_reads(local_sync, monkeypatch):
+    ctx = local_sync
+    _git(ctx.dev, "checkout", "-b", "other")
+    linked = ctx.root / "linked-canonical"
+    _git(ctx.dev, "worktree", "add", str(linked), "integration/windows-canonical")
+    monkeypatch.setenv("ELYSIA_DEV_ROOT", str(linked))
+    # Ordinary linked index, stale sharedindex in shared common directory.
+    entry = ctx.dev / ".git" / "sharedindex.stale"
+    entry.write_bytes(b"stale")
+    before = _full_snapshot(linked), _mtime_snapshot(linked)
+    calls = _trace_index_calls(monkeypatch)
+    result = sync_check.build_status(do_fetch=True)
+    assert result["synchronization_status"] == "blocked"
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    _no_index_calls(calls, linked)
+    assert (_full_snapshot(linked), _mtime_snapshot(linked)) == before
+
+
+def test_unreadable_metadata_directory_refuses_before_index_reads(local_sync, monkeypatch):
+    from pathlib import Path
+    ctx = local_sync
+    original = Path.iterdir
+    def inaccessible(path):
+        if path == ctx.dev / ".git":
+            raise PermissionError("synthetic metadata directory unavailable")
+        return original(path)
+    calls = _trace_index_calls(monkeypatch)
+    monkeypatch.setattr(Path, "iterdir", inaccessible)
+    status = sync_check.build_status(do_fetch=True)
+    assert status["synchronization_status"] == "blocked"
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    _no_index_calls(calls, ctx.dev)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_redirected_ordinary_index_refused_before_read(local_sync, monkeypatch, kind):
+    import os
+    ctx = local_sync
+    index = ctx.dev / ".git" / "index"
+    outside = ctx.root / "outside-ordinary-index"
+    outside.write_bytes(index.read_bytes())
+    index.unlink()
+    try:
+        if kind == "symlink":
+            index.symlink_to(outside)
+        else:
+            os.link(outside, index)
+    except OSError:
+        pytest.skip("host cannot create redirected index fixture")
+    before = _full_snapshot(ctx.dev), _mtime_snapshot(ctx.dev)
+    target_before = outside.read_bytes(), outside.stat().st_mtime_ns
+    calls = _trace_index_calls(monkeypatch)
+    result = sync_check.build_status(do_fetch=False)
+    assert result["synchronization_status"] == "blocked"
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    _no_index_calls(calls, ctx.dev)
+    assert (_full_snapshot(ctx.dev), _mtime_snapshot(ctx.dev)) == before
+    assert (outside.read_bytes(), outside.stat().st_mtime_ns) == target_before
+
+
+@pytest.mark.parametrize("version", [2, 3, 4])
+def test_split_link_without_sharedindex_is_refused_before_git_index_read(local_sync, monkeypatch, version):
+    ctx = local_sync
+    _git(ctx.dev, "update-index", "--index-version", str(version))
+    shared = _split_fixture(ctx.dev, ctx.root / "unused-shared-index", "ordinary")
+    # The raw index still carries a link extension, but Git cannot find the
+    # shared file. Admission must not invoke index-reading Git to find out.
+    shared.unlink()
+    before = _full_snapshot(ctx.dev), _mtime_snapshot(ctx.dev)
+    calls = _trace_index_calls(monkeypatch)
+    result = sync_check.build_status(do_fetch=True)
+    assert result["synchronization_status"] == "blocked"
+    assert not sync_integrate.integrate(allow_merge=False)["ok"]
+    _no_index_calls(calls, ctx.dev)
+    assert (_full_snapshot(ctx.dev), _mtime_snapshot(ctx.dev)) == before
+
+
+@pytest.mark.parametrize("version", [2, 3, 4])
+def test_ordinary_index_versions_admitted_without_mtime_write(local_sync, monkeypatch, version):
+    import struct
+    ctx = local_sync
+    # Multiple similarly named paths ensure real version-4 prefix compression.
+    for name in ("link-alpha.txt", "link-beta.txt", "link-beta-more.txt"):
+        (ctx.dev / name).write_text("synthetic", encoding="utf-8")
+    _git(ctx.dev, "add", "link-alpha.txt", "link-beta.txt", "link-beta-more.txt")
+    _git(ctx.dev, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+         "commit", "-m", "ordinary index paths")
+    _git(ctx.dev, "push", "origin", "HEAD:refs/heads/integration/windows-canonical")
+    _git(ctx.dev, "update-index", "--index-version", str(version))
+    # Git may choose v2 for a v3 request without extended flags; check actual
+    # stored version rather than pretending an ordinary v3 file was written.
+    actual_version = struct.unpack(">I", (ctx.dev / ".git" / "index").read_bytes()[4:8])[0]
+    assert actual_version == version or (version == 3 and actual_version == 2)
+    before = _full_snapshot(ctx.dev), _mtime_snapshot(ctx.dev)
+    fresh = sync_check.build_status(do_fetch=True)
+    cached = sync_check.build_status(do_fetch=False)
+    assert fresh["synchronization_status"] == "synchronized"
+    assert cached["synchronization_status"] == "cached_sha_match_unverified"
+    assert (_full_snapshot(ctx.dev), _mtime_snapshot(ctx.dev)) == before

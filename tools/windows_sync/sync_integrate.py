@@ -27,7 +27,7 @@ from tools.windows_sync.paths import CANONICAL_BRANCH, REMOTE_NAME, dev_root, re
 from tools.windows_sync.sync_check import (
     build_status, _read_git, _own_worktree, _index_masked, _observe_remote,
     _history_counts, _tracking_ref, _tracking_sha, _origin_identity, _state_output, status_path,
-    _reject_active_filters,
+    _reject_active_filters, _admit_index_reads, _IndexAdmissionError,
 )
 
 
@@ -58,14 +58,9 @@ def _commit_object(root: Path, sha: str) -> None:
 
 
 def _audit_integration_storage(root: Path) -> None:
+    own, common = _admit_index_reads(root)
     if _read_git(root, ["rev-parse", "--show-ref-format"]).stdout.strip() != "files":
         raise gitutil.GitError("unverified files ref backend")
-    common = Path(_read_git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.strip())
-    own = Path(_read_git(root, ["rev-parse", "--absolute-git-dir"]).stdout.strip())
-    if (not common.is_absolute() or common.resolve(strict=True) != common
-            or not own.is_absolute() or own.resolve(strict=True) != own
-            or (own != common and own.parent != common / "worktrees")):
-        raise gitutil.GitError("ambiguous integration Git directory")
     # Refuse redirects throughout DEV Git metadata including objects, reflogs,
     # linked metadata, index, config, refs and existing lock files. In particular
     # update-ref --no-deref does not protect a symlinked reflog.
@@ -233,9 +228,9 @@ def integrate(*, allow_merge: bool) -> dict:
         # passive status task has already written Git data.
         receipt = _state_output(status_path().with_name("last_integrate.json"), dev, release_root())
         _state_output(status_path(), dev, release_root())
+        _audit_integration_storage(dev)
         before = _clean_canonical(dev)
         result["before"] = before
-        _audit_integration_storage(dev)
         _audit_checkout_paths(dev, before)
         old = _tracking_sha(dev)
         origin = _origin_identity(dev)
@@ -312,6 +307,9 @@ def integrate(*, allow_merge: bool) -> dict:
         result["phase"] = "complete"
         result["ok"] = True
         save_json(receipt, result)
+    except _IndexAdmissionError:
+        result["ok"] = False
+        result["error"] = "integration refused: unsupported or unverified index metadata (including split-index/sharedindex)"
     except (gitutil.GitError, OSError, ValueError, UnicodeError):
         # Avoid exposing remote credentials and arbitrary filesystem paths.
         result["ok"] = False

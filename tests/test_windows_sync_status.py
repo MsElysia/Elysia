@@ -1,4 +1,4 @@
-"""Deterministic sync-status evidence regressions; no git, network or user data."""
+"""Sync-status evidence regressions using doubles and disposable local Git; no external network or user data."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -32,14 +32,18 @@ def _status(monkeypatch, tmp_path, *, dirty=False, fetch=True,
         "last_successful_check_utc": PREVIOUS_CHECK
     })
     monkeypatch.setattr(sync_check, "save_json", lambda path, data: saved.append(dict(data)))
-    monkeypatch.setattr(sync_check.gitutil, "worktree_state", lambda path: SimpleNamespace(
+    monkeypatch.setattr(sync_check, "_own_worktree", lambda path: (SHA, "integration/windows-canonical", dirty), raising=False)
+    monkeypatch.setattr(sync_check.gitutil, "worktree_state", lambda path, **kw: SimpleNamespace(
         head=SHA, branch="integration/windows-canonical", dirty=dirty
     ))
     def fetch_remote(*args):
         if fetch_failed:
             raise gitutil.GitError("synthetic fetch failure")
+    monkeypatch.setattr(sync_check, "_fetch_tracking_ref", fetch_remote, raising=False)
     monkeypatch.setattr(sync_check.gitutil, "fetch", fetch_remote)
+    monkeypatch.setattr(sync_check, "_tracking_sha", lambda *args: remote_sha, raising=False)
     monkeypatch.setattr(sync_check.gitutil, "remote_ref_sha", lambda *args: remote_sha)
+    monkeypatch.setattr(sync_check, "_history_counts", lambda *args: (ahead, behind), raising=False)
     monkeypatch.setattr(sync_check.gitutil, "ahead_behind", lambda *args: (ahead, behind))
     monkeypatch.setattr(sync_check, "read_release_identity", lambda path: (
         release_sha, release_evidence, release_dirty
@@ -137,6 +141,7 @@ def test_release_identity_reads_git_checkout_dirty_bit(monkeypatch, tmp_path):
     release = tmp_path / "release"
     release.mkdir()
     (release / ".git").mkdir()
+    monkeypatch.setattr(sync_check, "_own_worktree", lambda path: (SHA, None, True), raising=False)
     monkeypatch.setattr(sync_check.gitutil, "run_git", lambda *a, **k: SimpleNamespace(stdout=str(release)))
     monkeypatch.setattr(sync_check.gitutil, "worktree_state", lambda root, **kw: SimpleNamespace(
         head=SHA, dirty=True
@@ -252,3 +257,193 @@ def test_actual_status_report_cli_json_and_legacy_scope(monkeypatch, tmp_path, c
     assert json.loads(capsys.readouterr().out)["installed_runtime_sha"] == SHA
     old = status_report.render_text({"installed_runtime_sha": SHA})
     assert SHA in old and "NOT VERIFIED" in old and "unknown (legacy status)" in old
+
+
+def _git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+        env=gitutil.isolated_git_environment(),
+    ).stdout.strip()
+
+
+def _commit(repo, name):
+    (repo / "tracked.txt").write_text(name, encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+         "commit", "-m", name)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def local_sync(monkeypatch, tmp_path):
+    # Every Git fetch/push/checkout touches only synthetic paths; no remote URLs.
+    dev, remote, release, state = [tmp_path / name for name in ("dev", "remote", "release", "state")]
+    for root in (dev, remote, state):
+        root.mkdir()
+    _git(remote, "init", "--bare")
+    _git(dev, "init")
+    sha = _commit(dev, "synthetic initial")
+    _git(dev, "branch", "-M", "integration/windows-canonical")
+    _git(dev, "remote", "add", "origin", str(remote))
+    _git(dev, "push", "origin", "HEAD:refs/heads/integration/windows-canonical")
+    _git(dev, "worktree", "add", "--detach", str(release), sha)
+    for name, root in (("ELYSIA_DEV_ROOT", dev), ("ELYSIA_RELEASE_ROOT", release),
+                       ("ELYSIA_SYNC_STATE_ROOT", state)):
+        monkeypatch.setenv(name, str(root))
+    (state / "sync_status.json").write_text(
+        json.dumps({"last_successful_check_utc": PREVIOUS_CHECK}), encoding="utf-8")
+    return SimpleNamespace(dev=dev, remote=remote, release=release, state=state,
+                           sha=sha, root=tmp_path)
+
+
+def test_real_clean_fetched_positive_and_actual_report_persistence(local_sync, capsys):
+    from tools.windows_sync import status_report
+    ctx = local_sync
+    assert status_report.main(["--fetch", "--write", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == json.loads((ctx.state / "sync_status.json").read_text(encoding="utf-8"))
+    assert result["github_sha"] == result["local_development_sha"] == result["installed_release_source_sha"] == ctx.sha
+    assert result["fetch_attempted"] and result["fetch_ok"]
+    assert result["github_sha_evidence"] == "fetched_tracking_ref"
+    assert result["synchronization_status"] == "synchronized"
+    assert result["release_verification_status"] == "matches_github_and_dev"
+    assert result["release_source_evidence"] == "git_checkout"
+    assert result["release_source_dirty"] is False and result["dev_dirty"] is False
+    assert result["pending_updates"] is False and result["remote_updates_pending"] is False
+    assert result["last_successful_check_utc"] != PREVIOUS_CHECK
+    report = (ctx.state / "report.txt").read_text(encoding="utf-8")
+    assert "NOT VERIFIED" in report and report.count("NOT TESTED BY THIS CHECK") == 3
+    assert result["running_runtime_sha"] is None
+    assert sync_check.main(["--no-fetch", "--json"]) == 0
+    cached = json.loads(capsys.readouterr().out)
+    assert cached["synchronization_status"] == "cached_sha_match_unverified"
+    assert cached["last_successful_check_utc"] == result["last_successful_check_utc"]
+    assert cached["remote_updates_pending"] is None and not cached["fetch_ok"]
+
+
+def test_real_fetch_explicit_refspec_overrides_refspec_excluding_canonical(local_sync):
+    ctx = local_sync
+    first = sync_check.build_status(do_fetch=True)
+    publisher = ctx.root / "publisher"
+    _git(ctx.dev, "worktree", "add", "--detach", str(publisher), ctx.sha)
+    new_sha = _commit(publisher, "synthetic remote update")
+    _git(publisher, "push", "origin", "HEAD:refs/heads/integration/windows-canonical")
+    # Push may refresh the shared tracking ref, so explicitly restore the
+    # pre-existing cached ref to reproduce the stale-data condition.
+    _git(ctx.dev, "update-ref", "refs/remotes/origin/integration/windows-canonical", ctx.sha)
+    _git(ctx.dev, "config", "--replace-all", "remote.origin.fetch",
+         "+refs/heads/other:refs/remotes/origin/other")
+    # Existing unrelated branch makes a generic fetch succeed, but it
+    # cannot establish the intended canonical ref.
+    _git(ctx.remote, "update-ref", "refs/heads/other", ctx.sha)
+    cached = sync_check.build_status(do_fetch=False)
+    assert cached["github_sha"] == ctx.sha
+    assert cached["last_successful_check_utc"] == first["last_successful_check_utc"]
+    result = sync_check.build_status(do_fetch=True)
+    assert result["fetch_ok"] and result["github_sha"] == new_sha
+    assert result["synchronization_status"] == "updates_available"
+    assert result["ahead"] == 0 and result["behind"] == 1
+    assert result["pending_updates"] is True and result["remote_updates_pending"] is True
+    assert result["release_verification_status"] == "matches_dev"
+
+
+def test_real_linked_dev_and_hostile_git_overrides(local_sync, monkeypatch):
+    ctx = local_sync
+    linked = ctx.root / "linked-dev"
+    _git(ctx.dev, "worktree", "add", "--detach", str(linked), ctx.sha)
+    decoy = ctx.root / "decoy"
+    decoy.mkdir()
+    _git(decoy, "init")
+    decoy_sha = _commit(decoy, "not the intended checkout")
+    assert decoy_sha != ctx.sha
+    _git(ctx.dev, "config", "status.showUntrackedFiles", "no")
+    monkeypatch.setenv("ELYSIA_DEV_ROOT", str(linked))
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "remote.origin.url")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(decoy))
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "status.showUntrackedFiles")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "no")
+    (linked / "untracked.txt").write_text("synthetic", encoding="utf-8")
+    result = sync_check.build_status(do_fetch=True)
+    assert result["local_development_sha"] == result["github_sha"] == ctx.sha
+    assert result["dev_dirty"] is True and result["fetch_ok"] is True
+    assert result["synchronization_status"] == "local_uncommitted_changes"
+    assert result["release_verification_status"] == "source_sha_matches_but_dev_dirty"
+    assert result["remote_updates_pending"] is False
+    assert _git(decoy, "rev-parse", "HEAD") == decoy_sha
+
+
+@pytest.mark.parametrize("kind", ["nested", "plain", "unborn"])
+def test_real_invalid_dev_root_blocks_before_fetch(local_sync, monkeypatch, kind):
+    ctx = local_sync
+    root = (ctx.dev if kind == "nested" else ctx.root) / kind
+    root.mkdir()
+    if kind == "unborn":
+        _git(root, "init")
+    monkeypatch.setenv("ELYSIA_DEV_ROOT", str(root))
+    status = sync_check.build_status(do_fetch=True)
+    assert status["synchronization_status"] == "blocked"
+    assert status["fetch_requested"] and not status["fetch_attempted"] and not status["fetch_ok"]
+    assert status["github_sha"] is status["local_development_sha"] is None
+    assert status["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert status["remote_updates_pending"] is None
+
+
+def test_real_missing_remote_branch_does_not_bless_stale_ref(local_sync):
+    ctx = local_sync
+    _git(ctx.remote, "update-ref", "-d", "refs/heads/integration/windows-canonical")
+    # An unrelated remote branch allows a generic fetch to succeed; the
+    # requested canonical branch still does not exist.
+    _git(ctx.remote, "update-ref", "refs/heads/other", ctx.sha)
+    assert _git(ctx.dev, "rev-parse", "refs/remotes/origin/integration/windows-canonical") == ctx.sha
+    result = sync_check.build_status(do_fetch=True)
+    assert result["synchronization_status"] == "degraded"
+    assert result["fetch_attempted"] and not result["fetch_ok"]
+    assert result["github_sha"] is None and result["github_sha_evidence"] == "unavailable"
+    assert result["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert result["pending_updates"] and result["remote_updates_pending"] is None
+
+
+def test_real_invalid_cached_tracking_ref_is_not_a_commit(local_sync):
+    ctx = local_sync
+    blob = _git(ctx.dev, "hash-object", "tracked.txt")
+    _git(ctx.dev, "update-ref", "refs/remotes/origin/integration/windows-canonical", blob)
+    result = sync_check.build_status(do_fetch=False)
+    assert result["synchronization_status"] == "degraded"
+    assert result["github_sha"] is None and result["github_sha_evidence"] == "unavailable"
+    assert result["remote_updates_pending"] is None
+    assert result["last_successful_check_utc"] == PREVIOUS_CHECK
+
+
+def test_real_checkout_failed_revision_count_has_no_partial_success(local_sync, monkeypatch):
+    original = gitutil.run_git
+    def fail_count(root, args, **kwargs):
+        if args[:2] == ["rev-list", "--count"]:
+            assert kwargs.get("isolated_env") is True
+            raise gitutil.GitError("synthetic compare failure")
+        return original(root, args, **kwargs)
+    monkeypatch.setattr(gitutil, "run_git", fail_count)
+    result = sync_check.build_status(do_fetch=True)
+    assert result["fetch_ok"] is True
+    assert result["synchronization_status"] == "degraded"
+    assert result["divergence"] == "unknown"
+    assert result["ahead"] is result["behind"] is None
+    assert result["remote_updates_pending"] is None
+    assert result["last_successful_check_utc"] == PREVIOUS_CHECK
+    assert result["pending_updates"] is True
+
+
+def test_real_stale_release_checkout_and_dirty_release_have_distinct_states(local_sync):
+    ctx = local_sync
+    _commit(ctx.release, "different released source")
+    first = sync_check.build_status(do_fetch=True)
+    assert first["release_source_evidence"] == "git_checkout"
+    assert first["release_verification_status"] == "stale_or_mismatch"
+    assert first["remote_updates_pending"] is False and first["pending_updates"] is True
+    (ctx.release / "untracked.txt").write_text("dirty release", encoding="utf-8")
+    second = sync_check.build_status(do_fetch=True)
+    assert second["release_verification_status"] == "release_source_dirty"
+    assert second["release_source_dirty"] is True
+    assert second["running_runtime_sha"] is None

@@ -613,22 +613,20 @@ def sync_evidence_sandbox(monkeypatch, tmp_path):
     monkeypatch.setattr(check, "PRESERVED_PILOT_ROOT", tmp_path / "synthetic-pilot")
     monkeypatch.setattr(check, "PRESERVED_PILOT_DATA", tmp_path / "synthetic-pilot-data")
 
-    monkeypatch.setattr(check.gitutil, "worktree_state", lambda _root: SimpleNamespace(
-        head=state["dev"], branch="integration/windows-canonical",
-        dirty=state["dirty"],
-    ))
-    monkeypatch.setattr(check.gitutil, "remote_ref_sha", lambda *_: state["remote"])
-    monkeypatch.setattr(check.gitutil, "ahead_behind",
+    def own_worktree(root):
+        if root != dev or not dev.is_dir():
+            raise gitutil.GitError("synthetic release has no readable Git checkout")
+        return state["dev"], "integration/windows-canonical", state["dirty"]
+    monkeypatch.setattr(check, "_own_worktree", own_worktree)
+    monkeypatch.setattr(check, "_tracking_sha", lambda *_: state["remote"])
+    monkeypatch.setattr(check, "_history_counts",
                         lambda *_: (state["ahead"], state["behind"]))
-    def marker_only_release(*_args, **_kwargs):
-        raise gitutil.GitError("synthetic release has no readable Git checkout")
-    monkeypatch.setattr(check.gitutil, "rev_parse", marker_only_release)
 
     def fetch(*_args, **_kwargs):
         state["fetch_calls"] += 1
         if state["fetch_failed"]:
             raise gitutil.GitError("synthetic offline fetch refused")
-    monkeypatch.setattr(check.gitutil, "fetch", fetch)
+    monkeypatch.setattr(check, "_fetch_tracking_ref", fetch)
     return SimpleNamespace(
         build=lambda do_fetch=False: check.build_status(do_fetch=do_fetch),
         check=check, dev=dev, release=release, marker=marker,
@@ -655,24 +653,27 @@ def test_sync_matching_marker_sha_cannot_be_operational_release_pass(sync_eviden
     assert status["github_sha"] == GOOD
     assert status["local_development_sha"] == GOOD
     assert status["installed_runtime_sha"] == GOOD
-    assert status["release_verification_status"] == "matches_github_and_dev"
-    assert status["synchronization_status"] == "synchronized"
+    assert status["release_verification_status"] == "release_source_unverified_marker"
+    assert status["synchronization_status"] == "cached_sha_match_unverified"
     assert status["divergence"] == "identical"
-    assert status["pending_updates"] is False
-    assert status["fetch_ok"] is True
+    assert status["pending_updates"] is True  # unverified installed source
+    assert status["fetch_ok"] is False
+    assert status["github_sha_evidence"] == "cached_tracking_ref"
+    assert status["remote_updates_pending"] is None
+    assert status["release_source_evidence"] == "marker_unverified"
     _assert_sync_does_not_certify_operational_runtime(status)
     assert len(ctx.writes) == 1
     assert ctx.writes[0][1]["operational_verification"] == status["operational_verification"]
     report = render_text(status)
-    assert "Release verification   : matches_github_and_dev" in report
+    assert "Release verification   : release_source_unverified_marker" in report
     assert "Code SHA comparison ONLY" in report
     assert "Git HEAD or release marker" in report
     assert report.count("NOT TESTED BY THIS CHECK") == 3
 
 
 @pytest.mark.parametrize("release_sha,expected_status,expected_pending", [
-    (WRONG, "stale_or_mismatch", True),
-    (None, "not_installed", False),
+    (WRONG, "release_source_unverified_marker", True),
+    (None, "not_installed", True),
 ])
 def test_sync_mismatch_or_absent_release_preserves_existing_status(
     sync_evidence_sandbox, release_sha, expected_status, expected_pending,
@@ -685,8 +686,11 @@ def test_sync_mismatch_or_absent_release_preserves_existing_status(
         ctx.marker.write_text(release_sha, encoding="utf-8")
     status = ctx.build()
     assert status["release_verification_status"] == expected_status
-    assert status["synchronization_status"] == "synchronized"
+    assert status["synchronization_status"] == "cached_sha_match_unverified"
+    assert status["installed_release_source_sha"] == release_sha
+    assert status["release_source_evidence"] == ("missing" if release_sha is None else "marker_unverified")
     assert status["pending_updates"] is expected_pending
+    assert status["remote_updates_pending"] is None
     _assert_sync_does_not_certify_operational_runtime(status)
 
 
@@ -699,9 +703,12 @@ def test_sync_remote_ahead_and_dirty_dev_keep_legacy_codes(sync_evidence_sandbox
     assert status["installed_runtime_sha"] == GOOD
     assert status["divergence"] == "remote_ahead"
     assert status["synchronization_status"] == "updates_available"
-    assert status["release_verification_status"] == "matches_dev"
+    assert status["release_verification_status"] == "release_source_unverified_marker"
+    assert status["dev_dirty"] is True
     assert status["pending_updates"] is True
-    assert any("dirty/outdated" in n for n in status["notes"])
+    assert status["remote_updates_pending"] is None
+    assert status["github_sha_evidence"] == "cached_tracking_ref"
+    assert any("uncommitted" in n for n in status["notes"])
     _assert_sync_does_not_certify_operational_runtime(status)
 
 
@@ -734,7 +741,7 @@ def test_sync_human_cli_keeps_legacy_label_and_prints_scope(
     ctx = sync_evidence_sandbox
     assert ctx.check.main(["--no-fetch"]) == 0
     output = capsys.readouterr().out
-    assert "release_verification:   matches_github_and_dev" in output
+    assert "release_verification:   release_source_unverified_marker" in output
     assert "release_check_scope:" in output
     assert "NOT TESTED HERE: installed app startup" in output
     assert "restorable operational-data backup" in output

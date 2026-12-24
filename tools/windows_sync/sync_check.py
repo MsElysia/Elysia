@@ -31,6 +31,66 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _own_worktree(root: Path) -> tuple[str, str | None, bool]:
+    """Read the actual worktree rooted here, including linked worktrees.
+
+    Ignore ambient GIT_* overrides for every status command. Explicitly
+    include untracked files even if repository status configuration hides them.
+    """
+    if not root.is_dir() or not (root / ".git").exists():
+        raise gitutil.GitError("not an own Git checkout")
+    top = gitutil.run_git(root, ["rev-parse", "--show-toplevel"],
+                          isolated_env=True).stdout.strip()
+    if not top or Path(top).resolve() != root.resolve():
+        raise gitutil.GitError("not the root of its Git checkout")
+    sha = gitutil.rev_parse(root, "HEAD^{commit}", isolated_env=True)
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise gitutil.GitError("invalid committed HEAD")
+    branch = gitutil.run_git(root, ["branch", "--show-current"],
+                             isolated_env=True).stdout.strip() or None
+    porcelain = gitutil.run_git(
+        root, ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
+        isolated_env=True,
+    ).stdout
+    return sha, branch, bool(porcelain.strip())
+
+
+def _fetch_tracking_ref(root: Path) -> None:
+    # Fetch the intended branch explicitly. A successful generic fetch may
+    # leave this tracking ref stale if origin's configured refspec excludes it.
+    # The plus applies ONLY to the remote-tracking ref (not a local branch).
+    refspec = f"+refs/heads/{CANONICAL_BRANCH}:refs/remotes/{REMOTE_NAME}/{CANONICAL_BRANCH}"
+    gitutil.run_git(
+        root, ["fetch", "--prune", "--no-tags", "--no-recurse-submodules",
+               "--refmap=", REMOTE_NAME, refspec],
+        timeout=180.0, isolated_env=True,
+    )
+
+
+def _tracking_sha(root: Path) -> str | None:
+    ref = f"refs/remotes/{REMOTE_NAME}/{CANONICAL_BRANCH}"
+    result = gitutil.run_git(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"],
+                             check=False, isolated_env=True)
+    if result.returncode != 0:
+        return None
+    sha = result.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise gitutil.GitError("invalid canonical tracking ref")
+    return sha
+
+
+def _history_counts(root: Path, local: str, remote: str) -> tuple[int, int]:
+    counts = []
+    for revision_range in (f"{remote}..{local}", f"{local}..{remote}"):
+        result = gitutil.run_git(root, ["rev-list", "--count", revision_range],
+                                 isolated_env=True)
+        raw = result.stdout.strip()
+        if not re.fullmatch(r"[0-9]+", raw):
+            raise gitutil.GitError("invalid revision count")
+        counts.append(int(raw))
+    return counts[0], counts[1]
+
+
 def read_release_identity(root: Path) -> tuple[str | None, str, bool | None]:
     """Read source checkout identity, never claim this proves a live process.
 
@@ -42,15 +102,8 @@ def read_release_identity(root: Path) -> tuple[str | None, str, bool | None]:
             return None, "missing", None
         if not root.is_dir():
             return None, "unavailable", None
-        # Git discovers enclosing repositories. Require the installed root
-        # itself to be a checkout (a linked worktree has a .git file).
-        if (root / ".git").exists():
-            top = gitutil.run_git(root, ["rev-parse", "--show-toplevel"],
-                                  isolated_env=True).stdout.strip()
-            if Path(top).resolve() == root.resolve():
-                checkout = gitutil.worktree_state(root, isolated_env=True)
-                if re.fullmatch(r"[0-9a-f]{40}", checkout.head):
-                    return checkout.head, "git_checkout", checkout.dirty
+        sha, _, dirty = _own_worktree(root)
+        return sha, "git_checkout", dirty
     except (gitutil.GitError, OSError, ValueError):
         pass
     marker = root / "RELEASE_SHA.txt"
@@ -104,7 +157,10 @@ def build_status(*, do_fetch: bool) -> dict:
         "ahead": None,
         "behind": None,
         "divergence": "unknown",
+        # Legacy attention flag: behind, unknown comparison or release
+        # source needing attention. It is not proof of remote commits.
         "pending_updates": False,
+        "remote_updates_pending": None,
         "synchronization_status": "unknown",
         "release_verification_status": "unknown",
         "release_verification_scope": "git_head_or_release_marker_comparison_only",
@@ -128,31 +184,34 @@ def build_status(*, do_fetch: bool) -> dict:
     if not dev.is_dir():
         status["errors"].append(f"dev_root missing: {dev}")
         status["synchronization_status"] = "blocked"
+        status["pending_updates"] = True
         save_json(status_path(), status)
         return status
 
     try:
-        wt = gitutil.worktree_state(dev)
-        status["local_development_sha"] = wt.head
-        status["dev_branch"] = wt.branch
-        status["dev_dirty"] = wt.dirty
-        if wt.dirty:
+        local_sha, branch, dev_dirty = _own_worktree(dev)
+        status["local_development_sha"] = local_sha
+        status["dev_branch"] = branch
+        status["dev_dirty"] = dev_dirty
+        if dev_dirty:
             status["notes"].append("dev worktree has uncommitted changes; integrate will refuse auto-merge")
-    except gitutil.GitError as exc:
-        status["errors"].append(f"dev identity: {exc}")
+    except (gitutil.GitError, OSError, ValueError):
+        status["errors"].append("dev identity unavailable: own committed Git checkout required")
         status["synchronization_status"] = "blocked"
+        status["pending_updates"] = True
         save_json(status_path(), status)
         return status
 
     if do_fetch:
         status["fetch_attempted"] = True
         try:
-            gitutil.fetch(dev, REMOTE_NAME)
-            status["fetch_ok"] = True
-        except gitutil.GitError as exc:
-            status["fetch_error"] = str(exc)
-            status["errors"].append(str(exc))
+            _fetch_tracking_ref(dev)
+        except (gitutil.GitError, OSError, ValueError):
+            # Git diagnostics may contain remote credentials or paths.
+            status["fetch_error"] = "canonical branch fetch failed"
+            status["errors"].append(status["fetch_error"])
             status["synchronization_status"] = "degraded"
+            status["pending_updates"] = True
             save_json(status_path(), status)
             return status
     else:
@@ -161,10 +220,12 @@ def build_status(*, do_fetch: bool) -> dict:
         status["notes"].append("fetch skipped; GitHub SHA is cached and not freshly verified")
 
     try:
-        remote_sha = gitutil.remote_ref_sha(dev, REMOTE_NAME, CANONICAL_BRANCH)
+        remote_sha = _tracking_sha(dev)
         if remote_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", remote_sha):
             raise gitutil.GitError("invalid tracking ref")
-    except (gitutil.GitError, ValueError):
+    except (gitutil.GitError, OSError, ValueError):
+        if do_fetch:
+            status["fetch_error"] = "canonical tracking ref not established"
         status["errors"].append("cannot read canonical tracking ref")
         status["synchronization_status"] = "degraded"
         status["pending_updates"] = True
@@ -172,18 +233,23 @@ def build_status(*, do_fetch: bool) -> dict:
         return status
     status["github_sha"] = remote_sha
     if remote_sha is None:
+        if do_fetch:
+            status["fetch_error"] = "canonical tracking ref not established"
         status["notes"].append("canonical tracking ref unavailable; remote comparison not established")
         status["errors"].append("cannot establish canonical tracking ref")
         status["pending_updates"] = True
         status["synchronization_status"] = "degraded"
     else:
-        status["github_sha_evidence"] = "fetched_tracking_ref" if status["fetch_ok"] else "cached_tracking_ref"
+        status["fetch_ok"] = do_fetch
+        status["github_sha_evidence"] = "fetched_tracking_ref" if do_fetch else "cached_tracking_ref"
+        if do_fetch:
+            status["notes"].append("Fetched configured origin canonical branch; remote identity not independently verified")
         try:
-            ahead, behind = gitutil.ahead_behind(dev, wt.head, remote_sha)
-        except (gitutil.GitError, ValueError):
+            ahead, behind = _history_counts(dev, local_sha, remote_sha)
+        except (gitutil.GitError, OSError, ValueError):
             ahead, behind = -1, -1
         if ahead < 0 or behind < 0:
-            # gitutil.ahead_behind returns -1 if rev-list fails. Unknown is
+            # Failed comparison is unknown, not divergence. Unknown is
             # not divergence, and must never be reported as verified parity.
             status["divergence"] = "unknown"
             status["pending_updates"] = True
@@ -191,12 +257,14 @@ def build_status(*, do_fetch: bool) -> dict:
             status["errors"].append("cannot compare local and remote commit history")
         else:
             status["ahead"], status["behind"] = ahead, behind
+            if do_fetch:
+                status["remote_updates_pending"] = behind > 0
         if ahead < 0 or behind < 0:
             pass
         elif ahead == 0 and behind == 0:
             status["divergence"] = "identical"
             status["pending_updates"] = False
-            if wt.dirty:
+            if dev_dirty:
                 status["synchronization_status"] = "local_uncommitted_changes"
                 status["notes"].append(
                     "Commit IDs match, but uncommitted development changes are not on GitHub"
@@ -240,7 +308,7 @@ def build_status(*, do_fetch: bool) -> dict:
         status["release_verification_status"] = "release_source_dirty"
         status["pending_updates"] = True
     elif remote_sha and release_sha == remote_sha and status["divergence"] == "identical":
-        if wt.dirty:
+        if dev_dirty:
             status["release_verification_status"] = "source_sha_matches_but_dev_dirty"
         elif not do_fetch:
             status["release_verification_status"] = "source_sha_matches_cached_remote"
@@ -248,16 +316,16 @@ def build_status(*, do_fetch: bool) -> dict:
             status["release_verification_status"] = "matches_github_and_dev"
     elif release_sha == status["local_development_sha"]:
         status["release_verification_status"] = (
-            "source_sha_matches_but_dev_dirty" if wt.dirty else "matches_dev"
+            "source_sha_matches_but_dev_dirty" if dev_dirty else "matches_dev"
         )
         if status.get("behind"):
-            status["notes"].append("release matches local tip, but local is behind GitHub")
+            status["notes"].append("release matches local tip, but local is behind the remote tracking reference")
     else:
         status["release_verification_status"] = "stale_or_mismatch"
         status["pending_updates"] = True
 
     if not status["errors"] and do_fetch and status["fetch_ok"]:
-        status["last_successful_check_utc"] = now
+        status["last_successful_check_utc"] = utc_now()
 
     save_json(status_path(), status)
     return status
@@ -285,7 +353,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"release_source_evidence: {status['release_source_evidence']}")
         print(f"release_source_dirty:   {status['release_source_dirty']}")
         print("running_runtime_sha:    NOT VERIFIED")
-        print(f"pending_updates:        {status['pending_updates']}")
+        print(f"pending_updates:        {status['pending_updates']} (update or evidence attention)")
+        print(f"remote_updates_pending: {status['remote_updates_pending']} (fresh comparison only)")
         print(f"release_code_sha_status:{status['release_verification_status']}")
         print(f"release_verification:   {status['release_verification_status']}")  # legacy label
         print("release_check_scope:    Git SHA or release marker comparison only")

@@ -1179,8 +1179,16 @@ class ConversationStore:
         try:
             if self._storage_present(self.root):
                 for child in self.root.iterdir():
-                    if re.fullmatch(r"conv_[a-f0-9]{16}", child.name):
-                        self._admit_conv_directory(child.name, reject_pending=reject_pending)
+                    # Windows enumeration preserves spelling even when a
+                    # differently cased name addresses the same directory.
+                    # Only widen the degraded initialization fence, not the
+                    # accepted public conversation-ID grammar.
+                    name = child.name.lower() if reject_pending else child.name
+                    if re.fullmatch(r"conv_[a-f0-9]{16}", name):
+                        # Inspect every enumerated spelling, not the folded
+                        # path (which could miss residue on a case-sensitive
+                        # volume). Never coalesce distinct directory entries.
+                        self._admit_conv_footprint(child, reject_pending=reject_pending)
         except OSError as exc:
             raise ContinuityError("Cannot inspect conversation storage layout") from exc
 
@@ -1188,9 +1196,12 @@ class ConversationStore:
         self._admit_shared_paths()
         return self._admit_conv_directory(conversation_id)
 
-    def _admit_conv_directory(self, conversation_id: str, *, reject_pending: bool = False) -> Path:
+    def _admit_conv_directory(self, conversation_id: str) -> Path:
         checked_conversation_id(conversation_id)
-        directory = _admit_storage_path(self.root / conversation_id, directory=True)
+        return self._admit_conv_footprint(self.root / conversation_id)
+
+    def _admit_conv_footprint(self, directory: Path, *, reject_pending: bool = False) -> Path:
+        directory = _admit_storage_path(directory, directory=True)
         # Check the complete known per-conversation footprint before any
         # record/checkpoint/archive operation, including recoverable journals.
         for name in ("conversation.json", "conversation.json.tmp", "checkpoint.json",
@@ -1199,7 +1210,11 @@ class ConversationStore:
         try:
             if self._storage_present(directory):
                 for child in directory.iterdir():
-                    if child.name.endswith((".pending.json", ".pending.json.tmp")):
+                    # Match ordinary Windows case aliases conservatively on
+                    # every host during the missing-identity check. The real
+                    # enumerated entry still goes through path/link admission.
+                    name = child.name.lower() if reject_pending else child.name
+                    if name.endswith((".pending.json", ".pending.json.tmp")):
                         _admit_storage_path(child)
                         if reject_pending:
                             raise ContinuityError(

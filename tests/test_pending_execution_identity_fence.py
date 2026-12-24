@@ -326,3 +326,179 @@ def test_stat_uncertainty_never_initializes(tmp_path, monkeypatch, target):
             ConversationStore(store.root)
         assert "synthetic private detail" not in str(exc.value)
     assert manifest(tmp_path) == before
+
+
+def _case_rename(source, target):
+    """Two-hop rename preserves stored spelling even on case-insensitive hosts."""
+    intermediate = source.with_name(source.name + ".case-test")
+    source.rename(intermediate)
+    intermediate.rename(target)
+    assert target.name in {entry.name for entry in target.parent.iterdir()}
+    return target
+
+
+def _case_alias(store, cid, sibling, path, placement):
+    from pathlib import PureWindowsPath
+    canonical = path
+    content = path.read_bytes()
+    if placement == "primary":
+        alias = _case_rename(path, path.with_name(EID + ".PENDING.JSON"))
+    elif placement == "tmp":
+        canonical = path.with_suffix(".json.tmp")
+        alias = _case_rename(path, path.with_name(EID + ".Pending.JSON.TMP"))
+    elif placement == "directory":
+        directory = _case_rename(path.parent, path.parent.with_name(cid.upper()))
+        alias = directory / path.name
+    elif placement == "combined":
+        directory = _case_rename(path.parent, path.parent.with_name(
+            "CoNv_" + cid[5:].upper()))
+        canonical = path.with_suffix(".json.tmp")
+        alias = _case_rename(directory / path.name, directory / (EID.upper() + ".pEnDiNg.JsOn.TmP"))
+    elif placement == "sibling":
+        canonical = store.root / sibling["conversation_id"] / path.name
+        alias = canonical.with_name(EID + ".pENDING.jSON")
+        path.rename(alias)
+    else:
+        raise AssertionError(placement)
+    assert PureWindowsPath(str(alias)) == PureWindowsPath(str(canonical))
+    assert alias.read_bytes() == content
+    # Native Windows, if available, additionally proves actual alias lookup.
+    # On a case-sensitive filesystem this remains a portable spelling test.
+    if os.name == "nt" and canonical.exists():
+        assert canonical.samefile(alias)
+    return alias, canonical
+
+
+@pytest.mark.parametrize("kind", ["legacy", "verified"])
+@pytest.mark.parametrize("placement", ["primary", "tmp", "directory", "combined", "sibling"])
+@pytest.mark.parametrize("missing,backup", [
+    ("index", False), ("outcome", False), ("index+outcome", False),
+    ("outcome", True), ("index+outcome", True)])
+def test_windows_case_alias_pending_fence(tmp_path, monkeypatch, kind, placement, missing, backup):
+    store, cid, sid, state, sibling, path, marker = make_marker(tmp_path, monkeypatch, kind)
+    _case_alias(store, cid, sibling, path, placement)
+    remove_identity(store, missing, backup)
+    before = manifest(tmp_path)
+    assert ConversationStore(store.root, initialize=False).root == store.root
+    assert manifest(tmp_path) == before
+    for _ in range(2):
+        with pytest.raises(ContinuityError, match=ERROR):
+            ConversationStore(store.root)
+        assert manifest(tmp_path) == before
+
+
+@pytest.mark.parametrize("kind", ["legacy", "verified", "admitted"])
+def test_case_alias_intact_identity_and_no_init(tmp_path, monkeypatch, kind):
+    store, cid, sid, state, sibling, path, marker = make_marker(tmp_path, monkeypatch, kind)
+    directory = _case_rename(path.parent, path.parent.with_name(cid.upper()))
+    assert (directory / path.name).is_file()
+    before = manifest(tmp_path)
+    reopened = ConversationStore(store.root)
+    assert len(reopened.list_conversations()) == 2
+    assert reopened.get(sibling["conversation_id"]) == sibling
+    assert ConversationStore(store.root, initialize=False).root == store.root
+    assert manifest(tmp_path) == before
+
+
+@pytest.mark.parametrize("placement", ["primary", "tmp", "directory", "combined", "sibling"])
+def test_case_alias_injected_outcome_compatibility(tmp_path, monkeypatch, placement):
+    store, cid, sid, state, sibling, path, marker = make_marker(tmp_path, monkeypatch, "legacy")
+    _case_alias(store, cid, sibling, path, placement)
+    injected = OutcomeFeedbackStore(tmp_path / "independent")
+    remove_identity(store, "outcome", False)
+    before = manifest(tmp_path)
+    assert ConversationStore(store.root, outcome_store=injected).outcome_store is injected
+    assert manifest(tmp_path) == before
+    store._index_path().unlink()
+    before = manifest(tmp_path)
+    with pytest.raises(ContinuityError, match=ERROR):
+        ConversationStore(store.root, outcome_store=injected)
+    assert manifest(tmp_path) == before
+
+
+@pytest.mark.parametrize("placement", ["primary", "tmp", "directory", "combined", "sibling"])
+def test_case_alias_normal_http_routes_refuse(tmp_path, monkeypatch, placement):
+    store, cid, sid, state, sibling, path, marker = make_marker(tmp_path, monkeypatch, "verified")
+    _case_alias(store, cid, sibling, path, placement)
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", "synthetic-identity-fence")
+    def deny(*args, **kwargs):
+        pytest.fail("unexpected model work")
+    monkeypatch.setattr(LocalOllama, "generate", deny)
+    client = _reload(tmp_path)
+    remove_identity(store, "index+outcome", False)
+    before = manifest(tmp_path)
+    prefix = "/api/conversations"
+    body = {"expected_revision": state["checkpoint_revision"], "execution_id": EID,
+            "authorize_record_completion": True, "authorize_compose_synthesize": True}
+    for method, url, payload in [
+        ("GET", prefix, None), ("POST", prefix + "/" + cid + "/resume", {}),
+        ("POST", prefix + "/" + cid + "/task-steps/" + sid + "/execute", body),
+    ]:
+        response = client.open(url, method=method, json=payload)
+        result = response.get_json()
+        assert response.status_code >= 400 and result["success"] is False
+        assert result["error"] == ERROR
+        assert not result.get("executed") and not result.get("saved")
+        assert not result.get("authorization_inherited")
+        assert manifest(tmp_path) == before
+
+
+@pytest.mark.parametrize("redirect", ["primary-link", "tmp-hardlink", "directory-link"])
+def test_case_alias_redirects_fail_closed(tmp_path, monkeypatch, redirect):
+    from test_conversation_store_containment import link
+    root = tmp_path / "contained"
+    store, cid, sid, state, sibling, path, marker = make_marker(root, monkeypatch, "legacy")
+    outside = tmp_path / "sentinel"
+    outside.mkdir()
+    sentinel = outside / "untouched.pending.json"
+    sentinel.write_bytes(path.read_bytes())
+    path.unlink()
+    if redirect == "primary-link":
+        link(path.with_name(EID + ".PENDING.JSON"), sentinel)
+    elif redirect == "tmp-hardlink":
+        link(path.with_name(EID + ".Pending.JSON.TMP"), sentinel, hard=True)
+    else:
+        link(store.root / "CONV_000000000000ABCD", outside, directory=True)
+    remove_identity(store, "index+outcome", False)
+    before = manifest(tmp_path)
+    with pytest.raises(ContinuityError, match="Unsafe or unavailable conversation storage path"):
+        ConversationStore(store.root)
+    assert manifest(tmp_path) == before
+
+
+def test_distinct_case_alias_directories_never_hide_residue(tmp_path, monkeypatch):
+    store, cid, sid, state, sibling, path, marker = make_marker(tmp_path, monkeypatch, "legacy")
+    alias = store.root / cid.upper()
+    if alias.exists():
+        pytest.skip("case-insensitive volume cannot contain both directory spellings")
+    alias.mkdir()
+    path.rename(alias / (EID + ".Pending.JSON.TMP"))
+    remove_identity(store, "index+outcome", False)
+    before = manifest(tmp_path)
+    with pytest.raises(ContinuityError, match=ERROR):
+        ConversationStore(store.root)
+    assert manifest(tmp_path) == before
+
+
+def test_clean_case_alias_without_pending_residue_keeps_initialization(tmp_path, monkeypatch):
+    store, cid, sid, state, sibling, path, marker = make_marker(tmp_path, monkeypatch, "legacy")
+    path.unlink()
+    _case_rename(path.parent, path.parent.with_name(cid.upper()))
+    remove_identity(store, "index+outcome", False)
+    reopened = ConversationStore(store.root)
+    assert reopened._index_path().is_file()
+    assert reopened.outcome_store.path.is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows case-insensitive alias verification")
+def test_native_windows_case_alias_is_same_file_and_refused(tmp_path, monkeypatch):
+    store, cid, sid, state, sibling, path, marker = make_marker(tmp_path, monkeypatch, "legacy")
+    alias, canonical = _case_alias(store, cid, sibling, path, "combined")
+    if not canonical.exists():
+        pytest.skip("Windows volume is case-sensitive")
+    assert canonical.samefile(alias)
+    remove_identity(store, "index+outcome", False)
+    before = manifest(tmp_path)
+    with pytest.raises(ContinuityError, match=ERROR):
+        ConversationStore(store.root)
+    assert manifest(tmp_path) == before

@@ -1117,28 +1117,39 @@ class ConversationStore:
         with self._lock:
             # Preflight every shared destination and existing conversation
             # before creating even the index or the derived outcome store.
-            self._admit_layout()
+            self._admit_shared_paths()
+            index = self._index_path()
+            missing_identity = self.initialize and (
+                not self._storage_present(index)
+                or (self._outcome_root is not None
+                    and not self._storage_present(self._outcome_root / "store.json"))
+            )
+            # Missing identity plus ANY pending execution residue is degraded
+            # state, not a fresh store. Do not parse receipts to infer safety;
+            # even a genuine legacy marker cannot authorize initialization.
+            self._admit_layout(reject_pending=missing_identity)
             # Advisory observation has no reason to initialize missing state.
             if self.initialize:
                 self.root.mkdir(parents=True, exist_ok=True)
-                index = self._index_path()
                 if not index.exists():
                     _atomic_write_json(
                         index,
                         {"schema": "elysia.conversation-index.v1", "conversations": []},
                     )
-        # Optional durable composition outcome feedback (not personal memory).
-        if self.outcome_store is None:
-            try:
-                from project_guardian.composition_outcome_feedback import (
-                    OutcomeFeedbackStore,
-                )
+            # Keep both default initialization operations under the same root
+            # lock as admission. An injected outcome store is not ours to scan
+            # or initialize; the conversation index fence still applies.
+            if self.outcome_store is None:
+                try:
+                    from project_guardian.composition_outcome_feedback import (
+                        OutcomeFeedbackStore,
+                    )
 
-                self.outcome_store = OutcomeFeedbackStore(outcome_root, initialize=self.initialize)
-            except Exception:
-                if not self.initialize:
-                    raise ContinuityError("plan task state unavailable") from None
-                self.outcome_store = None
+                    self.outcome_store = OutcomeFeedbackStore(outcome_root, initialize=self.initialize)
+                except Exception:
+                    if not self.initialize:
+                        raise ContinuityError("plan task state unavailable") from None
+                    self.outcome_store = None
 
     def _index_path(self) -> Path:
         return _admit_json_destination(self.root / "index.json")
@@ -1151,13 +1162,25 @@ class ConversationStore:
             for name in ("store.json", "store.json.bak", "store.json.tmp"):
                 _admit_storage_path(self._outcome_root / name)
 
-    def _admit_layout(self) -> None:
+    @staticmethod
+    def _storage_present(path: Path) -> bool:
+        # Call only for admitted paths. Do not let an access/inspection error
+        # become apparent absence (Path.exists/is_dir can suppress errors).
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ContinuityError("Cannot inspect conversation storage layout") from exc
+
+    def _admit_layout(self, *, reject_pending: bool = False) -> None:
         self._admit_shared_paths()
         try:
-            if self.root.is_dir():
+            if self._storage_present(self.root):
                 for child in self.root.iterdir():
                     if re.fullmatch(r"conv_[a-f0-9]{16}", child.name):
-                        self._admit_conv_directory(child.name)
+                        self._admit_conv_directory(child.name, reject_pending=reject_pending)
         except OSError as exc:
             raise ContinuityError("Cannot inspect conversation storage layout") from exc
 
@@ -1165,7 +1188,7 @@ class ConversationStore:
         self._admit_shared_paths()
         return self._admit_conv_directory(conversation_id)
 
-    def _admit_conv_directory(self, conversation_id: str) -> Path:
+    def _admit_conv_directory(self, conversation_id: str, *, reject_pending: bool = False) -> Path:
         checked_conversation_id(conversation_id)
         directory = _admit_storage_path(self.root / conversation_id, directory=True)
         # Check the complete known per-conversation footprint before any
@@ -1174,10 +1197,14 @@ class ConversationStore:
                      "checkpoint.json.tmp", "messages_archive.jsonl"):
             _admit_storage_path(directory / name)
         try:
-            if directory.is_dir():
+            if self._storage_present(directory):
                 for child in directory.iterdir():
                     if child.name.endswith((".pending.json", ".pending.json.tmp")):
                         _admit_storage_path(child)
+                        if reject_pending:
+                            raise ContinuityError(
+                                "Pending execution state with missing identity storage; initialization refused"
+                            )
         except OSError as exc:
             raise ContinuityError("Cannot inspect conversation storage layout") from exc
         return directory

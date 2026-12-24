@@ -646,6 +646,171 @@ def _fit_evidence_item(
 
 
 
+
+class _SupplementContext(dict):
+    """In-process-only original text for selected, receipt-verified lexical chunks.
+
+    The mapping (including its digest and continuity serialization) remains
+    the ordinary baseline. Never put omitted source text into the envelope.
+    """
+    __slots__ = ("supplement_candidates",)
+
+
+_SUPPLEMENT_BASIS = "supplementary_original_span"
+_SUPPLEMENT_INSTRUCTION = (
+    " Supplementary spans are separate later original excerpts with intervening "
+    "text omitted; compare them, never join them."
+)
+# Protect the existing printed-number grammar and Unicode decimal/grouping
+# punctuation even when the old tokenizer treats it as a separator.
+_SUPPLEMENT_NUMBER = re.compile(r"[-+−]?[$€£]?(?:\d+(?:[.,٫٬]\d+)*|[.,٫]\d+)(?:[Ee][-+−]?\d+)?")
+
+
+def _original_primary_bounds(original, item):
+    """Locate the unchanged display uniquely; ambiguous ellipses fail closed."""
+    highlights = item.get("highlights")
+    if not isinstance(highlights, list) or len(highlights) != 1:
+        return None
+    h = highlights[0]
+    if not isinstance(h, dict):
+        return None
+    shown = h.get("text")
+    if (type(shown) is not str or h.get("excerpted") is not True
+            or h.get("original_chars") != len(original)
+            or h.get("excerpt_chars") != len(shown)
+            or h.get("highlight_id") != item.get("chunk_id")
+            or h.get("excerpt_sha256") != hashlib.sha256(shown.encode("utf-8")).hexdigest()
+            or item.get("source_sha256") != hashlib.sha256(original.encode("utf-8")).hexdigest()):
+        return None
+    bounds = set()
+    for leading in (0, 1) if shown.startswith("…") else (0,):
+        for trailing in (0, 1) if shown.endswith("…") else (0,):
+            raw = shown[leading:len(shown)-trailing]
+            if not raw:
+                continue
+            start = original.find(raw)
+            while start >= 0:
+                end = start + len(raw)
+                if ((start > 0 if leading else not original[:start].strip())
+                        and (end < len(original) if trailing else not original[end:].strip())):
+                    bounds.add((start, end))
+                start = original.find(raw, start + 1)
+    return next(iter(bounds)) if len(bounds) == 1 else None
+
+
+def _supplement_boundaries(original, start, end):
+    if (type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= len(original) or end - start > 240):
+        return False
+    for cut in (start, end):
+        if (0 < cut < len(original) and _excerpt_word_part(original[cut-1])
+                and _excerpt_word_part(original[cut])):
+            return False
+    return not any(m.start() < cut < m.end()
+                   for m in _SUPPLEMENT_NUMBER.finditer(original)
+                   for cut in (start, end))
+
+
+def _supplementary_spans(original, item, query_tokens):
+    """Bounded lexical candidates, after the unchanged primary only.
+
+    Prefer complete later clauses starting at whole query words, with at
+    least the primary's query coverage and genuinely different vocabulary.
+    No answer-word lists, inference about truth, or excerpt replacement.
+    """
+    bounds = _original_primary_bounds(original, item)
+    if bounds is None or len(original) > 1200:
+        return
+    primary = original[bounds[0]:bounds[1]]
+    primary_words = set(_context_tokens(primary))
+    required = query_tokens & primary_words
+    anchors = {word for word in query_tokens if word.isdecimal()}
+    if not required or not anchors <= required:
+        return
+    candidates = []
+    for match in re.finditer(r"[^\W_]+", original[bounds[1]:]):
+        start = bounds[1] + match.start()
+        if not query_tokens.intersection(_context_tokens(match.group())):
+            continue
+        # Complete sentence/line ending, or source end. Periods within a
+        # printed number are not terminators. Never chop a long clause.
+        end = next((m.end() + start for m in re.finditer(
+            r"[.!?。！？](?=\s|$)|\n", original[start:start+241])
+            if (m.end() + start == len(original) or m.group() == "\n"
+                or original[start+m.end()].isspace())
+            and _supplement_boundaries(original, start, m.end()+start)), len(original))
+        while end > start and original[end-1].isspace():
+            end -= 1
+        if not _supplement_boundaries(original, start, end):
+            continue
+        span = original[start:end]
+        words = set(_context_tokens(span))
+        overlap = query_tokens & words
+        if (not required <= overlap or not anchors <= overlap or span in primary
+                or not words - primary_words):
+            continue
+        candidates.append((-len(overlap), start, end, span))
+    for _, start, end, span in sorted(candidates):
+        yield {
+            "text": span, "excerpted": True, "excerpt_basis": _SUPPLEMENT_BASIS,
+            "excerpt_chars": len(span), "source_start": start, "source_end": end,
+            "excerpt_sha256": hashlib.sha256(span.encode("utf-8")).hexdigest(),
+        }
+
+
+def _add_document_supplement(bundle, payload, messages, candidates, question):
+    """Try one extra span only after all baseline prompt fitting is final."""
+    if not candidates or bundle.get("project_ambiguity"):
+        return bundle, messages
+    if len(canonical(messages).encode("utf-8")) > PROMPT_BYTE_CAP:
+        return bundle, messages
+    evidence = bundle["evidence"]
+    for index, item in enumerate(evidence):
+        for baseline, original in candidates:
+            if canonical(item) != baseline:
+                continue
+            for highlight in _supplementary_spans(original, item, set(_context_tokens(question))):
+                trial_item = {**item, "highlights": [*item["highlights"], highlight]}
+                trial = evidence[:index] + [trial_item] + evidence[index+1:]
+                if len(canonical(trial).encode("utf-8")) > EVIDENCE_BYTE_CAP:
+                    continue
+                trial_bundle = {**bundle, "evidence": trial}
+                trial_bundle.pop("bundle_sha256", None)
+                trial_bundle["bundle_sha256"] = hashlib.sha256(
+                    canonical(trial_bundle).encode("utf-8")).hexdigest()
+                trial_messages = [
+                    {**messages[0], "content": messages[0]["content"] + _SUPPLEMENT_INSTRUCTION},
+                    {**messages[1], "content": canonical({**payload, "context_bundle": trial_bundle})},
+                ]
+                if len(canonical(trial_messages).encode("utf-8")) <= PROMPT_BYTE_CAP:
+                    return trial_bundle, trial_messages
+    return bundle, messages
+
+
+def _verify_supplementary_highlights(item, original):
+    highlights = item.get("highlights")
+    if not isinstance(highlights, list) or len(highlights) != 2:
+        return False
+    primary, supplement = highlights
+    bounds = _original_primary_bounds(original, {**item, "highlights": [primary]})
+    if bounds is None or not isinstance(supplement, dict):
+        return False
+    if (not item.get("matched_tokens") or item.get("recall_reasons")
+            or item.get("related_terms")):
+        return False
+    # Re-derive the bounded source projection from the verified original.
+    # The row's matched tokens are the original query/source intersection;
+    # any admitted span already contained all numeric query anchors.
+    return any(type(supplement.get("source_start")) is int
+               and type(supplement.get("source_end")) is int
+               and type(supplement.get("excerpt_chars")) is int
+               and supplement.get("excerpted") is True
+               and supplement == candidate
+               for candidate in _supplementary_spans(
+                   original, {**item, "highlights": [primary]}, set(item["matched_tokens"])))
+
+
+
 def _approved_phrase_match(question, link):
     """Ordinary chat and document recall keep the first reason per link."""
     return next(_approved_phrase_matches(question, link), (None, None))
@@ -716,6 +881,16 @@ def verify_selected_document_rows(adapter, entries, documents, document_proofs):
     from project_guardian.document_ingestion import DocumentLibrary
     try:
         DocumentLibrary(adapter.memory).verify_supplied_sources(documents, entries, document_proofs)
+        for item in documents:
+            highlights = item.get("highlights")
+            if isinstance(highlights, list) and (len(highlights) > 1 or any(
+                    isinstance(h, dict) and h.get("excerpt_basis") == _SUPPLEMENT_BASIS
+                    for h in highlights)):
+                original = next(e["thought"] for e in entries
+                                if e.get("category") == "document_chunk"
+                                and e.get("metadata", {}).get("chunk_id") == item["chunk_id"])
+                if not _verify_supplementary_highlights(item, original):
+                    raise ValueError("invalid supplementary excerpt")
     except Exception:
         raise ChatBoundaryError(
             "Imported document evidence unavailable; retry with current sources."
@@ -1274,6 +1449,7 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
     # repeated question echoes cannot crowd out a less lexical answer.
     # Similarity affects ordering only, never source identity or truth.
     selected = []
+    supplement_candidates = []
     selected_tokens = []
     remaining = list(enumerate(ranked))
 
@@ -1307,6 +1483,12 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
             fitted = _fit_evidence_item(selected, item, query_set)
             if fitted is not None:
                 selected.append(fitted)
+                if (not require_complete and not ambiguous and document_proofs
+                        and item.get("trust") == "untrusted_document"
+                        and item["source_id"] in document_proofs
+                        and item.get("matched_tokens") and not item.get("recall_reasons")
+                        and not item.get("related_terms") and fitted is not item):
+                    supplement_candidates.append((canonical(fitted), item["highlights"][0]["text"]))
                 selected_tokens.append(tokens)
                 remaining = remaining[pos + 1:]
                 break
@@ -1340,6 +1522,9 @@ def _rank_context(question, query_tokens, facts, *, adapter=None, require_comple
             ambiguity["unknown_project_hints"] = unsupported_project_hints
         bundle["project_ambiguity"] = ambiguity
     bundle["bundle_sha256"] = hashlib.sha256(canonical(bundle).encode("utf-8")).hexdigest()
+    if supplement_candidates:
+        bundle = _SupplementContext(bundle)
+        bundle.supplement_candidates = tuple(supplement_candidates)
     return bundle
 
 
@@ -1996,6 +2181,8 @@ def converse_bundle(
         raise ChatBoundaryError("invalid question")
     if not isinstance(bundle, Mapping) or bundle.get("schema") != "elysia.local-context.v1":
         raise ChatBoundaryError("invalid context bundle")
+    supplement_candidates = (bundle.supplement_candidates
+                             if type(bundle) is _SupplementContext else ())
     if "memory_store" in bundle:
         # Older v1 callers may still include the path. Keep their bundle
         # intact and identify only the view actually used across attempts.
@@ -2169,6 +2356,10 @@ def converse_bundle(
         bundle["bundle_sha256"] = hashlib.sha256(canonical(bundle).encode("utf-8")).hexdigest()
         payload["context_bundle"] = bundle
         messages[1]["content"] = canonical(payload)
+
+    if supplement_candidates and not document_folder and not docs_authorized and not labor_authorized:
+        bundle, messages = _add_document_supplement(
+            bundle, payload, messages, supplement_candidates, question)
 
     from project_guardian.capability_awareness import (
         record_capability_failure,

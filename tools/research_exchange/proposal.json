@@ -1,0 +1,22 @@
+{
+  "protocol": "elysia.research/1",
+  "kind": "proposal",
+  "id": "example-review-01",
+  "scope": "public-synthetic",
+  "base_sha": "6606ea7696008ddd682d538daf8a7036ed951156",
+  "reply_to": "workshop-order-v2",
+  "request_sha256": "6ac542565b534be0c1e9a378a6cc2e3a52505dd7c389ac2ae42233c123e71686",
+  "packet": {
+    "task_id": "ELY-TASK-294001",
+    "packet_id": "example-review-01",
+    "worker": {"provider": "example", "role": "reviewer", "model": "none"},
+    "outcome": "partial",
+    "summary": "Synthetic example only. Keep a revisioned source list and one dependency list per result. Revision 2 supersedes the kit count. Recompute packs only. Compare with a current-facts prompt at equal budget, counting input and output tokens, retries and host work. Prefer the simpler prompt if results and work are equivalent.",
+    "checks": [
+      {"name": "arithmetic", "result": "pass", "details": "Revision 2 requires 27 brackets less 5 in stock. Round 22 up to 6 packs of 4. Labels still use 4 bins times 2, or 8."},
+      {"name": "replay", "result": "not_run", "details": "Repeat the same revision after restart. Expect a single draft, zero actions and no withdrawn note."},
+      {"name": "variation", "result": "not_run", "details": "Change only bin count to 5. Expect 10 labels with no invalidation of the pack calculation."}
+    ],
+    "next_recommendation": {"action": "human_review"}
+  }
+}

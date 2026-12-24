@@ -1,0 +1,21 @@
+{
+  "protocol": "elysia.research/1",
+  "kind": "request",
+  "id": "workshop-order-v2",
+  "scope": "public-synthetic",
+  "base_sha": "6606ea7696008ddd682d538daf8a7036ed951156",
+  "packet": {
+    "task_id": "ELY-TASK-294001",
+    "title": "Can we drop the task graph after a restart?",
+    "objective": "Design a handoff to a different model. Revision 1 used 12 kits. Revision 2 replaces that with 9 kits. Each needs 3 brackets. There are 5 loose brackets and new packs hold 4. A separate station needs 2 labels per bin for 4 bins. A note was withdrawn and is omitted. What evidence must survive? No orders are placed.",
+    "status": "review",
+    "risk_class": "read_only",
+    "human_approval_required": true,
+    "source_refs": ["https://github.com/MsElysia/Elysia/issues/294"],
+    "acceptance_criteria": [
+      "Give the new pack and label counts with their source revisions or dependencies.",
+      "Describe a replay check and one input variation that would refute the design.",
+      "Compare with a short current-facts prompt at the same total budget."
+    ]
+  }
+}

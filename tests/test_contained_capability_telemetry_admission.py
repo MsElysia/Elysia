@@ -109,52 +109,197 @@ def test_noncontained_loopback_legacy_status(monkeypatch):
     assert client.get(CAPS).get_json()["ok"]
 
 
-def test_rendered_dashboard_admission(tmp_path):
+def test_rendered_dashboard_admission(tmp_path, monkeypatch):
+    """Exercise the rendered status and capability handlers through inert transport."""
     node = shutil.which("node")
     if not node:
         pytest.skip("Node required for rendered dashboard JavaScript")
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", "fixture-primary:1b")
+    monkeypatch.setenv("ELYSIA_LOCAL_REVIEW_MODEL", "fixture-review:1b")
+    monkeypatch.setattr(chat.LocalOllama, "installed_models",
+                        lambda self: ["fixture-primary:1b", "fixture-review:1b"])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("telemetry must not generate or contact a model")
+
+    monkeypatch.setattr(chat.LocalOllama, "generate", forbidden)
+    monkeypatch.setattr(chat.LocalOllama, "_request", forbidden)
     panel = _panel(None, config={"contained_startup": True})
-    markup = panel.app.test_client().get("/").get_data(as_text=True)
+    client = panel.app.test_client()
+    markup = client.get("/").get_data(as_text=True)
     script = re.search(r"<script>(.*?)</script>", markup, re.S).group(1)
-    assert "dashboardTelemetryFetch('/api/local-model/status')" in script
-    assert "fetch('/api/local-model/status')" not in script
-    fn = []
-    for name in ("restrictedHeaders", "restrictedReady", "dashboardTelemetryFetch"):
-        fn.append(re.search(r"        function " + name + r"\(.*?\n        \}", script, re.S).group())
-    fn.append(re.search(r"        window\.refreshCapabilities = function\(.*?\n        \};", script, re.S).group())
-    path = tmp_path / "dashboard.js"
-    path.write_text("""
-const assert = require('node:assert/strict');
-let CONTAINED_DASHBOARD = true, RESTRICTED_IDENTITY = 'fixture-principal', RESTRICTED_TOKEN = 'fixture-token';
-const elements = {};
-const document = {getElementById(id) {return elements[id] ||= {};}};
-const calls = [], window = {};
-function fetch(url, opts) {
-    calls.push({url, opts});
-    return Promise.resolve({status:200, json: () => Promise.resolve({ok:true, capabilities:[], policy_note:'read only'})});
-}
-""" + "\n".join(fn) + """
-(async () => {
-    await dashboardTelemetryFetch('/api/local-model/status');
-    window.refreshCapabilities();
-    await new Promise(setImmediate);
-    assert.equal(calls.length, 2);
-    for (const call of calls) {
-        assert.equal(call.opts.headers['X-Elysia-Identity'], 'fixture-principal');
-        assert.equal(call.opts.headers['X-Elysia-Token'], 'fixture-token');
+    auth = _auth(panel)
+    # Send only a synthetic token to the subprocess, never the session token.
+    assert auth["X-Elysia-Token"] in script
+    script = script.replace(auth["X-Elysia-Token"], "fixture-token")
+
+    def packet(response):
+        return {"status": response.status_code, "body": response.get_json()}
+
+    responses = {
+        "ready": packet(client.get(STATUS, headers=auth)),
+        "unauthorized": packet(client.get(STATUS, headers={**auth, "X-Elysia-Token": "wrong"})),
+        "forbidden": packet(client.get(STATUS, headers=auth, environ_overrides={"REMOTE_ADDR": "192.0.2.5"})),
+        "minimal": packet(client.get(STATUS)),
     }
-    assert.equal(calls[1].url, '/api/local-model/capabilities');
-    assert.equal(elements['capabilities-status'].textContent, 'read only');
-    RESTRICTED_TOKEN = '';
-    await assert.rejects(dashboardTelemetryFetch('/api/local-model/status'));
+    assert responses["ready"]["status"] == 200
+    assert responses["ready"]["body"]["review_model"] == "fixture-review:1b"
+    assert responses["unauthorized"]["status"] == 401
+    assert responses["forbidden"]["status"] == 403
+    assert responses["minimal"]["body"]["detail_level"] == "minimal"
+    path = tmp_path / "dashboard.js"
+    path.write_text(r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), vm = require('node:vm');
+const fixture = JSON.parse(fs.readFileSync(0, 'utf8'));
+const statusPath = '/api/local-model/status', capsPath = '/api/local-model/capabilities';
+const identity = 'dashboard-operator', token = 'fixture-token';
+const elements = {}, calls = [], helperCalls = [], packets = [];
+const window = {location: {href: 'http://localhost/'}};
+for (const id of ['home-model-status', 'refresh-local-model-status', 'local-coordination',
+    'local-coordination-detail', 'local-coordination-mode', 'capabilities-panel',
+    'capabilities-summary', 'capabilities-next', 'capabilities-status'])
+    elements[id] = {textContent: '', value: '', style: {}};
+const document = {
+    body: {setAttribute() {}},
+    getElementById(id) { return elements[id] || null; },
+    querySelectorAll: () => [],
+    addEventListener() {}
+};
+const context = vm.createContext({
+    window, document, localStorage: {getItem: () => null},
+    setTimeout() {}, setInterval() {}, console: {log() {}, error() {}},
+    fetch(url, opts = {}) {
+        // Record every raw transport attempt, including unexpected fallbacks.
+        calls.push({url, opts});
+        const response = packets.shift();
+        if (!response || response.transportError) return Promise.reject(new Error('synthetic transport failure'));
+        return Promise.resolve({status: response.status, ok: response.status >= 200 && response.status < 300,
+            json: async () => {
+                if (response.invalidJson) throw new SyntaxError('synthetic invalid JSON');
+                return response.body;
+            }});
+    }
+});
+vm.runInContext(fixture.script, context);
+assert.equal(calls.length, 0, 'loading the script must not dispatch telemetry');
+assert.equal(context.CONTAINED_DASHBOARD, true);
+assert.equal(context.RESTRICTED_IDENTITY, identity);
+assert.equal(context.RESTRICTED_TOKEN, token);
+// Observe actual helper routing without replacing its real auth/options logic.
+// Even a raw fetch with correct headers must fail the helper-path assertion.
+const actualTelemetryFetch = context.dashboardTelemetryFetch;
+assert.equal(typeof actualTelemetryFetch, 'function');
+context.dashboardTelemetryFetch = function(url, opts) {
+    helperCalls.push(url);
+    return actualTelemetryFetch(url, opts);
+};
+const status = document.getElementById('home-model-status');
+const button = document.getElementById('refresh-local-model-status');
+const review = document.getElementById('local-coordination');
+const summary = document.getElementById('capabilities-summary');
+const next = document.getElementById('capabilities-next');
+const capStatus = document.getElementById('capabilities-status');
+const tick = () => new Promise(setImmediate);
+
+function assertRequest(path, start) {
+    assert.deepEqual(helperCalls.slice(start.helpers), [path], 'must use the telemetry helper exactly once');
+    assert.equal(calls.length, start.calls + 1, 'no extra, missing or fallback transport');
+    const call = calls[start.calls];
+    assert.equal(call.url, path);
+    assert.equal(call.opts.headers['X-Elysia-Identity'], identity);
+    assert.equal(call.opts.headers['X-Elysia-Token'], token);
+    if (path === statusPath) {
+        assert.equal(call.opts.method, 'GET');
+        assert.equal(call.opts.cache, 'no-store');
+    } else {
+        // Fetch defaults to GET for the established capability read.
+        assert.equal(call.opts.method || 'GET', 'GET');
+    }
+    assert.equal(packets.length, 0, 'exactly one supplied response consumed');
+}
+function counts() { return {calls: calls.length, helpers: helperCalls.length}; }
+function assertSettled() {
+    assert.equal(window._localModelStatusPending, false);
+    assert.equal(button.disabled, false);
+}
+async function checkStatus(response, expected, available) {
+    const start = counts();
+    packets.push(response);
+    await window.refreshLocalModelStatus();
+    await tick();
+    assertRequest(statusPath, start);
+    assert.match(status.textContent, expected);
+    assert.equal(window._localReviewAvailable, available);
+    assert.equal(review.hidden, !available);
+    assertSettled();
+}
+const capability = {status: 200, body: {ok: true, capabilities: [], policy_note: 'read only',
+    local_model: {model: 'fixture-primary:1b', installed: true},
+    safe_next_actions: [{action: 'Synthetic next step'}]}};
+async function checkCapabilities() {
+    const start = counts();
+    packets.push(capability);
     window.refreshCapabilities();
-    await new Promise(setImmediate);
-    assert.equal(calls.length,2);
-    assert.equal(elements['capabilities-summary'].textContent,'');
-    assert.equal(elements['capabilities-next'].textContent,'');
-})().catch(err => {console.error(err); process.exitCode=1;});
+    await tick();
+    assertRequest(capsPath, start);
+    assert.equal(capStatus.textContent, 'read only');
+    assert.match(summary.textContent, /fixture-primary:1b/);
+    assert.match(next.textContent, /Synthetic next step/);
+}
+
+(async () => {
+    const ready = fixture.responses.ready;
+    const readyStatus = /Local model ready at last check.*no cloud fallback/;
+    await checkStatus(ready, readyStatus, true);
+    await checkCapabilities();
+    // Each failure must clear the previously ready status and review state.
+    // Real denied/public-minimal Flask envelopes plus malformed/error transport.
+    for (const [response, expected] of [
+        [fixture.responses.unauthorized, /operator authentication denied/],
+        [fixture.responses.forbidden, /operator authentication denied/],
+        [fixture.responses.minimal, /response is invalid/],
+        [{status: 200, body: {...ready.body, cloud_fallback: true}}, /response is invalid/],
+        [{status: 200, invalidJson: true}, /response is invalid/],
+        [{status: 500, body: {}}, /status check failed/],
+        [{transportError: true}, /connection unavailable/],
+    ]) {
+        await checkStatus(response, expected, false);
+        await checkStatus(ready, readyStatus, true);
+    }
+    // Both credentials are required, independently; stale capabilities must
+    // clear even after a previously successful explicit capability read.
+    for (const missing of ['RESTRICTED_IDENTITY', 'RESTRICTED_TOKEN']) {
+        await checkCapabilities();
+        const original = context[missing];
+        context[missing] = '';
+        const start = counts();
+        await window.refreshLocalModelStatus();
+        await tick();
+        assert.equal(calls.length, start.calls, 'missing credential must not dispatch');
+        assert.equal(helperCalls.length, start.helpers, 'status must stop before the helper');
+        assert.match(status.textContent, /operator authentication required/);
+        assert.equal(window._localReviewAvailable, false);
+        assert.equal(review.hidden, true);
+        assertSettled();
+        // Retain independent helper denial and the existing capability UI clears.
+        await assert.rejects(context.dashboardTelemetryFetch(statusPath), /authentication required/);
+        window.refreshCapabilities();
+        await tick();
+        assert.deepEqual(helperCalls.slice(start.helpers), [statusPath, capsPath]);
+        assert.equal(calls.length, start.calls, 'helper/capability must not fall back to raw fetch');
+        assert.equal(summary.textContent, '');
+        assert.equal(next.textContent, '');
+        assert.equal(capStatus.textContent, '');
+        context[missing] = original;
+        await checkStatus(ready, readyStatus, true);
+    }
+    assert.equal(packets.length, 0);
+})().catch(err => {console.error(err); process.exitCode = 1;});
 """, encoding="utf-8")
-    subprocess.run([node, str(path)], check=True)
+    result = subprocess.run([node, str(path)], input=json.dumps({"script": script, "responses": responses}),
+                            text=True, encoding="utf-8", capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("filename,helper,endpoint", [

@@ -129,11 +129,28 @@ def test_no_model_imported_document_lookup_round_trip(tmp_path, monkeypatch):
     assert refs(search("reopened")) == refs(first_result)
     assert path.read_bytes() == before and not forbidden_calls
     assert copies[first].read_bytes() == original_a and copies[second].read_bytes() == original_b
+    # Legacy receipts admit filenames containing non-printing characters.
+    # A verified match with such a name must not hide the other valid sources.
+    legacy_name = "legacy\x7f\u202e\u2028.txt"
+    raw_c = b"Veridia compass includes a legacy meridian reference."
+    third = imported(legacy_name, raw_c)
+    mixed_before = path.read_bytes()
+    mixed = search("mixed")
+    assert mixed["complete"] is True
+    assert len(mixed["matches"]) == 3
+    assert {r["source_id"] for r in mixed["matches"]} == {first, second, third}
+    legacy_row = next(r for r in mixed["matches"] if r["source_id"] == third)
+    assert legacy_row["filename"] == legacy_name and legacy_row["text"] == raw_c.decode()
+    assert legacy_row["chunk_id"] == f"{third}:document-v1:0"
+    single = search("legacyOnly", "meridian")
+    assert single["complete"] is True and single["matches"] == [legacy_row]
+    assert path.read_bytes() == mixed_before and not forbidden_calls
     html = client.get("/").get_data(as_text=True)
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1).replace(
         reopened._dashboard_operator_token(), "synthetic-token-only")
     fixture = json.dumps(dict(script=script, query=query, responses=responses, route=route,
-        first=first, second=second, textA=raw_a.decode(), textB=raw_b.decode()))
+        first=first, second=second, third=third, legacyName=legacy_name,
+        textA=raw_a.decode(), textB=raw_b.decode(), textC=raw_c.decode()))
     harness = r"""
 const assert=require('node:assert/strict'),vm=require('node:vm');
 const f=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
@@ -241,7 +258,10 @@ function both(){
         d=>d.matches[0].chunk_number='0',
         d=>d.matches[0].page=0,d=>d.matches[0].page='1',
         d=>d.matches[0].filename='C:\\PRIVATE_PATH\\compass.txt',
-        d=>d.matches[0].filename='source\nspoof.txt',
+        d=>d.matches[0].filename='.txt',
+        d=>d.matches[0].filename='x'.repeat(181)+'.txt',
+        d=>d.matches[0].filename='file.exe',
+        d=>d.matches[0].filename=12,
         d=>d.matches[0].text='x'.repeat(1201),
         d=>d.matches[0].end+=1,d=>d.matches[0].content_sha256='bad',
         d=>d.matches[0].trust='trusted_instruction',
@@ -288,6 +308,40 @@ function both(){
     assert.match(elements['document-search-results'].textContent,/untrusted document/i);
     assert.ok(elements['document-search-results'].textContent.includes(f.textA));
     assert.ok(elements['document-search-results'].textContent.includes(f.textB));
+    assert.equal(calls.length,0);
+
+    // All three real sources, including the admitted DEL/bidi/line-separator
+    // filename, retain their exact source and chunk identity in both surfaces.
+    const escapedName='legacy'+String.fromCharCode(92)+'u{007F}'+String.fromCharCode(92)+
+        'u{202E}'+String.fromCharCode(92)+'u{2028}.txt';
+    function mixedResult(el, key){
+        assert.doesNotMatch(el.textContent,/invalid or ambiguous/);
+        for(const row of f.responses[key].body.matches){
+            assert.ok(el.textContent.includes(row.source_id));
+            assert.ok(el.textContent.includes(row.chunk_id));
+            assert.ok(el.textContent.includes(row.text));
+            assert.ok(el.textContent.includes(row.source_id===f.third?escapedName:row.filename));
+        }
+        assert.ok(!el.textContent.includes(f.legacyName));
+        for(const cp of [0x7f,0x202e,0x2028]) assert.ok(!el.textContent.includes(String.fromCodePoint(cp)));
+        assert.match(el.textContent,/escaped filename/);
+        assert.equal(el.children.length,0);
+    }
+    await lookup('mixed');mixedResult(result,'mixed');
+    await lookup('legacyOnly','meridian');mixedResult(result,'legacyOnly');
+    elements['document-query'].value=f.query;
+    const mixedPending=window.searchImportedDocuments();respond(take(),'mixed');await mixedPending;
+    mixedResult(elements['document-search-results'],'mixed');
+    // Receipt-admitted line controls are escaped rather than rendered as a
+    // second line or interpreted as malformed identities.
+    x=begin();d=structuredClone(f.responses.both.body);
+    d.matches[0].filename='source'+String.fromCodePoint(10,13,0x85)+'spoof.txt';
+    x.req.reply(200,d);await x.pending;
+    const escapedLine='source'+[10,13,0x85].map(n=>String.fromCharCode(92)+
+        'u{'+n.toString(16).toUpperCase().padStart(4,'0')+'}').join('')+'spoof.txt';
+    assert.ok(result.textContent.includes(escapedLine));
+    assert.ok(!result.textContent.includes(d.matches[0].filename));
+    assert.ok(result.textContent.includes(d.matches[0].chunk_id));
     assert.equal(calls.length,0);
 })().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1;});
 """

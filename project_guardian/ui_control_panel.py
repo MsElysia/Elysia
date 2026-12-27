@@ -2815,14 +2815,24 @@ CONTROL_PANEL_TEMPLATE = """
                     !Number.isSafeInteger(row.page) || row.page < 1 ||
                     typeof row.filename !== 'string' || !row.filename.trim() || Array.from(row.filename).length > 180 ||
                     row.filename.includes('/') || row.filename.includes(String.fromCharCode(92)) || row.filename.includes(':') ||
-                    Array.from(row.filename).some(c => c.codePointAt(0) < 32 || c.codePointAt(0) === 127) ||
                     !['.txt', '.md', '.csv', '.pdf', '.docx'].some(ext => row.filename.length > ext.length && row.filename.toLowerCase().endsWith(ext)) ||
                     typeof row.text !== 'string' || !row.text.trim() || row.text.length > 2400 ||
                     Array.from(row.text).length > 1200 ||
                     !Number.isSafeInteger(row.start) || row.start < 0 || !Number.isSafeInteger(row.end) ||
                     row.end - row.start !== Array.from(row.text).length) return null;
                 chunks.add(row.chunk_id);
-                lines.push([row.filename + ' · page/location ' + row.page, 'Source: ' + row.source_id,
+                // Match receipt-admitted filenames, including legacy names
+                // with controls. Escape only their display label; the receipt
+                // and exact source/chunk identity remain unchanged. Backslash
+                // is already disallowed, so these escapes cannot collide
+                // with literal filename text. Also neutralize bidi/format and
+                // line/paragraph separators before combining with provenance.
+                const filename = Array.from(row.filename, c =>
+                    /[\\p{Cc}\\p{Cf}\\p{Cs}\\p{Zl}\\p{Zp}]/u.test(c)
+                        ? String.fromCharCode(92) + 'u{' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + '}'
+                        : c).join('');
+                const label = filename === row.filename ? filename : filename + ' (escaped filename)';
+                lines.push([label + ' · page/location ' + row.page, 'Source: ' + row.source_id,
                     'Chunk: ' + row.chunk_id, 'Passage:', row.text].join(newline));
             }
             const heading = 'Saved documents (no model): retrieved untrusted document excerpts, not a generated answer, independent verification of claims, or authorization.';

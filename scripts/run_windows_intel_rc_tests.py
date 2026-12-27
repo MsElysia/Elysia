@@ -22,6 +22,7 @@ RC_REQUIRED = [
     "tests/test_document_ingestion_workflow.py",
     "tests/test_document_repeated_mention_excerpt.py",
     "tests/test_ea11a_local_chat_circuit.py",
+    "tests/test_offline_context_renderer_parity.py",
     "tests/test_local_memory_chat_pilot.py",
     "tests/test_capability_awareness.py",
     "tests/test_boot_tool_stub_alignment.py",

@@ -695,3 +695,229 @@ def test_distinct_incomplete_observations_keep_ordinary_diagnostics(tmp_path):
     assert ordinary["task_instance_count"] == 3 and ordinary["authorization_granted"] is False
     assert _score_feedback(reopened, read_only=True)["sample_size"] == 1
     assert _feedback_snapshot(reopened) == before
+
+
+# Scoring must reject impossible retained writer lengths without tightening
+# ordinary legacy admission or rewriting the underlying evidence.
+_WRITER_FIELDS = [
+    ("task_class", 80), ("failure_category", 80), ("recovery", 80),
+    ("task_instance_id", 40), ("required_output_type", 40),
+    ("input_structure", 40), ("verification_mode", 40),
+    ("completion_condition", 200),
+]
+_CONTEXT_FIELDS = {"required_output_type", "input_structure", "verification_mode",
+                   "completion_condition"}
+
+
+def _length_snapshot(root):
+    return {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in root.rglob("*") if p.is_file()}
+
+
+def _length_row(store, number, ctx, *, category=None, recovery=None, instance=None):
+    receipt = _receipt(number, _DUP_CAP, verified=category is None)
+    receipt["outcome"].update(failure_category=category, recovery=recovery)
+    result = store.ingest_receipt(
+        receipt, conversation_id=instance or f"conv_{number:016x}",
+        strategy_context=ctx, evaluation={"met": category is None},
+        duration_ms=400 if number == 1 else 100,
+    )
+    assert result["ingested"] and not result["authorization_granted"]
+    return result["entry"]
+
+
+@pytest.mark.parametrize("field,limit", _WRITER_FIELDS)
+@pytest.mark.parametrize("character", ["x", "界"])
+def test_retained_writer_length_boundary_scoring(tmp_path, field, limit, character):
+    store = _duplicate_store(tmp_path)
+    value = character * limit
+    if field == "failure_category" and character == "x":
+        value = "incorrect_result".ljust(limit)
+    ctx = dict(_DUP_CTX)
+    if field in _CONTEXT_FIELDS or field == "task_class":
+        # Use an exact character boundary, including multibyte input,
+        # rather than a UTF-8 byte limit.
+        ctx[field] = value
+    row = _length_row(store, 1, ctx,
+        category=value if field == "failure_category" else None,
+        recovery=value if field == "recovery" else None,
+        instance=value if field == "task_instance_id" else None)
+    container = row["strategy_context"] if field in _CONTEXT_FIELDS else row
+    assert container[field] == value and len(container[field]) == limit
+    for n in range(2, 5):
+        _length_row(store, n, ctx)
+    raw = json.loads(store.path.read_bytes())
+    assert len(raw["entries"]) == 4
+    # The writer allows arbitrary explicit output types and task-instance
+    # strings; strict explanations already require known output + conv ID.
+    strict_clean = 0 if field == "required_output_type" else 3 if field == "task_instance_id" else 4
+    ck = row["comparison_key"]
+    failed = int(field == "failure_category")
+    before = _length_snapshot(tmp_path)
+    ordinary = store.stats_for(_DUP_CAP, comparison_key=ck)
+    strict = store.stats_for(_DUP_CAP, comparison_key=ck, read_only_history=True)
+    assert ordinary["sample_size"] == 4
+    assert ordinary["verified_success_count"] == 4 - failed
+    assert ordinary["observed_success_rate_denominator"] == 4
+    assert ordinary["mean_duration_ms"] == 175
+    assert strict["sample_size"] == strict_clean
+    if field != "required_output_type":
+        ranked, plan, replan = _feedback_recommendations(store, ctx=ctx)
+        assert ranked["history_bonus"] == (4 - failed) * 25 + 20
+        assert plan["recommendation_basis"] == replan["recommendation_basis"] == "measured_history"
+    assert _length_snapshot(tmp_path) == before
+    target = raw["entries"][0]
+    container = target["strategy_context"] if field in _CONTEXT_FIELDS else target
+    container[field] += " " if field == "failure_category" and character == "x" else character
+    store.path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    before = _length_snapshot(tmp_path)
+    reopened = _duplicate_store(tmp_path)
+    ordinary = reopened.stats_for(_DUP_CAP, comparison_key=ck)
+    strict = reopened.stats_for(_DUP_CAP, comparison_key=ck, read_only_history=True)
+    print(f"{field}/{character}: ordinary={ordinary['sample_size']}/{ordinary['reliability']} "
+          f"strict={strict['sample_size']}/{strict['reliability']} raw={ordinary['raw_entry_count']}")
+    if field != "required_output_type":
+        ranked, plan, replan = _feedback_recommendations(reopened, ctx=ctx)
+        print(f"bonus={ranked['history_bonus']} plan={plan['recommendation_basis']} "
+              f"replan={replan['recommendation_basis']}")
+    assert ordinary["raw_entry_count"] == 4
+    assert ordinary["sample_size"] == ordinary["verified_success_count"] == 3
+    assert ordinary["failure_count"] == 0 and ordinary["mean_duration_ms"] == 100
+    assert ordinary["task_instance_count"] == 3
+    assert ordinary["reliability"] == strict["reliability"] == "unknown"
+    assert ordinary["observed_success_rate_numerator"] is None
+    assert ordinary["observed_success_rate_denominator"] is None
+    assert strict["sample_size"] == min(strict_clean, 3)
+    assert strict["excluded_damaged_entries"] == 4 - min(strict_clean, 3)
+    assert not ordinary["authorization_granted"] and not strict["authorization_granted"]
+    if field != "required_output_type":
+        assert ranked["history_bonus"] == 0
+        assert ranked["recommendation_basis"] == plan["recommendation_basis"] == replan["recommendation_basis"] == "current_suitability"
+    assert _length_snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("field", ["input_structure", "verification_mode"])
+def test_overlong_context_with_consistent_derived_identity_is_not_comparable(tmp_path, field):
+    from project_guardian.composition_outcome_feedback import comparison_key_for
+    import hashlib
+
+    store = _duplicate_store(tmp_path)
+    ctx = dict(_DUP_CTX, **{field: "界" * 40})
+    row = _length_row(store, 1, ctx)
+    assert store._valid_comparable_observation(row)
+    raw = json.loads(store.path.read_bytes())
+    target = raw["entries"][0]
+    target["strategy_context"][field] += "界"
+    # Keep the derived key/id internally consistent, so independent identity
+    # and comparison-key guards do not accidentally hide the length defect.
+    ck = comparison_key_for(dict(target["strategy_context"], task_class=target["task_class"]))
+    target["comparison_key"] = ck
+    identity = f"{target['receipt_id']}|{target['capability']}|{target['task_class']}|{ck}|1"
+    target["entry_id"] = "out_" + hashlib.sha256(identity.encode()).hexdigest()[:20]
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    before = _length_snapshot(tmp_path)
+    stats = store.stats_for(_DUP_CAP, comparison_key=ck, read_only_history=True)
+    assert stats["sample_size"] == 0 and stats["excluded_damaged_entries"] == 1
+    assert _length_snapshot(tmp_path) == before
+
+
+def test_length_scoring_preserves_optional_legacy_and_environmental_evidence(tmp_path):
+    store = _duplicate_store(tmp_path)
+    for n in range(1, 5):
+        _length_row(store, n, _DUP_CTX)
+    nonquality = _length_row(store, 5, _DUP_CTX, category="unauthorized".ljust(80))
+    assert nonquality["counts_toward_reliability"] is False
+    assert normalize_failure_class(nonquality["failure_category"]) == normalize_failure_class("unauthorized")
+    raw = json.loads(store.path.read_bytes())
+    first, second, third, fourth, _ = raw["entries"]
+    # Unique legacy/incomplete rows used to retain ordinary scoring credit;
+    # absent, None and empty values do not violate a maximum string length.
+    first.pop("strategy_context")
+    second["strategy_context"] = {"completion_condition": None, "input_structure": ""}
+    third["strategy_context"]["verification_mode"] = None
+    fourth["recovery"] = ""
+    fourth.pop("failure_category")
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    before = _length_snapshot(tmp_path)
+    ordinary = _score_feedback(store)
+    strict = _score_feedback(store, read_only=True)
+    assert ordinary["raw_entry_count"] == 5
+    assert ordinary["sample_size"] == ordinary["verified_success_count"] == 4
+    assert ordinary["observed_success_rate_numerator"] == ordinary["observed_success_rate_denominator"] == 4
+    assert strict["sample_size"] == 0 and strict["excluded_damaged_entries"] == 4
+    assert _length_snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("field,limit", [("failure_category", 80), ("recovery", 80),
+                                         ("completion_condition", 200)])
+def test_synthesis_writer_bound_admission_preserves_provenance(tmp_path, field, limit):
+    store = _duplicate_store(tmp_path)
+    cap = "compose.synthesize"
+    ctx = build_strategy_context(cap, explicit={"completion_condition": "界" * 200})
+    for n in range(1, 5):
+        receipt = _receipt(n, cap, verified=n != 1)
+        receipt["generation"] = {"source": "local_model", "model_attempts": 1,
+                                 "model_failures": ["output_rejected"] if n == 1 else []}
+        if n == 1:
+            receipt["outcome"].update(failure_category="incorrect_result".ljust(80),
+                                      recovery="界" * 80)
+        result = store.ingest_receipt(receipt, conversation_id=f"conv_{n:016x}",
+            strategy_context=ctx, evaluation={"met": n != 1}, duration_ms=100)
+        assert result["ingested"] and result["authorization_granted"] is False
+        assert store._valid_comparable_observation(result["entry"])
+    raw = json.loads(store.path.read_bytes())
+    target = raw["entries"][0]
+    for readonly in (False, True):
+        stats = store.stats_for(cap, strategy_context=ctx, read_only_history=readonly)
+        assert stats["observed_success_rate_numerator"] == 3
+        assert stats["observed_success_rate_denominator"] == 4
+    container = target["strategy_context"] if field == "completion_condition" else target
+    assert len(container[field]) == limit
+    container[field] += " " if field == "failure_category" else "界"
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    before = _length_snapshot(tmp_path)
+    for readonly in (False, True):
+        stats = _duplicate_store(tmp_path).stats_for(cap, strategy_context=ctx, read_only_history=readonly)
+        assert stats["sample_size"] == stats["verified_success_count"] == 3
+        assert stats["reliability"] == "unknown"
+        assert stats["failure_count"] == stats["recovered_output_count"] == 0
+        assert stats["authorization_granted"] is False
+    assert _length_snapshot(tmp_path) == before
+
+
+def test_length_scoring_excludes_only_impossible_rows_from_measured_denominator(tmp_path):
+    store = _duplicate_store(tmp_path)
+    for n in range(1, 6):
+        _length_row(store, n, _DUP_CTX,
+                    category="invalid_arguments".ljust(80) if n == 1 else None)
+    raw = json.loads(store.path.read_bytes())
+    assert raw["entries"][0]["failure_class"] == "invalid_input"
+    for readonly in (False, True):
+        stats = _score_feedback(store, read_only=readonly)
+        assert (stats["observed_success_rate_numerator"], stats["observed_success_rate_denominator"]) == (4, 5)
+        assert stats["failure_class_counts"]["invalid_input"] == 1
+    raw["entries"][0]["failure_category"] += " "
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    before = _length_snapshot(tmp_path)
+    for readonly in (False, True):
+        stats = _score_feedback(store, read_only=readonly)
+        assert (stats["observed_success_rate_numerator"], stats["observed_success_rate_denominator"]) == (4, 4)
+        assert stats["failure_count"] == 0 and stats["mean_duration_ms"] == 100
+        ranked = store.rank_capabilities([_DUP_CAP], strategy_context=_DUP_CTX,
+                                         read_only_history=readonly)[0]
+        assert ranked["history_bonus"] == 120 and not ranked["authorization_granted"]
+    assert _length_snapshot(tmp_path) == before
+
+
+def test_overlong_duplicate_still_invalidates_matching_identity(tmp_path):
+    store = _duplicate_store(tmp_path)
+    for n in range(1, 5):
+        _length_row(store, n, _DUP_CTX)
+    raw = json.loads(store.path.read_bytes())
+    raw["entries"].append(dict(raw["entries"][0], recovery="x" * 81))
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    before = _length_snapshot(tmp_path)
+    for readonly in (False, True):
+        stats = _score_feedback(store, read_only=readonly)
+        assert stats["sample_size"] == 3 and stats["reliability"] == "unknown"
+    assert _length_snapshot(tmp_path) == before

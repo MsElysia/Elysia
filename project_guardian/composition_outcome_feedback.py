@@ -204,6 +204,28 @@ def _entry_id(
     return "out_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
+def _writer_string_bounds_intact(entry: Mapping[str, Any]) -> bool:
+    """Admit only possible writer lengths, without repairing retained rows.
+
+    These character limits mirror ingest_receipt and build_strategy_context.
+    Missing, None, empty and non-string legacy values are not length violations;
+    each scoring path retains its existing independent structural checks.
+    """
+    for field, limit in (("task_class", 80), ("failure_category", 80),
+                         ("recovery", 80), ("task_instance_id", 40)):
+        value = entry.get(field)
+        if isinstance(value, str) and len(value) > limit:
+            return False
+    ctx = entry.get("strategy_context")
+    if isinstance(ctx, Mapping):
+        for field, limit in (("required_output_type", 40), ("input_structure", 40),
+                             ("verification_mode", 40), ("completion_condition", 200)):
+            value = ctx.get(field)
+            if isinstance(value, str) and len(value) > limit:
+                return False
+    return True
+
+
 def _ordinary_observation_identity_keys(entry: Mapping[str, Any]) -> Tuple[Tuple[str, ...], ...]:
     """Keys for detecting repeated retained rows, not general row admission.
 
@@ -823,11 +845,13 @@ class OutcomeFeedbackStore:
     def _valid_comparable_observation(entry: Mapping[str, Any]) -> bool:
         """Structural eligibility for read-only explanations, not a receipt repair."""
         try:
+            if not _writer_string_bounds_intact(entry):
+                return False
             cap, rid, tc = entry["capability"], entry["receipt_id"], entry["task_class"]
             ctx = entry["strategy_context"]
             if (not isinstance(cap, str) or not _CAP_RE.fullmatch(cap)
                     or not isinstance(rid, str) or not _EXEC_ID_RE.fullmatch(rid)
-                    or not isinstance(tc, str) or not tc.strip() or len(tc) > 80
+                    or not isinstance(tc, str) or not tc.strip()
                     or not isinstance(ctx, dict) or ctx.get("context_complete") is not True
                     or any(not isinstance(ctx.get(k), str) or not ctx[k].strip()
                            for k in ("required_output_type", "input_structure", "verification_mode"))
@@ -963,6 +987,11 @@ class OutcomeFeedbackStore:
                 ordinary_identity_counts[key] > 1 for key in _ordinary_observation_identity_keys(entry)
             ):
                 # Scoring only: keep raw diagnostics and durable rows intact.
+                continue
+            if (not read_only_history and capability != "compose.synthesize"
+                    and not _writer_string_bounds_intact(entry)):
+                # Ordinary scoring excludes impossible writer lengths too.
+                # Count duplicate identities first; retain raw diagnostics.
                 continue
             eligible = entry.get("counts_toward_reliability") is not False
             strategy_success = entry.get("success")

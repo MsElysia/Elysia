@@ -75,7 +75,7 @@ def circuit(tmp_path, monkeypatch):
 
     monkeypatch.setattr(chat.http.client, "HTTPConnection", Connection)
 
-    def seed(bound):
+    def seed(bound, *, recovery=None):
         cid = None
         if bound:
             created = client.post("/api/conversations", headers=headers, json={
@@ -86,7 +86,10 @@ def circuit(tmp_path, monkeypatch):
         store.create(objective="Unrelated synthetic conversation")
         # Existing writer for valid, comparable, independent synthetic host observations.
         for i in range(12):
-            store.outcome_store.ingest_receipt(_mk_receipt(i + 1, CAP),
+            receipt = _mk_receipt(i + 1, CAP)
+            if recovery is not None:
+                receipt["outcome"]["recovery"] = recovery
+            store.outcome_store.ingest_receipt(receipt,
                 conversation_id=f"conv_{i+1:016x}", strategy_context=TABLE_CTX,
                 evaluation={"met": True})
         assert store.outcome_store.stats_for(CAP, strategy_context=TABLE_CTX,
@@ -290,3 +293,31 @@ def test_unbound_unsafe_paths_refuse_before_catalog(circuit, mode, kind):
     assert response.get_json()["error"] == "plan_task_state_stale"
     assert not wire and not rankings
     assert before == footprint()
+
+
+def test_authenticated_plan_explanation_excludes_overlong_writer_rows(circuit):
+    seed, damage, ask, wire, sent, rankings, _, footprint, outcome = circuit
+    cid = seed(True, recovery="界" * 80)
+    before = footprint()
+    check_success(ask("preview", cid), "preview", sent, rankings,
+                  available=True, measured=True)
+    assert footprint() == before
+    wire.clear(); sent.clear(); rankings.clear()
+    raw = json.loads(outcome.read_bytes())
+    # Three distinct genuine writer rows would otherwise be enough to
+    # promote nine valid observations to measured history.
+    for row in raw["entries"][:3]:
+        assert row["recovery"] == "界" * 80
+        row["recovery"] += "界"
+    outcome.write_text(json.dumps(raw), encoding="utf-8")
+    before = footprint()
+    stamps = {p: p.stat().st_mtime_ns for p in outcome.parent.iterdir() if p.is_file()}
+    response = ask("preview", cid)
+    assert footprint() == before
+    assert stamps == {p: p.stat().st_mtime_ns for p in outcome.parent.iterdir() if p.is_file()}
+    check_success(response, "preview", sent, rankings, available=True, measured=False)
+    for _, rows in rankings:
+        row = next(row for row in rows if row["capability"] == CAP)
+        assert row["stats"]["sample_size"] == 9
+        assert row["stats"]["excluded_damaged_entries"] == 3
+        assert row["history_bonus"] == 0

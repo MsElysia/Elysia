@@ -75,3 +75,71 @@ After checking identity, source, revision, unit, output limits and the latest st
 Read `equation_effects` alongside the original `scores`. Recovered means only the second proposal matched. Retained means only the first matched. Confirmed means both matched. Single verified means a single proposal matched. Withheld means neither available proposal matched. Ineligible means a prerequisite failed. Each row records the selected value, unit, source and revision when available. Recovery counts as host assistance. The original model scores stay unchanged.
 
 This experiment supports explicit integer addition, subtraction, multiplication and parentheses. It cannot infer a formula from prose, adjudicate factual disagreements or establish a model-quality benefit.
+
+## Offline nonnumeric dashboard fact-review comparison
+
+The arithmetic pilot above is separate from this controlled measurement of the
+existing dashboard route. From an isolated checkout, with the existing test
+dependencies, run in PowerShell:
+
+```powershell
+$env:PYTHONPATH = "$PWD;$PWD/tests"
+python -B -m pytest --noconftest -q -s tests/test_coordinated_fact_review_comparison.py
+```
+
+On Linux, use `PYTHONPATH=.:tests python -B -m pytest --noconftest -q -s tests/test_coordinated_fact_review_comparison.py`.
+The command uses the contained authenticated Flask route, actual memory save,
+correction, retrieval, projection, generation invocation, receipt and reopen
+logic, and the existing inert local-model test rig. It needs neither running
+Ollama nor credentials, and is a separate focused test, not a full RC run.
+
+Ten declared fictional cases span civic geography, exhibit records and event
+logistics. Each has four separate disposable stores and fresh conversations
+with identical questions, constraints and initial current fact contents (the
+durable source IDs naturally differ by store). Ordinary single and both repeat
+passes use the same primary model tag; in coordinated mode the existing
+select/cross_check roles use different synthetic model identities. Order
+reverses across cases. Responses are intentionally scripted, not sampled model
+behavior. Both repeat passes are scored individually; there is no new repeat
+routing, voting or authorization mechanism.
+
+Read `FACT_COMPARISON` for each matched case and `FACT_COMPARISON_SUMMARY`
+for all ten planned trials per arm. Correct means exact expected current
+quotation **and** source ID, revision and statement digest; a wrong quoted
+source remains incorrect even if both workers agree. Withheld is not a
+correct answer: appropriate abstention on ambiguous/insufficient evidence is
+counted separately from an answerable disagreement, omitted/stale citation or
+freshness refusal. Unavailable counts as a failed trial; no attempted
+generation is also reported, not silently dropped. Late correction occurs
+after the initially current record was dispatched; no superseded answer is
+published or persisted. A separate unrelated insertion must not cancel
+correct recall. No private canary or already superseded revision appears in
+a generation prompt. Only synthetic fixture writes are permitted.
+
+Example observed scripted run (10 planned cases per arm):
+
+| Arm | Correct | Incorrect | Withheld | Unavailable | Generation attempts | Prompt bytes | Attempted output ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single | 3 | 2 | 5 | 0 | 10/10 | 109289 | 5120 |
+| Repeat first | 3 | 2 | 5 | 0 | 10/10 | 109289 | 5120 |
+| Repeat second | 6 | 1 | 3 | 0 | 10/10 | 109289 | 5120 |
+| Coordinated | 3 | 1 | 5 | 1 | 15/20 | 10795 | 7680 |
+
+The repeat pair has 3/10 both-correct cases, 1/10 both-incorrect (shared
+wrong), 3/10 both-withheld, and 3/10 mixed; 20 calls, 218578 prompt bytes and
+10240 attempted output ceiling. Two appropriate abstentions per individual
+arm are not credited as correct. The coordinated path also demonstrates
+shared wrong selection, disagreement withholding, and refusal with a missing
+peer. The source-agreement receipt does not assert factual truth.
+
+Prompt bytes are actual serialized message representation bytes captured at
+the inert request boundary, not tokenizer counts or actual HTTP delivery.
+The full ordinary prompt has a larger context/continuity envelope; coordinated
+review renders compact indexed quotation records. Each attempted generation
+has a 512 output-token ceiling; two passes may therefore spend up to twice the
+single-pass output ceiling. No actual input/output token count, model latency
+or monetary cost was observed; those measures are unknown, not zero.
+Fixture scripts determine these outcomes and may deliberately disagree;
+this is neither an equal-budget experiment nor evidence of quality,
+speed, cost superiority or live-model independence. Do not change routing
+or release settings based on these numbers.

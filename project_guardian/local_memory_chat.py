@@ -7,6 +7,7 @@ Generated conversation text is never persisted by this module.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal, DecimalException, localcontext
 import ast
@@ -1858,6 +1859,28 @@ def capability_catalog(authorization: ManualAuthorization) -> list:
     return catalog
 
 
+def _model_capability_projection(catalog: list) -> tuple[list, dict]:
+    """Factor only repeated static policy values in a detached prompt view.
+
+    An explicit override (including None) stays in its row. If any row lacks
+    a field altogether, do not introduce that field via a default.
+    The authoritative catalog remains complete for host decisions and status.
+    """
+    rows = deepcopy(catalog)
+    defaults = {}
+    for field, value in (
+        ("cost", "no paid calls permitted"),
+        ("data_exposure", "local model context only; external execution disabled"),
+    ):
+        if (all(field in row for row in rows)
+                and sum(row[field] == value for row in rows) >= 2):
+            defaults[field] = value
+            for row in rows:
+                if row[field] == value:
+                    del row[field]
+    return rows, defaults
+
+
 _LABOR_RATE_RE = re.compile(
     r"^Fictional labor rate is (?:USD\s*|\$)([0-9]{1,4}(?:\.[0-9]{1,2})?)\s*"
     r"(?:per\s+hour|/\s*(?:hour|hr)|an?\s+hour)\.?$",
@@ -2290,6 +2313,12 @@ def converse_bundle(
             else ""
         )
     )
+    model_catalog, capability_defaults = _model_capability_projection(catalog)
+    if capability_defaults:
+        instruction += (
+            " Capability rows inherit omitted fields from capability_defaults; "
+            "explicit row fields override those defaults."
+        )
     alias_budget_instruction = (
         " An excerpt_basis of approved_source_alias means source-level relevance only; "
         "the displayed prefix may not establish the answer. If evidence_budget.status "
@@ -2306,8 +2335,10 @@ def converse_bundle(
         "question": question,
         "context_bundle": bundle,
         "recent_conversation": list(recent)[-8:],
-        "capabilities": catalog,
+        "capabilities": model_catalog,
     }
+    if capability_defaults:
+        payload["capability_defaults"] = capability_defaults
     if continuity_context is not None:
         payload["continuity"] = _model_continuity_context(continuity_context)
     messages = [

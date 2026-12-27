@@ -374,3 +374,210 @@ def test_private_failed_local_and_retry_deny_destinations(tmp_path, monkeypatch,
     diagnostics = caplog.text + captured.out + captured.err
     assert all(marker not in diagnostics for marker in (PRIVATE_FACT, PRIVATE_QUESTION,
                PRIVATE_CONSTRAINT, PRIVATE_RETRY, PRIVATE_HISTORY, PRIVATE_DESTINATION))
+
+
+# Test-only expanded control. The ordinary chat route, actual policy catalog,
+# destination guard, Ollama serializer and tool host remain in use in both arms.
+# On pre-compaction source both arms are the actual original path.
+@pytest.mark.parametrize("case", [
+    "ordinary", "corrected", "labor", "labor_denied", "documents", "documents_denied",
+    "unavailable", "retry", "malformed_retry", "unicode", "oversized",
+])
+def test_capability_prompt_compaction_matched_wire(tmp_path, wire, monkeypatch, case):
+    import hashlib
+    import shutil
+    from project_guardian import capability_awareness as awareness
+
+    calls, generations, replies = wire
+    monkeypatch.setattr(awareness, "_utc_now", lambda: "2026-12-27T00:00:00Z")
+    root = tmp_path / "seed"
+    root.mkdir()
+    prepared = _open(root)
+    source = _save(prepared, PUBLIC_OLD)
+    source = _save(prepared, PUBLIC_NEW, source["fact_id"])
+    rate = _save(prepared, "Fictional labor rate is $35 per hour.")
+    _save(prepared, PRIVATE_FACT)
+    store = prepared._conversation_store()
+    cid = store.create(objective="Report fictional fixture evidence")["conversation_id"]
+    store.update_task_fields(cid, {"constraints": CONSTRAINTS})
+    store.append_message(cid, role="user", content="Earlier context: use only current evidence.")
+    if case in ("unicode", "oversized"):
+        count = 850 if case == "unicode" else 1500
+        store.append_message(cid, role="user", content="Prior fictional note: " + "界" * count)
+    folder = tmp_path / "selected"
+    folder.mkdir()
+    (folder / "sample.txt").write_text("Fictional orchid sample costs $42.\n", encoding="utf-8")
+    request = {"conversation_id": cid, "message": "Say hello.", "use_local_model": True}
+    expected_tool = None
+    expected_status = 200
+    if case in ("corrected", "unicode", "oversized"):
+        request["message"] = SHORT
+        scripted = [{"answer": PUBLIC_NEW, "citations": [
+            {"source_id": source["fact_id"], "revision": 2}]}]
+    elif case in ("labor", "labor_denied"):
+        request.update(message="Use the saved fictional labor rate per hour for 2 painters for 3 days, 8 hours each.",
+                       allow_calculator=case == "labor")
+        scripted = [{"tool": "calculator.labor", "arguments": {
+            "rate_source_id": rate["fact_id"], "painters": 2, "days": 3, "hours_per_day": 8}}]
+        if case == "labor":
+            expected_tool = "calculator.labor"
+    elif case in ("documents", "documents_denied", "retry", "malformed_retry"):
+        request.update(message="Search document for orchid cost.", documents_folder=str(folder),
+                       allow_documents_search=case != "documents_denied")
+        proposal = {"tool": "local.documents.search", "arguments": {"query": "orchid"}}
+        answer = {"answer": "The orchid costs $42 (sample.txt)."}
+        if case == "documents_denied":
+            scripted = [proposal]
+        elif case == "malformed_retry":
+            scripted = [{"answer": "No relevant facts."}, "malformed proposal"]
+        else:
+            scripted = ([{"answer": "No relevant facts."}] if case == "retry" else []) + [proposal, answer]
+            expected_tool = "local.documents.search"
+    elif case == "unavailable":
+        scripted = [{"tool": "calendar.read", "arguments": {}}]
+        expected_status = 503
+    else:
+        scripted = [{"answer": "Hello."}]
+
+    original_catalog = awareness.capability_catalog_from_snapshot
+    control_projection = getattr(chat, "_model_capability_projection", None)
+    arms = []
+    for expanded in (True, False):
+        target = tmp_path / ("expanded" if expanded else "compact")
+        shutil.copytree(root, target)
+        panel = _open(target)
+        client = panel.app.test_client()
+        headers = _auth(panel)
+        catalogs = []
+        exact_catalogs = []
+
+        def observe_catalog(*args, **kwargs):
+            result = original_catalog(*args, **kwargs)
+            catalogs.append(result)
+            exact_catalogs.append(copy.deepcopy(result))
+            return result
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(awareness, "_EVIDENCE_STORE", awareness.ExecutionEvidenceStore())
+            scoped.setattr(awareness, "capability_catalog_from_snapshot", observe_catalog)
+            if expanded and control_projection is not None:
+                scoped.setattr(chat, "_model_capability_projection",
+                               lambda catalog: (copy.deepcopy(catalog), {}))
+            status_before = client.get("/api/local-model/capabilities", headers=headers)
+            assert status_before.status_code == 200
+            calls.clear(); generations.clear(); replies.clear()
+            replies.extend((200, value) for value in scripted)
+            before_memory = (target / "memory.json").read_bytes()
+            response = client.post("/api/chat", headers=headers, json=request)
+            result = response.get_json()
+            wire_calls = copy.deepcopy(calls)
+            wire_generations = copy.deepcopy(generations)
+            pending = len(replies)
+            replies.clear()
+            status_after = client.get("/api/local-model/capabilities", headers=headers)
+            assert status_after.status_code == 200
+            assert before_memory == (target / "memory.json").read_bytes()
+            assert catalogs == exact_catalogs and len(catalogs) == 1
+            arms.append((response.status_code, result, wire_calls, wire_generations,
+                         exact_catalogs[0], status_before.get_json(), status_after.get_json(), pending))
+    base, compact = arms
+    print(f"case={case} statuses={base[0]}/{compact[0]} "
+          f"BASE wire={[len(body) for body, _ in base[3]]} "
+          f"HEAD wire={[len(body) for body, _ in compact[3]]} "
+          f"BASE prompt={[len(chat.canonical(msg).encode()) for _, msg in base[3]]} "
+          f"HEAD prompt={[len(chat.canonical(msg).encode()) for _, msg in compact[3]]}")
+    assert base[4:] == compact[4:]
+    # No actual capability invocation can be introduced by a compact catalog.
+    assert base[2] == compact[2]
+    assert base[0] == compact[0]
+    if case == "oversized":
+        assert base[0] == 400 and not base[3] and not compact[3]
+        assert not base[1].get("tools_executed") and not compact[1].get("tools_executed")
+        return
+    assert base[0] == expected_status, base[1]
+    assert base[7] == compact[7] == 0
+    assert len(base[3]) == len(compact[3]) == len(scripted)
+    # Compare relevant HTTP results. Document receipts include wall-clock
+    # metadata; their host result and exact model-facing excerpts are checked
+    # separately below, rather than normalizing any model prompt field.
+    for key in ("success", "reply", "kind", "provider", "bundle_sha256",
+                "evidence_supplied", "answer_sources", "memory_written",
+                "calculation_verified", "error", "model", "assumptions_require_review",
+                "authorization_inherited", "calculator_authorized_this_request"):
+        assert base[1].get(key) == compact[1].get(key), key
+    for _, result, _, _, _, _, _, _ in arms:
+        assert result.get("authorization_inherited", False) is False
+        assert result.get("memory_written", False) is False
+        executed = result.get("tools_executed", [])
+        assert [tool["name"] for tool in executed] == ([expected_tool] if expected_tool else [])
+        if expected_tool == "calculator.labor":
+            assert executed[0]["result"] == "1680" and result["calculation_verified"]
+        if expected_tool == "local.documents.search":
+            assert executed[0]["match_count"] == 1 and executed[0]["receipt"]["verified"]
+            assert executed[0]["receipt"]["operations"] == ["read"]
+            assert executed[0]["model_facing"]["matches"][0]["filename"] == "sample.txt"
+            assert result["reply"] == "The orchid costs $42 (sample.txt)."
+        if case in ("corrected", "unicode"):
+            assert result["reply"] == PUBLIC_NEW and result["answer_sources"][0]["revision"] == 2
+
+    def comparable_tools(result):
+        tools = copy.deepcopy(result.get("tools_executed", []))
+        for tool in tools:
+            if tool["name"] == "local.documents.search":
+                tool["receipt"].pop("execution_id")
+                tool["receipt"].pop("created_utc")
+        return tools
+    assert comparable_tools(base[1]) == comparable_tools(compact[1])
+
+    notice = (" Capability rows inherit omitted fields from capability_defaults; "
+              "explicit row fields override those defaults.")
+    savings = 0
+    for (old_body, old_messages), (new_body, new_messages) in zip(base[3], compact[3]):
+        assert len(chat.canonical(old_messages).encode()) <= chat.PROMPT_BYTE_CAP
+        assert len(chat.canonical(new_messages).encode()) <= chat.PROMPT_BYTE_CAP
+        old_payload = json.loads(old_messages[1]["content"])
+        new_payload = json.loads(new_messages[1]["content"])
+        assert PRIVATE_FACT.encode() not in old_body and PRIVATE_FACT.encode() not in new_body
+        if "capabilities" not in old_payload:
+            assert old_body == new_body  # host result follow-up unchanged
+            continue
+        assert old_payload["capabilities"] == base[4]
+        defaults = new_payload.pop("capability_defaults")
+        assert defaults == {"cost": "no paid calls permitted",
+                            "data_exposure": "local model context only; external execution disabled"}
+        new_payload["capabilities"] = [{**defaults, **row} for row in new_payload["capabilities"]]
+        assert old_payload == new_payload  # every field, including evidence and continuity
+        bundle = new_payload["context_bundle"]
+        unsigned = {k: v for k, v in bundle.items() if k != "bundle_sha256"}
+        assert bundle["bundle_sha256"] == hashlib.sha256(chat.canonical(unsigned).encode()).hexdigest()
+        restored = copy.deepcopy(new_messages)
+        assert restored[0]["content"].endswith(notice)
+        restored[0]["content"] = restored[0]["content"][:-len(notice)]
+        restored[1]["content"] = chat.canonical(new_payload)
+        assert restored == old_messages
+        assert len(new_body) < len(old_body)
+        savings += len(old_body) - len(new_body)
+    assert savings > 0
+    if case == "unicode":
+        assert len(chat.canonical(base[3][0][1]).encode()) >= 15000
+
+
+def test_capability_prompt_projection_preserves_overrides_missing_fields_and_detachment():
+    shared = {"cost": "no paid calls permitted",
+              "data_exposure": "local model context only; external execution disabled"}
+    rows = [{"name": "one", **shared, "inputs": {"query": "exact"}, "authorized": False},
+            {"name": "two", **shared, "available": False},
+            {"name": "three", **shared, "cost": "specific override", "data_exposure": None}]
+    before = copy.deepcopy(rows)
+    compact, defaults = chat._model_capability_projection(rows)
+    assert defaults == shared
+    assert [{**defaults, **row} for row in compact] == before
+    assert compact[2]["cost"] == "specific override" and compact[2]["data_exposure"] is None
+    compact[0]["inputs"]["query"] = "changed test copy"
+    assert rows == before
+    rows[2].pop("cost")
+    compact, defaults = chat._model_capability_projection(rows)
+    assert defaults == {"data_exposure": shared["data_exposure"]}
+    assert [{**defaults, **row} for row in compact] == rows
+    assert chat._model_capability_projection([]) == ([], {})
+    assert chat._model_capability_projection(rows[:1]) == (rows[:1], {})

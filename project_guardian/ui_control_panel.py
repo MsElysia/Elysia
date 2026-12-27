@@ -1032,7 +1032,7 @@ CONTROL_PANEL_TEMPLATE = """
         <div id="memory" class="tab-content">
             <div class="card">
                 <h2>Memory Operations</h2>
-                <p>Keyword search includes historical revisions. Use Retrieve below for current facts with different wording.</p>
+                <p>Keyword search includes historical revisions. Use Retrieve below for current facts; optionally include approved recall phrases.</p>
                 <div class="input-group">
                     <label>Search Memories:</label>
                     <input type="text" id="memory-search" placeholder="Enter search query">
@@ -1059,10 +1059,12 @@ CONTROL_PANEL_TEMPLATE = """
                     <p id="restricted-fact-save-review-status" role="status"></p>
                 </fieldset>
                 <div class="input-group">
-                    <label>Retrieve with different wording:</label>
-                    <input type="text" id="restricted-fact-query" placeholder="Different wording than the saved fact" autocomplete="off">
+                    <label for="restricted-fact-query">Retrieve current facts:</label>
+                    <input type="text" id="restricted-fact-query" oninput="invalidateRestrictedFactRetrieval()" placeholder="Search current statements" autocomplete="off">
                     <button type="button" onclick="retrieveRestrictedFacts()">Retrieve</button>
                 </div>
+                <label><input type="checkbox" id="restricted-fact-include-approved" onchange="invalidateRestrictedFactRetrieval()"> Include approved recall phrases</label>
+                <p style="font-size: 12px;">By default, Retrieve matches wording. Approved recall phrases add operator-approved associations, not independent verification.</p>
                 <div id="restricted-fact-matches" style="margin: 8px 0;"></div>
                 <p style="font-size: 12px; color: var(--text-secondary);">Selected fact: <span id="restricted-fact-id">none</span></p>
                 <p id="restricted-fact-selected-statement"></p>
@@ -1073,6 +1075,7 @@ CONTROL_PANEL_TEMPLATE = """
                     <label>Correction:</label>
                     <input type="text" id="restricted-fact-correction" oninput="invalidateRestrictedFactApproval('correct')" placeholder="Replacement statement" autocomplete="off">
                     <button type="button" id="correct-restricted-fact" onclick="correctRestrictedFact()">Correct fact</button>
+                    <button type="button" id="discard-restricted-correction" onclick="discardRestrictedCorrectionDraft()">Discard correction draft and approval</button>
                 </div>
                 <fieldset>
                     <legend>Optional correct association</legend>
@@ -3004,7 +3007,7 @@ CONTROL_PANEL_TEMPLATE = """
                         window._chatPending || window._chatNavigationPending || correction.disabled)
                         return 'Correction handoff unavailable while Chat or Memory is busy. Finish the current action first.';
                     if (restrictedCorrectionDraftPending())
-                        return 'Memory has an unfinished correction or association. Finish it, or clear the replacement and use Clear association in Memory, then retry.';
+                        return 'Memory has an unfinished correction or association. Finish it, or use Discard correction draft and approval in Memory, then retry.';
                     return '';
                 }
                 const reason = blocked();
@@ -3032,10 +3035,9 @@ CONTROL_PANEL_TEMPLATE = """
                     // Fence earlier Memory reads before selecting the exact confirmed revision.
                     restrictedFactReadGeneration += 1;
                     selectRestrictedFact(ref.id, ref.revision, row.statement);
-                    ['matches', 'history'].forEach(function(name) {
-                        const box = document.getElementById('restricted-fact-' + name);
-                        if (box) box.textContent = '';
-                    });
+                    clearRestrictedMatchResults();
+                    const history = document.getElementById('restricted-fact-history');
+                    if (history) history.textContent = '';
                     window.invalidateRestrictedFactApproval('correct');
                     setRestrictedStatus('Review correction for current ' + ref.id + ' · revision ' + ref.revision +
                         '. Enter a replacement and explicitly Correct fact to save. No change has been made.', false);
@@ -5512,33 +5514,82 @@ CONTROL_PANEL_TEMPLATE = """
         }
 
         var restrictedFactReadGeneration = 0;
+        var restrictedFactMatchSet = null;
+        function clearRestrictedMatchResults() {
+            restrictedFactMatchSet = null;
+            var box = document.getElementById('restricted-fact-matches');
+            if (box) box.textContent = '';
+        }
+
         function clearRestrictedFactSelection() {
             restrictedFactReadGeneration += 1;
             selectRestrictedFact('');
             window.invalidateRestrictedFactApproval('correct');
-            ['matches', 'history'].forEach(function(name) {
-                var box = document.getElementById('restricted-fact-' + name);
-                if (box) box.textContent = '';
-            });
+            clearRestrictedMatchResults();
+            var history = document.getElementById('restricted-fact-history');
+            if (history) history.textContent = '';
         }
 
-        function renderRestrictedMatches(matches) {
-            var box = document.getElementById('restricted-fact-matches');
+        function restrictedRetrievalContext() {
+            const input = document.getElementById('restricted-fact-query');
+            const include = document.getElementById('restricted-fact-include-approved');
+            return {query: input ? input.value : '', approved: !!(include && include.checked)};
+        }
+
+        function sameRestrictedRetrievalContext(snapshot) {
+            const now = restrictedRetrievalContext();
+            return now.query === snapshot.query && now.approved === snapshot.approved;
+        }
+
+        window.invalidateRestrictedFactRetrieval = function() {
+            // An actual edit fences even an edit away and back. Existing
+            // selected revision/draft is not implicitly changed by typing.
+            restrictedFactReadGeneration += 1;
+            clearRestrictedMatchResults();
+            setRestrictedStatus('Search changed. Retrieve again to see matching current facts.', false);
+        };
+
+        function restrictedSelectionBusy() {
+            return window._restrictedSavePending || window._restrictedCorrectPending;
+        }
+
+        function refuseDirtyRestrictedSelection() {
+            if (!restrictedCorrectionDraftPending()) return false;
+            setRestrictedStatus('Memory has an unfinished correction or association. Finish it or use Discard correction draft and approval before selecting another fact.', true);
+            return true;
+        }
+
+        window.discardRestrictedCorrectionDraft = function() {
+            if (restrictedSelectionBusy()) return;
+            // Local form action only. Fence pending reads; keep any already
+            // reviewed match list and the currently selected identity.
+            restrictedFactReadGeneration += 1;
+            const replacement = document.getElementById('restricted-fact-correction');
+            if (replacement) replacement.value = '';
+            window.clearRestrictedFactApproval('correct');
+            setRestrictedStatus('Correction draft and approval discarded. No saved fact changed.', false);
+        };
+
+        function renderRestrictedMatches(refs, snapshot) {
+            clearRestrictedMatchResults();
+            const box = document.getElementById('restricted-fact-matches');
             if (!box) return;
-            box.textContent = '';
-            if (!matches || !matches.length) {
-                box.textContent = 'No matching current fact.';
-                return;
-            }
-            matches.forEach(function(match) {
-                var row = document.createElement('div');
+            const matchSet = {snapshot: snapshot};
+            restrictedFactMatchSet = matchSet;
+            refs.forEach(function(ref) {
+                const row = document.createElement('div');
                 row.style.marginBottom = '6px';
-                var button = document.createElement('button');
+                const button = document.createElement('button');
                 button.type = 'button';
-                button.textContent = (match.fact_id || '') + ' (score ' + match.score + '): ' + (match.statement || '');
+                button.textContent = ref.id + ' · revision ' + ref.revision +
+                    (ref.approved ? ' · Approved association: ' : ' · Lexical match: ') + ref.statement;
                 button.onclick = function() {
+                    if (restrictedFactMatchSet !== matchSet || !sameRestrictedRetrievalContext(snapshot) ||
+                        restrictedSelectionBusy() || !restrictedReady()) return;
+                    if (refuseDirtyRestrictedSelection()) return;
                     restrictedFactReadGeneration += 1;
-                    selectRestrictedFact(match.fact_id, match.revision, match.statement);
+                    selectRestrictedFact(ref.id, ref.revision, ref.statement);
+                    setRestrictedStatus('Selected ' + ref.id + ' revision ' + ref.revision + '. No change has been made.', false);
                 };
                 row.appendChild(button);
                 box.appendChild(row);
@@ -5613,6 +5664,7 @@ CONTROL_PANEL_TEMPLATE = """
             try { body = restrictedFactBody('save'); }
             catch (err) { setRestrictedStatus(err.message, true); return; }
             restrictedFactReadGeneration += 1;
+            clearRestrictedMatchResults();
             window._restrictedSavePending = true;
             setFactReviewPending('save', true);
             var saveButton = document.getElementById('save-restricted-fact');
@@ -5628,8 +5680,10 @@ CONTROL_PANEL_TEMPLATE = """
                         setRestrictedStatus((res.data && (res.data.detail || res.data.error)) || ('HTTP ' + res.status), true);
                         return;
                     }
-                    selectRestrictedFact(res.data.fact.fact_id, res.data.fact.revision, res.data.fact.statement);
-                    document.getElementById('restricted-fact-matches').textContent = '';
+                    if (!restrictedCorrectionDraftPending()) {
+                        selectRestrictedFact(res.data.fact.fact_id, res.data.fact.revision, res.data.fact.statement);
+                    }
+                    clearRestrictedMatchResults();
                     if (input && input.value.trim() === body.statement) input.value = '';
                     window.clearRestrictedFactApproval('save');
                     setRestrictedStatus('Saved ' + res.data.fact.fact_id + ' revision ' + res.data.fact.revision, false);
@@ -5644,40 +5698,77 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.retrieveRestrictedFacts = function() {
-            if (window._restrictedSavePending || window._restrictedCorrectPending) return;
+            if (restrictedSelectionBusy() || refuseDirtyRestrictedSelection()) return;
+            // A new explicit lookup invalidates old actionable selections even
+            // before transport completes. A draft typed during the read stays
+            // unbound and cannot be attached to the returned match.
+            clearRestrictedFactSelection();
             if (!restrictedReady()) {
-                setRestrictedStatus('Restricted fact routes are mounted only when this panel is bound to loopback.', true);
+                setRestrictedStatus('Saved-fact retrieval unavailable: operator authentication required.', true);
                 return;
             }
-            var input = document.getElementById('restricted-fact-query');
-            var query = input ? input.value : '';
-            var generation = ++restrictedFactReadGeneration;
+            const snapshot = restrictedRetrievalContext();
+            const generation = ++restrictedFactReadGeneration;
+            const body = {query: snapshot.query};
+            if (snapshot.approved) body.approved_associations = true;
+            function current() {
+                if (generation !== restrictedFactReadGeneration) return false;
+                if (!sameRestrictedRetrievalContext(snapshot)) {
+                    window.invalidateRestrictedFactRetrieval();
+                    return false;
+                }
+                return !restrictedSelectionBusy();
+            }
+            setRestrictedStatus('Retrieving current saved facts…', false);
             return fetch('/api/restricted/v1/facts/retrieve', {
                 method: 'POST',
                 headers: restrictedHeaders(),
-                body: JSON.stringify({ query: query })
+                body: JSON.stringify(body)
             })
                 .then(parseRestricted)
                 .then(function(res) {
-                    if (generation !== restrictedFactReadGeneration) return;
-                    if (!res.data || !res.data.ok) {
-                        clearRestrictedFactSelection();
-                        setRestrictedStatus((res.data && (res.data.detail || res.data.error)) || ('HTTP ' + res.status), true);
+                    if (!current()) return;
+                    if (refuseDirtyRestrictedSelection()) return;
+                    if (res.status === 401 || res.status === 403) {
+                        setRestrictedStatus('Saved-fact retrieval unavailable: operator authentication denied.', true);
                         return;
                     }
-                    var matches = res.data.matches || [];
-                    renderRestrictedMatches(matches);
-                    if (matches.length) {
-                        selectRestrictedFact(matches[0].fact_id, matches[0].revision, matches[0].statement);
-                        setRestrictedStatus('Retrieved ' + matches.length + ' current fact(s). Selected ' + matches[0].fact_id, false);
-                    } else {
-                        selectRestrictedFact('');
-                        setRestrictedStatus('No current fact matched that wording.', true);
+                    if (res.status !== 200) {
+                        setRestrictedStatus(res.status === 409 || res.status === 503
+                            ? 'Saved-fact retrieval unavailable: memory not ready. Reopen/restart and retry.'
+                            : 'Saved-fact retrieval unavailable: request failed.', true);
+                        return;
                     }
+                    const data = res.data;
+                    const refs = data && data.ok === true && data.operation === 'facts.retrieve' &&
+                        data.query === snapshot.query.trim() && window.savedFactMatchReferences(data.matches);
+                    if (!refs || (!snapshot.approved && refs.some(ref => ref.approved)) ||
+                        (Object.hasOwn(data, 'clarification') &&
+                        (!snapshot.approved || data.clarification !== 'specify_project' || refs.length !== 0))) {
+                        setRestrictedStatus('Saved-fact retrieval unavailable: invalid or ambiguous response. No fact selected.', true);
+                        return;
+                    }
+                    if (data.clarification === 'specify_project') {
+                        setRestrictedStatus('Specify a project before looking up these saved facts. No fact selected.', true);
+                        return;
+                    }
+                    if (!refs.length) {
+                        setRestrictedStatus('No current fact matched that wording.', false);
+                        return;
+                    }
+                    if (refs.length === 1) {
+                        const ref = refs[0];
+                        selectRestrictedFact(ref.id, ref.revision, ref.statement);
+                        setRestrictedStatus('Retrieved 1 current fact. Selected ' + ref.id + ' revision ' + ref.revision + '. No change has been made.', false);
+                    } else {
+                        setRestrictedStatus('Retrieved ' + refs.length + ' current facts. Select the exact fact to review; none selected.', false);
+                    }
+                    renderRestrictedMatches(refs, snapshot);
                 })
-                .catch(function(err) {
-                    if (generation !== restrictedFactReadGeneration) return;
-                    clearRestrictedFactSelection(); setRestrictedStatus(String(err), true);
+                .catch(function() {
+                    if (!current()) return;
+                    if (refuseDirtyRestrictedSelection()) return;
+                    setRestrictedStatus('Saved-fact retrieval unavailable: connection failed.', true);
                 });
         };
 
@@ -5697,6 +5788,7 @@ CONTROL_PANEL_TEMPLATE = """
             try { body = restrictedFactBody('correct'); }
             catch (err) { setRestrictedStatus(err.message, true); return; }
             restrictedFactReadGeneration += 1;
+            clearRestrictedMatchResults();
             window._restrictedCorrectPending = true;
             setFactReviewPending('correct', true);
             var button = document.getElementById('correct-restricted-fact');
@@ -5718,7 +5810,7 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     setRestrictedStatus('Corrected ' + factId + ' to revision ' + res.data.fact.revision, false);
-                    document.getElementById('restricted-fact-matches').textContent = '';
+                    clearRestrictedMatchResults();
                     addLog('Restricted fact corrected ' + factId, 'info');
                     if (window._restrictedFactId === factId &&
                         window._restrictedFactRevision === body.expected_revision) {

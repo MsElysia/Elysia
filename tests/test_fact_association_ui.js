@@ -41,8 +41,13 @@ const response=(url,body)=>({status:200,data:url.endsWith('/history')?{ok:true,r
     assert.equal(el('correction').value,config.statement);
     assert.equal(el('correct-aliases').value,'shipping wrap');
     assert.equal(el('matches').textContent,'');
-    await correctRestrictedFact();assert.equal(calls.length,2);
-    console.log('PASS stale writer UI clears selection and approval; draft retained, no retry');
+    await correctRestrictedFact();assert.equal(calls.length,1);
+    discardRestrictedCorrectionDraft();
+    assert.equal(el('correction').value,'');assert.equal(el('correct-aliases').value,'');
+    await retrieveRestrictedFacts();
+    assert.equal(calls.length,2);assert.equal(window._restrictedFactId,'');
+    assert.match(el('status').textContent,/memory not ready/);
+    console.log('PASS stale writer UI clears selection and approval; draft retained until explicit discard, no retry');
     return;
   }
   if(process.argv.includes('--emit')){
@@ -88,5 +93,21 @@ const response=(url,body)=>({status:200,data:url.endsWith('/history')?{ok:true,r
   el('correction').value='Ordinary untagged new statement.';
   calls=[];await correctRestrictedFact();assert.equal(calls[0].body.expected_revision,2);
   assert(!calls[0].body.approved_semantic_links_v1);
-  console.log('PASS explicit fact association Save/Correct, edit, stale selection/revision, project, ordinary path');
+  // A separate explicit Save may finish while a correction draft is typed.
+  // Its success must not retarget that draft to the newly saved fact.
+  const priorId=window._restrictedFactId,priorRevision=window._restrictedFactRevision;
+  handler=(_url,body)=>({status:201,data:{ok:true,fact:{
+    fact_id:'fact_abcdef0123456789',revision:1,statement:body.statement}}});
+  el('statement').value='A distinct synthetic fact to save.';
+  const lateSave=saveRestrictedFact();
+  el('correction').value='A correction typed during the save.';
+  approve('correct');
+  const retained=JSON.stringify(window._restrictedFactApprovals.correct);
+  assert(retained);await lateSave;
+  assert.equal(window._restrictedFactId,priorId);assert.equal(window._restrictedFactRevision,priorRevision);
+  assert.equal(el('correction').value,'A correction typed during the save.');
+  assert.equal(JSON.stringify(window._restrictedFactApprovals.correct),retained);
+  discardRestrictedCorrectionDraft();
+  assert.equal(el('correction').value,'');assert(!el('correct-approve').checked);
+  console.log('PASS explicit fact association Save/Correct, edit, stale selection/revision, project, ordinary path, late save');
 })().catch(err=>{console.error(err);process.exit(1);});

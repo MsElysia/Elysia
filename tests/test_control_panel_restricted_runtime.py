@@ -81,6 +81,19 @@ def test_chat_keyboard_and_request_scoped_tool_grants(tmp_path):
     html = panel.app.test_client().get("/").get_data(as_text=True)
     script = re.search(r"<script>(.*?)</script>", html, flags=re.S)
     assert script, "expected the rendered dashboard script"
+    # Actual Flask-rendered structure: a native, initially closed disclosure
+    # contains only optional per-question tool controls, not ordinary Chat.
+    details = re.search(r'<details\b([^>]*\bid="chat-optional-tools"[^>]*)>(.*?)</details>', html, re.S)
+    assert details, "BASELINE_RED: optional tools are exposed directly instead of in a disclosure"
+    assert not re.search(r'\bopen(?:\s|=|$)', details.group(1))
+    assert '<summary id="chat-optional-tools-summary">Optional tools for this question</summary>' in details.group(2)
+    for control in ('allow-labor-calculator', 'allow-documents-search', 'documents-search-folder'):
+        assert f'id="{control}"' in details.group(2)
+        assert html.count(f'id="{control}"') == 1
+    for visible in ('api-chat-message', 'local-coordination-mode', 'conversation-select', 'saved-facts-lookup'):
+        assert f'id="{visible}"' not in details.group(2)
+    assert 'runLocalDocumentsSearch()' in details.group(2)
+    assert 'openDocumentIntakeFromChat()' not in details.group(2)
     harness = """
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -90,7 +103,32 @@ const listeners = {};
 const message = {value: '', addEventListener(name, fn) { listeners[name] = fn; }};
 const calculator = {checked: true};
 const documents = {checked: true};
+const disclosure = {addEventListener(name, fn) { listeners['details:' + name] = fn; }};
+let disclosureOpen = false, disclosureObserver;
+Object.defineProperty(disclosure, 'open', {
+    get() { return disclosureOpen; },
+    set(value) {
+        if (value !== disclosureOpen && disclosureObserver) {
+            disclosureObserver.records.push({oldValue: disclosureOpen ? '' : null});
+        }
+        disclosureOpen = value;
+    }
+});
+class MutationObserver {
+    constructor(callback) { this.callback = callback; this.records = []; }
+    observe(target, options) {
+        assert.equal(target, disclosure);
+        assert.equal(options.attributeFilter[0], 'open');
+        assert.equal(options.attributeOldValue, true);
+        disclosureObserver = this;
+    }
+    takeRecords() { return this.records.splice(0); }
+    deliver() { this.callback(this.takeRecords()); }
+}
+const summary = {addEventListener(name, fn) { listeners['summary:' + name] = fn; }};
 const elements = {
+    'chat-optional-tools': disclosure, 'chat-optional-tools-summary': summary,
+    'api-chat-result': {textContent: ''},
     'api-chat-message': message,
     'allow-labor-calculator': calculator,
     'allow-documents-search': documents,
@@ -107,7 +145,9 @@ const document = {
 const window = {location: {href: 'http://localhost/'}};
 const requests = [];
 let failNext = false;
+let fetchCount = 0;
 function fetch(url, options) {
+    fetchCount++;
     if (options && options.method === 'POST') {
         requests.push({url, headers: options.headers, body: JSON.parse(options.body)});
         if (failNext) {
@@ -118,7 +158,7 @@ function fetch(url, options) {
     return Promise.resolve({status: 200, json: async () => ({success: true})});
 }
 vm.runInNewContext(fs.readFileSync(0, 'utf8'), {
-    window, document, fetch, localStorage: {getItem: () => null},
+    window, document, fetch, MutationObserver, localStorage: {getItem: () => null},
     setTimeout() {}, setInterval() {},
 });
 window.refreshDocumentLibrary = () => {};
@@ -131,44 +171,133 @@ function pressEnter(options = {}) {
     return handled;
 }
 const nextTurn = () => new Promise(setImmediate);
+function activateSummary({deliverToggle = true} = {}) {
+    // Native mouse/keyboard activation invokes click, then changes open;
+    // toggle is queued asynchronously by the browser.
+    listeners['summary:click']();
+    disclosure.open = !disclosure.open;
+    if (deliverToggle) {
+        disclosureObserver.deliver();
+        listeners['details:toggle']();
+    }
+}
 async function check() {
+    assert.equal(disclosure.open, false);
+    assert.equal(calculator.checked || documents.checked, false);
     pressEnter();
     assert.equal(requests.length, 0);
-    assert.equal(calculator.checked && documents.checked, true);
-
     message.value = 'Synthetic question';
     assert.equal(pressEnter({isComposing: true}), false);
     assert.equal(pressEnter({repeat: true}), false);
     assert.equal(pressEnter({key: 'a'}), false);
     assert.equal(requests.length, 0);
 
-    failNext = true;
+    const startFetchCount = fetchCount;
+    // Native opening, grant, closing, and reopening before queued toggle:
+    // closing immediately clears both, and reopening cannot resurrect them.
+    activateSummary();
+    assert.equal(disclosure.open, true);
+    calculator.checked = documents.checked = true;
+    activateSummary({deliverToggle: false});
+    assert.equal(calculator.checked || documents.checked, false);
+    activateSummary({deliverToggle: false});
+    assert.equal(calculator.checked || documents.checked, false);
+    listeners['details:toggle']();
+    assert.equal(requests.length, 0);
+    assert.equal(fetchCount, startFetchCount);
+    assert.equal(elements['documents-search-folder'].value, 'fixture');
+
+    // Even if a checkbox is still checked when details closes before the
+    // queued event (e.g. a changed open property), neither send path accepts it.
+    calculator.checked = documents.checked = true;
+    disclosure.open = false;
+    window.runLocalDocumentsSearch();
+    assert.equal(requests.length, 0);
+    assert.equal(calculator.checked || documents.checked, false);
+    calculator.checked = documents.checked = true;
     assert.equal(pressEnter(), true);
     assert.equal(requests[0].url, '/api/chat');
-    assert.equal(requests[0].headers['X-Elysia-Identity'], 'dashboard-operator');
-    assert.ok(requests[0].headers['X-Elysia-Token']);
-    assert.equal(requests[0].body.allow_calculator, true);
-    assert.equal(requests[0].body.allow_documents_search, true);
+    assert.equal(requests[0].body.allow_calculator, false);
+    assert.equal(requests[0].body.allow_documents_search, false);
+    assert.equal(requests[0].body.documents_folder, null);
     assert.equal(calculator.checked || documents.checked, false);
     await nextTurn();
+    listeners['details:toggle']();
+    activateSummary();
+
+    calculator.checked = documents.checked = true;
+    failNext = true;
+    assert.equal(pressEnter(), true);
+    assert.equal(requests[1].url, '/api/chat');
+    assert.equal(requests[1].headers['X-Elysia-Identity'], 'dashboard-operator');
+    assert.ok(requests[1].headers['X-Elysia-Token']);
+    assert.equal(requests[1].body.allow_calculator, true);
+    assert.equal(requests[1].body.allow_documents_search, true);
+    assert.equal(requests[1].body.documents_folder, 'fixture');
+    assert.equal(calculator.checked || documents.checked, false);
+    // Busy does not dispatch, and collapse clears newly checked undispatched
+    // grants without mutating the already dispatched request.
+    calculator.checked = documents.checked = true;
     window.sendHomeChat();
-    assert.equal(requests[1].body.allow_calculator, false);
-    assert.equal(requests[1].body.allow_documents_search, false);
+    window.runLocalDocumentsSearch();
+    assert.equal(requests.length, 2);
+    activateSummary();
+    assert.equal(calculator.checked || documents.checked, false);
+    assert.equal(requests[1].body.allow_documents_search, true);
+    await nextTurn();
+    activateSummary();
+    window.sendHomeChat();
+    assert.equal(requests[2].body.allow_calculator, false);
+    assert.equal(requests[2].body.allow_documents_search, false);
+    assert.equal(requests[2].body.documents_folder, null);
     await nextTurn();
 
-    calculator.checked = true;
-    documents.checked = true;
+    // Bad/empty input does not send or consume an explicit grant. A failed
+    // actually dispatched request consumes it and requires fresh consent.
+    calculator.checked = documents.checked = true;
+    elements['documents-search-folder'].value = '';
+    window.runLocalDocumentsSearch();
+    assert.equal(requests.length, 3);
+    assert.equal(documents.checked, true);
+    elements['documents-search-folder'].value = 'fixture';
     failNext = true;
     window.runLocalDocumentsSearch();
-    assert.equal(requests[2].url, '/api/local-documents/search');
-    assert.equal(requests[2].headers['X-Elysia-Identity'], 'dashboard-operator');
-    assert.ok(requests[2].headers['X-Elysia-Token']);
-    assert.equal(requests[2].body.authorize_search, true);
+    assert.equal(requests[3].url, '/api/local-documents/search');
+    assert.equal(requests[3].headers['X-Elysia-Identity'], 'dashboard-operator');
+    assert.ok(requests[3].headers['X-Elysia-Token']);
+    assert.equal(requests[3].body.authorize_search, true);
     assert.equal(documents.checked, false);
     assert.equal(calculator.checked, true);
     await nextTurn();
     window.runLocalDocumentsSearch();
-    assert.equal(requests.length, 3);
+    assert.equal(requests.length, 4);
+    documents.checked = true;
+    window.runLocalDocumentsSearch();
+    assert.equal(requests[4].body.authorize_search, true);
+    await nextTurn();
+    // Closed state also fails closed if toggle arrives before a send.
+    calculator.checked = documents.checked = true;
+    disclosure.open = false;
+    listeners['details:toggle']();
+    assert.equal(calculator.checked || documents.checked, false);
+    assert.equal(elements['documents-search-folder'].value, 'fixture');
+    // Coalesced non-click state changes must not resurrect prior consent,
+    // including a send before either MutationObserver or toggle is delivered.
+    disclosure.open = true;
+    disclosureObserver.deliver();
+    calculator.checked = documents.checked = true;
+    disclosure.open = false;
+    disclosure.open = true;
+    window.sendHomeChat();
+    assert.equal(requests[5].body.allow_calculator, false);
+    assert.equal(requests[5].body.allow_documents_search, false);
+    assert.equal(requests[5].body.documents_folder, null);
+    await nextTurn();
+    calculator.checked = documents.checked = true;
+    disclosure.open = false;
+    disclosure.open = true;
+    disclosureObserver.deliver();
+    assert.equal(calculator.checked || documents.checked, false);
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });
 """
@@ -177,6 +306,50 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
         text=True, encoding="utf-8", timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_optional_documents_only_invalid_folder_and_fresh_grant(tmp_path, monkeypatch):
+    """Exercise the real docs-only API shape used by the optional Chat tool."""
+    from project_guardian.local_memory_chat import LocalOllama
+
+    folder = tmp_path / "fixture-folder"
+    folder.mkdir()
+    source = folder / "lantern.txt"
+    original = b"The fictional amber lantern is stored in a copper cabinet."
+    source.write_bytes(original)
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
+    client = panel.app.test_client()
+    calls = []
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", "fixture-local:1")
+
+    def generate(model, messages, *, json_mode=False):
+        assert json_mode and model.model == "fixture-local:1"
+        payload = json.loads(messages[-1]["content"])
+        calls.append(payload)
+        matches = payload["document_matches"]["matches"]
+        assert len(matches) == 1 and matches[0]["filename"] == "lantern.txt"
+        assert original.decode() in matches[0]["excerpt"]
+        return json.dumps({"answer": original.decode() + " [lantern.txt]"})
+
+    monkeypatch.setattr(LocalOllama, "generate", generate)
+    body = {"folder": str(folder), "query": "amber lantern", "authorize_search": True,
+            "answer_with_local_model": True}
+    route = "/api/local-documents/search"
+    assert client.post(route, json=body).status_code == 401
+    invalid = client.post(route, headers=_auth(panel), json={**body, "folder": "relative-fixture"})
+    assert invalid.status_code == 400 and invalid.get_json()["executed"] is False
+    denied = client.post(route, headers=_auth(panel), json={**body, "authorize_search": False})
+    assert denied.status_code == 403 and denied.get_json()["executed"] is False
+    assert calls == []
+    success = client.post(route, headers=_auth(panel), json=body)
+    assert success.status_code == 200, success.get_json()
+    result = success.get_json()
+    assert result["executed"] is True and result["authorization_inherited"] is False
+    assert result["match_count"] >= 1 and result["matches"][0]["filename"] == "lantern.txt"
+    assert result["answer"] == original.decode() + " [lantern.txt]"
+    assert len(calls) == 1 and source.read_bytes() == original
+    denied_again = client.post(route, headers=_auth(panel), json={**body, "authorize_search": False})
+    assert denied_again.status_code == 403 and len(calls) == 1
 
 
 class TestLivePanelRestrictedRoutes:
@@ -396,7 +569,7 @@ def test_saved_fact_lookup_rendered_handler(tmp_path):
     assert wide.app.test_client().get("/").status_code == 403
     script = re.search(r"<script>(.*?)</script>", html, flags=re.S).group(1)
     handlers = []
-    for name in ("lookupSavedFacts", "sendLocalModelChat", "sendHomeChat"):
+    for name in ("lookupSavedFacts", "clearChatToolGrants", "chatToolsOpen", "sendLocalModelChat", "sendHomeChat"):
         match = re.search(r"^        window\." + name + r" = (?:async )?function\(\) \{.*?^        \};", script, flags=re.S | re.M)
         assert match, name
         handlers.append(match.group(0))
@@ -416,7 +589,7 @@ const message = {value: 'Veridia'};
 const calculator = {checked: true};
 const documents = {checked: true};
 const elements = {'api-chat-message': message, 'api-chat-result': result,
-    'allow-labor-calculator': calculator, 'allow-documents-search': documents,
+    'chat-optional-tools': {open: true}, 'allow-labor-calculator': calculator, 'allow-documents-search': documents,
     'documents-search-folder': {value: 'not authorized'},
     'conversation-select': {value: 'existing-conversation'}};
 const window = {_activeConversationId: 'existing-conversation'};

@@ -561,19 +561,23 @@ CONTROL_PANEL_TEMPLATE = """
                             </select>
                             <div id="local-coordination-detail" style="font-size: 12px; margin-top: 4px;"></div>
                         </div>
-                        <label style="display: flex; align-items: center; gap: 8px; font-size: 13px;">
-                            <input type="checkbox" id="allow-labor-calculator">
-                            Allow the labor calculator for this question
-                        </label>
-                        <div style="margin-top: 8px;">
-                            <label for="documents-search-folder" style="font-size: 13px;">Local documents folder (absolute path, this request only):</label>
-                            <input type="text" id="documents-search-folder" placeholder="C:\\path\\to\\selected\\folder" style="width: 100%; margin-top: 4px;">
-                            <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; margin-top: 6px;">
-                                <input type="checkbox" id="allow-documents-search">
-                                Allow local.documents.search in the selected folder for this question
+                        <details id="chat-optional-tools" style="margin-top: 8px;">
+                            <summary id="chat-optional-tools-summary">Optional tools for this question</summary>
+                            <p style="font-size: 12px; color: var(--text-secondary); margin: 6px 0;">Permissions apply to one question only. Closing clears them.</p>
+                            <label style="display: flex; align-items: center; gap: 8px; font-size: 13px;">
+                                <input type="checkbox" id="allow-labor-calculator">
+                                Allow the labor calculator for this question
                             </label>
-                            <button type="button" onclick="runLocalDocumentsSearch()" style="margin-top: 6px;">Search documents only</button>
-                        </div>
+                            <div style="margin-top: 8px;">
+                                <label for="documents-search-folder" style="font-size: 13px;">Local documents folder (absolute path, this request only):</label>
+                                <input type="text" id="documents-search-folder" placeholder="C:\\path\\to\\selected\\folder" style="width: 100%; margin-top: 4px;">
+                                <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; margin-top: 6px;">
+                                    <input type="checkbox" id="allow-documents-search">
+                                    Allow local.documents.search in the selected folder for this question
+                                </label>
+                                <button type="button" onclick="runLocalDocumentsSearch()" style="margin-top: 6px;">Search documents only</button>
+                            </div>
+                        </details>
                         <div style="margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border);">
                             <label for="conversation-select" style="font-size: 13px;">Conversation continuity:</label>
                             <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px;">
@@ -1296,6 +1300,7 @@ CONTROL_PANEL_TEMPLATE = """
                     });
                 }
                 window.bindDocumentDropTargets();
+                window.bindChatToolDisclosure();
                 window.refreshDocumentLibrary();
                 setInterval(window.refreshDocumentLibrary, 10000);
                 // Presentation only; backend authorization remains mandatory.
@@ -4625,7 +4630,47 @@ CONTROL_PANEL_TEMPLATE = """
             }
         };
 
+        window.clearChatToolGrants = function() {
+            ['allow-labor-calculator', 'allow-documents-search'].forEach(function(id) {
+                var grant = document.getElementById(id);
+                if (grant) grant.checked = false;
+            });
+        };
+        window.revokeCollapsedChatTools = function(records) {
+            // Also catch a close/reopen caused by an open-attribute change,
+            // even if the browser coalesces both into one queued toggle.
+            if (records.some(function(record) { return record.oldValue !== null; })) {
+                window.clearChatToolGrants();
+            }
+        };
+        window.chatToolsOpen = function() {
+            var observer = window._chatToolDisclosureObserver;
+            if (observer) window.revokeCollapsedChatTools(observer.takeRecords());
+            var details = document.getElementById('chat-optional-tools');
+            // Check the synchronous native state at dispatch, not just the
+            // queued toggle event. Missing/closed details cannot authorize.
+            var open = !!(details && details.open === true);
+            if (!open) window.clearChatToolGrants();
+            return open;
+        };
+        window.bindChatToolDisclosure = function() {
+            var details = document.getElementById('chat-optional-tools');
+            var summary = document.getElementById('chat-optional-tools-summary');
+            window.clearChatToolGrants();
+            if (!details || !summary) return;
+            // Native summary click includes keyboard activation. Clear before
+            // default toggling, even if a close and reopen coalesce into one
+            // delayed toggle event. The folder remains ordinary unsent input.
+            summary.addEventListener('click', window.clearChatToolGrants);
+            details.addEventListener('toggle', window.chatToolsOpen);
+            if (typeof MutationObserver === 'function') {
+                var observer = new MutationObserver(window.revokeCollapsedChatTools);
+                observer.observe(details, {attributes: true, attributeFilter: ['open'], attributeOldValue: true});
+                window._chatToolDisclosureObserver = observer;
+            }
+        };
         window.sendLocalModelChat = function() {
+            const toolsOpen = window.chatToolsOpen();
             if (window._chatPending || window._chatNavigationPending) return;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
@@ -4644,7 +4689,9 @@ CONTROL_PANEL_TEMPLATE = """
             const selection = document.getElementById('local-coordination-mode');
             const coordination = (selection && selection.value) || '';
             const epoch = window._coordinationEpoch;
-            if (coordination && ((calculatorGrant && calculatorGrant.checked) || (documentsGrant && documentsGrant.checked))) {
+            const allowCalculator = !!(toolsOpen && calculatorGrant && calculatorGrant.checked);
+            const allowDocuments = !!(toolsOpen && documentsGrant && documentsGrant.checked);
+            if (coordination && (allowCalculator || allowDocuments)) {
                 window._chatPending = false;
                 if (el) el.textContent = 'Clear tool permissions or choose ordinary chat.';
                 return;
@@ -4653,9 +4700,9 @@ CONTROL_PANEL_TEMPLATE = """
             var body = {
                 message: msg,
                 use_local_model: true,
-                allow_calculator: !!(calculatorGrant && calculatorGrant.checked),
-                allow_documents_search: !!(documentsGrant && documentsGrant.checked),
-                documents_folder: docsFolder || null
+                allow_calculator: allowCalculator,
+                allow_documents_search: allowDocuments,
+                documents_folder: allowDocuments ? (docsFolder || null) : null
             };
             if (coordination) {
                 body.coordination = coordination;
@@ -4730,12 +4777,14 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.runLocalDocumentsSearch = function() {
+            const toolsOpen = window.chatToolsOpen();
             if (window._chatPending || window._chatNavigationPending) return;
             const epoch = window._coordinationEpoch;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             const documentsGrant = document.getElementById('allow-documents-search');
             const docsFolder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
+            if (!toolsOpen) { if (el) el.textContent = 'Open Optional tools and authorize local.documents.search for this request.'; return; }
             if (!docsFolder) { if (el) el.textContent = 'Enter an absolute folder path first.'; return; }
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a search query first.'; return; }
             if (!documentsGrant || !documentsGrant.checked) { if (el) el.textContent = 'Authorize local.documents.search for this request.'; return; }

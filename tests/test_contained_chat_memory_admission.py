@@ -114,7 +114,7 @@ def test_legacy_browser_handlers_send_operator_headers(tmp_path):
     panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
     html = panel.app.test_client().get("/").get_data(as_text=True)
     functions = []
-    for name in ("sendApiChat", "searchMemories", "sendLocalModelChat"):
+    for name in ("sendApiChat", "searchMemories", "clearChatToolGrants", "chatToolsOpen", "sendLocalModelChat"):
         functions.append(re.search(
             r"^        window\." + name + r" = function\(\) \{.*?^        \};",
             html, re.S | re.M).group())

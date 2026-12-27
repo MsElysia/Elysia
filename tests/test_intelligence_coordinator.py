@@ -231,7 +231,7 @@ def test_rendered_request_is_one_shot_and_drops_late_result(rig):
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
     # Execute only shipped functions with synthetic globals, never the session token.
     handlers = []
-    for name in ("sendLocalModelChat", "setDocumentReviewConversation"):
+    for name in ("clearChatToolGrants", "chatToolsOpen", "sendLocalModelChat", "setDocumentReviewConversation"):
         handlers.append(re.search(r"^        window\." + name + r" = function\(.*?^        \};",
                                   script, re.M | re.S).group())
     harness = """
@@ -239,7 +239,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const elements = {
  'local-coordination-mode':{value:'facts'}, 'api-chat-message':{value:'Current price?'},
- 'api-chat-result':{textContent:''}, 'allow-labor-calculator':{checked:false},
+ 'api-chat-result':{textContent:''}, 'chat-optional-tools':{open:true}, 'allow-labor-calculator':{checked:false},
  'documents-search-folder':{value:'private-path'}
 };
 const requests = [];

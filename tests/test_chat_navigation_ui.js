@@ -162,6 +162,7 @@ test('late saved fact and document results cannot replace chat after a switch', 
     d.window.lookupSavedFacts();
     const lookup = d.take('/api/chat');
     await d.open('B');
+    d.field('chat-optional-tools').open = true;
     d.field('allow-documents-search').checked = true;
     d.field('documents-search-folder').value = 'fixture';
     d.window.runLocalDocumentsSearch();

@@ -845,19 +845,8 @@ CONTROL_PANEL_TEMPLATE = """
                 </div>
 
                 <div class="card">
-                    <h2>Security Status</h2>
-                    <div class="metric">
-                        <span class="metric-label">{% if contained_dashboard %}Violations (last 100 retained audit records):{% else %}Recent Violations:{% endif %}</span>
-                        <span class="metric-value" id="violations">-</span>
-                    </div>
-                    <div class="metric">
-                        <span class="metric-label">{% if contained_dashboard %}Pending Reviews (stored state):{% else %}Pending Reviews:{% endif %}</span>
-                        <span class="metric-value" id="pending-reviews">-</span>
-                    </div>
-                    <div class="metric">
-                        <span class="metric-label">{% if contained_dashboard %}Policy Rules Loaded (in memory):{% else %}Policy Loaded:{% endif %}</span>
-                        <span class="metric-value" id="policy-loaded">-</span>
-                    </div>
+                    <h2>Security</h2>
+                    <button id="activity-security-link" type="button" onclick="showTab('security')">View security status</button>
                 </div>
 
                 <div class="card">
@@ -1006,9 +995,26 @@ CONTROL_PANEL_TEMPLATE = """
         <!-- Security Tab -->
         <div id="security" class="tab-content">
             <div class="card">
-                <h2>Security Events</h2>
-                <p>No event feed is connected to this panel. Dashboard security counters are a limited summary, not a security audit.</p>
-                <div id="security-events"></div>
+                <h2>Security Status</h2>
+                <p id="security-summary-status" role="status">{% if contained_dashboard %}Awaiting authenticated status — metrics unknown{% else %}Legacy security summary unavailable — unverified{% endif %}</p>
+                <div class="metric">
+                    <span class="metric-label">Violations (last 100 retained audit records):</span>
+                    <span class="metric-value" id="violations">Unknown</span>
+                </div>
+                <p>Counts policy violations in the retained sample only, not lifetime violations.</p>
+                <div class="metric">
+                    <span class="metric-label">Pending Reviews (stored state):</span>
+                    <span class="metric-value" id="pending-reviews">Unknown</span>
+                </div>
+                <p>Counts records stored as pending, including elapsed expirations not yet processed. Unknown if the store exceeds 10,000 records.</p>
+                <div class="metric">
+                    <span class="metric-label">Policy Rules Loaded (in memory):</span>
+                    <span class="metric-value" id="policy-loaded">Unknown</span>
+                </div>
+                <p>Presence of policy records (up to 10,000); not proof of enforcement or permission to act.</p>
+                <div id="security-events">
+                    <p>No event feed is connected to this panel. This read-only summary is not a security audit.</p>
+                </div>
             </div>
         </div>
 
@@ -1510,6 +1516,36 @@ CONTROL_PANEL_TEMPLATE = """
                 booleans(data.memory, ['vector_memory_enabled', 'vector_enabled']);
         }
 
+        function renderSecuritySummary(data) {
+            // Only the existing validated contained status poll supplies
+            // evidence. The legacy status route returns placeholder values.
+            // Optional fields are independently admitted.
+            const raw = CONTAINED_DASHBOARD && data ? data.security : null;
+            const security = raw && typeof raw === 'object' && !Array.isArray(raw) &&
+                !('error' in raw) && (!('timeout' in raw) || raw.timeout === false) &&
+                ['ok', 'success'].every(key => !(key in raw) || raw[key] === true) ? raw : {};
+            const count = (value, cap) =>
+                Number.isSafeInteger(value) && value >= 0 && value <= cap ? value : 'Unknown';
+            const metrics = {
+                'violations': count(security.recent_violations, 100),
+                'pending-reviews': count(security.pending_reviews, 10000),
+                'policy-loaded': typeof security.policy_loaded === 'boolean' ?
+                    (security.policy_loaded ? 'Yes' : 'No') : 'Unknown'
+            };
+            for (const [id, value] of Object.entries(metrics)) {
+                const el = document.getElementById(id);
+                if (el) el.textContent = value;
+            }
+            const summary = document.getElementById('security-summary-status');
+            if (summary) {
+                const available = Object.values(metrics).filter(value => value !== 'Unknown').length;
+                summary.textContent = !CONTAINED_DASHBOARD ?
+                    'Legacy security summary unavailable — unverified' :
+                    (data ? 'Latest accepted authenticated status — ' + available + ' of 3 metrics reported' :
+                        'Security status unavailable — metrics unknown');
+            }
+        }
+
         function showContainedStatusUnavailable() {
             const status = document.getElementById('status-text');
             if (status) status.textContent = 'Status unavailable — metrics unknown';
@@ -1517,11 +1553,11 @@ CONTROL_PANEL_TEMPLATE = """
             if (indicator) indicator.className = 'status-indicator';
             // Do not display a previous running loop or stale metric as current.
             for (const id of ['uptime', 'active-tasks', 'loop-status', 'queue-size',
-                              'total-memories', 'vector-enabled', 'violations',
-                              'pending-reviews', 'policy-loaded']) {
+                              'total-memories', 'vector-enabled']) {
                 const el = document.getElementById(id);
                 if (el) el.textContent = '-';
             }
+            renderSecuritySummary(null);
         }
 
         function pollContainedStatus() {
@@ -1812,36 +1848,7 @@ CONTROL_PANEL_TEMPLATE = """
                 }
             }
             
-            if (CONTAINED_DASHBOARD) {
-                // Optional security metrics are independently admitted. A bad
-                // field must not erase unrelated valid lifecycle/count evidence.
-                const raw = data.security;
-                const security = raw && typeof raw === 'object' && !Array.isArray(raw) &&
-                    !('error' in raw) && (!('timeout' in raw) || raw.timeout === false) &&
-                    ['ok', 'success'].every(key => !(key in raw) || raw[key] === true) ? raw : {};
-                const count = (value, cap) =>
-                    Number.isSafeInteger(value) && value >= 0 && value <= cap ? value : 'Unknown';
-                const violationsEl = document.getElementById('violations');
-                if (violationsEl) violationsEl.textContent = count(security.recent_violations, 100);
-                const pendingReviewsEl = document.getElementById('pending-reviews');
-                if (pendingReviewsEl) pendingReviewsEl.textContent = count(security.pending_reviews, 10000);
-                const policyLoadedEl = document.getElementById('policy-loaded');
-                if (policyLoadedEl) policyLoadedEl.textContent = typeof security.policy_loaded === 'boolean' ?
-                    (security.policy_loaded ? 'Yes' : 'No') : 'Unknown';
-            } else if (data.security) {
-                const violationsEl = document.getElementById('violations');
-                if (violationsEl) {
-                    violationsEl.textContent = data.security.recent_violations || 0;
-                }
-                const pendingReviewsEl = document.getElementById('pending-reviews');
-                if (pendingReviewsEl) {
-                    pendingReviewsEl.textContent = data.security.pending_reviews || 0;
-                }
-                const policyLoadedEl = document.getElementById('policy-loaded');
-                if (policyLoadedEl) {
-                    policyLoadedEl.textContent = data.security.policy_loaded ? 'Yes' : 'No';
-                }
-            }
+            renderSecuritySummary(data);
         }
 
         // addLog function moved to top of script for early availability

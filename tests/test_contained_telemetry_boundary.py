@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_control_panel_restricted_runtime import _auth, _panel
+from test_control_panel_restricted_runtime import _auth, _panel, _rendered_navigation
 
 
 PRIVATE = [
@@ -183,8 +183,9 @@ function fetch(url, options) {
 _STATUS_POLL_HARNESS = r"""
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm');
-const {script, status, scenario, identity, token, expectedLifecycle, recovery, snapshots, expectedCounts} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const {script, status, scenario, identity, token, expectedLifecycle, recovery, snapshots, expectedCounts, securityNavigation} = JSON.parse(fs.readFileSync(0, 'utf8'));
 const elements = {}, listeners = {}, requests = [], timers = new Map();
+const fetchCalls = [];
 let now = 0, nextId = 0;
 function element(id) {
     return elements[id] ||= {
@@ -227,6 +228,7 @@ function deferred() {
     return {promise, resolve, reject};
 }
 function fetch(url, options) {
+    fetchCalls.push({url, method: options?.method || 'GET'});
     assert.ok(url.startsWith('/'), 'same origin only');
     if (url !== '/api/status') return Promise.resolve({ok: true, json: async () => ({configured:false})});
     assert.equal(options.method, 'GET');
@@ -305,9 +307,13 @@ async function main() {
     if (scenario === 'legacy-security') {
         context.legacySnapshot = status;
         vm.runInContext('updateDashboard(legacySnapshot)', context);
-        assert.equal(element('violations').textContent, 0);
-        assert.equal(element('pending-reviews').textContent, 0);
-        assert.equal(element('policy-loaded').textContent, 'Yes');
+        for (const id of ['violations','pending-reviews','policy-loaded'])
+            assert.equal(element(id).textContent, 'Unknown');
+        assert.equal(element('security-summary-status').textContent, 'Legacy security summary unavailable — unverified');
+        context.legacySnapshot = {...status, security:{recent_violations:9, pending_reviews:4, policy_loaded:false}};
+        vm.runInContext('updateDashboard(legacySnapshot)', context);
+        for (const id of ['violations','pending-reviews','policy-loaded'])
+            assert.equal(element(id).textContent, 'Unknown');
         return;
     }
     if (scenario === 'legacy-count') {
@@ -359,7 +365,76 @@ async function main() {
             assert.equal(element('active-tasks').textContent, 4);
             for (const [j, id] of ['violations','pending-reviews','policy-loaded'].entries())
                 assert.equal(element(id).textContent, expectedCounts[i][j], id);
+            const available = expectedCounts[i].filter(value => value !== 'Unknown').length;
+            assert.equal(element('security-summary-status').textContent,
+                'Latest accepted authenticated status — ' + available + ' of 3 metrics reported');
         }
+        return;
+    }
+    if (scenario.startsWith('security-poll-')) {
+        // Seed navigation elements from the real rendered markup. Execute the
+        // Activity button's actual handler while the existing poll owns data.
+        const nav = securityNavigation.nav;
+        const navElement = attrs => {
+            const el = element(attrs.id), classes = new Set((attrs.class || '').split(' '));
+            Object.assign(el, {attrs:{...attrs}, textContent:attrs.label || '',
+                classList:{add:v=>classes.add(v), remove:v=>classes.delete(v), contains:v=>classes.has(v)},
+                getAttribute(name){return this.attrs[name] ?? null;},
+                setAttribute(name,value){this.attrs[name]=value;},
+                removeAttribute(name){delete this.attrs[name];}});
+            return el;
+        };
+        const buttons = nav.buttons.map(navElement), panels = nav.panels.map(navElement);
+        element('advanced-navigation').contains = target => Boolean(target.attrs.advanced);
+        document.querySelectorAll = selector => selector === '.tab' ? buttons :
+            selector === '.tab-content' ? panels : [];
+        context.showTab = window.showTab;
+        function check(values, accepted) {
+            for (const [j,id] of ['violations','pending-reviews','policy-loaded'].entries())
+                assert.equal(element(id).textContent, values[j], id);
+            const available = values.filter(value => value !== 'Unknown').length;
+            assert.equal(element('security-summary-status').textContent, accepted ?
+                'Latest accepted authenticated status — ' + available + ' of 3 metrics reported' :
+                'Security status unavailable — metrics unknown');
+        }
+        await success(0, snapshots[0]);
+        check(expectedCounts[0], true);
+        window.showTab('dashboard');
+        await flush();
+        const calls = fetchCalls.length, timerCount = timers.size;
+        vm.runInContext(securityNavigation.onclick, context);
+        await flush();
+        assert.deepEqual(panels.filter(p=>p.classList.contains('active')).map(p=>p.attrs.id), ['security']);
+        assert.deepEqual(buttons.filter(b=>b.getAttribute('aria-current') === 'page').map(b=>b.attrs.id), ['security-tab']);
+        assert.equal(fetchCalls.length, calls, 'Security navigation must not fetch');
+        assert.equal(timers.size, timerCount, 'Security navigation must not start polling');
+        check(expectedCounts[0], true);
+        await advance(2000);
+        assert.equal(requests.length, 2);
+        const failure = scenario.slice('security-poll-'.length);
+        if (failure === 'denied') { headers(1, 403); await flush(); }
+        else if (failure === 'unauthorized') { headers(1, 401); await flush(); }
+        else if (failure === 'minimal') await success(1, snapshots[1]);
+        else if (failure === 'malformed') await success(1, {security: snapshots[0].security});
+        else if (failure === 'json') { headers(1); requests[1].body.reject(new SyntaxError('bad JSON')); await flush(); }
+        else if (failure === 'transport') await reject(1);
+        else if (failure === 'server-error') await success(1, {...snapshots[0], error:'synthetic'});
+        else if (failure === 'deadline') {
+            headers(1); await flush(); now += 5001;
+            requests[1].body.resolve(snapshots[0]); await flush();
+        } else if (failure === 'late') { headers(1); await flush(); await advance(5000); }
+        else throw new Error(failure);
+        check(['Unknown','Unknown','Unknown'], false);
+        assert.equal(requests[1].signal.aborted, true);
+        await advance(2000);
+        await success(2, snapshots[2]);
+        check(expectedCounts[2], true);
+        if (failure === 'late') {
+            requests[1].body.resolve(snapshots[0]); await flush();
+            check(expectedCounts[2], true);
+        }
+        assert.equal(requests.length, 3);
+        assert.equal(renderCalls(), 2);
         return;
     }
     if (scenario === 'count-sequence') {
@@ -553,8 +628,11 @@ async function main() {
         assert.equal(renderCalls(), 1, 'invalid response must never reach renderer');
         assert.equal(element('status-text').textContent, 'Status unavailable — metrics unknown');
         for (const id of ['uptime','active-tasks','loop-status','queue-size','total-memories',
-                          'vector-enabled','violations','pending-reviews','policy-loaded'])
+                          'vector-enabled'])
             assert.equal(element(id).textContent, '-', id);
+        for (const id of ['violations','pending-reviews','policy-loaded'])
+            assert.equal(element(id).textContent, 'Unknown', id);
+        assert.equal(element('security-summary-status').textContent, 'Security status unavailable — metrics unknown');
         assert.equal(requests[1].signal.aborted, true);
         await advance(2000);
         const recovered = payload(0);
@@ -931,7 +1009,13 @@ def _count_render(panel, snapshots, expected, scenario="count-sequence"):
     auth = _auth(panel)
     html = panel.app.test_client().get("/", headers=auth).get_data(as_text=True)
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    security_navigation = None
+    if scenario.startswith("security-poll-"):
+        handler = re.search(r"""<button id="activity-security-link"[^>]*onclick="([^"]+)" """.strip(), html)
+        assert handler
+        security_navigation = {"nav": _rendered_navigation(html), "onclick": handler.group(1)}
     result = subprocess.run([node, "-e", _STATUS_POLL_HARNESS], input=json.dumps({
+        "securityNavigation": security_navigation,
         "script": script, "status": snapshots[0], "scenario": scenario,
         "snapshots": snapshots, "expectedCounts": expected,
         "identity": auth["X-Elysia-Identity"], "token": auth["X-Elysia-Token"],
@@ -1151,12 +1235,46 @@ def test_security_truth_real_route(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("contained", [True, False])
+def test_security_summary_single_destination(tmp_path, contained):
+    panel = _security_panel(tmp_path)
+    status = _security_snapshots(panel)[0]
+    assert status["security"] == {"recent_violations": 3, "pending_reviews": 2, "policy_loaded": True}
+    panel.orchestrator.config["contained_startup"] = contained
+    html = panel.app.test_client().get("/", headers=_auth(panel)).get_data(as_text=True)
+    activity = re.search(r'<div id="dashboard" class="tab-content">(.*?)<!-- Tasks Tab -->', html, re.S)
+    security = re.search(r'<div id="security" class="tab-content">(.*?)<!-- Capabilities Tab -->', html, re.S)
+    assert activity and security
+    for metric in ("violations", "pending-reviews", "policy-loaded"):
+        marker = f'id="{metric}"'
+        assert marker not in activity.group(1), "BASELINE_RED: security metrics remain in Activity"
+        assert html.count(marker) == 1 and marker in security.group(1)
+        assert f'{marker}>Unknown</span>' in security.group(1)
+    assert """id="activity-security-link" type="button" onclick="showTab('security')">""" in activity.group(1)
+    assert "No event feed is connected" in security.group(1)
+    assert 'id="security-summary-status"' in security.group(1)
+    assert "10,000" in security.group(1) and "not proof of enforcement" in security.group(1)
+    assert ("Awaiting authenticated status" if contained else "Legacy security summary unavailable") in security.group(1)
+
+
+
 def test_security_truth_real_render(tmp_path):
     panel = _security_panel(tmp_path)
     snapshots = _security_snapshots(panel)
     _count_render(panel, snapshots, [[3, 2, "Yes"], [0, 0, "No"], [100, 0, "No"],
                                      ["Unknown", "Unknown", "Unknown"], [100, 0, "No"]],
                   "security-sequence")
+
+
+@pytest.mark.parametrize("failure", ["denied", "unauthorized", "minimal", "malformed", "json",
+                                      "transport", "server-error", "deadline", "late"])
+def test_security_status_navigation_failure_recovery(tmp_path, failure):
+    panel = _security_panel(tmp_path)
+    positive, zero, *_ = _security_snapshots(panel)
+    minimal = panel.app.test_client().get("/api/status").get_json()
+    assert minimal["detail_level"] == "minimal" and "security" not in minimal
+    _count_render(panel, [positive, minimal, zero], [[3, 2, "Yes"], None, [0, 0, "No"]],
+                  "security-poll-" + failure)
 
 
 def test_security_truth_expired_pending_read_only(tmp_path, monkeypatch):

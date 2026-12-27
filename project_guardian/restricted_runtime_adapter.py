@@ -763,23 +763,67 @@ class RestrictedRuntimeAdapter:
         if detail is not None:
             return _error(400, "invalid_request", detail)
         query_set = set(query_tokens)
+        approved_mode = body.get("approved_associations") is True
         matches: List[Dict[str, Any]] = []
+        clarify_project = False
         with self._lock:
             records, failure = self._verified_fact_writer_view()
             if failure is not None:
                 return failure
-            for fact in self._current_facts(records):
-                fact_tokens = _content_tokens(fact["statement"])
-                if not fact_tokens:
-                    continue
-                overlap = query_set.intersection(fact_tokens)
-                score = len(overlap) / len(query_set)
-                if not overlap or score < _RETRIEVE_MIN_SCORE:
-                    continue
-                public = _public_fact(fact, current=True)
-                public["score"] = round(score, 6)
-                public["matched_tokens"] = sorted(overlap)
-                matches.append(public)
+            facts = self._current_facts(records)
+            explicit_project = None
+            if approved_mode:
+                from project_guardian.approved_fact_recall import (
+                    approved_project_scope, _approved_phrase_matches,
+                )
+                # _fact_records admitted only current-revision, statement- and
+                # actor-bound approvals from this same verified writer view.
+                known_projects = {
+                    link["project_id"] for fact in facts
+                    for link in fact.get(SEMANTIC_LINKS_FIELD, ())
+                    if link["project_id"] is not None
+                }
+                explicit_project, queried, unsupported = approved_project_scope(query, known_projects)
+                clarify_project = bool(unsupported or len(queried) > 1)
+            eligible_projects = set()
+            association_hit = False
+            if not clarify_project:
+                for fact in facts:
+                    approved = fact.get(SEMANTIC_LINKS_FIELD, ()) if approved_mode else ()
+                    if explicit_project and not any(
+                        link["project_id"] == explicit_project for link in approved
+                    ):
+                        continue
+                    fact_tokens = _content_tokens(fact["statement"])
+                    overlap = query_set.intersection(fact_tokens)
+                    score = len(overlap) / len(query_set)
+                    lexical = bool(overlap) and score >= _RETRIEVE_MIN_SCORE
+                    links = [link for link in approved
+                             if not explicit_project or link["project_id"] in (None, explicit_project)]
+                    matched_links = [link for link in links
+                                     if next(_approved_phrase_matches(query, link), None) is not None]
+                    if not lexical and not matched_links:
+                        continue
+                    public = _public_fact(fact, current=True)
+                    public["score"] = round(score, 6)
+                    public["matched_tokens"] = sorted(overlap)
+                    if matched_links:
+                        # Association is a reason for recall, not a lexical
+                        # score boost, model confidence or factual verification.
+                        public["recall_reason"] = "approved_association"
+                        association_hit = True
+                    eligible_projects.update(
+                        link["project_id"] for link in (links if overlap else matched_links)
+                        if link["project_id"] is not None
+                    )
+                    matches.append(public)
+                # Preserve unscoped legacy lexical results when no approved
+                # phrase participated. Never silently choose a project for a
+                # mixed lexical/association or alias-only ambiguous result.
+                clarify_project = (not explicit_project and association_hit
+                                   and len(eligible_projects) > 1)
+        if clarify_project:
+            matches = []
         matches.sort(key=lambda item: (-item["score"], item["fact_id"]))
         return AdapterResponse(
             200,
@@ -788,6 +832,7 @@ class RestrictedRuntimeAdapter:
                 "operation": "facts.retrieve",
                 "query": query.strip(),
                 "matches": matches,
+                **({"clarification": "specify_project"} if clarify_project else {}),
                 "memory_store": self.store_identity(),
             },
         )

@@ -2850,9 +2850,11 @@ CONTROL_PANEL_TEMPLATE = """
                     row.statement.length > 4000 || Array.from(row.statement).length < 12 ||
                     Array.from(row.statement).length > 2000 || !row.statement.trim() ||
                     row.statement.includes(String.fromCharCode(0))) return null;
+                if (Object.hasOwn(row, 'recall_reason') && row.recall_reason !== 'approved_association') return null;
+                const approved = row.recall_reason === 'approved_association';
                 const prior = unique.get(row.fact_id);
-                if (prior && (prior.revision !== row.revision || prior.statement !== row.statement)) return null;
-                if (!prior) unique.set(row.fact_id, {id: row.fact_id, revision: row.revision, statement: row.statement});
+                if (prior && (prior.revision !== row.revision || prior.statement !== row.statement || prior.approved !== approved)) return null;
+                if (!prior) unique.set(row.fact_id, {id: row.fact_id, revision: row.revision, statement: row.statement, approved: approved});
             }
             return Array.from(unique.values());
         };
@@ -5005,8 +5007,13 @@ CONTROL_PANEL_TEMPLATE = """
                     return;
                 }
                 const refs = window.savedFactMatchReferences(data.matches);
-                if (!refs) {
+                if (!refs || (Object.hasOwn(data, 'clarification') &&
+                    (data.clarification !== 'specify_project' || refs.length !== 0))) {
                     report('Saved-fact lookup unavailable: invalid or ambiguous matches. No statements shown.');
+                    return;
+                }
+                if (data.clarification === 'specify_project') {
+                    report('Saved facts (no model): Specify a project before looking up these saved facts.');
                     return;
                 }
                 if (!refs.length) {
@@ -5016,7 +5023,7 @@ CONTROL_PANEL_TEMPLATE = """
                 // Render only the admitted structured facts, never reply text, scores,
                 // paths, previous statements or other response metadata.
                 report('Saved facts (no model): Retrieved saved statements, not independent factual verification.\\n' +
-                    refs.map(function(ref) { return ref.id + ' revision ' + ref.revision + ': ' + ref.statement; }).join('\\n'));
+                    refs.map(function(ref) { return ref.id + ' revision ' + ref.revision + ': ' + ref.statement + (ref.approved ? ' [Approved association]' : ''); }).join('\\n'));
                 if (window.renderChatFactReviewControls)
                     window.renderChatFactReviewControls('chat-answer-fact-sources', refs, true);
             } catch (_) {
@@ -9038,7 +9045,7 @@ class UIControlPanel:
                         "POST",
                         "/api/restricted/v1/facts/retrieve",
                         headers=operator_headers,
-                        body={"query": message},
+                        body={"query": message, **({"approved_associations": True} if saved_facts_only else {})},
                     )
                     body = result.body if isinstance(result.body, dict) else {}
                     if result.status != 200 or not body.get("ok"):
@@ -9050,7 +9057,9 @@ class UIControlPanel:
                             "provider": "restricted-memory",
                         }), result.status
                     matches = body.get("matches") or []
-                    if not matches:
+                    if body.get("clarification") == "specify_project":
+                        reply = "Specify a project before looking up these saved facts."
+                    elif not matches:
                         reply = "No current durable fact matched that wording."
                     else:
                         lines = [
@@ -9075,6 +9084,8 @@ class UIControlPanel:
                         "error": None,
                         "provider": "restricted-memory",
                         "matches": matches,
+                        **({"clarification": "specify_project"}
+                           if body.get("clarification") == "specify_project" else {}),
                         "memory_store": body.get("memory_store"),
                     })
                 if use_local_model:

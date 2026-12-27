@@ -1813,7 +1813,8 @@ def test_saved_fact_lookup_review_controls_rendered(tmp_path):
     )
 
 
-def test_no_model_saved_fact_review_continuity_round_trip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("approved_lookup", [False, True])
+def test_no_model_saved_fact_review_continuity_round_trip(tmp_path, monkeypatch, approved_lookup):
     """Actual no-model Flask receipts through rendered lookup/inspection/correction JS."""
     from project_guardian.local_memory_chat import LOCAL_MODEL_ENV, LocalOllama
     from test_ea11a_local_chat_circuit import _save_fact, _link, FACT_FIELD
@@ -1839,7 +1840,9 @@ def test_no_model_saved_fact_review_continuity_round_trip(tmp_path, monkeypatch)
     new = CORRECTED
     path = tmp_path / "memory.json"
     config = {"contained_startup": True, "disposable_root": str(tmp_path)}
-    tag = _link("harbor_choice", ["harbor city"], project="veridia")
+    alias = "nautical capital" if approved_lookup else "harbor city"
+    question = "Which nautical capital?" if approved_lookup else OTHER_WORDING
+    tag = _link("harbor_choice", [alias], project="veridia")
     panel = _panel(_memory(path), config=config)
     panel.orchestrator.ask_ai = forbid_model
     monkeypatch.setattr(panel, "_conversation_store", forbid_conversation)
@@ -1849,7 +1852,7 @@ def test_no_model_saved_fact_review_continuity_round_trip(tmp_path, monkeypatch)
     unrelated = _save_fact(panel, "Fictional astronomer logged Saturn in the observatory.")
     route = f"/api/restricted/v1/facts/{fact}/history"
     unrelated_route = f"/api/restricted/v1/facts/{unrelated}/history"
-    lookup = {"message": OTHER_WORDING, "use_local_model": False, "saved_facts_only": True}
+    lookup = {"message": question, "use_local_model": False, "saved_facts_only": True}
     responses = {}
 
     def capture(name, response, expected=200):
@@ -1860,7 +1863,7 @@ def test_no_model_saved_fact_review_continuity_round_trip(tmp_path, monkeypatch)
     before = path.read_bytes()
     # Existing ordinary Send is unavailable; no-model lookup is deliberate.
     capture("ordinaryUnavailable", client.post("/api/chat", headers=auth,
-        json={"message": OTHER_WORDING, "use_local_model": True}), 503)
+        json={"message": question, "use_local_model": True}), 503)
     first = capture("first", client.post("/api/chat", headers=auth, json=lookup))
     assert [(x["fact_id"], x["revision"], x["statement"], x["current"]) for x in first["matches"]] == [
         (fact, 1, old, True)]
@@ -1873,6 +1876,10 @@ def test_no_model_saved_fact_review_continuity_round_trip(tmp_path, monkeypatch)
     capture("noMatches", client.post("/api/chat", headers=auth,
         json={**lookup, "message": "ultraviolet mandolin"}))
     assert responses["noMatches"]["body"]["matches"] == []
+    capture("clarify", client.post("/api/chat", headers=auth,
+        json={**lookup, "message": "nautical capital for project unknown"}))
+    assert responses["clarify"]["body"]["matches"] == []
+    assert responses["clarify"]["body"].get("clarification") == "specify_project"
     assert path.read_bytes() == before
     body = {"statement": new, "expected_revision": 1, "expected_statement": old, FACT_FIELD: [tag]}
     capture("corrected", client.post(f"/api/restricted/v1/facts/{fact}/corrections", headers=auth, json=body))
@@ -1900,7 +1907,7 @@ def test_no_model_saved_fact_review_continuity_round_trip(tmp_path, monkeypatch)
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1).replace(
         restored._dashboard_operator_token(), "synthetic-token-only")
     fixture = json.dumps({"script": script, "responses": responses, "fact": fact,
-        "route": route, "old": old, "new": new, "question": OTHER_WORDING, "correctionBody": body})
+        "route": route, "old": old, "new": new, "question": question, "correctionBody": body, "alias": alias, "approvedLookup": approved_lookup})
     harness = r"""
 const assert = require('node:assert/strict'), vm = require('node:vm');
 const f = JSON.parse(require('node:fs').readFileSync(0,'utf8'));
@@ -2000,7 +2007,8 @@ function notice(){return panel().children.at(-1).textContent;}
     respond(first.req,'first');await first.pending;
     assert.equal(window._activeConversationId,null);assert.equal(choice.value,'');
     assert.equal(calc.checked||docs.checked,false);assert.equal(review.value,'');
-    assert.match(result.textContent,/Retrieved saved statements/);assert.ok(result.textContent.includes(f.old));
+    assert.match(result.textContent,/Retrieved saved statements/);
+    if(f.approvedLookup) assert.match(result.textContent,/Approved association/);assert.ok(result.textContent.includes(f.old));
     assert.doesNotMatch(result.textContent,/Cited source|memory_store|previous_statement|dashboard-operator/);
     assert.match(answer.textContent,/Inspect retrieved saved statements/);
     assert.equal(buttons(answer).length,1);assert.equal(calls.length,0,'no automatic history read');
@@ -2028,7 +2036,7 @@ function notice(){return panel().children.at(-1).textContent;}
     assert.equal(window._restrictedFactApprovals.correct,undefined);assert.equal(calls.length,0);
     // Sole write: explicit existing conditional correction with fresh association review.
     field('correction').value=f.new;field('correct-concept').value='harbor_choice';
-    field('correct-aliases').value='harbor city';field('correct-project').value='veridia';
+    field('correct-aliases').value=f.alias;field('correct-project').value='veridia';
     field('correct-approve').checked=true;window.reviewRestrictedFactAssociation('correct');
     window.correctRestrictedFact();
     const write=take('/api/restricted/v1/facts/'+f.fact+'/corrections','POST');
@@ -2081,6 +2089,9 @@ function notice(){return panel().children.at(-1).textContent;}
         assert.match(result.textContent,/invalid or ambiguous/);noControls();
         assert.ok(!result.textContent.includes(f.new));
     }
+    await lookup('clarify');assert.match(result.textContent,/Specify a project/);noControls();
+    let conflicting=structuredClone(f.responses.second.body);conflicting.clarification='specify_project';
+    x=beginLookup();x.req.reply(200,conflicting);await x.pending;assert.match(result.textContent,/invalid or ambiguous/);noControls();
     await lookup('noMatches');assert.match(result.textContent,/No current durable fact/);noControls();
     await lookup('deniedLookup');assert.match(result.textContent,/authentication denied/);noControls();
     x=beginLookup();x.req.invalid();await x.pending;assert.match(result.textContent,/unexpected response/);noControls();
@@ -2117,3 +2128,120 @@ function notice(){return panel().children.at(-1).textContent;}
     result = subprocess.run([node, "-e", harness], input=fixture, capture_output=True,
                             text=True, encoding="utf-8", timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_explicit_no_model_approved_lookup_scope_and_revision(tmp_path, monkeypatch):
+    """Real authenticated adapter/Chat routes; model context is a read-only parity oracle."""
+    from project_guardian.local_memory_chat import LOCAL_MODEL_ENV, LocalOllama, build_context_from_adapter
+    from test_ea11a_local_chat_circuit import _save_fact, _link, FACT_FIELD
+
+    monkeypatch.delenv(LOCAL_MODEL_ENV, raising=False)
+    def forbidden(*a, **kw):
+        pytest.fail("unexpected model or conversation access")
+    monkeypatch.setattr(LocalOllama, "generate", forbidden)
+    monkeypatch.setattr(LocalOllama, "_request", forbidden)
+    path = tmp_path / "memory.json"
+    config = {"contained_startup": True, "disposable_root": str(tmp_path)}
+    panel = _panel(_memory(path), config=config)
+    client, auth = panel.app.test_client(), _auth(panel)
+    tag = _link("surface_choice", ["nautical capital", "sealant choice"], project="larkspur")
+    old = "Owner approved acrylic for the surface."
+    first = _save_fact(panel, old, [tag])
+    other = _save_fact(panel, "Owner approved acrylic for the surface elsewhere.",
+                       [_link("surface_choice", ["nautical capital"], project="moonbeam_court")])
+    _save_fact(panel, "An unrelated fictional record mentions chromium.",
+               [_link("surface_choice", ["nautical capital"], state="candidate_proposed")])
+    _save_fact(panel, "Unassociated acrylic surface recorded separately.")
+    monkeypatch.setattr(panel, "_conversation_store", forbidden)
+    panel.orchestrator.ask_ai = forbidden
+    adapter = panel._restricted_adapter()
+    q = "nautical capital for project Larkspur?"
+    def retrieve(query, **options):
+        r = client.post("/api/restricted/v1/facts/retrieve", headers=auth,
+                        json={"query": query, **options})
+        assert r.status_code == 200, r.get_json()
+        return r.get_json()
+    def lookup(query, **options):
+        r = client.post("/api/chat", headers=auth, json={
+            "message": query, "use_local_model": False, "saved_facts_only": True, **options})
+        assert r.status_code == 200, r.get_json()
+        return r.get_json()
+    def keys(result):
+        return [(row["fact_id"], row["revision"], row["statement"]) for row in result["matches"]]
+    def clarify(query):
+        result = lookup(query)
+        assert keys(result) == [] and result["clarification"] == "specify_project"
+        assert "Specify a project" in result["reply"] and old not in result["reply"]
+    before = path.read_bytes()
+    # Legacy retrieval is lexical, while the existing model context recognizes tags.
+    assert keys(retrieve(q)) == []
+    assert keys(lookup(q, saved_facts_only=False)) == []
+    bundle = build_context_from_adapter(adapter, q, auth)
+    assert [r["source_id"] for r in bundle["evidence"]] == [first]
+    assert bundle["evidence"][0]["recall_reasons"][0]["matched_alias"] == "nautical capital"
+    lexical = retrieve("acrylic surface")
+    assert first in {r["fact_id"] for r in lexical["matches"]}
+    assert all("recall_reason" not in r for r in lexical["matches"])
+    assert keys(lookup("acrylic surface")) == keys(lexical)
+    # BASELINE RED: explicit button must reuse the approved association.
+    found = lookup(q)
+    assert keys(found) == [(first, 1, old)]
+    assert found["matches"][0]["score"] == 0
+    assert found["matches"][0]["matched_tokens"] == []
+    assert found["matches"][0]["recall_reason"] == "approved_association"
+    assert retrieve(q, approved_associations=True)["matches"] == found["matches"]
+    assert keys(retrieve(q, approved_associations="true")) == []
+    assert [x["fact_id"] for x in lookup("nautical capital for project moonbeam court")["matches"]] == [other]
+    assert [x["fact_id"] for x in lookup("acrylic surface project larkspur")["matches"]] == [first]
+    assert [x["fact_id"] for x in lookup("owner approved acrylic surface project moonbeam_court")["matches"]] == [other]
+    for question in ["nautical capital", "nautical capital for project unknown",
+                     "nautical capital for project larkspur and moonbeam court",
+                     "nautical capital for project larkspur, unknown",
+                     "nautical capital for project moonbeam__court",
+                     "nautical capital for project larkspur extra",
+                     "nautical capital for project"]:
+        clarify(question)
+    for question in ["nautical capitalist", "nautical capitals", "capital nautical", "ultraviolet mandolin"]:
+        assert keys(lookup(question)) == []
+    assert keys(lookup("What is the choice of sealant for project larkspur?")) == [(first, 1, old)]
+    assert keys(lookup("surface choice for project larkspur")) == [(first, 1, old)]
+    assert client.post("/api/chat", json={"message": q, "saved_facts_only": True}).status_code == 401
+    assert client.post("/api/restricted/v1/facts/retrieve", json={"query": q, "approved_associations": True}).status_code == 401
+    assert path.read_bytes() == before
+
+    # Changed statement without re-approval revokes its historical tags.
+    correction = f"/api/restricted/v1/facts/{first}/corrections"
+    new = "Owner approved polyurethane for the surface."
+    r = client.post(correction, headers=auth, json={
+        "statement": new, "expected_revision": 1, "expected_statement": old})
+    assert r.status_code == 200
+    assert keys(lookup("sealant choice")) == []
+    assert lookup(q)["clarification"] == "specify_project"
+    r = client.post(correction, headers=auth, json={
+        "statement": new, "expected_revision": 2, "expected_statement": new, FACT_FIELD: [tag]})
+    assert r.status_code == 200
+    corrected = path.read_bytes()
+    restored = _panel(_memory(path), config=config)
+    client, auth = restored.app.test_client(), _auth(restored)
+    monkeypatch.setattr(restored, "_conversation_store", forbidden)
+    assert keys(lookup(q)) == [(first, 3, new)]
+    assert keys(lookup("sealant choice")) == [(first, 3, new)]
+    history = client.get(f"/api/restricted/v1/facts/{first}/history", headers=auth).get_json()
+    assert [(r["revision"], r["current"]) for r in history["revisions"]] == [(1, False), (2, False), (3, True)]
+    assert path.read_bytes() == corrected
+
+    # Fixture-only disk modifications: re-open each synthetic invalid link.
+    # Revalidation must reject actor, digest and revision mismatches, not revive history.
+    for field, value in [("approving_actor", "wrong-actor"), ("source_sha256", "0"*64), ("revision", 1)]:
+        entries = json.loads(corrected)
+        row = next(r for r in entries if r["metadata"].get("fact_id") == first
+                   and r["metadata"].get("revision") == 3)
+        row["metadata"][FACT_FIELD][0][field] = value
+        p = tmp_path / f"invalid-{field}.json"
+        p.write_text(json.dumps(entries), encoding="utf-8")
+        restored = _panel(_memory(p), config=config)
+        client, auth = restored.app.test_client(), _auth(restored)
+        invalid_bytes = p.read_bytes()
+        assert keys(lookup("sealant choice")) == []
+        assert lookup(q)["clarification"] == "specify_project"
+        assert p.read_bytes() == invalid_bytes

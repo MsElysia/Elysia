@@ -568,7 +568,7 @@ CONTROL_PANEL_TEMPLATE = """
                 <label for="document-query">Search saved memory</label>
                 <input id="document-query" maxlength="800" placeholder="Search imported document chunks">
                 <button onclick="searchImportedDocuments()">Search</button>
-                <pre id="document-search-results" style="white-space: pre-wrap;"></pre>
+                <pre id="document-search-results" style="white-space: pre-wrap; overflow-wrap: anywhere;"></pre>
                 <h3 style="margin-top: 12px;">Saved sources</h3>
                 <pre id="document-library" style="white-space: pre-wrap;"></pre>
             </div>
@@ -583,10 +583,11 @@ CONTROL_PANEL_TEMPLATE = """
                     <label for="api-chat-message">Message</label>
                     <p id="chat-document-drop-hint" style="font-size: 12px; color: var(--text-secondary);">Drop files here or choose Add to Memory to review and explicitly save to shared memory. Files are not chat attachments.</p>
                     <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                        <input type="text" id="api-chat-message" placeholder="Type a message…" style="flex: 1; min-width: 200px;" aria-label="Message box">
+                        <input type="text" id="api-chat-message" oninput="invalidateChatDocumentLookup()" placeholder="Type a message…" style="flex: 1; min-width: 200px;" aria-label="Message box">
                         <button type="button" onclick="sendHomeChat()" aria-label="Send message">Send</button>
                         {% if contained_dashboard and restricted_identity and restricted_token %}
                         <button type="button" id="saved-facts-lookup" onclick="lookupSavedFacts()">Look up saved facts (no model)</button>
+                        <button type="button" id="chat-saved-documents-lookup" onclick="searchSavedDocumentsFromChat()">Search saved documents (no model)</button>
                         {% endif %}
                         <button type="button" onclick="openDocumentIntakeFromChat()" aria-describedby="chat-document-drop-hint" title="Save files into durable memory (separate from chat)">Add to Memory</button>
                     </div>
@@ -759,6 +760,7 @@ CONTROL_PANEL_TEMPLATE = """
                     <div id="chat-answer-fact-sources" hidden style="margin-top: 8px;"></div>
                     {% endif %}
                     {% if contained_dashboard and restricted_identity and restricted_token %}
+                    <pre id="chat-saved-document-results" role="status" aria-live="polite" hidden style="white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; background: var(--bg-dark); padding: 10px; border-radius: 8px; margin-top: 8px;"></pre>
                     <details id="inclusion-check" oninput="clearLocalTotal()" onchange="clearLocalTotal()">
                         <summary>Check a total on this device</summary>
                         <p>Both quantities must use the same units. The item occurs zero or one times in the total. Enter USD per unit. This is an advisory subtotal, not factual verification or approval.</p>
@@ -1380,7 +1382,7 @@ CONTROL_PANEL_TEMPLATE = """
                     document.querySelectorAll('label').forEach(function(label) {
                         if (label.textContent.indexOf('Chat with AI') === 0) label.textContent = 'Chat with durable memory:';
                     });
-                    if (chatInput) chatInput.placeholder = 'Ask using words from a saved fact, or ask the local model';
+                    if (chatInput) chatInput.placeholder = 'Ask the local model or enter terms to search saved facts or documents';
                     var localControls = document.getElementById('local-model-chat-controls');
                     if (localControls) localControls.style.display = 'block';
                     window.setDocumentReviewConversation(null);
@@ -2304,7 +2306,7 @@ CONTROL_PANEL_TEMPLATE = """
                     status.textContent = 'Model status response is invalid. Refresh to retry.';
                     return;
                 }
-                if (!data.configured) status.textContent = 'No local model configured. Saved facts remain available.';
+                if (!data.configured) status.textContent = 'No local model configured. Saved facts and imported document search remain available.';
                 else if (!data.connected) status.textContent = 'Local model configured; Ollama disconnected. Refresh when available.';
                 else if (!data.available) status.textContent = 'Local model configured; selected model is not installed. Refresh when available.';
                 else status.textContent = 'Local model ready at last check. Send uses the local model; no cloud fallback.';
@@ -2430,6 +2432,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.setDocumentReviewConversation = function(id, navigating) {
             if (navigating || window._activeConversationId !== id) {
+                if (window.invalidateChatDocumentLookup) window.invalidateChatDocumentLookup();
                 if (window.clearChatFactSources) {
                     window.clearChatFactSources('chat-history-fact-sources');
                     window.clearChatFactSources('chat-answer-fact-sources');
@@ -2469,6 +2472,7 @@ CONTROL_PANEL_TEMPLATE = """
             documentConversationSelect.addEventListener('change', function() {
                 if (window.closeChatFactInspection) window.closeChatFactInspection();
                 window._savedFactsSelectionGeneration = (window._savedFactsSelectionGeneration || 0) + 1;
+                if (window.invalidateChatDocumentLookup) window.invalidateChatDocumentLookup();
                 if (window._chatAnswerFactReviewKind === 'retrieved' && window.clearChatFactSources)
                     window.clearChatFactSources('chat-answer-fact-sources');
                 window.invalidateDocumentAssociationReviews();
@@ -2765,19 +2769,152 @@ CONTROL_PANEL_TEMPLATE = """
             return window.previewSelectedDocuments(files);
         };
         window.searchImportedDocuments = function() {
-            var result = document.getElementById('document-search-results');
-            fetch('/api/documents/search', {method: 'POST', headers: Object.assign({'Content-Type': 'application/json'}, restrictedHeaders()),
-                body: JSON.stringify({query: document.getElementById('document-query').value})})
-                .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-                .then(function(data) { var matches = (data.matches || []).map(function(m) {
-                    return m.filename + ' · page/location ' + m.page + ' · ' + m.chunk_id + '\\n' + m.text;
-                }).join('\\n\\n');
-                    result.textContent = data.complete === false
-                        ? (data.warning || 'Document search incomplete.') + (matches ? '\\n\\n' + matches : '')
-                        : matches || 'No matching document evidence.';
-                })
-                .catch(function(err) { result.textContent = 'Search failed: ' + err; });
+            const result = document.getElementById('document-search-results');
+            const input = document.getElementById('document-query');
+            if (!result || !input) return;
+            const generation = window._importedLibrarySearchGeneration = (window._importedLibrarySearchGeneration || 0) + 1;
+            const query = input.value;
+            if (!CONTAINED_DASHBOARD || !restrictedReady()) {
+                result.textContent = 'Saved document search unavailable: operator authentication required.';
+                return;
+            }
+            if (!validImportedDocumentQuery(query)) {
+                result.textContent = 'Enter a search query of 1 to 800 characters.';
+                return;
+            }
+            result.textContent = 'Searching saved documents (no model)…';
+            return requestImportedDocumentSearch(query).then(function(text) {
+                if (generation === window._importedLibrarySearchGeneration && input.value === query)
+                    result.textContent = restrictedReady() ? text : 'Saved document search unavailable: operator authentication required.';
+            });
         };
+
+        function validImportedDocumentQuery(query) {
+            return typeof query === 'string' && !!query.trim() && Array.from(query.trim()).length <= 800;
+        }
+
+        function formatImportedDocumentSearch(data) {
+            // The existing authenticated route verifies originals and receipt
+            // integrity. Admit only its bounded document-v1 result shape here.
+            // Reject the whole response on ambiguity, not merely the bad row.
+            if (!data || data.success !== true || data.error || typeof data.complete !== 'boolean' ||
+                !Array.isArray(data.matches) || data.matches.length > 6 ||
+                (data.complete && Object.hasOwn(data, 'warning'))) return null;
+            const newline = String.fromCharCode(10);
+            const chunks = new Set();
+            const lines = [];
+            for (const row of data.matches) {
+                if (!row || typeof row.source_id !== 'string' || row.source_id.length !== 68 ||
+                    !/^doc_[a-f0-9]{64}$/.test(row.source_id) ||
+                    !Number.isSafeInteger(row.chunk_number) || row.chunk_number < 0 || row.chunk_number >= 20000 ||
+                    row.processing_version !== 'document-v1' ||
+                    row.chunk_id !== row.source_id + ':document-v1:' + row.chunk_number ||
+                    chunks.has(row.chunk_id) || row.trust !== 'untrusted_document' ||
+                    typeof row.content_sha256 !== 'string' || row.content_sha256.length !== 64 ||
+                    !/^[a-f0-9]{64}$/.test(row.content_sha256) ||
+                    !Number.isSafeInteger(row.page) || row.page < 1 ||
+                    typeof row.filename !== 'string' || !row.filename.trim() || Array.from(row.filename).length > 180 ||
+                    row.filename.includes('/') || row.filename.includes(String.fromCharCode(92)) || row.filename.includes(':') ||
+                    Array.from(row.filename).some(c => c.codePointAt(0) < 32 || c.codePointAt(0) === 127) ||
+                    !['.txt', '.md', '.csv', '.pdf', '.docx'].some(ext => row.filename.length > ext.length && row.filename.toLowerCase().endsWith(ext)) ||
+                    typeof row.text !== 'string' || !row.text.trim() || row.text.length > 2400 ||
+                    Array.from(row.text).length > 1200 ||
+                    !Number.isSafeInteger(row.start) || row.start < 0 || !Number.isSafeInteger(row.end) ||
+                    row.end - row.start !== Array.from(row.text).length) return null;
+                chunks.add(row.chunk_id);
+                lines.push([row.filename + ' · page/location ' + row.page, 'Source: ' + row.source_id,
+                    'Chunk: ' + row.chunk_id, 'Passage:', row.text].join(newline));
+            }
+            const heading = 'Saved documents (no model): retrieved untrusted document excerpts, not a generated answer, independent verification of claims, or authorization.';
+            const incomplete = 'Document search incomplete: verification work limit reached. Narrow the query and retry; additional matching evidence may exist.';
+            const notice = data.complete ? (lines.length ? '' : 'No verified document matches for this query.') :
+                incomplete + (lines.length ? '' : ' No verified partial matches were returned; absence is not established.');
+            return [heading, notice, ...lines].filter(Boolean).join(newline + newline);
+        }
+
+        async function requestImportedDocumentSearch(query) {
+            try {
+                const response = await fetch('/api/documents/search', {
+                    method: 'POST',
+                    headers: restrictedHeaders(),
+                    body: JSON.stringify({query: query})
+                });
+                if (response.status === 401 || response.status === 403)
+                    return 'Saved document search unavailable: operator authentication denied.';
+                if (!response.ok || response.status !== 200)
+                    return 'Saved document search unavailable: request failed.';
+                let data;
+                try { data = await response.json(); } catch (_) { data = null; }
+                return formatImportedDocumentSearch(data) ||
+                    'Saved document search unavailable: invalid or ambiguous response. No excerpts shown.';
+            } catch (_) {
+                return 'Saved document search unavailable: connection failed.';
+            }
+        }
+
+        window.invalidateChatDocumentLookup = function() {
+            window._chatDocumentLookupGeneration = (window._chatDocumentLookupGeneration || 0) + 1;
+            const result = document.getElementById('chat-saved-document-results');
+            if (result) {
+                result.textContent = '';
+                result.hidden = true;
+            }
+        };
+
+        window.searchSavedDocumentsFromChat = async function() {
+            if (!CONTAINED_DASHBOARD || window._chatPending || window._chatNavigationPending) return;
+            const input = document.getElementById('api-chat-message');
+            const result = document.getElementById('chat-saved-document-results');
+            if (!input || !result) return;
+            window.invalidateChatDocumentLookup();
+            const generation = window._chatDocumentLookupGeneration;
+            const query = input.value;
+            const choice = document.getElementById('conversation-select');
+            const conversation = window._activeConversationId || '';
+            const epoch = window._coordinationEpoch;
+            const selectionGeneration = window._savedFactsSelectionGeneration;
+            function report(text) {
+                result.hidden = false;
+                result.textContent = text;
+            }
+            if (!restrictedReady()) {
+                report('Saved document search unavailable: operator authentication required.');
+                return;
+            }
+            if (!validImportedDocumentQuery(query)) {
+                report('Enter a search query of 1 to 800 characters.');
+                return;
+            }
+            if (choice && choice.value !== conversation) {
+                report('Saved document search unavailable: resume the selected conversation or return to the active selection.');
+                return;
+            }
+            function current() {
+                return generation === window._chatDocumentLookupGeneration &&
+                    selectionGeneration === window._savedFactsSelectionGeneration &&
+                    epoch === window._coordinationEpoch && conversation === (window._activeConversationId || '') &&
+                    (!choice || choice.value === conversation) && input.value === query && restrictedReady();
+            }
+            // Use the existing shared Chat busy gate and per-action grant
+            // revocation; keep prior answer/history/receipt and composer intact.
+            window._chatPending = true;
+            try {
+                const mode = document.getElementById('local-coordination-mode');
+                if (mode) mode.value = '';
+                if (window.renderLocalReviewAvailability) window.renderLocalReviewAvailability();
+                window.clearChatToolGrants();
+                report('Searching saved documents (no model)…');
+                const text = await requestImportedDocumentSearch(query);
+                if (current()) report(text);
+                else if (generation === window._chatDocumentLookupGeneration && epoch === window._coordinationEpoch)
+                    window.invalidateChatDocumentLookup();
+            } catch (_) {
+                if (current()) report('Saved document search unavailable: request failed.');
+            } finally {
+                if (epoch === window._coordinationEpoch) window._chatPending = false;
+            }
+        };
+
         window.loadChatHistory = function(id) {
             var view = document.getElementById('chat-history');
             var epoch = window._coordinationEpoch;
@@ -4955,6 +5092,7 @@ CONTROL_PANEL_TEMPLATE = """
 
         window.lookupSavedFacts = async function() {
             if (!CONTAINED_DASHBOARD || window._chatPending || window._chatNavigationPending) return;
+            if (window.invalidateChatDocumentLookup) window.invalidateChatDocumentLookup();
             const epoch = window._coordinationEpoch;
             const choice = document.getElementById('conversation-select');
             const conversation = window._activeConversationId || '';
@@ -5080,6 +5218,7 @@ CONTROL_PANEL_TEMPLATE = """
         window.sendLocalModelChat = function() {
             const toolsOpen = window.chatToolsOpen();
             if (window._chatPending || window._chatNavigationPending) return;
+            if (window.invalidateChatDocumentLookup) window.invalidateChatDocumentLookup();
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             if (window.closeChatFactInspection) window.closeChatFactInspection();
@@ -5197,6 +5336,7 @@ CONTROL_PANEL_TEMPLATE = """
         window.runLocalDocumentsSearch = function() {
             const toolsOpen = window.chatToolsOpen();
             if (window._chatPending || window._chatNavigationPending) return;
+            if (window.invalidateChatDocumentLookup) window.invalidateChatDocumentLookup();
             const epoch = window._coordinationEpoch;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');

@@ -18,7 +18,7 @@ function dashboard() {
         return fields.get(id);
     }
     const document = {getElementById: field, createElement: () => ({})};
-    const window = {_activeConversationId: 'A', _taskStateLoadGeneration: 1,
+    const window = {_activeConversationId: 'A', _taskStateLoadGeneration: 1, _localReviewAvailable: true,
         invalidateDocumentAssociationReviews() {}, _discardPlan() {},
         loadTaskStatePanel() { ++this._taskStateLoadGeneration; }};
     const CONTAINED_DASHBOARD = true;

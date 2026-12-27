@@ -243,7 +243,7 @@ const elements = {
  'documents-search-folder':{value:'private-path'}
 };
 const requests = [];
-const window = {_activeConversationId:'one', invalidateDocumentAssociationReviews(){}};
+const window = {_activeConversationId:'one', _localReviewAvailable:true, invalidateDocumentAssociationReviews(){}};
 let respond;
 vm.runInNewContext(require('node:fs').readFileSync(0, 'utf8'), {
  window, document:{getElementById:id=>elements[id]}, restrictedReady:()=>true,

@@ -924,3 +924,314 @@ def test_saved_fact_lookup_normal_route_without_model(tmp_path, monkeypatch):
     stale = client.post("/api/chat", json=lookup, headers=headers)
     assert stale.status_code == 400 and stale.get_json()["provider"] == "none"
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("contained", [True, False])
+def test_single_send_rendered_composer(tmp_path, contained):
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": contained})
+    html = panel.app.test_client().get("/").get_data(as_text=True)
+    assert html.count('onclick="sendHomeChat()"') == 1
+    assert 'onclick="sendLocalModelChat()"' not in html, "BASELINE_RED: duplicate model Send"
+    assert ('id="refresh-local-model-status"' in html) == contained
+    assert ('id="home-model-status"' in html) == contained
+    assert ('id="saved-facts-lookup"' in html) == contained
+    assert 'onclick="openDocumentIntakeFromChat()"' in html
+
+
+@pytest.mark.parametrize("contained", [True, False])
+def test_single_send_status_recovery_round_trip(tmp_path, monkeypatch, contained):
+    """Use rendered JS and actual Flask status bodies; no provider/network calls."""
+    from project_guardian.local_memory_chat import LOCAL_MODEL_ENV, LocalOllama, ChatBoundaryError
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required for rendered JavaScript")
+    monkeypatch.setenv(LOCAL_MODEL_ENV, "fixture-local:1")
+    monkeypatch.setenv("ELYSIA_LOCAL_REVIEW_MODEL", "fixture-review:1")
+    installed = None
+    probes = 0
+
+    def catalog(self):
+        nonlocal probes
+        probes += 1
+        if installed is None:
+            raise ChatBoundaryError("synthetic-private-diagnostic")
+        return installed
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("readiness and saved facts must not generate or contact Ollama")
+
+    monkeypatch.setattr(LocalOllama, "installed_models", catalog)
+    monkeypatch.setattr(LocalOllama, "generate", forbidden)
+    monkeypatch.setattr(LocalOllama, "_request", forbidden)
+    path = tmp_path / "memory.json"
+    panel = _panel(_memory(path), config={"contained_startup": contained, "memory_filepath": str(path)})
+    client = panel.app.test_client()
+    html = client.get("/").get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    token = panel._dashboard_operator_token()
+    if token:
+        script = script.replace(token, "synthetic-token-only")
+    responses = {}
+
+    def capture(name, response):
+        responses[name] = {"status": response.status_code, "body": response.get_json()}
+
+    if contained:
+        auth = _auth(panel)
+        capture("offline", client.get("/api/local-model/status", headers=auth))
+        installed = ["fixture-local:1", "fixture-review:1"]
+        capture("ready", client.get("/api/local-model/status", headers=auth))
+        installed = ["fixture-local:1"]
+        capture("primaryOnly", client.get("/api/local-model/status", headers=auth))
+        installed = ["fixture-review:1"]
+        capture("missing", client.get("/api/local-model/status", headers=auth))
+        monkeypatch.delenv(LOCAL_MODEL_ENV, raising=False)
+        capture("unconfigured", client.get("/api/local-model/status", headers=auth))
+        capture("denied", client.get("/api/local-model/status", headers={**auth, "X-Elysia-Token": "invalid"}))
+        capture("minimal", client.get("/api/local-model/status"))
+        assert probes == 4
+        assert responses["offline"]["body"]["error"] == "synthetic-private-diagnostic"
+        assert responses["ready"]["body"]["review_model"] == "fixture-review:1"
+        assert responses["denied"]["status"] in (401, 403)
+        assert client.post("/api/restricted/v1/facts", headers=auth, json={"statement": ORIGINAL}).status_code == 201
+        capture("facts", client.post("/api/chat", headers=auth, json={
+            "message": OTHER_WORDING, "use_local_model": False, "saved_facts_only": True,
+        }))
+        assert responses["facts"]["status"] == 200
+        assert ORIGINAL in responses["facts"]["body"]["reply"]
+        capture("noModelChat", client.post("/api/chat", headers=auth, json={
+            "message": OTHER_WORDING, "use_local_model": True,
+        }))
+        assert responses["noModelChat"]["status"] == 503
+        assert probes == 4
+    fixture = json.dumps({"script": script, "contained": contained, "responses": responses,
+                          "question": OTHER_WORDING})
+    harness = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fixture = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const listeners = {}, calls = [];
+const el = (value = '') => ({value, textContent: '', style: {}, addEventListener(name, fn) {
+    listeners[name] = fn;
+}});
+const message = el(), result = el(), history = el(), choice = el(), mode = el();
+const status = el(), refresh = el(), review = el(), detail = el();
+const calculator = {checked: false}, documents = {checked: false};
+const disclosure = {open: true};
+const elements = {'api-chat-message': message, 'api-chat-result': result, 'chat-history': history,
+    'conversation-select': choice, 'local-coordination-mode': mode,
+    'local-coordination': review, 'local-coordination-detail': detail,
+    'allow-labor-calculator': calculator, 'allow-documents-search': documents,
+    'documents-search-folder': el('fixture-folder'), 'chat-optional-tools': disclosure,
+    'learning-status': {style: {}}, 'local-model-chat-controls': el()};
+if (fixture.contained) {
+    elements['home-model-status'] = status;
+    elements['refresh-local-model-status'] = refresh;
+}
+const document = {body: {setAttribute() {}}, getElementById: id => elements[id] || null,
+    querySelectorAll: () => [], addEventListener: (name, fn) => {listeners[name] = fn;}};
+const window = {location: {href: 'http://localhost/'}};
+const context = {window, document, localStorage: {getItem: () => null},
+    setTimeout() {}, setInterval() {}, console: {log() {}, error() {}},
+    fetch(url, options = {}) {
+        assert.ok(['/api/local-model/status','/api/chat'].includes(url), 'unexpected request: ' + url);
+        return new Promise((resolve, reject) => calls.push({url, options, reject,
+            reply: (status, body) => resolve({ok: status >= 200 && status < 300, status, json: async () => body}),
+            malformed: () => resolve({ok: true, status: 200, json: async () => {throw Error('synthetic-private-diagnostic');}})
+        }));
+    }};
+vm.runInNewContext(fixture.script, context);
+window.refreshDocumentLibrary = () => {};
+window.refreshConversations = () => {};
+listeners.DOMContentLoaded();
+const tick = () => new Promise(setImmediate);
+function enter() {
+    let handled = false;
+    listeners.keydown({key: 'Enter', preventDefault() {handled = true;}});
+    assert.equal(handled, true);
+}
+function take(url) {
+    const c = calls.shift();
+    assert.equal(c?.url, url);
+    if (url === '/api/local-model/status') {
+        assert.equal(c.options.method, 'GET');
+        assert.equal(c.options.cache, 'no-store');
+        assert.equal(c.options.headers['X-Elysia-Identity'], 'dashboard-operator');
+        assert.equal(c.options.headers['X-Elysia-Token'], 'synthetic-token-only');
+        assert.equal(c.options.body, undefined);
+    } else assert.equal(c.options.method, 'POST');
+    return c;
+}
+function respond(c, name) {
+    const res = fixture.responses[name];
+    c.reply(res.status, res.body);
+}
+function startCheck() {
+    window.refreshLocalModelStatus();
+    assert.match(status.textContent, /Checking/);
+    assert.equal(refresh.disabled, true);
+    assert.notEqual(window._localReviewAvailable, true);
+    window.refreshLocalModelStatus();
+    assert.equal(calls.length, 1, 'overlapping status probe');
+    return take('/api/local-model/status');
+}
+async function checked(c, name, expected) {
+    respond(c, name);
+    await tick();
+    assert.match(status.textContent, expected);
+    assert.equal(refresh.disabled, false);
+    assert.doesNotMatch(status.textContent + detail.textContent, /synthetic-private-diagnostic|fixture-local:1|fixture-review:1/);
+    assert.equal(calls.length, 0, 'status unexpectedly sent another request');
+}
+(async () => {
+    message.value = fixture.question;
+    if (!fixture.contained) {
+        assert.equal(calls.length, 0);
+        window.refreshLocalModelStatus();
+        assert.equal(calls.length, 0);
+        window.sendHomeChat();
+        enter();
+        assert.equal(calls.length, 1, 'normal double send while busy');
+        const ordinary = take('/api/chat');
+        assert.deepEqual(JSON.parse(ordinary.options.body), {message: fixture.question});
+        assert.equal(ordinary.options.headers['X-Elysia-Token'], undefined);
+        ordinary.reply(200, {success: true, reply: 'normal'});
+        await tick();
+        enter();
+        take('/api/chat').reply(200, {success: true, reply: 'normal again'});
+        await tick();
+        assert.equal(result.textContent, 'normal again');
+        assert.equal(calls.length, 0);
+        return;
+    }
+    assert.equal(calls.length, 1, 'initial contained status check');
+    const initial = take('/api/local-model/status');
+    window.setDocumentReviewConversation('fixture-A');
+    choice.value = 'fixture-A';
+    history.textContent = 'existing conversation history';
+    result.textContent = 'existing receipt';
+    calculator.checked = documents.checked = true;
+    const unchanged = () => {
+        assert.equal(message.value, fixture.question);
+        assert.equal(choice.value, 'fixture-A');
+        assert.equal(window._activeConversationId, 'fixture-A');
+        assert.equal(history.textContent, 'existing conversation history');
+    };
+    await checked(initial, 'offline', /disconnected/);
+    unchanged();
+    assert.equal(result.textContent, 'existing receipt');
+    assert.equal(calculator.checked && documents.checked, true);
+    assert.equal(review.hidden, true);
+
+    const delayed = startCheck();
+    await tick();
+    unchanged();
+    assert.equal(result.textContent, 'existing receipt');
+    assert.equal(calculator.checked && documents.checked, true);
+    window.refreshLocalModelStatus();
+    assert.equal(calls.length, 0, 'delayed response must not overlap');
+    await checked(delayed, 'ready', /ready at last check/);
+    assert.equal(review.hidden, false);
+    assert.equal(window._localReviewAvailable, true);
+    mode.value = 'facts';
+    const pending = startCheck();
+    assert.equal(review.hidden, false);
+    assert.equal(mode.value, 'facts');
+    assert.match(detail.textContent, /Selected review is unavailable/);
+    window.sendHomeChat();
+    enter();
+    assert.equal(calls.length, 0, 'selected review must not become ordinary');
+    assert.equal(calculator.checked && documents.checked, true);
+    await checked(pending, 'primaryOnly', /ready at last check/);
+    assert.equal(window._localReviewAvailable, false);
+    assert.equal(mode.value, 'facts');
+    window.sendHomeChat();
+    assert.equal(calls.length, 0);
+    await checked(startCheck(), 'missing', /not installed/);
+    assert.equal(mode.value, 'facts');
+    await checked(startCheck(), 'denied', /authentication denied/);
+    assert.equal(mode.value, 'facts');
+    await checked(startCheck(), 'minimal', /response is invalid/);
+    const invalid = startCheck();
+    invalid.malformed();
+    await tick();
+    assert.match(status.textContent, /response is invalid/);
+    const failed = startCheck();
+    failed.reject(Error('synthetic-private-diagnostic'));
+    await tick();
+    assert.match(status.textContent, /connection unavailable/);
+    assert.doesNotMatch(status.textContent, /synthetic-private-diagnostic/);
+    context.RESTRICTED_TOKEN = '';
+    await window.refreshLocalModelStatus();
+    assert.match(status.textContent, /authentication required/);
+    assert.equal(refresh.disabled, false);
+    assert.equal(calls.length, 0);
+    context.RESTRICTED_TOKEN = 'synthetic-token-only';
+    await checked(startCheck(), 'ready', /ready at last check/);
+    assert.equal(mode.value, 'facts');
+    unchanged();
+    assert.equal(calculator.checked && documents.checked, true);
+
+    window.sendHomeChat();
+    assert.equal(calls.length, 0, 'review and grants conflict');
+    calculator.checked = documents.checked = false;
+    window.sendHomeChat();
+    enter();
+    assert.equal(calls.length, 1);
+    const selected = take('/api/chat');
+    assert.equal(JSON.parse(selected.options.body).coordination, 'facts');
+    assert.equal(mode.value, '');
+    const duringChat = startCheck();
+    assert.equal(window._chatPending, true);
+    assert.match(result.textContent, /Waiting for the local models/);
+    await checked(duringChat, 'unconfigured', /No local model configured/);
+    assert.equal(window._chatPending, true);
+    assert.match(result.textContent, /Waiting for the local models/);
+    selected.reply(200, {success: true, reply: 'review receipt'});
+    await tick();
+    assert.equal(result.textContent, 'review receipt');
+    unchanged();
+
+    // The operator may explicitly switch back to Ordinary chat after loss of
+    // a review peer; a status refresh itself must not make that choice.
+    await checked(startCheck(), 'ready', /ready at last check/);
+    mode.value = 'draft';
+    await checked(startCheck(), 'unconfigured', /No local model configured/);
+    assert.equal(mode.value, 'draft');
+    assert.equal(review.hidden, false);
+    mode.value = '';
+    window.renderLocalReviewAvailability();
+    assert.equal(review.hidden, true);
+    assert.equal(detail.textContent, '');
+
+    // Ordinary Send remains backend-authoritative even after a negative check.
+    calculator.checked = documents.checked = true;
+    enter();
+    window.sendHomeChat();
+    assert.equal(calls.length, 1);
+    const ordinary = take('/api/chat');
+    assert.deepEqual(JSON.parse(ordinary.options.body), {
+        message: fixture.question, use_local_model: true, allow_calculator: true,
+        allow_documents_search: true, documents_folder: 'fixture-folder', conversation_id: 'fixture-A'
+    });
+    assert.equal(calculator.checked || documents.checked, false);
+    respond(ordinary, 'noModelChat');
+    await tick();
+    assert.equal(calls.length, 0);
+    assert.equal(window._chatPending, false);
+    const facts = window.lookupSavedFacts();
+    const lookup = take('/api/chat');
+    assert.deepEqual(JSON.parse(lookup.options.body), {
+        message: fixture.question, use_local_model: false, saved_facts_only: true
+    });
+    respond(lookup, 'facts');
+    await facts;
+    assert.match(result.textContent, /Saved facts \(no model\):[\s\S]*Lumenport/);
+    unchanged();
+    assert.equal(calls.length, 0);
+})().catch(error => {process.stderr.write(String(error.stack)); process.exitCode = 1;});
+"""
+    result = subprocess.run([node, "-e", harness], input=fixture, capture_output=True,
+                            text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stderr

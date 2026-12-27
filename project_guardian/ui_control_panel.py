@@ -575,23 +575,28 @@ CONTROL_PANEL_TEMPLATE = """
         </div>
         <!-- Dashboard Tab -->
         <div id="chat" class="tab-content active"><div class="card"><h2>Chat</h2>
-                <p id="home-model-status" style="font-size: 13px; color: var(--text-secondary); margin-bottom: 8px;">Checking model / backend availability…</p>
                 <div id="chat-history" role="log" aria-live="polite" style="min-height: 240px; max-height: 480px; overflow: auto; white-space: pre-wrap; background: var(--bg-dark); padding: 12px; border-radius: 8px; margin-bottom: 12px;">Conversation history will appear here.</div>
                 <div id="chat-document-drop-zone" class="input-group" style="margin-bottom: 12px; border: 1px dashed var(--border); border-radius: 8px; padding: 8px;" role="group" aria-label="Chat message and document intake">
                     <label for="api-chat-message">Message</label>
                     <p id="chat-document-drop-hint" style="font-size: 12px; color: var(--text-secondary);">Drop files here or choose Add to Memory to review and explicitly save to shared memory. Files are not chat attachments.</p>
                     <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                         <input type="text" id="api-chat-message" placeholder="Type a message…" style="flex: 1; min-width: 200px;" aria-label="Message box">
-                        <button onclick="sendHomeChat()" aria-label="Send message">Send</button>
+                        <button type="button" onclick="sendHomeChat()" aria-label="Send message">Send</button>
                         {% if contained_dashboard and restricted_identity and restricted_token %}
                         <button type="button" id="saved-facts-lookup" onclick="lookupSavedFacts()">Look up saved facts (no model)</button>
                         {% endif %}
                         <button type="button" onclick="openDocumentIntakeFromChat()" aria-describedby="chat-document-drop-hint" title="Save files into durable memory (separate from chat)">Add to Memory</button>
                     </div>
+                    {% if contained_dashboard %}
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
+                        <p id="home-model-status" role="status" aria-live="polite" style="font-size: 13px; color: var(--text-secondary); margin: 0;">Local model status not checked.</p>
+                        <button type="button" id="refresh-local-model-status" onclick="refreshLocalModelStatus()">Refresh model status</button>
+                    </div>
+                    {% endif %}
                     <div id="local-model-chat-controls" style="display: none; margin-top: 8px;">
                         <div id="local-coordination" hidden style="margin-bottom: 10px;">
                             <label for="local-coordination-mode">For this message</label>
-                            <select id="local-coordination-mode">
+                            <select id="local-coordination-mode" onchange="renderLocalReviewAvailability()">
                                 <option value="">Ordinary chat</option>
                                 <option value="facts">Cross-check saved facts</option>
                                 <option value="draft">Write and review a draft</option>
@@ -745,8 +750,6 @@ CONTROL_PANEL_TEMPLATE = """
                             </div>
                             <pre id="conversation-checkpoint-view" style="font-size: 11px; max-height: 120px; overflow: auto; margin-top: 6px; white-space: pre-wrap; background: var(--bg-dark); padding: 8px; border-radius: 6px;"></pre>
                         </div>
-                        <button type="button" onclick="sendLocalModelChat()" style="margin-top: 8px;">Ask local model</button>
-                        <p id="local-model-chat-hint" style="font-size: 12px; color: var(--text-secondary); margin-top: 6px;"></p>
                     </div>
                     <div role="status" id="api-chat-result" style="margin-top: 8px; padding: 10px; background: var(--bg-dark); border-radius: 8px; font-size: 13px; min-height: 40px; white-space: pre-wrap;"></div>
                     {% if contained_dashboard and restricted_identity and restricted_token %}
@@ -1369,42 +1372,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (localControls) localControls.style.display = 'block';
                     window.setDocumentReviewConversation(null);
                     if (typeof window.refreshConversations === 'function') window.refreshConversations();
-                    dashboardTelemetryFetch('/api/local-model/status')
-                        .then(function(r) {
-                            if (!r.ok) throw new Error('Model status unavailable (HTTP ' + r.status + ')');
-                            return r.json();
-                        })
-                        .then(function(data) {
-                            var home = document.getElementById('home-model-status');
-                            if (home) {
-                                if (!data.configured) home.textContent = 'No local model is configured (ELYSIA_LOCAL_MODEL). Chat will report that clearly.';
-                                else if (!data.connected) home.textContent = 'Local model configured (' + (data.model || '?') + ') but the backend is unreachable: ' + (data.error || 'connection failed');
-                                else if (!data.available) home.textContent = 'Local model configured (' + (data.model || '?') + ') but not installed/available: ' + (data.error || 'unavailable');
-                                else home.textContent = 'Local model ready: ' + data.model + ' via ' + (data.endpoint || 'Ollama');
-                            }
-                            var group = document.getElementById('local-coordination');
-                            var detail = document.getElementById('local-coordination-detail');
-                            if (group && detail && data.available && data.review_model) {
-                                detail.textContent = data.model + ' and ' + data.review_model +
-                                    ' use this request and saved constraints. Fact checks also share matching facts. No tools or chat history in either review mode.';
-                                group.hidden = false;
-                            }
-                            var hint = document.getElementById('local-model-chat-hint');
-                            if (!hint) return;
-                            if (data && data.available) {
-                                hint.textContent = 'Ollama connected · ' + data.model + ' · ready for a local request.';
-                            } else if (data && data.configured) {
-                                hint.textContent = (data.error || 'Selected model unavailable') + '. Start Ollama and install/select the named local model, then reload. No cloud fallback.';
-                            } else {
-                                hint.textContent = 'Local model not configured (set ELYSIA_LOCAL_MODEL). Memory retrieve still works.';
-                            }
-                        })
-                        .catch(function(err) {
-                            var home = document.getElementById('home-model-status');
-                            if (home) home.textContent = 'Model status unavailable: ' + err;
-                            var hint = document.getElementById('local-model-chat-hint');
-                            if (hint) hint.textContent = 'Model status unavailable: ' + err;
-                        });
+                    window.refreshLocalModelStatus();
                 }
                 document.querySelectorAll('label').forEach(function(label) {
                     var input = label.parentElement.querySelector('input[id], select[id], textarea[id]');
@@ -2153,10 +2121,12 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.sendApiChat = function() {
+            if (!CONTAINED_DASHBOARD && window._chatPending) return;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a message first.'; return; }
             if (CONTAINED_DASHBOARD && !restrictedReady()) { if (el) el.textContent = 'Chat unavailable: operator authentication required.'; return; }
+            if (!CONTAINED_DASHBOARD) window._chatPending = true;
             if (el) el.textContent = 'Sending...';
             fetch('/api/chat', { method: 'POST', headers: CONTAINED_DASHBOARD ? restrictedHeaders() : { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: msg }) })
                 .then(function(r) { return r.json(); })
@@ -2165,7 +2135,8 @@ CONTROL_PANEL_TEMPLATE = """
                     var failed = !data.success || data.error || /^Error:/i.test(data.reply || '');
                     addLog(failed ? ('Chat unavailable: ' + (data.error || data.reply || 'No reply')) : 'Chat reply received', failed ? 'error' : 'info');
                 })
-                .catch(function(err) { if (el) el.textContent = 'Error: ' + err; addLog('Chat error: ' + err, 'error'); });
+                .catch(function(err) { if (el) el.textContent = 'Error: ' + err; addLog('Chat error: ' + err, 'error'); })
+                .finally(function() { if (!CONTAINED_DASHBOARD) window._chatPending = false; });
         };
 
         window.refreshCapabilities = function() {
@@ -2267,6 +2238,71 @@ CONTROL_PANEL_TEMPLATE = """
                 .catch(function(err) {
                     if (panel) panel.textContent = 'Error: ' + err;
                 });
+        };
+
+        // Readiness is advisory; /api/chat remains authoritative for every send.
+        window.renderLocalReviewAvailability = function() {
+            const group = document.getElementById('local-coordination');
+            const detail = document.getElementById('local-coordination-detail');
+            const selection = document.getElementById('local-coordination-mode');
+            const available = window._localReviewAvailable === true;
+            const selected = !!(selection && selection.value);
+            if (group) group.hidden = !available && !selected;
+            if (detail) detail.textContent = available
+                ? 'Two local models use this request and saved constraints. Fact checks also share matching facts. No tools or chat history in either review mode.'
+                : selected ? 'Selected review is unavailable. Refresh model status or choose Ordinary chat.' : '';
+        };
+
+        window.refreshLocalModelStatus = async function() {
+            // Initial load and operator refresh share one authenticated, read-only check.
+            if (!CONTAINED_DASHBOARD || window._localModelStatusPending) return;
+            const status = document.getElementById('home-model-status');
+            const button = document.getElementById('refresh-local-model-status');
+            if (!status) return;
+            window._localModelStatusPending = true;
+            if (button) button.disabled = true;
+            status.textContent = 'Checking local model status…';
+            window._localReviewAvailable = false;
+            window.renderLocalReviewAvailability();
+            try {
+                if (!restrictedReady()) {
+                    status.textContent = 'Model status unavailable: operator authentication required.';
+                    return;
+                }
+                const response = await dashboardTelemetryFetch('/api/local-model/status', {method: 'GET', cache: 'no-store'});
+                if (response.status === 401 || response.status === 403) {
+                    status.textContent = 'Model status unavailable: operator authentication denied.';
+                    return;
+                }
+                if (!response.ok) {
+                    status.textContent = 'Model status check failed. Refresh to retry.';
+                    return;
+                }
+                let data;
+                try { data = await response.json(); }
+                catch (_) { status.textContent = 'Model status response is invalid. Refresh to retry.'; return; }
+                if (!data || data.ok !== true || data.contained !== true || data.cloud_fallback !== false ||
+                    typeof data.configured !== 'boolean' || typeof data.connected !== 'boolean' ||
+                    typeof data.available !== 'boolean' ||
+                    (data.configured ? typeof data.model !== 'string' || !data.model.trim() : data.model !== null) ||
+                    (data.connected && !data.configured) || (data.available && !data.connected) ||
+                    (data.review_model !== undefined && (!data.available || typeof data.review_model !== 'string' ||
+                        !data.review_model.trim() || data.review_model === data.model))) {
+                    status.textContent = 'Model status response is invalid. Refresh to retry.';
+                    return;
+                }
+                if (!data.configured) status.textContent = 'No local model configured. Saved facts remain available.';
+                else if (!data.connected) status.textContent = 'Local model configured; Ollama disconnected. Refresh when available.';
+                else if (!data.available) status.textContent = 'Local model configured; selected model is not installed. Refresh when available.';
+                else status.textContent = 'Local model ready at last check. Send uses the local model; no cloud fallback.';
+                window._localReviewAvailable = data.available && !!data.review_model;
+                window.renderLocalReviewAvailability();
+            } catch (_) {
+                status.textContent = 'Model status check failed: connection unavailable. Refresh to retry.';
+            } finally {
+                window._localModelStatusPending = false;
+                if (button) button.disabled = false;
+            }
         };
 
         window.sendHomeChat = function() {
@@ -2383,6 +2419,7 @@ CONTROL_PANEL_TEMPLATE = """
             if (navigating || window._activeConversationId !== id) {
                 var selection = document.getElementById('local-coordination-mode');
                 if (selection) selection.value = '';
+                if (window.renderLocalReviewAvailability) window.renderLocalReviewAvailability();
                 ['api-chat-result', 'chat-history'].forEach(function(key) {
                     var view = document.getElementById(key);
                     if (view) view.textContent = '';
@@ -4654,6 +4691,7 @@ CONTROL_PANEL_TEMPLATE = """
             try {
                 const selection = document.getElementById('local-coordination-mode');
                 if (selection) selection.value = '';
+                if (window.renderLocalReviewAvailability) window.renderLocalReviewAvailability();
                 const calculatorGrant = document.getElementById('allow-labor-calculator');
                 const documentsGrant = document.getElementById('allow-documents-search');
                 if (calculatorGrant) calculatorGrant.checked = false;
@@ -4738,6 +4776,11 @@ CONTROL_PANEL_TEMPLATE = """
             window._chatPending = true;
             const selection = document.getElementById('local-coordination-mode');
             const coordination = (selection && selection.value) || '';
+            if (coordination && window._localReviewAvailable !== true) {
+                window._chatPending = false;
+                if (el) el.textContent = 'Selected review is unavailable. Refresh model status or choose Ordinary chat.';
+                return;
+            }
             const epoch = window._coordinationEpoch;
             const allowCalculator = !!(toolsOpen && calculatorGrant && calculatorGrant.checked);
             const allowDocuments = !!(toolsOpen && documentsGrant && documentsGrant.checked);
@@ -4843,6 +4886,7 @@ CONTROL_PANEL_TEMPLATE = """
             documentsGrant.checked = false;
             const selection = document.getElementById('local-coordination-mode');
             if (selection) selection.value = '';
+            if (window.renderLocalReviewAvailability) window.renderLocalReviewAvailability();
             fetch('/api/local-documents/search', {
                 method: 'POST',
                 headers: restrictedHeaders(),

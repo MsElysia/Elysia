@@ -165,29 +165,31 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
+_FAILURE_CATEGORY_CLASSES = {
+    "evidence_criteria_unmet": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
+    "tool_ok_insufficient_evidence": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
+    "missing_information": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
+    "ambiguous_information": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
+    "conflicting_evidence": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
+    "invalid_arguments": FAILURE_CLASS_INVALID_INPUT,
+    "incorrect_result": FAILURE_CLASS_UNSUCCESSFUL,
+    "tool_exception": FAILURE_CLASS_UNSUCCESSFUL,
+    "recoverable_failure": FAILURE_CLASS_UNSUCCESSFUL,
+    "terminal_failure": FAILURE_CLASS_UNSUCCESSFUL,
+    "unauthorized": FAILURE_CLASS_UNAUTHORIZED,
+    "authorization_required": FAILURE_CLASS_UNAUTHORIZED,
+    "policy_denied": FAILURE_CLASS_UNAUTHORIZED,
+    "unavailable_capability": FAILURE_CLASS_UNAVAILABLE,
+    "upstream_stale": FAILURE_CLASS_ENVIRONMENT,
+    "stale_upstream": FAILURE_CLASS_ENVIRONMENT,
+}
+
+
 def normalize_failure_class(failure_category: Optional[str]) -> Optional[str]:
     if not failure_category:
         return None
     key = str(failure_category).strip().lower()
-    mapping = {
-        "evidence_criteria_unmet": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
-        "tool_ok_insufficient_evidence": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
-        "missing_information": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
-        "ambiguous_information": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
-        "conflicting_evidence": FAILURE_CLASS_INSUFFICIENT_EVIDENCE,
-        "invalid_arguments": FAILURE_CLASS_INVALID_INPUT,
-        "incorrect_result": FAILURE_CLASS_UNSUCCESSFUL,
-        "tool_exception": FAILURE_CLASS_UNSUCCESSFUL,
-        "recoverable_failure": FAILURE_CLASS_UNSUCCESSFUL,
-        "terminal_failure": FAILURE_CLASS_UNSUCCESSFUL,
-        "unauthorized": FAILURE_CLASS_UNAUTHORIZED,
-        "authorization_required": FAILURE_CLASS_UNAUTHORIZED,
-        "policy_denied": FAILURE_CLASS_UNAUTHORIZED,
-        "unavailable_capability": FAILURE_CLASS_UNAVAILABLE,
-        "upstream_stale": FAILURE_CLASS_ENVIRONMENT,
-        "stale_upstream": FAILURE_CLASS_ENVIRONMENT,
-    }
-    return mapping.get(key, FAILURE_CLASS_UNSUCCESSFUL)
+    return _FAILURE_CATEGORY_CLASSES.get(key, FAILURE_CLASS_UNSUCCESSFUL)
 
 
 def _entry_id(
@@ -223,6 +225,67 @@ def _writer_string_bounds_intact(entry: Mapping[str, Any]) -> bool:
             value = ctx.get(field)
             if isinstance(value, str) and len(value) > limit:
                 return False
+    return True
+
+
+def _ordinary_feedback_consistent(entry: Mapping[str, Any]) -> bool:
+    """Exclude explicit writer contradictions, without requiring legacy fields.
+
+    The writer permits verified failures and success with a classified category.
+    It normalizes the original category before truncating its stored text.
+    Do not impose the strict comparable/synthesis admission contract here.
+    """
+    success = entry.get("success")
+    credit = entry.get("counts_toward_reliability")
+    if ("success" in entry and type(success) is not bool
+            or "counts_toward_reliability" in entry and type(credit) is not bool):
+        return False
+    if "verification_status" in entry:
+        status = entry["verification_status"]
+        if status not in ("verified", "failed") or (success is True and status != "verified"):
+            return False
+    ctx = entry.get("strategy_context")
+    if isinstance(ctx, Mapping) and "completion_condition_met" in ctx:
+        met = ctx["completion_condition_met"]
+        if (met is not None and type(met) is not bool) or (success is True and met is False):
+            return False
+
+    possible_classes = None
+    if "failure_category" in entry:
+        category = entry["failure_category"]
+        if category is not None and not isinstance(category, str):
+            return False
+        possible_classes = {normalize_failure_class(category)}
+        if isinstance(category, str) and len(category) == 80:
+            # At the writer's character cap the original suffix is unknown.
+            # It may make a known category custom, or finish a partially
+            # visible known category after leading whitespace. A trailing
+            # whitespace-only suffix can retain the exact normalized class.
+            possible_classes.add(FAILURE_CLASS_UNSUCCESSFUL)
+            prefix = category.lstrip().lower()
+            possible_classes.update(
+                cls for name, cls in _FAILURE_CATEGORY_CLASSES.items()
+                if name.startswith(prefix)
+            )
+    if "failure_class" in entry:
+        failure_class = entry["failure_class"]
+        if failure_class is not None and (
+            not isinstance(failure_class, str)
+            or failure_class not in _FAILURE_CATEGORY_CLASSES.values()
+        ):
+            return False
+        if possible_classes is not None and failure_class not in possible_classes:
+            return False
+        possible_classes = {failure_class}
+    if "counts_toward_reliability" in entry and possible_classes is not None:
+        # With an explicit class, compare to that classification. If it is
+        # absent, compare only the two explicit category/credit fields and
+        # admit any possible original classification; never fill in a field.
+        excluded = {
+            FAILURE_CLASS_UNAUTHORIZED, FAILURE_CLASS_UNAVAILABLE, FAILURE_CLASS_ENVIRONMENT,
+        }
+        if not any((cls not in excluded) is credit for cls in possible_classes):
+            return False
     return True
 
 
@@ -989,9 +1052,11 @@ class OutcomeFeedbackStore:
                 # Scoring only: keep raw diagnostics and durable rows intact.
                 continue
             if (not read_only_history and capability != "compose.synthesize"
-                    and not _writer_string_bounds_intact(entry)):
-                # Ordinary scoring excludes impossible writer lengths too.
-                # Count duplicate identities first; retain raw diagnostics.
+                    and (not _writer_string_bounds_intact(entry)
+                         or not _ordinary_feedback_consistent(entry))):
+                # Reject impossible writer lengths/relationships before the
+                # correlation cap. Count duplicate identities first and keep
+                # raw diagnostics; never rewrite the retained evidence.
                 continue
             eligible = entry.get("counts_toward_reliability") is not False
             strategy_success = entry.get("success")

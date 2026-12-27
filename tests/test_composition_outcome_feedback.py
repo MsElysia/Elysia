@@ -921,3 +921,171 @@ def test_overlong_duplicate_still_invalidates_matching_identity(tmp_path):
         stats = _score_feedback(store, read_only=readonly)
         assert stats["sample_size"] == 3 and stats["reliability"] == "unknown"
     assert _length_snapshot(tmp_path) == before
+
+
+# Ordinary scoring rejects explicit contradictions, not incomplete legacy
+# metadata or surprising but possible output of the current receipt writer.
+@pytest.mark.parametrize("damage,category,changes", [
+    ("failed_success", None, {"verification_status": "failed"}),
+    ("unmet_success", None, {"strategy_context.completion_condition_met": False}),
+    ("integer_success", None, {"success": 1}),
+    ("null_success", None, {"success": None}),
+    ("text_success", None, {"success": "true"}),
+    ("integer_credit", None, {"counts_toward_reliability": 1}),
+    ("null_credit", None, {"counts_toward_reliability": None}),
+    ("text_credit", None, {"counts_toward_reliability": "false"}),
+    ("bad_status", None, {"verification_status": "pending"}),
+    ("nonboolean_completion", None, {"strategy_context.completion_condition_met": 1}),
+    ("unauthorized_credit", "unauthorized", {"counts_toward_reliability": True}),
+    ("unavailable_credit", "unavailable_capability", {"counts_toward_reliability": True}),
+    ("environment_credit", "upstream_stale", {"counts_toward_reliability": True}),
+    ("forged_exclusion_class", "unauthorized", {"failure_class": "unsuccessful_execution",
+                                               "counts_toward_reliability": True}),
+    ("wrong_failure_class", "invalid_arguments", {"failure_class": "unsuccessful_execution"}),
+    ("unknown_class", "incorrect_result", {"failure_class": "custom_impossible_class"}),
+    ("nonstring_category", "incorrect_result", {"failure_category": ["incorrect_result"]}),
+    ("nonstring_class", "incorrect_result", {"failure_class": ["unsuccessful_execution"]}),
+    ("boundary_impossible_class", "invalid_arguments".ljust(80), {"failure_class": "insufficient_evidence"}),
+    ("boundary_unknown_prefix", "界" * 80, {"failure_class": "invalid_input"}),
+])
+def test_ordinary_contradictory_retained_feedback_excluded(tmp_path, damage, category, changes):
+    store = _duplicate_store(tmp_path)
+    target = _length_row(store, 1, _DUP_CTX, category=category)
+    for n in (2, 3, 4):
+        _length_row(store, n, _DUP_CTX)
+    clean = _score_feedback(store)
+    strict_clean = _score_feedback(store, read_only=True)
+    eligible = target["counts_toward_reliability"]
+    assert clean["sample_size"] == strict_clean["sample_size"] == (4 if eligible else 3)
+    assert clean["reliability"] == ("measured" if eligible else "unknown")
+    ranked, plan, replan = _feedback_recommendations(store)
+    expected_clean_bonus = (120 if category is None else 95) if eligible else 0
+    assert ranked["history_bonus"] == expected_clean_bonus
+    assert plan["recommendation_basis"] == replan["recommendation_basis"] == clean["reliability"].replace(
+        "measured", "measured_history").replace("unknown", "current_suitability")
+    raw = json.loads(store.path.read_bytes())
+    assert len({row["entry_id"] for row in raw["entries"]}) == 4
+    for key, value in changes.items():
+        if "." in key:
+            parent, key = key.split(".")
+            raw["entries"][0][parent][key] = value
+        else:
+            raw["entries"][0][key] = value
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    before = _length_snapshot(tmp_path)
+    reopened = _duplicate_store(tmp_path)
+    ordinary = _score_feedback(reopened)
+    strict = _score_feedback(reopened, read_only=True)
+    ranked, plan, replan = _feedback_recommendations(reopened)
+    print(f"{damage}: normal={ordinary['sample_size']}/{ordinary['reliability']} "
+          f"strict={strict['sample_size']}/{strict['reliability']} bonus={ranked['history_bonus']} "
+          f"plan={plan['recommendation_basis']} replan={replan['recommendation_basis']}")
+    assert _length_snapshot(tmp_path) == before
+    assert ordinary["raw_entry_count"] == 4
+    assert ordinary["sample_size"] == ordinary["verified_success_count"] == 3
+    assert ordinary["failure_count"] == 0 and ordinary["mean_duration_ms"] == 100
+    assert ordinary["task_instance_count"] == 3
+    assert ordinary["reliability"] == strict["reliability"] == "unknown"
+    assert ordinary["observed_success_rate_numerator"] is ordinary["observed_success_rate_denominator"] is None
+    assert strict["sample_size"] == 3 and strict["excluded_damaged_entries"] == 1
+    assert not ordinary["authorization_granted"] and not strict["authorization_granted"]
+    assert ranked["history_bonus"] == 0
+    assert ranked["recommendation_basis"] == plan["recommendation_basis"] == replan["recommendation_basis"] == "current_suitability"
+
+
+@pytest.mark.parametrize("verified,success,met,category,expected_success,expected_class,eligible", [
+    (True, False, True, None, False, "unsuccessful_execution", True),
+    (True, True, True, "custom outcome", True, "unsuccessful_execution", True),
+    (True, True, True, "unauthorized", True, "unauthorized_request", False),
+    (True, True, True, "verified_success", True, "unsuccessful_execution", True),
+    (False, "truthy", True, None, False, None, True),
+    (True, "truthy", False, None, False, None, True),
+    (True, False, None, "   ", False, "unsuccessful_execution", True),
+    (False, False, False, "unauthorized".ljust(80), False, "unauthorized_request", False),
+    (False, False, False, "unauthorized".ljust(80) + "x", False, "unsuccessful_execution", True),
+    (False, False, False, " " * 80 + "unauthorized", False, "unauthorized_request", False),
+    (False, False, False, " " * 75 + "unavailable_capability", False, "unavailable_dependency", False),
+    (False, False, False, " " * 67 + "invalid_arguments", False, "invalid_input", True),
+    (False, False, False, "界" * 81, False, "unsuccessful_execution", True),
+    (False, False, False, "INVALID_ARGUMENTS".ljust(80), False, "invalid_input", True),
+    (False, False, False, "upstream_stale".ljust(80) + "界", False, "unsuccessful_execution", True),
+])
+def test_genuine_writer_relationships_remain_ordinary_observations(
+        tmp_path, verified, success, met, category, expected_success, expected_class, eligible):
+    store = _duplicate_store(tmp_path)
+    receipt = _receipt(1, _DUP_CAP, verified=verified)
+    receipt["outcome"].update(success=success, failure_category=category)
+    kwargs = dict(conversation_id="conv_0000000000000001", strategy_context=_DUP_CTX,
+                  evaluation=None if met is None else {"met": met}, duration_ms=400)
+    written = store.ingest_receipt(receipt, **kwargs)
+    assert written["ingested"] and not written["authorization_granted"]
+    row = written["entry"]
+    assert row["success"] is expected_success
+    assert row["failure_class"] == expected_class
+    assert row["counts_toward_reliability"] is eligible
+    assert row["strategy_context"]["completion_condition_met"] is met
+    if category:
+        assert row["failure_category"] == category[:80]
+    for n in (2, 3, 4):
+        _length_row(store, n, _DUP_CTX)
+    before = _length_snapshot(tmp_path)
+    retry = store.ingest_receipt(receipt, **kwargs)
+    assert retry["idempotent"] and not retry["ingested"] and retry["entry"] == row
+    assert _length_snapshot(tmp_path) == before
+    stats = _score_feedback(_duplicate_store(tmp_path))
+    assert stats["raw_entry_count"] == 4
+    assert stats["sample_size"] == 3 + int(eligible)
+    assert stats["verified_success_count"] == 3 + int(eligible and expected_success)
+    assert stats["failure_count"] == int(eligible and not expected_success)
+    assert stats["reliability"] == ("measured" if eligible else "unknown")
+    assert stats["authorization_granted"] is False
+    assert _length_snapshot(tmp_path) == before
+
+
+def test_ordinary_contradiction_filter_precedes_correlation_cap(tmp_path):
+    store = _duplicate_store(tmp_path)
+    _length_row(store, 1, _DUP_CTX, category="incorrect_result", instance="conv_0000000000000001")
+    _length_row(store, 2, _DUP_CTX, instance="conv_0000000000000001")
+    _length_row(store, 3, _DUP_CTX, instance="conv_0000000000000002")
+    _length_row(store, 4, _DUP_CTX, instance="conv_0000000000000003")
+    _length_row(store, 5, _DUP_CTX, instance="conv_0000000000000001")
+    raw = json.loads(store.path.read_bytes())
+    raw["entries"][-1]["verification_status"] = "failed"
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    before = _length_snapshot(tmp_path)
+    reopened = _duplicate_store(tmp_path)
+    stats = _score_feedback(reopened)
+    ranked, plan, replan = _feedback_recommendations(reopened)
+    print(f"correlation normal={stats['verified_success_count']}/{stats['sample_size']} "
+          f"mean={stats['mean_duration_ms']} bonus={ranked['history_bonus']}")
+    assert stats["raw_entry_count"] == 5 and stats["sample_size"] == 4
+    assert stats["verified_success_count"] == 3 and stats["failure_count"] == 1
+    assert stats["mean_duration_ms"] == 175
+    assert (stats["observed_success_rate_numerator"], stats["observed_success_rate_denominator"]) == (3, 4)
+    assert ranked["history_bonus"] == 95
+    assert plan["recommendation_basis"] == replan["recommendation_basis"] == "measured_history"
+    assert _score_feedback(reopened, read_only=True)["sample_size"] == 4
+    assert _length_snapshot(tmp_path) == before
+
+
+def test_ordinary_contradiction_filter_preserves_missing_legacy_metadata(tmp_path):
+    store = _duplicate_store(tmp_path)
+    for n in (1, 2, 3, 4):
+        _length_row(store, n, _DUP_CTX)
+    raw = json.loads(store.path.read_bytes())
+    a, b, c, d = raw["entries"]
+    a.pop("verification_status")
+    a.pop("failure_class")
+    b.pop("counts_toward_reliability")
+    b.pop("failure_category")
+    c["strategy_context"].pop("completion_condition_met")
+    d.pop("strategy_context")
+    d.pop("success")
+    store.path.write_text(json.dumps(raw), encoding="utf-8")
+    before = _length_snapshot(tmp_path)
+    stats = _score_feedback(_duplicate_store(tmp_path))
+    assert stats["raw_entry_count"] == stats["sample_size"] == 4
+    assert stats["verified_success_count"] == 3 and stats["failure_count"] == 1
+    assert stats["reliability"] == "measured"
+    assert _score_feedback(store, read_only=True)["sample_size"] == 0
+    assert _length_snapshot(tmp_path) == before

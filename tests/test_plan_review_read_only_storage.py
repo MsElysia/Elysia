@@ -321,3 +321,40 @@ def test_authenticated_plan_explanation_excludes_overlong_writer_rows(circuit):
         assert row["stats"]["sample_size"] == 9
         assert row["stats"]["excluded_damaged_entries"] == 3
         assert row["history_bonus"] == 0
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "preview"])
+def test_authenticated_plan_excludes_explicit_contradictory_feedback(circuit, mode):
+    seed, _, ask, wire, sent, rankings, _, footprint, outcome = circuit
+    cid = seed(True)
+
+    def score(samples, measured):
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                  for p in outcome.parent.iterdir() if p.is_file()}
+        full_before = footprint()
+        response = ask(mode, cid)
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["authorization_granted"] is False
+        assert len(sent) == 1 and len(rankings) == 2
+        for read_only, rows in rankings:
+            assert read_only is (mode == "preview")
+            row = next(row for row in rows if row["capability"] == CAP)
+            print(f"{mode}: samples={row['stats']['sample_size']} reliability={row['reliability']} "
+                  f"bonus={row['history_bonus']}")
+            assert row["stats"]["sample_size"] == samples
+            assert row["reliability"] == ("measured" if measured else "unknown")
+            assert row["recommendation_basis"] == ("measured_history" if measured else "current_suitability")
+            assert bool(row["history_bonus"]) is measured and not row["authorization_granted"]
+        assert before == {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                          for p in outcome.parent.iterdir() if p.is_file()}
+        if mode == "preview":
+            assert full_before == footprint()
+        wire.clear(); sent.clear(); rankings.clear()
+
+    score(12, True)
+    raw = json.loads(outcome.read_bytes())
+    raw["entries"][0]["verification_status"] = "failed"
+    raw["entries"][1]["strategy_context"]["completion_condition_met"] = False
+    raw["entries"][2]["counts_toward_reliability"] = 1
+    outcome.write_text(json.dumps(raw), encoding="utf-8")
+    score(9, False)

@@ -73,6 +73,192 @@ def _auth(panel: UIControlPanel):
     }
 
 
+def _rendered_navigation(html):
+    """Parse the actual rendered navigation buttons and panel identities."""
+    from html.parser import HTMLParser
+
+    markup = re.search(r'<(?:nav|div) class="tabs"[^>]*>.*?(?=\s*<div id="documents" class="tab-content">)',
+                       html, re.S)
+    assert markup, "primary navigation not found"
+    panels = [{"id": name, "class": classes} for name, classes in re.findall(
+        r'<div id="([^"]+)" class="(tab-content(?: active)?)">', html)]
+
+    class Parser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.buttons = []
+            self.details = None
+            self.summary = None
+            self.in_details = False
+            self.button = None
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "details":
+                self.details = attrs
+                self.in_details = True
+            elif tag == "summary":
+                self.summary = attrs
+            elif tag == "button":
+                self.button = {**attrs, "advanced": self.in_details, "label": ""}
+                self.buttons.append(self.button)
+
+        def handle_data(self, data):
+            if self.button is not None:
+                self.button["label"] += data
+
+        def handle_endtag(self, tag):
+            if tag == "button":
+                self.button = None
+            elif tag == "details":
+                self.in_details = False
+
+    parsed = Parser()
+    parsed.feed(markup.group())
+    return {"buttons": parsed.buttons, "details": parsed.details,
+            "summary": parsed.summary, "panels": panels, "markup": markup.group()}
+
+
+@pytest.mark.parametrize("contained", [True, False])
+def test_primary_navigation_rendered_layout(tmp_path, contained):
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": contained})
+    html = panel.app.test_client().get("/").get_data(as_text=True)
+    nav = _rendered_navigation(html)
+    direct = {"chat", "documents", "memory", "dashboard", "tasks", "security"}
+    advanced = {"learning", "capabilities", "introspection", "control", "logs"}
+    assert nav["details"] is not None, "BASELINE_RED: eleven peer destinations instead of Advanced disclosure"
+    assert nav["markup"].startswith('<nav class="tabs" aria-label="Main navigation">')
+    assert nav["details"]["id"] == "advanced-navigation" and "open" not in nav["details"]
+    assert nav["summary"]["id"] == "advanced-navigation-summary"
+    assert "onclick" not in nav["details"] and "ontoggle" not in nav["details"]
+    assert "onclick" not in nav["summary"] and "tabindex" not in nav["summary"]
+    assert 'Advanced<span id="advanced-current-section"></span>' in nav["markup"]
+    assert len(nav["buttons"]) == len(nav["panels"]) == 11
+    assert {b["aria-controls"] for b in nav["buttons"] if not b["advanced"]} == direct
+    assert {b["aria-controls"] for b in nav["buttons"] if b["advanced"]} == advanced
+    assert all(b["id"] == b["aria-controls"] + "-tab" and b["type"] == "button" for b in nav["buttons"])
+    assert all("tabindex" not in b for b in nav["buttons"])
+    assert all(html.count(f'id="{b["id"]}"') == 1 for b in nav["buttons"])
+    # Moving the navigation does not change contained-mode disabled controls.
+    for action in ("testRedditLearning()", "resumeLoop()", "triggerDreamCycle()"):
+        control = re.search(r'<button\b[^>]*onclick="' + re.escape(action) + r'"[^>]*>', html)
+        assert control
+        if contained:
+            assert "disabled" in control.group()
+
+    assert {p["id"] for p in nav["panels"]} == direct | advanced
+    assert [p["id"] for p in nav["panels"] if "active" in p["class"].split()] == ["chat"]
+    assert [b["id"] for b in nav["buttons"] if "active" in b["class"].split()] == ["chat-tab"]
+    assert [b["id"] for b in nav["buttons"] if b.get("aria-current") == "page"] == ["chat-tab"]
+    assert 'id="chat-optional-tools"' in html and 'id="chat-document-drop-zone"' in html
+
+
+@pytest.mark.parametrize("contained", [True, False])
+def test_primary_navigation_rendered_handlers(tmp_path, contained):
+    """Run actual rendered showTab and inline button handlers, using inert DOM/callbacks."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise rendered navigation")
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": contained})
+    html = panel.app.test_client().get("/").get_data(as_text=True)
+    nav = _rendered_navigation(html)
+    handler = re.search(r"^        window\.showTab = function\(.*?^        \};", html, re.M | re.S)
+    assert handler
+    # Send only the selected actual handler and non-secret navigation markup,
+    # not the dashboard's session credential.
+    fixture = json.dumps({"nav": nav, "handler": handler.group(0), "contained": contained})
+    harness = r"""
+const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
+const fixture = JSON.parse(fs.readFileSync(0, 'utf8'));
+const nav = fixture.nav, elements = new Map(), calls = [];
+function element(attrs) {
+    const state = new Set((attrs.class || '').split(' ').filter(Boolean));
+    const el = {attrs: {...attrs}, textContent: attrs.label || '',
+        classList: {add: value => state.add(value), remove: value => state.delete(value),
+                    contains: value => state.has(value)},
+        getAttribute(name) { return this.attrs[name] ?? null; },
+        setAttribute(name, value) { this.attrs[name] = value; },
+        removeAttribute(name) { delete this.attrs[name]; }};
+    if (attrs.id) elements.set(attrs.id, el);
+    return el;
+}
+const buttons = nav.buttons.map(element), panels = nav.panels.map(element);
+const targets = new Map(buttons.map(b => [b.attrs['aria-controls'] ||
+    b.attrs.onclick.match(/showTab\('([^']+)'/)[1], b]));
+const details = nav.details && element(nav.details);
+if (details) {
+    details.open = false;
+    details.contains = node => buttons.includes(node) && node.attrs.advanced;
+    element(nav.summary);
+    element({id: 'advanced-current-section'});
+}
+for (const id of ['link-fb-status', 'link-twitter-status', 'learning-results']) element({id});
+const doc = {getElementById: id => elements.get(id) || null,
+    querySelectorAll: selector => selector === '.tab' ? buttons : selector === '.tab-content' ? panels : []};
+const window = {};
+for (const fn of ['refreshDocumentLibrary', 'refreshIntrospectionDebug', 'refreshLinkedAccounts',
+    'refreshLearningSettings', 'suggestNextAction', 'refreshAutonomyStatus', 'refreshTaskQueue',
+    'refreshRestrictedMemoryStore', 'refreshCapabilities'])
+    window[fn] = () => calls.push(fn);
+const context = vm.createContext({window, document: doc, CONTAINED_DASHBOARD: fixture.contained});
+vm.runInContext(fixture.handler, context);
+context.showTab = window.showTab;
+context.refreshDocumentLibrary = window.refreshDocumentLibrary;
+const expected = {
+    chat: [], documents: ['refreshDocumentLibrary'], dashboard: ['suggestNextAction',
+        'refreshAutonomyStatus', 'refreshDocumentLibrary'], tasks: ['refreshTaskQueue'],
+    security: [], memory: ['refreshRestrictedMemoryStore'],
+    learning: fixture.contained ? [] : ['refreshLinkedAccounts', 'refreshLearningSettings'],
+    capabilities: ['refreshCapabilities'], introspection: ['refreshIntrospectionDebug'],
+    control: [], logs: [],
+};
+function verify(target) {
+    assert.deepEqual(panels.filter(p => p.classList.contains('active')).map(p => p.attrs.id), [target]);
+    assert.deepEqual(buttons.filter(b => b.classList.contains('active')), [targets.get(target)],
+        'BASELINE_RED: panel identity does not match selected navigation button for ' + target);
+    assert.deepEqual(buttons.filter(b => b.getAttribute('aria-current') === 'page'), [targets.get(target)]);
+    const label = elements.get('advanced-current-section').textContent;
+    assert.equal(label, targets.get(target).attrs.advanced ? ' — ' + targets.get(target).textContent.trim() : '');
+}
+function invoke(target, click = false) {
+    calls.length = 0;
+    if (click) {
+        // Native buttons synthesize click for keyboard activation. Execute
+        // actual rendered onclick; this does not claim browser key dispatch.
+        context.clicked = targets.get(target);
+        vm.runInContext('(function(){' + context.clicked.attrs.onclick + '}).call(clicked)', context);
+    } else window.showTab(target);
+    verify(target);
+    assert.deepEqual(calls, expected[target], 'incorrect refreshes for ' + target);
+}
+invoke('documents'); // BASE has a label heuristic (Add to Memory never matches Documents).
+for (const target of Object.keys(expected)) invoke(target);
+for (const target of Object.keys(expected)) invoke(target, true);
+assert.equal(details.open, false, 'programmatic selection must not open Advanced');
+calls.length = 0;
+details.open = true;
+verify('logs');
+details.open = false;
+verify('logs');
+assert.deepEqual(calls, [], 'disclosure toggle caused refresh');
+window.showTab('not-a-panel', targets.get('chat'));
+verify('logs');
+assert.deepEqual(calls, [], 'invalid target disturbed existing section');
+calls.length = 0;
+window.showTab('control', targets.get('chat'));
+verify('control');
+assert.deepEqual(calls, [], 'mismatched button changed target');
+invoke('chat');
+if (fixture.contained) {
+    for (const id of ['link-fb-status', 'link-twitter-status', 'learning-results'])
+        assert.equal(elements.get(id).textContent, 'Unavailable in this contained session');
+} else assert.equal(elements.get('learning-results').textContent, '');
+"""
+    result = subprocess.run([node, "-e", harness], input=fixture, capture_output=True,
+                            text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_chat_keyboard_and_request_scoped_tool_grants(tmp_path):
     node = shutil.which("node")
     if node is None:

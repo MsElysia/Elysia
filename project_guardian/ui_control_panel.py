@@ -206,7 +206,7 @@ CONTROL_PANEL_TEMPLATE = """
             box-shadow: 0 4px 12px var(--shadow);
         }
         
-        .tab {
+        .tab, .advanced-summary {
             padding: 12px 24px;
             background: transparent;
             border: none;
@@ -223,15 +223,46 @@ CONTROL_PANEL_TEMPLATE = """
             z-index: 10;
         }
         
-        .tab:hover {
+        .tab:hover, .advanced-summary:hover {
             background: var(--bg-hover);
             color: var(--text-primary);
+        }
+
+        .tab:focus-visible, .advanced-summary:focus-visible {
+            outline: 2px solid var(--primary);
+            outline-offset: 2px;
         }
         
         .tab.active {
             background: linear-gradient(135deg, var(--primary) 0%, var(--secondary) 100%);
             color: white;
             box-shadow: 0 4px 12px rgba(99, 102, 241, 0.4);
+        }
+
+        .advanced-navigation {
+            min-width: 0;
+            max-width: 100%;
+        }
+
+        .advanced-navigation[open] {
+            flex-basis: 100%;
+        }
+
+        .advanced-summary {
+            margin: 6px;
+            list-style-position: inside;
+            overflow-wrap: anywhere;
+        }
+
+        #advanced-current-section {
+            color: var(--text-primary);
+            font-weight: 600;
+        }
+
+        .advanced-nav-links {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
         }
         
         .tab-content {
@@ -470,8 +501,9 @@ CONTROL_PANEL_TEMPLATE = """
                 text-align: center;
             }
             
-            .tabs {
-                overflow-x: auto;
+            .tab, .advanced-summary {
+                padding: 10px 14px;
+                max-width: 100%;
             }
         }
     </style>
@@ -495,19 +527,24 @@ CONTROL_PANEL_TEMPLATE = """
         {% endif %}
         <div id="action-feedback" role="status" aria-live="polite" style="padding: 10px; min-height: 20px; white-space: pre-wrap;">Action results appear here. Detailed session messages are in Logs.</div>
 
-        <div class="tabs">
-            <button id="chat-tab" class="tab active" onclick="showTab('chat', this)">Chat</button>
-            <button id="documents-tab" class="tab" onclick="showTab('documents', this); refreshDocumentLibrary()">Add to Memory</button>
-            <button class="tab" onclick="showTab('dashboard', this); refreshDocumentLibrary()">Activity / Runtime</button>
-            <button class="tab" onclick="showTab('learning', this)">📚 Learning</button>
-            <button class="tab" onclick="showTab('tasks', this)">📋 Tasks</button>
-            <button class="tab" onclick="showTab('security', this)">🔒 Security</button>
-            <button class="tab" onclick="showTab('memory', this)">🧠 Memory</button>
-            <button class="tab" onclick="showTab('capabilities', this)">🧭 Capabilities</button>
-            <button class="tab" onclick="showTab('introspection', this)">🔍 Introspection</button>
-            <button class="tab" onclick="showTab('control', this)">Advanced</button>
-            <button class="tab" onclick="showTab('logs', this)">📝 Logs</button>
-        </div>
+        <nav class="tabs" aria-label="Main navigation">
+            <button id="chat-tab" class="tab active" type="button" aria-controls="chat" aria-current="page" onclick="showTab('chat')">Chat</button>
+            <button id="documents-tab" class="tab" type="button" aria-controls="documents" onclick="showTab('documents')">Add to Memory</button>
+            <button id="memory-tab" class="tab" type="button" aria-controls="memory" onclick="showTab('memory')">🧠 Memory</button>
+            <button id="dashboard-tab" class="tab" type="button" aria-controls="dashboard" onclick="showTab('dashboard')">Activity / Runtime</button>
+            <button id="tasks-tab" class="tab" type="button" aria-controls="tasks" onclick="showTab('tasks')">📋 Tasks</button>
+            <button id="security-tab" class="tab" type="button" aria-controls="security" onclick="showTab('security')">🔒 Security</button>
+            <details id="advanced-navigation" class="advanced-navigation">
+                <summary id="advanced-navigation-summary" class="advanced-summary">Advanced<span id="advanced-current-section"></span></summary>
+                <div class="advanced-nav-links">
+                    <button id="learning-tab" class="tab" type="button" aria-controls="learning" onclick="showTab('learning')">📚 Learning</button>
+                    <button id="capabilities-tab" class="tab" type="button" aria-controls="capabilities" onclick="showTab('capabilities')">🧭 Capabilities</button>
+                    <button id="introspection-tab" class="tab" type="button" aria-controls="introspection" onclick="showTab('introspection')">🔍 Introspection</button>
+                    <button id="control-tab" class="tab" type="button" aria-controls="control" onclick="showTab('control')">Control</button>
+                    <button id="logs-tab" class="tab" type="button" aria-controls="logs" onclick="showTab('logs')">📝 Logs</button>
+                </div>
+            </details>
+        </nav>
 
         <div id="documents" class="tab-content">
             <div class="card" id="document-drop-zone">
@@ -1248,17 +1285,29 @@ CONTROL_PANEL_TEMPLATE = """
         };
         
         // Define showTab early so tab buttons work even before DOMContentLoaded completes
-        window.showTab = function(tabName, buttonElement) {
-            document.querySelectorAll('.tab-content').forEach(function(tab) { tab.classList.remove('active'); });
-            document.querySelectorAll('.tab').forEach(function(tab) { tab.classList.remove('active'); });
+        window.showTab = function(tabName) {
+            // Resolve the exact panel and its stable navigation target first.
+            // Unknown destinations must not remove the existing selection.
+            if (typeof tabName !== 'string') return;
             const tabContent = document.getElementById(tabName);
-            if (tabContent) tabContent.classList.add('active');
-            if (buttonElement) buttonElement.classList.add('active');
-            else {
-                document.querySelectorAll('.tab').forEach(function(tab) {
-                    if (tab.textContent.indexOf(tabName.charAt(0).toUpperCase() + tabName.slice(1)) >= 0)
-                        tab.classList.add('active');
-                });
+            const target = document.getElementById(tabName + '-tab');
+            if (!tabContent || !target || !tabContent.classList.contains('tab-content') ||
+                !target.classList.contains('tab') || target.getAttribute('aria-controls') !== tabName) return;
+            document.querySelectorAll('.tab-content').forEach(function(tab) { tab.classList.remove('active'); });
+            document.querySelectorAll('.tab').forEach(function(tab) {
+                tab.classList.remove('active');
+                tab.removeAttribute('aria-current');
+            });
+            tabContent.classList.add('active');
+            target.classList.add('active');
+            target.setAttribute('aria-current', 'page');
+            // Keep the current technical destination visible on the native
+            // summary even when the operator closes Advanced. Toggling it
+            // does not navigate, refresh, or execute any action.
+            const advanced = document.getElementById('advanced-navigation');
+            const currentSection = document.getElementById('advanced-current-section');
+            if (advanced && currentSection) {
+                currentSection.textContent = advanced.contains(target) ? ' — ' + target.textContent.trim() : '';
             }
             if (tabName === 'introspection' && typeof window.refreshIntrospectionDebug === 'function')
                 window.refreshIntrospectionDebug();
@@ -1282,6 +1331,8 @@ CONTROL_PANEL_TEMPLATE = """
                 window.refreshRestrictedMemoryStore();
             if (tabName === 'capabilities' && typeof window.refreshCapabilities === 'function')
                 window.refreshCapabilities();
+            if ((tabName === 'documents' || tabName === 'dashboard') &&
+                typeof window.refreshDocumentLibrary === 'function') window.refreshDocumentLibrary();
         };
         
         const socket = (!HTTP_ONLY_DASHBOARD && typeof io !== 'undefined') ? io() : null;
@@ -2254,8 +2305,7 @@ CONTROL_PANEL_TEMPLATE = """
             if (status) status.textContent = message;
         };
         window.openDocumentIntakeFromChat = function(fromDrop) {
-            window.showTab('documents', document.getElementById('documents-tab'));
-            window.refreshDocumentLibrary();
+            window.showTab('documents');
             var chooser = document.getElementById('document-files');
             var focusTarget = fromDrop || !chooser || chooser.disabled
                 ? document.getElementById('document-intake-heading') : chooser;
@@ -2264,7 +2314,7 @@ CONTROL_PANEL_TEMPLATE = """
         window.returnToChatFromDocumentIntake = function() {
             // Switching tabs does not resume a conversation, send a message,
             // or touch its draft, selections or request-scoped authorizations.
-            window.showTab('chat', document.getElementById('chat-tab'));
+            window.showTab('chat');
             var message = document.getElementById('api-chat-message');
             if (message) message.focus();
         };

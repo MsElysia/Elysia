@@ -14,12 +14,24 @@ const listeners = {};
 let focused;
 function element(id, active = false) {
   const classes = new Set(active ? ['active'] : []);
+  const attrs = {};
   return elements[id] = {value:'', textContent:'', classList:{
     add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c)
-  }, focus() { focused = id; }, addEventListener(name, fn) { listeners[id+':'+name] = fn; }};
+  }, getAttribute(name) { return attrs[name] ?? null; },
+  setAttribute(name, value) { attrs[name] = value; }, removeAttribute(name) { delete attrs[name]; },
+  focus() { focused = id; }, addEventListener(name, fn) { listeners[id+':'+name] = fn; }};
 }
 const tabs = [element('chat-tab', true), element('documents-tab')];
 const panels = [element('chat', true), element('documents')];
+tabs.forEach((tab, index) => {
+  tab.classList.add('tab');
+  tab.setAttribute('aria-controls', ['chat', 'documents'][index]);
+});
+panels.forEach(panel => panel.classList.add('tab-content'));
+tabs[0].setAttribute('aria-current', 'page');
+element('advanced-navigation').contains = () => false;
+element('advanced-current-section');
+
 element('chat-document-drop-zone'); element('document-drop-zone');
 element('document-handoff-status'); element('document-intake-heading');
 element('api-chat-message').value = 'unsent synthetic question';
@@ -109,18 +121,23 @@ const reset = async fileNames => {
     assert(elements['local-coordination-mode'].value === 'facts' && elements['allow-labor-calculator'].checked &&
       elements['allow-documents-search'].checked && elements['documents-search-folder'].value === 'fixture', 'one-turn controls lost');
   };
-  const chatActive = () => panels[0].classList.contains('active') && tabs[0].classList.contains('active');
-  const memoryActive = () => panels[1].classList.contains('active') && tabs[1].classList.contains('active');
+  const chatActive = () => panels[0].classList.contains('active') && tabs[0].classList.contains('active') &&
+    tabs[0].getAttribute('aria-current') === 'page' && !tabs[1].getAttribute('aria-current');
+  const memoryActive = () => panels[1].classList.contains('active') && tabs[1].classList.contains('active') &&
+    tabs[1].getAttribute('aria-current') === 'page' && !tabs[0].getAttribute('aria-current');
   assert(!drop('chat-document-drop-zone', [], ['text/plain']).prevented && chatActive(), 'non-file drop intercepted');
   assert(drop('chat-document-drop-zone', [], ['Files'], 'dragover').prevented, 'file dragover default not prevented');
   assert(drop('chat-document-drop-zone', [], ['Files']).prevented && chatActive(), 'empty file drop navigated');
+  const beforeDropRefresh = refreshes;
   const accept = drop('chat-document-drop-zone', [file('chat-A.txt'),file('chat-B.txt')]);
   assert(accept.prevented && memoryActive() && focused === 'document-intake-heading', 'Chat drop did not open existing review');
+  assert(refreshes === beforeDropRefresh + 1, 'Chat drop must refresh the library exactly once');
   await accept.pending;
   assert(previewCalls.join() === 'chat-A.txt,chat-B.txt' && names().join() === 'chat-A.txt,chat-B.txt' && !calls.length, 'not exactly one preview per dropped file, or automatic save');
   chatPreserved();
   returnToChatFromDocumentIntake();
   assert(chatActive() && focused === 'api-chat-message', 'return to Chat did not focus draft');
+  assert(refreshes === beforeDropRefresh + 1, 'return to Chat unexpectedly refreshed library');
   chatPreserved();
   const repeated = drop('chat-document-drop-zone', [file('replacement.txt')]);
   await repeated.pending;

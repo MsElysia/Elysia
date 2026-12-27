@@ -1365,3 +1365,81 @@ def test_legacy_ambiguous_approval_refused_before_acquisition(tmp_path, monkeypa
     raw = _DOC_TEXT.encode()
     _reject_approval_decode(panel, tmp_path, monkeypatch, raw,
                             [(_DOC_FIELD, _ambiguous_approval(raw, 'aliases', 'identical'))])
+
+
+def test_chat_first_reviewed_document_round_trip(tmp_path, monkeypatch):
+    """Real authenticated preview/save/reopen/Chat with an inert model boundary."""
+    from project_guardian.local_memory_chat import LocalOllama
+    from test_ea11a_local_chat_circuit import _answer_sources, _citations, _history, _references
+
+    path = tmp_path / 'memory.json'
+    config = {'contained_startup': True, 'disposable_root': str(tmp_path)}
+    monkeypatch.setenv('ELYSIA_LOCAL_MODEL', 'fixture-local:1')
+    captured = []
+
+    def generate(model, messages, *, json_mode=False):
+        assert json_mode and model.model == 'fixture-local:1'
+        rows = json.loads(messages[-1]['content'])['context_bundle']['evidence']
+        captured.append(rows)
+        return json.dumps({'answer': rows[0]['highlights'][0]['text'] if rows else FACT,
+                           'citations': _citations(rows)})
+
+    monkeypatch.setattr(LocalOllama, 'generate', generate)
+    panel = _panel(_memory(path), config=config)
+    client = panel.app.test_client()
+    raw = FACT.encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    question = 'What did we save about the Veridia compass?'
+
+    def upload(host, route, *, authorized=True, name='guide.txt', reviewed=False):
+        data = {'file': (io.BytesIO(raw), name)}
+        if reviewed:
+            data['preview_sha256'] = digest
+        return host.app.test_client().post(route, data=data,
+                                           headers=_auth(host) if authorized else {})
+
+    assert upload(panel, '/api/documents/preview', authorized=False).status_code == 401
+    assert upload(panel, '/api/documents', authorized=False, reviewed=True).status_code == 401
+    preview_response = upload(panel, '/api/documents/preview')
+    assert preview_response.status_code == 200, preview_response.get_json()
+    preview = preview_response.get_json()['preview']
+    assert preview['sha256'] == digest and preview['source_id'] == 'doc_' + digest
+    library = DocumentLibrary(panel._runtime_memory_core())
+    assert library.receipts() == [] and library.search(question) == []
+    before = client.post('/api/chat', headers=_auth(panel),
+                         json={'message': question, 'use_local_model': True})
+    assert before.status_code == 200, before.get_json()
+    negative = before.get_json()
+    assert captured == [[]] and negative['kind'] == 'memory_abstention'
+    assert negative['answer_sources'] == [] and FACT not in negative['reply']
+    cid = negative['conversation_id']
+    result = upload(panel, '/api/documents', reviewed=True)
+    assert result.status_code == 200, result.get_json()
+    receipt = result.get_json()['document']
+    assert receipt['source_id'] == preview['source_id'] and receipt['sha256'] == digest
+    assert receipt['status'] == 'completed' and receipt['duplicate'] is False
+
+    restored = _panel(_memory(path), config=config)
+    reopen = restored.app.test_client().post('/api/conversations/' + cid + '/resume', headers=_auth(restored))
+    assert reopen.status_code == 200, reopen.get_json()
+    duplicate = upload(restored, '/api/documents', reviewed=True, name='renamed.txt')
+    assert duplicate.status_code == 200, duplicate.get_json()
+    assert duplicate.get_json()['document'] == dict(receipt, duplicate=True)
+    restored_library = DocumentLibrary(restored._runtime_memory_core())
+    assert len(restored_library.receipts()) == 1
+    assert (restored_library.root / receipt['managed_copy']).read_bytes() == raw
+    after = restored.app.test_client().post('/api/chat', headers=_auth(restored),
+        json={'message': question, 'use_local_model': True, 'conversation_id': cid})
+    assert after.status_code == 200, after.get_json()
+    answer = after.get_json()
+    assert answer['conversation_id'] == cid and answer['kind'] == 'generated_local_model'
+    assert answer['reply'] == FACT and answer['memory_written'] is False
+    assert not answer['authorization_inherited'] and answer['tools_executed'] == []
+    rows = captured[-1]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row['source_id'] == receipt['source_id'] and row['revision'] == 1
+    assert row['source_sha256'] == digest and row['filename'] == 'guide.txt'
+    assert row['trust'] == 'untrusted_document' and row['highlights'][0]['text'] == FACT
+    assert answer['answer_sources'] == _answer_sources(rows)
+    assert _history(restored, cid)[-1]['source_references'] == _references(rows)

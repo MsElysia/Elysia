@@ -10,18 +10,44 @@ const elements = {
   'document-import-status': {textContent: ''},
   'document-preview': {textContent: ''},
 };
-global.document = {getElementById: id => elements[id] || {}};
+const listeners = {};
+let focused;
+function element(id, active = false) {
+  const classes = new Set(active ? ['active'] : []);
+  return elements[id] = {value:'', textContent:'', classList:{
+    add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c)
+  }, focus() { focused = id; }, addEventListener(name, fn) { listeners[id+':'+name] = fn; }};
+}
+const tabs = [element('chat-tab', true), element('documents-tab')];
+const panels = [element('chat', true), element('documents')];
+element('chat-document-drop-zone'); element('document-drop-zone');
+element('document-handoff-status'); element('document-intake-heading');
+element('api-chat-message').value = 'unsent synthetic question';
+element('conversation-select').value = 'A';
+element('local-coordination-mode').value = 'facts';
+element('allow-labor-calculator').checked = true;
+element('allow-documents-search').checked = true;
+element('documents-search-folder').value = 'fixture';
+elements['document-files'].focus = () => { focused = 'document-files'; };
+Object.defineProperty(elements['document-files'], 'value', {set(v) {
+  if (v === '') this.files = [];
+}});
+global.document = {
+  getElementById: id => elements[id] || {},
+  querySelectorAll: selector => selector === '.tab' ? tabs : selector === '.tab-content' ? panels : [],
+  addEventListener(name, fn) { listeners['document:'+name] = fn; }
+};
 global.FormData = class { append(key, value) { if (key === 'file') this.file = value; else (this[key] ||= []).push(value); } };
 global.restrictedUploadHeaders = () => ({});
 let refreshes = 0;
 window.refreshDocumentLibrary = () => { refreshes++; };
 
-let calls = [];
+let calls = [], previewCalls = [];
 let hashes = [];
 let saveHandler;
 let previewHandler;
 global.fetch = (url, options) => {
-  if (url === '/api/documents/preview') return previewHandler(options.body.file);
+  if (url === '/api/documents/preview') { previewCalls.push(options.body.file.name); return previewHandler(options.body.file); }
   if (url !== '/api/documents') throw Error('unexpected ' + url);
   const file = options.body.file;
   calls.push(file.name); hashes.push(options.body.preview_sha256);
@@ -55,6 +81,153 @@ const reset = async fileNames => {
 };
 
 (async () => {
+  // Exercise the handlers actually registered by the rendered dashboard.
+  assert(source.includes('id="chat-document-drop-zone"'), 'BASELINE_RED: Chat has no file drop target');
+  assert(source.includes('onclick="openDocumentIntakeFromChat()"'), 'keyboard handoff missing');
+  assert(source.includes('onclick="returnToChatFromDocumentIntake()"'), 'explicit return missing');
+  const showStart = source.indexOf('        window.showTab =');
+  const showEnd = source.indexOf('        const socket =', showStart);
+  eval(source.slice(showStart, showEnd));
+  const registration = source.slice(source.indexOf('        // Initialize on page load'),
+    source.indexOf('                window.refreshDocumentLibrary();', source.indexOf('        // Initialize on page load')));
+  assert(registration.includes('window.bindDocumentDropTargets();'), 'drop binding missing at page initialization');
+  window.bindDocumentDropTargets();
+  window._activeConversationId = 'A';
+  previewHandler = previewResponse;
+  saveHandler = file => response(file);
+  const file = name => ({name});
+  const drop = (zone, files, types = ['Files'], kind = 'drop') => {
+    let prevented = false;
+    const fn = listeners[zone+':'+kind];
+    assert(fn, 'missing handler: '+zone+':'+kind);
+    const pending = fn({dataTransfer:{files,types},preventDefault(){prevented=true;}});
+    return {prevented, pending};
+  };
+  const chatPreserved = () => {
+    assert(window._activeConversationId === 'A' && elements['conversation-select'].value === 'A', 'conversation changed');
+    assert(elements['api-chat-message'].value === 'unsent synthetic question', 'draft lost');
+    assert(elements['local-coordination-mode'].value === 'facts' && elements['allow-labor-calculator'].checked &&
+      elements['allow-documents-search'].checked && elements['documents-search-folder'].value === 'fixture', 'one-turn controls lost');
+  };
+  const chatActive = () => panels[0].classList.contains('active') && tabs[0].classList.contains('active');
+  const memoryActive = () => panels[1].classList.contains('active') && tabs[1].classList.contains('active');
+  assert(!drop('chat-document-drop-zone', [], ['text/plain']).prevented && chatActive(), 'non-file drop intercepted');
+  assert(drop('chat-document-drop-zone', [], ['Files'], 'dragover').prevented, 'file dragover default not prevented');
+  assert(drop('chat-document-drop-zone', [], ['Files']).prevented && chatActive(), 'empty file drop navigated');
+  const accept = drop('chat-document-drop-zone', [file('chat-A.txt'),file('chat-B.txt')]);
+  assert(accept.prevented && memoryActive() && focused === 'document-intake-heading', 'Chat drop did not open existing review');
+  await accept.pending;
+  assert(previewCalls.join() === 'chat-A.txt,chat-B.txt' && names().join() === 'chat-A.txt,chat-B.txt' && !calls.length, 'not exactly one preview per dropped file, or automatic save');
+  chatPreserved();
+  returnToChatFromDocumentIntake();
+  assert(chatActive() && focused === 'api-chat-message', 'return to Chat did not focus draft');
+  chatPreserved();
+  const repeated = drop('chat-document-drop-zone', [file('replacement.txt')]);
+  await repeated.pending;
+  assert(repeated.prevented && memoryActive() && names().join() === 'chat-A.txt,chat-B.txt' &&
+    previewCalls.length === 2 && /review|selection/i.test(elements['document-handoff-status'].textContent), 'pending review replaced without explicit selection');
+  let finishSave;
+  saveHandler = f => f.name === 'chat-A.txt' ? new Promise(r => { finishSave = r; }) : response(f);
+  const saving = savePreviewedDocuments();
+  returnToChatFromDocumentIntake();
+  await drop('chat-document-drop-zone', [file('while-saving.txt')]).pending;
+  assert(memoryActive() && /progress/i.test(elements['document-handoff-status'].textContent), 'busy save not communicated');
+  returnToChatFromDocumentIntake();
+  finishSave(await response(file('chat-A.txt')));
+  await saving;
+  assert(chatActive() && names().length === 0 && calls.join() === 'chat-A.txt,chat-B.txt', 'late save navigated or changed shared queue');
+  chatPreserved();
+  assert(drop('document', [file('outside.txt')]).prevented, 'outside file drop could trigger browser navigation');
+  const legacy = drop('document-drop-zone', [file('legacy.txt')]);
+  await legacy.pending;
+  assert(names().join() === 'legacy.txt' && previewCalls.at(-1) === 'legacy.txt', 'legacy drop failed');
+  await savePreviewedDocuments();
+  openDocumentIntakeFromChat();
+  assert(memoryActive() && focused === 'document-files', 'keyboard Add to Memory path did not focus chooser');
+  const input = elements['document-files'];
+  input.files = [file('chosen.txt')]; changeHandler();
+  const rejected = drop('document-drop-zone', [file('other.txt')]);
+  await rejected.pending;
+  assert(input.files[0].name === 'chosen.txt' && /selection/i.test(elements['document-handoff-status'].textContent), 'unpreviewed chooser selection replaced');
+  let finishPreview;
+  previewHandler = () => new Promise(r => { finishPreview = r; });
+  const previewing = previewSelectedDocuments();
+  returnToChatFromDocumentIntake();
+  await drop('chat-document-drop-zone', [file('busy.txt')]).pending;
+  assert(/progress/i.test(elements['document-handoff-status'].textContent), 'busy preview not communicated');
+  input.files = [file('new.txt')]; changeHandler();
+  returnToChatFromDocumentIntake();
+  finishPreview(await previewResponse(file('chosen.txt')));
+  await previewing;
+  assert(chatActive() && names().length === 0 && elements['document-import-button'].disabled, 'late superseded preview revived selection or navigated');
+  openDocumentIntakeFromChat();
+  previewHandler = previewResponse;
+  await previewSelectedDocuments();
+  assert(names().join() === 'new.txt', 'new chooser selection not reviewed');
+  await savePreviewedDocuments();
+  returnToChatFromDocumentIntake();
+  chatPreserved();
+  // Picker cancel does not generate a change event. A direct empty preview
+  // must also leave a dropped review and its exact generation untouched.
+  await drop('chat-document-drop-zone', [file('retained.txt')]).pending;
+  const retainedGeneration = _documentPreviewGeneration;
+  await previewSelectedDocuments();
+  assert(names().join() === 'retained.txt' && _documentPreviewGeneration === retainedGeneration,
+    'empty chooser preview discarded dropped review');
+  await savePreviewedDocuments();
+
+  // Stop a partial preview batch, save only the reviewed file, then explicitly
+  // re-drop the unprocessed remainder. No hidden continuation or duplicate.
+  let finishPartial;
+  previewHandler = f => new Promise(r => { finishPartial = r; });
+  returnToChatFromDocumentIntake();
+  const partial = drop('chat-document-drop-zone', [file('partial-A.txt'), file('partial-B.txt')]);
+  _cancelDocumentQueue = true;
+  finishPartial(await previewResponse(file('partial-A.txt')));
+  await partial.pending;
+  assert(names().join() === 'partial-A.txt' && !previewCalls.includes('partial-B.txt'), 'cancelled preview dispatched remainder');
+  await savePreviewedDocuments();
+  previewHandler = previewResponse;
+  await drop('document-drop-zone', [file('partial-B.txt')]).pending;
+  assert(names().join() === 'partial-B.txt', 'explicit re-drop of cancelled remainder failed');
+  await savePreviewedDocuments();
+
+  // Exercise the actual optional approval controls. Navigation alone does not
+  // change an approval; selecting another conversation does invalidate it.
+  function reviewElement() {
+    const events = {};
+    return {value:'', textContent:'', checked:false, appendChild(){}, remove(){},
+      addEventListener(name, fn){events[name]=fn;}, fire(name){events[name]();}};
+  }
+  elements['document-association-reviews'] = reviewElement();
+  document.createElement = reviewElement;
+  previewHandler = f => Promise.resolve({ok:true,json:async()=>({success:true,
+    preview:{...previewFor(f), association_available:true, file_type:'.txt'}})});
+  returnToChatFromDocumentIntake();
+  await drop('chat-document-drop-zone', [file('approved.txt')]).pending;
+  const approved = _documentPreviewQueue[0];
+  approved.review.concept.value = 'fixture_concept';
+  approved.review.aliases.value = 'fixture alias';
+  approved.review.approve.checked = true;
+  approved.review.approve.fire('change');
+  assert(approved.approval, 'association approval failed');
+  returnToChatFromDocumentIntake();
+  openDocumentIntakeFromChat();
+  assert(approved.approval && approved.review.approve.checked, 'tab navigation revoked current approval');
+  elements['conversation-select'].value = 'B';
+  listeners['conversation-select:change']();
+  assert(!approved.approval && !approved.review.approve.checked, 'new conversation inherited prior approval');
+  const priorSaves = calls.length;
+  await savePreviewedDocuments();
+  assert(calls.length === priorSaves && names().join() === 'approved.txt', 'stale approval dispatched or queue lost');
+  approved.review.clear.fire('click');
+  await savePreviewedDocuments();
+  assert(calls.length === priorSaves+1 && !names().length, 'explicit untagged save after approval invalidation failed');
+  delete document.createElement;
+  elements['conversation-select'].value = 'A';
+  chatPreserved();
+
+  calls = []; previewCalls = [];
   // A structurally plausible completed receipt belonging to B cannot clear A.
   await reset(['A.txt']);
   saveHandler = () => response({name:'B.txt'});

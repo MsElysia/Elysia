@@ -496,8 +496,8 @@ CONTROL_PANEL_TEMPLATE = """
         <div id="action-feedback" role="status" aria-live="polite" style="padding: 10px; min-height: 20px; white-space: pre-wrap;">Action results appear here. Detailed session messages are in Logs.</div>
 
         <div class="tabs">
-            <button class="tab active" onclick="showTab('chat', this)">Chat</button>
-            <button class="tab" onclick="showTab('documents', this); refreshDocumentLibrary()">Add to Memory</button>
+            <button id="chat-tab" class="tab active" onclick="showTab('chat', this)">Chat</button>
+            <button id="documents-tab" class="tab" onclick="showTab('documents', this); refreshDocumentLibrary()">Add to Memory</button>
             <button class="tab" onclick="showTab('dashboard', this); refreshDocumentLibrary()">Activity / Runtime</button>
             <button class="tab" onclick="showTab('learning', this)">📚 Learning</button>
             <button class="tab" onclick="showTab('tasks', this)">📋 Tasks</button>
@@ -511,17 +511,20 @@ CONTROL_PANEL_TEMPLATE = """
 
         <div id="documents" class="tab-content">
             <div class="card" id="document-drop-zone">
-                <h2>Add to Memory</h2>
+                <h2 id="document-intake-heading" tabindex="-1">Add to Memory</h2>
+                <button type="button" onclick="returnToChatFromDocumentIntake()">Return to Chat</button>
                 <p><strong>Durable memory import</strong> (not a chat attachment). Workflow: select → extract/preview → save chunks → search.
                 Supported: TXT, Markdown, text-based PDF, DOCX, CSV · up to 8 MiB source / ~8M extracted characters each · local only. Oversize files are rejected with a clear error (never silently truncated).
                 Raw files are stored separately from extracted text and search chunks. Unchanged reimports do not duplicate.</p>
                 <p style="font-size: 12px; color: var(--text-secondary);">Local OCR is <strong>not</strong> available here. Scanned PDFs with no extractable text fail with a clear error instead of saving empty text.</p>
-                <input type="file" id="document-files" multiple accept=".txt,.md,.pdf,.docx,.csv" aria-label="Choose files to add to memory">
+                <p id="document-selection-hint">Choosing new files or extracting again replaces the current unsaved review. Save the current review first if you want to keep it.</p>
+                <input type="file" id="document-files" multiple accept=".txt,.md,.pdf,.docx,.csv" aria-label="Choose files to add to memory" aria-describedby="document-selection-hint">
                 <button id="document-preview-button" onclick="previewSelectedDocuments()">Extract &amp; preview</button>
                 <button id="document-import-button" onclick="savePreviewedDocuments()" disabled title="Run Extract &amp; preview first">Save to memory</button>
                 <button onclick="window._cancelDocumentQueue = true">Cancel remaining files</button>
                 <button onclick="refreshDocumentLibrary()">Refresh library</button>
                 <p style="font-size: 12px; color: var(--text-secondary); margin-top: 8px;">Chunk settings: ~1000 characters with 200-character overlap (document-v1). Failed saves can be retried (up to three attempts).</p>
+                <div id="document-handoff-status" role="status" aria-live="polite"></div>
                 <div id="document-import-status" role="status" aria-live="polite"></div>
                 <pre id="document-preview" style="white-space: pre-wrap; max-height: 280px; overflow: auto; background: var(--bg-dark); padding: 10px; border-radius: 8px;"></pre>
                 <div id="document-association-reviews"></div>
@@ -537,15 +540,16 @@ CONTROL_PANEL_TEMPLATE = """
         <div id="chat" class="tab-content active"><div class="card"><h2>Chat</h2>
                 <p id="home-model-status" style="font-size: 13px; color: var(--text-secondary); margin-bottom: 8px;">Checking model / backend availability…</p>
                 <div id="chat-history" role="log" aria-live="polite" style="min-height: 240px; max-height: 480px; overflow: auto; white-space: pre-wrap; background: var(--bg-dark); padding: 12px; border-radius: 8px; margin-bottom: 12px;">Conversation history will appear here.</div>
-                <div class="input-group" style="margin-bottom: 12px;">
+                <div id="chat-document-drop-zone" class="input-group" style="margin-bottom: 12px; border: 1px dashed var(--border); border-radius: 8px; padding: 8px;" role="group" aria-label="Chat message and document intake">
                     <label for="api-chat-message">Message</label>
+                    <p id="chat-document-drop-hint" style="font-size: 12px; color: var(--text-secondary);">Drop files here or choose Add to Memory to review and explicitly save to shared memory. Files are not chat attachments.</p>
                     <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                         <input type="text" id="api-chat-message" placeholder="Type a message…" style="flex: 1; min-width: 200px;" aria-label="Message box">
                         <button onclick="sendHomeChat()" aria-label="Send message">Send</button>
                         {% if contained_dashboard and restricted_identity and restricted_token %}
                         <button type="button" id="saved-facts-lookup" onclick="lookupSavedFacts()">Look up saved facts (no model)</button>
                         {% endif %}
-                        <button type="button" onclick="showTab('documents', document.querySelectorAll('.tab')[1]); refreshDocumentLibrary();" title="Save files into durable memory (separate from chat)">Add to Memory</button>
+                        <button type="button" onclick="openDocumentIntakeFromChat()" aria-describedby="chat-document-drop-hint" title="Save files into durable memory (separate from chat)">Add to Memory</button>
                     </div>
                     <div id="local-model-chat-controls" style="display: none; margin-top: 8px;">
                         <div id="local-coordination" hidden style="margin-bottom: 10px;">
@@ -1291,9 +1295,7 @@ CONTROL_PANEL_TEMPLATE = """
                         window.sendHomeChat();
                     });
                 }
-                var drop = document.getElementById('document-drop-zone');
-                drop.addEventListener('dragover', function(e) { e.preventDefault(); });
-                drop.addEventListener('drop', function(e) { e.preventDefault(); window.importSelectedDocuments(e.dataTransfer.files); });
+                window.bindDocumentDropTargets();
                 window.refreshDocumentLibrary();
                 setInterval(window.refreshDocumentLibrary, 10000);
                 // Presentation only; backend authorization remains mandatory.
@@ -2241,6 +2243,66 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window._documentPreviewQueue = [];
         window._documentPreviewGeneration = 0;
+        window._documentChooserPending = false;
+        window.setDocumentHandoffNotice = function(message) {
+            var status = document.getElementById('document-handoff-status');
+            if (status) status.textContent = message;
+        };
+        window.openDocumentIntakeFromChat = function(fromDrop) {
+            window.showTab('documents', document.getElementById('documents-tab'));
+            window.refreshDocumentLibrary();
+            var chooser = document.getElementById('document-files');
+            var focusTarget = fromDrop || !chooser || chooser.disabled
+                ? document.getElementById('document-intake-heading') : chooser;
+            if (focusTarget) focusTarget.focus();
+        };
+        window.returnToChatFromDocumentIntake = function() {
+            // Switching tabs does not resume a conversation, send a message,
+            // or touch its draft, selections or request-scoped authorizations.
+            window.showTab('chat', document.getElementById('chat-tab'));
+            var message = document.getElementById('api-chat-message');
+            if (message) message.focus();
+        };
+        window.bindDocumentDropTargets = function() {
+            function fileDrag(event) {
+                var transfer = event.dataTransfer;
+                return transfer && ((transfer.files && transfer.files.length > 0) ||
+                    Array.from(transfer.types || []).indexOf('Files') !== -1);
+            }
+            function preventFileNavigation(event) {
+                if (fileDrag(event)) event.preventDefault();
+            }
+            // A file dropped outside either intake target must not navigate
+            // away from the dashboard (or discard a chat draft).
+            document.addEventListener('dragover', preventFileNavigation);
+            document.addEventListener('drop', preventFileNavigation);
+            ['chat-document-drop-zone', 'document-drop-zone'].forEach(function(id) {
+                var zone = document.getElementById(id);
+                if (!zone) return;
+                zone.addEventListener('dragover', preventFileNavigation);
+                zone.addEventListener('drop', function(event) {
+                    if (!fileDrag(event)) return;
+                    event.preventDefault();
+                    var files = event.dataTransfer.files;
+                    if (!files || !files.length) return;
+                    if (id === 'chat-document-drop-zone') window.openDocumentIntakeFromChat(true);
+                    if (window._documentImportBusy) {
+                        window.setDocumentHandoffNotice('New drop not added: preview or save was in progress. When the operation finishes, drop the files again.');
+                        return;
+                    }
+                    if (window._documentPreviewQueue.length || window._documentChooserPending) {
+                        window.setDocumentHandoffNotice('New drop not added: finish the current selection or unsaved review, or explicitly choose new files to replace it.');
+                        return;
+                    }
+                    // A previous, already processed chooser selection is not
+                    // part of this drop. Keep the one existing review queue.
+                    var chooser = document.getElementById('document-files');
+                    if (chooser) chooser.value = '';
+                    window.setDocumentHandoffNotice('');
+                    return window.importSelectedDocuments(files);
+                });
+            });
+        };
         window.hasDocumentSourceIdentity = function(value) {
             return value && typeof value === 'object' && !Array.isArray(value) &&
                 typeof value.sha256 === 'string' && value.sha256.length === 64 &&
@@ -2431,6 +2493,8 @@ CONTROL_PANEL_TEMPLATE = """
         var documentFilesInput = document.getElementById('document-files');
         if (documentFilesInput) {
             documentFilesInput.addEventListener('change', function() {
+                window._documentChooserPending = Boolean(documentFilesInput.files && documentFilesInput.files.length);
+                window.setDocumentHandoffNotice('');
                 window.invalidateDocumentPreviewSelection(
                     documentFilesInput.files && documentFilesInput.files.length
                         ? 'Selection changed. Run Extract & preview before saving.'
@@ -2441,6 +2505,12 @@ CONTROL_PANEL_TEMPLATE = """
         window.previewSelectedDocuments = async function(files) {
             if (window._documentImportBusy) return;
             files = files || document.getElementById('document-files').files;
+            if (!files || !files.length) {
+                window.setDocumentHandoffNotice('Choose or drop files to preview. Any existing review is unchanged.');
+                return;
+            }
+            window._documentChooserPending = false;
+            window.setDocumentHandoffNotice('');
             window._documentPreviewGeneration += 1;
             var generation = window._documentPreviewGeneration;
             window._documentImportBusy = true;

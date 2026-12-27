@@ -34,6 +34,8 @@ RC_REQUIRED = [
     "tests/test_comparable_outcome_learning.py",
     "tests/test_conversation_continuity.py",
     "tests/test_pending_execution_identity_fence.py",
+    "tests/test_synthesis_recovery.py",
+    "tests/test_synthesis_dashboard_recovery.py",
     "tests/test_conversation_persisted_message_admission.py",
     "tests/test_plan_review_calculator_completion_admission.py",
     "tests/test_plan_review_read_only_storage.py",

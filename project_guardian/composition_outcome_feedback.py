@@ -346,6 +346,46 @@ def contexts_comparable(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
     )
 
 
+def _outcome_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False,
+                                     ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _unique_outcome_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise OutcomeFeedbackError("ambiguous outcome evidence")
+        result[key] = value
+    return result
+
+
+def _outcome_utc(value):
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None or stamp.utcoffset() != timezone.utc.utcoffset(stamp):
+        raise OutcomeFeedbackError("invalid outcome timestamp")
+    return stamp
+
+
+def _outcome_metadata(raw):
+    return {k: v for k, v in raw.items() if k not in ("entries", "updated_utc")}
+
+
+def _synthesis_credit_digest(receipt, entry, conversation):
+    # Exclude only the time of feedback insertion, which may be later on replay.
+    return _outcome_digest({"receipt": receipt,
+                            "context": {k: conversation.get(k) for k in
+                                        ("conversation_id", "objective", "completion_condition",
+                                         "constraints", "task_steps")},
+                            "entry": {k: v for k, v in entry.items() if k != "created_utc"}})
+
+
+def _outcome_prefix_digest(path, raw, count):
+    return _outcome_digest({"destination": os.path.normcase(str(path)),
+                            "metadata": _outcome_metadata(raw),
+                            "entries": raw["entries"][:count]})
+
+
 # All independently constructed stores for an admitted primary share the
 # existing writer's process-local critical section. Conversation operations
 # acquire their root lock first; feedback methods never acquire it.
@@ -806,10 +846,94 @@ class OutcomeFeedbackStore:
                 "authorization_granted": False,
             }
 
+    def _read_synthesis_credit_store(self, path):
+        raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_outcome_pairs)
+        # Also reject overflow-to-infinity and nested nonfinite constants.
+        _outcome_digest(raw)
+        if (type(raw) is not dict or set(raw) != {
+                "schema", "created_utc", "updated_utc", "min_attempts_for_reliability",
+                "min_task_instances_for_reliability", "entries", "authorization_note"}
+                or raw["schema"] != SCHEMA
+                or raw["authorization_note"] !=
+                    "Outcome feedback never grants tool authorization or activates capabilities."
+                or any(type(raw[k]) is not int or raw[k] < 1 for k in
+                       ("min_attempts_for_reliability", "min_task_instances_for_reliability"))
+                or not _retained_outcome_identities_intact(raw["entries"])
+                or len({e["entry_id"] for e in raw["entries"]}) != len(raw["entries"])
+                or len({e["receipt_id"] for e in raw["entries"]}) != len(raw["entries"])
+                or _outcome_utc(raw["updated_utc"]) < _outcome_utc(raw["created_utc"])):
+            raise OutcomeFeedbackError("unavailable outcome evidence")
+        # Rows may legitimately have incomplete comparison context, but
+        # never silently accept structurally damaged retained identities.
+        for row in raw["entries"]:
+            if not self._valid_comparable_observation(row, allow_incomplete=True):
+                raise OutcomeFeedbackError("unavailable outcome row evidence")
+            if not _outcome_utc(raw["created_utc"]) <= _outcome_utc(row["created_utc"]) <= _outcome_utc(raw["updated_utc"]):
+                raise OutcomeFeedbackError("unavailable outcome chronology")
+        return raw
+
+    def _build_synthesis_credit_entry(self, receipt, step, conversation, conversation_id):
+        cap = "compose.synthesize"
+        if (receipt.get("capability") != cap or receipt.get("verified") is not True
+                or receipt.get("generation") is None
+                or receipt.get("outcome", {}).get("success") is not True):
+            raise OutcomeFeedbackError("unavailable synthesis receipt")
+        ctx = build_strategy_context(cap, step=step, conversation=conversation,
+                                     completion_condition_met=True)
+        enriched = {**receipt, "host_execution_path": True,
+                    "outcome": {**receipt["outcome"], "task_class": ctx["task_class"]}}
+        entry = self._build_receipt_entry(
+            enriched, step=step, evaluation={"met": True, "category": "verified_success"},
+            conversation_id=conversation_id, conversation=conversation,
+            strategy_context=ctx, require_host_path=True)
+        if entry["success"] is not True or entry["strategy_context"]["context_complete"] is not True:
+            raise OutcomeFeedbackError("unavailable synthesis context")
+        return entry
+
+    def capture_synthesis_feedback_proof(self, *, receipt, step, conversation, conversation_id):
+        """Capture bounded writer evidence before committing the verified journal.
+
+        No outcome writes or repair. An empty/unavailable original history
+        cannot distinguish a foreign database, so it grants no recovery proof.
+        """
+        try:
+            entry = self._build_synthesis_credit_entry(receipt, step, conversation, conversation_id)
+            with self._lock:
+                path = _admit_outcome_destination(self.path)
+                raw = self._read_synthesis_credit_store(path)
+                if not raw["entries"] or path.with_suffix(path.suffix + ".tmp").exists():
+                    return None
+                if any(e["receipt_id"] == entry["receipt_id"] for e in raw["entries"]):
+                    return None
+                return {"credit_sha256": _synthesis_credit_digest(receipt, entry, conversation),
+                        "prefix_count": len(raw["entries"]),
+                        "prefix_sha256": _outcome_prefix_digest(path, raw, len(raw["entries"])),
+                        "observed_updated_utc": raw["updated_utc"]}
+        except Exception:
+            # Best-effort feedback must not prevent the authorized draft commit.
+            return None
+
+    @staticmethod
+    def _synthesis_proof_matches(proof, path, raw, receipt, entry, conversation):
+        try:
+            if (type(proof) is not dict or set(proof) != {
+                    "credit_sha256", "prefix_count", "prefix_sha256", "observed_updated_utc"}
+                    or type(proof["prefix_count"]) is not int
+                    or not 0 < proof["prefix_count"] <= len(raw["entries"])
+                    or proof["credit_sha256"] != _synthesis_credit_digest(receipt, entry, conversation)
+                    or proof["prefix_sha256"] != _outcome_prefix_digest(path, raw, proof["prefix_count"])
+                    or _outcome_utc(proof["observed_updated_utc"]) > _outcome_utc(raw["updated_utc"])):
+                return False
+            # Additional same-root writer entries may follow the exact prefix;
+            # a changed/truncated/evicted prefix is not recoverable proof.
+            return True
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            return False
+
     def reconcile_committed_synthesis_credit(
         self, *, receipt: Mapping[str, Any], step: Mapping[str, Any],
         conversation: Mapping[str, Any], conversation_id: str,
-        journal_present: bool, allow_insert: bool = True,
+        journal_present: bool, allow_insert: bool = True, feedback_proof=None,
     ) -> tuple[str, bool]:
         """Recover only an already validated immediate committed synthesis.
 
@@ -821,76 +945,12 @@ class OutcomeFeedbackStore:
             return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(
                 b, sort_keys=True, allow_nan=False)
 
-        def unique(pairs):
-            result = {}
-            for key, value in pairs:
-                if key in result:
-                    raise OutcomeFeedbackError("ambiguous outcome evidence")
-                result[key] = value
-            return result
-
-        def utc(value):
-            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            if stamp.tzinfo is None or stamp.utcoffset() != timezone.utc.utcoffset(stamp):
-                raise OutcomeFeedbackError("invalid outcome timestamp")
-            return stamp
-
-        def read(path):
-            raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
-            # Also reject overflow-to-infinity and nested nonfinite constants.
-            exact(raw, raw)
-            if (type(raw) is not dict or set(raw) != {
-                    "schema", "created_utc", "updated_utc", "min_attempts_for_reliability",
-                    "min_task_instances_for_reliability", "entries", "authorization_note"}
-                    or raw["schema"] != SCHEMA
-                    or raw["authorization_note"] !=
-                        "Outcome feedback never grants tool authorization or activates capabilities."
-                    or any(type(raw[k]) is not int or raw[k] < 1 for k in
-                           ("min_attempts_for_reliability", "min_task_instances_for_reliability"))
-                    or not _retained_outcome_identities_intact(raw["entries"])
-                    or len({e["entry_id"] for e in raw["entries"]}) != len(raw["entries"])
-                    or len({e["receipt_id"] for e in raw["entries"]}) != len(raw["entries"])
-                    or utc(raw["updated_utc"]) < utc(raw["created_utc"])):
-                raise OutcomeFeedbackError("unavailable outcome evidence")
-            # Rows may legitimately have incomplete comparison context, but
-            # never silently accept structurally damaged retained identities.
-            for row in raw["entries"]:
-                ctx = row.get("strategy_context")
-                if (type(ctx) is not dict
-                        or type(ctx.get("context_complete")) is not bool
-                        or (ctx["context_complete"] is True
-                            and not self._valid_comparable_observation(row))
-                        or row.get("provenance") != "host_verified_receipt"
-                        or row.get("host_execution_path") is not True
-                        or row.get("verification_status") not in ("verified", "failed")):
-                    raise OutcomeFeedbackError("unavailable outcome row evidence")
-                if not utc(raw["created_utc"]) <= utc(row["created_utc"]) <= utc(raw["updated_utc"]):
-                    raise OutcomeFeedbackError("unavailable outcome chronology")
-            return raw
-
-        def metadata(raw):
-            return {k: v for k, v in raw.items() if k not in ("entries", "updated_utc")}
-
         try:
-            cap = "compose.synthesize"
-            if (receipt.get("capability") != cap or receipt.get("verified") is not True
-                    or receipt.get("generation") is None
-                    or receipt.get("outcome", {}).get("success") is not True):
-                return "unavailable", False
-            ctx = build_strategy_context(cap, step=step, conversation=conversation,
-                                         completion_condition_met=True)
-            enriched = {**receipt, "host_execution_path": True,
-                        "outcome": {**receipt["outcome"], "task_class": ctx["task_class"]}}
-            entry = self._build_receipt_entry(
-                enriched, step=step, evaluation={"met": True, "category": "verified_success"},
-                conversation_id=conversation_id, conversation=conversation,
-                strategy_context=ctx, require_host_path=True)
-            if entry["success"] is not True or entry["strategy_context"]["context_complete"] is not True:
-                return "unavailable", False
+            entry = self._build_synthesis_credit_entry(receipt, step, conversation, conversation_id)
 
             def matches(candidate):
                 return (type(candidate) is dict
-                        and utc(receipt["created_utc"]) <= utc(candidate["created_utc"])
+                        and _outcome_utc(receipt["created_utc"]) <= _outcome_utc(candidate["created_utc"])
                         and exact({k: v for k, v in candidate.items() if k != "created_utc"},
                                   {k: v for k, v in entry.items() if k != "created_utc"}))
 
@@ -902,15 +962,15 @@ class OutcomeFeedbackStore:
                 path = _admit_outcome_destination(self.path)
                 tmp = path.with_suffix(path.suffix + ".tmp")
                 backup = path.with_suffix(path.suffix + ".bak")
-                original = read(path)
-                previous = read(backup) if backup.exists() else None
+                original = self._read_synthesis_credit_store(path)
+                previous = self._read_synthesis_credit_store(backup) if backup.exists() else None
                 retained = matching(original["entries"])
                 if previous is not None:
                     # The writer retains the immediately previous primary.
                     # A surviving conflicting/foreign backup cannot attest
                     # absence, nor may it be promoted to manufacture identity.
-                    if (not exact(metadata(previous), metadata(original))
-                            or utc(previous["updated_utc"]) > utc(original["updated_utc"])
+                    if (not exact(_outcome_metadata(previous), _outcome_metadata(original))
+                            or _outcome_utc(previous["updated_utc"]) > _outcome_utc(original["updated_utc"])
                             or not (exact(previous["entries"], original["entries"])
                                     or (original["entries"] and exact(
                                         [*previous["entries"], original["entries"][-1]][-MAX_ENTRIES:],
@@ -921,18 +981,23 @@ class OutcomeFeedbackStore:
                                           or not matches(prior_matches[0])):
                         return "unavailable", False
                 if retained:
+                    if (feedback_proof is not None and
+                            (type(feedback_proof) is not dict or
+                             feedback_proof.get("credit_sha256") != _synthesis_credit_digest(receipt, entry, conversation))):
+                        return "unavailable", False
                     return ("recorded" if len(retained) == 1 and matches(retained[0])
                             and not tmp.exists() else "unavailable"), False
-                if not journal_present or len(original["entries"]) >= MAX_ENTRIES:
+                if (not journal_present or len(original["entries"]) >= MAX_ENTRIES
+                        or not self._synthesis_proof_matches(feedback_proof, path, original, receipt, entry, conversation)):
                     return "unavailable", False
                 if tmp.exists():
-                    pending = read(tmp)
+                    pending = self._read_synthesis_credit_store(tmp)
                     if (previous is None or backup.read_bytes() != path.read_bytes()
                             or len(pending["entries"]) != len(original["entries"]) + 1
                             or not matches(pending["entries"][-1])
                             or not exact(pending["entries"][:-1], original["entries"])
-                            or not exact(metadata(pending), metadata(original))
-                            or utc(pending["updated_utc"]) < utc(original["updated_utc"])):
+                            or not exact(_outcome_metadata(pending), _outcome_metadata(original))
+                            or _outcome_utc(pending["updated_utc"]) < _outcome_utc(original["updated_utc"])):
                         return "unavailable", False
                     payload = pending
                 else:
@@ -945,7 +1010,7 @@ class OutcomeFeedbackStore:
                     _atomic_write_json(path, payload)
                 except Exception:
                     return "pending", False
-                if (tmp.exists() or not exact(read(path), payload)
+                if (tmp.exists() or not exact(self._read_synthesis_credit_store(path), payload)
                         or not backup.is_file() or backup.read_bytes() != original_bytes):
                     return "unavailable", False
                 return "recorded", True
@@ -969,7 +1034,7 @@ class OutcomeFeedbackStore:
         return independent
 
     @staticmethod
-    def _valid_comparable_observation(entry: Mapping[str, Any]) -> bool:
+    def _valid_comparable_observation(entry: Mapping[str, Any], *, allow_incomplete: bool = False) -> bool:
         """Structural eligibility for read-only explanations, not a receipt repair."""
         try:
             cap, rid, tc = entry["capability"], entry["receipt_id"], entry["task_class"]
@@ -977,10 +1042,15 @@ class OutcomeFeedbackStore:
             if (not isinstance(cap, str) or not _CAP_RE.fullmatch(cap)
                     or not isinstance(rid, str) or not _EXEC_ID_RE.fullmatch(rid)
                     or not isinstance(tc, str) or not tc.strip() or len(tc) > 80
-                    or not isinstance(ctx, dict) or ctx.get("context_complete") is not True
-                    or any(not isinstance(ctx.get(k), str) or not ctx[k].strip()
+                    or not isinstance(ctx, dict) or type(ctx.get("context_complete")) is not bool
+                    or (not allow_incomplete and ctx["context_complete"] is not True)
+                    or any(k not in ctx or (ctx[k] is not None and
+                           (not isinstance(ctx[k], str) or not ctx[k].strip()))
                            for k in ("required_output_type", "input_structure", "verification_mode"))
-                    or not capability_satisfies_output(cap, ctx["required_output_type"])
+                    or ctx["context_complete"] is not all(bool(ctx[k]) for k in
+                           ("required_output_type", "input_structure", "verification_mode"))
+                    or (ctx["context_complete"] and
+                        not capability_satisfies_output(cap, ctx["required_output_type"]))
                     or "completion_condition" not in ctx
                     or (ctx["completion_condition"] is not None and not isinstance(ctx["completion_condition"], str))
                     or "completion_condition_met" not in ctx
@@ -988,9 +1058,29 @@ class OutcomeFeedbackStore:
                     or type(entry["success"]) is not bool
                     or entry["provenance"] != "host_verified_receipt"
                     or entry["host_execution_path"] is not True
-                    or not isinstance(entry["task_instance_id"], str)
-                    or not re.fullmatch(r"conv_[a-f0-9]{16}", entry["task_instance_id"])):
+                    or (not (allow_incomplete and not ctx["context_complete"] and
+                             entry["task_instance_id"] is None)
+                        and (not isinstance(entry["task_instance_id"], str)
+                             or not re.fullmatch(r"conv_[a-f0-9]{16}", entry["task_instance_id"])))):
                 return False
+            if allow_incomplete:
+                # Recovery needs writer-compatible structure, not just ranking
+                # eligibility. A missing comparison field may be genuine for
+                # an unknown capability; it cannot waive the other checks.
+                required = {"entry_id", "receipt_id", "capability", "task_class", "comparison_key",
+                            "strategy_context", "task_instance_id", "success", "verification_status",
+                            "failure_category", "failure_class", "counts_toward_reliability",
+                            "duration_ms", "recovery", "provenance", "host_execution_path", "created_utc"}
+                optional = {"generation", "strategy_success"} if cap == "compose.synthesize" else set()
+                if (not required <= set(entry) <= required | optional
+                        or set(ctx) != {"required_output_type", "input_structure", "verification_mode",
+                                        "completion_condition", "completion_condition_met", "context_complete"}
+                        or (cap in CAPABILITY_OUTPUT_TYPES and not ctx["context_complete"])
+                        or any(ctx[k] is not None and len(ctx[k]) > 40 for k in
+                               ("required_output_type", "input_structure", "verification_mode"))
+                        or (ctx["completion_condition"] is not None and len(ctx["completion_condition"]) > 200)
+                        or ("generation" in entry and not isinstance(entry["generation"], dict))):
+                    return False
             ck = comparison_key_for(dict(ctx, task_class=tc))
             if (entry["comparison_key"] != ck
                     or entry["entry_id"] != _entry_id(rid, cap, tc, entry["success"], comparison_key=ck)

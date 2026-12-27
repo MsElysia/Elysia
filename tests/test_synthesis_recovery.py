@@ -1126,3 +1126,83 @@ def test_unbound_injected_feedback_destination_cannot_receive_recovered_credit(t
     result = _execute(reopened, cid, sid, before, None, execution_id=SYNTHESIS_ADMISSION_ID)
     assert result["outcome_feedback_status"] == "unavailable" and not result["executed"]
     assert manifest(tmp_path) == stable and len(model.calls) == 1
+
+
+def _mutate_original_feedback_proof(root, outcome, record_path, checkpoint_path, journal, damage):
+    """Mutate writer-generated evidence without touching the original receipt."""
+    if damage == "completion":
+        for path in (record_path, checkpoint_path):
+            obj = json.loads(path.read_text())
+            obj["completion_condition"] = "A different fictional completion criterion"
+            if path == checkpoint_path:
+                obj["content_sha256"] = continuity._checkpoint_content_sha256(obj)
+            path.write_text(continuity._json_write_text(obj))
+    elif damage == "foreign":
+        foreign, *_ = _prepared(root / "foreign", planned=True)
+        for suffix in ("", ".bak"):
+            dest = outcome.with_suffix(".json" + suffix)
+            dest.write_bytes(foreign.outcome_store.path.with_suffix(".json" + suffix).read_bytes())
+    elif damage == "missing-proof":
+        marker = json.loads(journal.read_text())
+        marker.pop("feedback_proof", None)
+        journal.write_text(continuity._json_write_text(marker))
+    else:
+        raw = json.loads(outcome.read_text())
+        row = raw["entries"][0]
+        row["strategy_context"]["context_complete"] = False
+        if damage == "owner":
+            row["task_instance_id"] = "not-a-conversation"
+        elif damage == "credit":
+            row["counts_toward_reliability"] = False
+        elif damage == "generation":
+            row["generation"] = {"source": "not-valid"}
+        outcome.write_text(continuity._json_write_text(raw))
+
+
+@pytest.mark.parametrize("damage", ["completion", "foreign", "owner", "credit", "generation", "missing-proof"])
+def test_original_before_write_feedback_proof(tmp_path, monkeypatch, damage):
+    from test_pending_execution_identity_fence import manifest
+    store, cid, sid, before, model, done, _ = _interrupted_feedback(
+        tmp_path / "target", monkeypatch, planned=True, replace_fault=False)
+    journal = _synthesis_journal(store, cid)
+    _mutate_original_feedback_proof(tmp_path, store.outcome_store.path,
+        store._conv_path(cid), store._checkpoint_path(cid), journal, damage)
+    stable = manifest(tmp_path)
+    replay = _execute(ConversationStore(store.root), cid, sid, before, None,
+                      execution_id=SYNTHESIS_ADMISSION_ID)
+    assert replay["outcome_feedback_status"] == "unavailable"
+    assert replay["receipt"] == done["receipt"] and not replay["executed"] and not replay["advanced"]
+    assert journal.exists() and manifest(tmp_path) == stable and len(model.calls) == 1
+
+
+@pytest.mark.parametrize("damage", ["owner", "credit", "generation", None])
+def test_competing_incomplete_writer_row_validation(tmp_path, monkeypatch, damage):
+    from test_pending_execution_identity_fence import manifest
+    store, cid, sid, before, model, done, sibling = _interrupted_feedback(
+        tmp_path, monkeypatch, planned=True, replace_fault=False)
+    # Unknown capability has a genuine incomplete context even with valid host credit.
+    outcome = store.outcome_store
+    outcome.ingest_receipt({"execution_id": "exec_000000000000abcd",
+        "capability": "custom.synthetic", "verified": True},
+        conversation_id=sibling["conversation_id"],
+        evaluation={"met": True, "category": "verified_success"})
+    raw = json.loads(outcome.path.read_text())
+    row = raw["entries"][-1]
+    assert row["strategy_context"]["context_complete"] is False
+    if damage == "owner":
+        row["task_instance_id"] = "not-a-conversation"
+    elif damage == "credit":
+        row["counts_toward_reliability"] = False
+    elif damage == "generation":
+        row["generation"] = {"source": "not-valid"}
+    if damage:
+        outcome.path.write_text(continuity._json_write_text(raw))
+    stable = manifest(tmp_path)
+    replay = _execute(ConversationStore(store.root), cid, sid, before, None,
+                      execution_id=SYNTHESIS_ADMISSION_ID)
+    assert replay["outcome_feedback_status"] == ("unavailable" if damage else "recorded")
+    assert replay["receipt"] == done["receipt"] and not replay["executed"] and len(model.calls) == 1
+    if damage:
+        assert manifest(tmp_path) == stable
+    else:
+        assert json.loads(outcome.path.read_text())["entries"][:-1] == raw["entries"]

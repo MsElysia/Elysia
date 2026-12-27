@@ -399,3 +399,36 @@ def test_committed_synthesis_feedback_recovery_http(session, tmp_path, monkeypat
     again = _request(_reload(tmp_path), execute, body)
     assert again["outcome_feedback_status"] == "recorded" and not again["executed"]
     assert len(calls) == 1 and not replies and snapshot(tmp_path) == stable
+
+
+@pytest.mark.parametrize("damage", ["completion", "foreign", "owner", "credit", "generation", "missing-proof"])
+def test_original_before_write_feedback_proof_http(session, tmp_path, monkeypatch, damage):
+    from project_guardian import composition_outcome_feedback as feedback
+    from test_pending_execution_identity_fence import manifest
+    from test_synthesis_recovery import _mutate_original_feedback_proof
+
+    client, replies, calls = session
+    _, execute, before = _prepare(client)
+    eid = "exec_000000000000d0c1"
+    body = {"expected_revision": before["checkpoint_revision"], "execution_id": eid, **SYNTH_AUTH}
+    outcome = tmp_path / "data" / "composition_outcome_feedback" / "store.json"
+    directory = tmp_path / "conversations" / before["conversation_id"]
+    journal = directory / (eid + ".pending.json")
+    original = feedback._atomic_write_json
+    def fault(dest, payload):
+        if dest == outcome:
+            raise OSError("synthetic before write")
+        return original(dest, payload)
+    replies.append({"draft": "DRAFT / NOT APPROVED FOR CUSTOMER DELIVERY\nVerified labor: USD 1680.00"})
+    with monkeypatch.context() as m:
+        m.setattr(feedback, "_atomic_write_json", fault)
+        first = _request(client, execute, body)
+    assert first["verified"] and first["outcome_feedback_status"] == "pending"
+    _mutate_original_feedback_proof(tmp_path, outcome, directory / "conversation.json",
+                                    directory / "checkpoint.json", journal, damage)
+    client = _reload(tmp_path)
+    stable = manifest(tmp_path)
+    replay = _request(client, execute, body)
+    assert replay["outcome_feedback_status"] == "unavailable"
+    assert replay["receipt"] == first["receipt"] and not replay["executed"] and not replay["advanced"]
+    assert journal.exists() and manifest(tmp_path) == stable and len(calls) == 1

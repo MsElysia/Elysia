@@ -4337,6 +4337,14 @@ class ConversationStore:
                     pending_payload = {
                         **admission_marker, "phase": "VERIFIED_RECEIPT", "receipt": receipt,
                     }
+                    # Bind the original credit and existing outcome history
+                    # before record persistence or any best-effort feedback write.
+                    # Legacy/injected writers retain ordinary behavior; missing
+                    # proof cannot authorize a later recovery insertion.
+                    if self._outcome_root is not None and self.outcome_store is not None:
+                        pending_payload["feedback_proof"] = self.outcome_store.capture_synthesis_feedback_proof(
+                            receipt=receipt, step=target, conversation=record,
+                            conversation_id=conversation_id)
                 _atomic_write_json(pending_path, pending_payload)
                 if capability == CAPABILITY_SYNTHESIZE:
                     self._require_synthesis_journal_unlocked(pending_path, pending_payload)
@@ -4870,7 +4878,13 @@ class ConversationStore:
             present = self._storage_present(pending_path)
             if names != ([pending_path.name] if present else []):
                 return "unavailable"
+            feedback_proof = None
             if present:
+                marker = _decode_checkpoint_json(pending_path.read_text(encoding="utf-8"),
+                                                 record_kind="execution journal")
+                if "feedback_proof" in marker:
+                    feedback_proof = marker["feedback_proof"]
+                    expected["feedback_proof"] = feedback_proof
                 self._require_synthesis_journal_unlocked(pending_path, expected)
             if (self.outcome_store is None
                     or (allow_insert and self._outcome_root is None)):
@@ -4880,7 +4894,7 @@ class ConversationStore:
                 return "unavailable"
             status, inserted = self.outcome_store.reconcile_committed_synthesis_credit(
                 receipt=receipt, step=step, conversation=record, conversation_id=cid,
-                journal_present=present, allow_insert=allow_insert)
+                journal_present=present, allow_insert=allow_insert, feedback_proof=feedback_proof)
             if inserted and status == "recorded":
                 # No cleanup on a read-only status or already recorded replay.
                 try:

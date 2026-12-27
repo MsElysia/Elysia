@@ -1235,3 +1235,337 @@ async function checked(c, name, expected) {
     result = subprocess.run([node, "-e", harness], input=fixture, capture_output=True,
                             text=True, encoding="utf-8", timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_chat_cited_fact_inspection_rendered_controls(tmp_path):
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
+    html = panel.app.test_client().get("/").get_data(as_text=True)
+    assert 'id="chat-history-fact-sources" hidden' in html, "BASELINE_RED: saved Chat history has no citation inspection"
+    assert 'id="chat-answer-fact-sources" hidden' in html, "BASELINE_RED: current answer has no citation inspection"
+    normal = _panel(_memory(tmp_path / "normal.json")).app.test_client().get("/").get_data(as_text=True)
+    assert 'id="chat-history-fact-sources"' not in normal
+    assert 'id="chat-answer-fact-sources"' not in normal
+
+
+def test_chat_cited_fact_inspection_round_trip(tmp_path, monkeypatch):
+    """Actual Flask answer/history/correction responses consumed by rendered JS."""
+    from project_guardian.local_memory_chat import LocalOllama
+    from test_ea11a_local_chat_circuit import _save_fact, _link, _citations, FACT_FIELD, PROJECT_QUERY
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js required for rendered JS")
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", "fixture-local:1")
+    old = "Owner approved acrylic for the surface. <b>literal fixture</b>."
+    new = "Owner approved polyurethane for the surface."
+    captured = []
+    path = tmp_path / "memory.json"
+    config = {"contained_startup": True, "disposable_root": str(tmp_path)}
+    panel = _panel(_memory(path), config=config)
+    client = panel.app.test_client()
+    auth = _auth(panel)
+
+    def generate(model, messages, *, json_mode=False):
+        assert json_mode
+        rows = json.loads(messages[-1]["content"])["context_bundle"]["evidence"]
+        captured.append(rows)
+        assert len(rows) == 1
+        return json.dumps({"answer": rows[0]["highlights"][0]["text"], "citations": _citations(rows)})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("synthetic citation inspection must not reach a model transport")
+
+    monkeypatch.setattr(LocalOllama, "generate", generate)
+    monkeypatch.setattr(LocalOllama, "_request", forbidden)
+    tag = _link("surface_choice", ["sealant"], project="larkspur")
+    fact = _save_fact(panel, old, [tag])
+    route = f"/api/restricted/v1/facts/{fact}/history"
+    responses = {}
+
+    def capture(name, response, expected=200):
+        assert response.status_code == expected, response.get_json()
+        responses[name] = {"status": response.status_code, "body": response.get_json()}
+        return response.get_json()
+
+    before = path.read_bytes()
+    first = capture("first", client.post("/api/chat", headers=auth, json={
+        "message": PROJECT_QUERY, "use_local_model": True,
+    }))
+    old_cid = first["conversation_id"]
+    assert first["reply"] == old and first["answer_sources"][0]["revision"] == 1
+    capture("oldHistory", client.get("/api/conversations/" + old_cid, headers=auth))
+    initial = capture("currentBefore", client.get(route, headers=auth))
+    assert initial["revisions"][0]["statement"] == old and initial["revisions"][0]["current"]
+    assert path.read_bytes() == before and len(captured) == 1
+    capture("correction", client.post(f"/api/restricted/v1/facts/{fact}/corrections",
+        headers=auth, json={"statement": new, FACT_FIELD: [tag]}))
+    # Re-open existing store and conversation through the actual routes.
+    restored = _panel(_memory(path), config=config)
+    client = restored.app.test_client()
+    auth = _auth(restored)
+    after = path.read_bytes()
+    capture("resume", client.post("/api/conversations/" + old_cid + "/resume", headers=auth))
+    old_again = capture("reopenedHistory", client.get("/api/conversations/" + old_cid, headers=auth))
+    assert old_again["conversation"]["messages"][-1]["content"] == old
+    assert old_again["conversation"]["messages"][-1]["source_references"][0]["revision"] == "1"
+    revised = capture("historyAfter", client.get(route, headers=auth))
+    assert [x["statement"] for x in revised["revisions"]] == [old, new]
+    assert [x["current"] for x in revised["revisions"]] == [False, True]
+    assert path.read_bytes() == after and len(captured) == 1
+    # A new ordinary question cites the newly current revision, not an old answer.
+    second = capture("second", client.post("/api/chat", headers=auth, json={
+        "message": PROJECT_QUERY, "use_local_model": True,
+    }))
+    fresh_cid = second["conversation_id"]
+    assert old_cid != fresh_cid and second["reply"] == new
+    assert second["answer_sources"][0]["revision"] == 2
+    capture("freshHistory", client.get("/api/conversations/" + fresh_cid, headers=auth))
+    capture("denied", client.get(route, headers={**auth, "X-Elysia-Token": "invalid"}), 401)
+    capture("missing", client.get("/api/restricted/v1/facts/fact_0000000000000000/history", headers=auth), 404)
+    assert path.read_bytes() == after and len(captured) == 2
+    html = client.get("/").get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1).replace(
+        restored._dashboard_operator_token(), "synthetic-token-only")
+    fixture = json.dumps({"script": script, "responses": responses, "fact": fact, "route": route,
+        "old": old, "new": new, "question": PROJECT_QUERY, "oldCid": old_cid, "freshCid": fresh_cid})
+    harness = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const f = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const calls = [], listeners = {};
+class Element {
+    constructor(tag = 'div') {
+        this.tag = tag; this.children = []; this.value = ''; this.style = {};
+        this.hidden = false; this.attributes = {}; this._text = '';
+    }
+    set textContent(value) {
+        this._text = String(value);
+        this.children.forEach(c => c.parent = null);
+        this.children = [];
+    }
+    get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+    appendChild(c) { c.parent = this; this.children.push(c); return c; }
+    remove() { if (this.parent) {this.parent.children = this.parent.children.filter(x => x !== this); this.parent = null;} }
+    contains(c) { return c === this || this.children.some(x => x.contains(c)); }
+    addEventListener(name, fn) { listeners[name] = fn; }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    set innerHTML(value) { throw Error('unsafe fixture DOM innerHTML write: ' + value); }
+}
+const names = ['api-chat-message', 'api-chat-result', 'chat-history', 'conversation-select',
+    'chat-answer-fact-sources', 'chat-history-fact-sources', 'allow-labor-calculator',
+    'allow-documents-search', 'local-coordination-mode', 'chat-optional-tools',
+    'documents-search-folder', 'conversation-continuity-status'];
+const elements = Object.fromEntries(names.map(id => [id, new Element()]));
+const message = elements['api-chat-message'], result = elements['api-chat-result'];
+const answer = elements['chat-answer-fact-sources'], history = elements['chat-history-fact-sources'];
+const selected = elements['conversation-select'];
+const calc = elements['allow-labor-calculator'], docs = elements['allow-documents-search'];
+const disclosure = elements['chat-optional-tools'];
+disclosure.open = true;
+message.value = f.question;
+const document = {
+    body: {setAttribute() {}}, createElement: tag => new Element(tag),
+    getElementById: id => elements[id] || null, querySelectorAll: () => [],
+    addEventListener: (name, fn) => { listeners[name] = fn; }
+};
+const window = {location: {href: 'http://localhost/'}};
+const context = {window, document, console: {log(){}, error(){}},
+    localStorage:{getItem:()=>null}, setInterval(){}, setTimeout(){},
+    fetch(url, options = {}) {
+        assert.ok(url === f.route || url === '/api/chat' ||
+            url.startsWith('/api/conversations/'), 'unexpected request ' + url);
+        return new Promise((resolve, reject) => calls.push({url, options, reject,
+            reply(status, body) {resolve({ok:status >= 200 && status < 300, status, json:async()=>body});},
+            malformed() {resolve({ok:true,status:200,json:async()=>{throw Error('private diagnostic');}});}
+        }));
+    }};
+vm.runInNewContext(f.script, context);
+window.refreshConversations = () => {};
+window.loadTaskStatePanel = () => {};
+window.setDocumentReviewConversation(null);
+const tick = () => new Promise(setImmediate);
+function take(url, method = 'GET') {
+    const c = calls.shift();
+    assert.equal(c?.url, url);
+    assert.equal(c.options.method || 'GET', method);
+    assert.equal(c.options.headers['X-Elysia-Token'], 'synthetic-token-only');
+    assert.equal(c.options.headers['X-Elysia-Identity'], 'dashboard-operator');
+    if (url === f.route) {
+        assert.equal(c.options.cache, 'no-store');
+        assert.equal(c.options.body, undefined);
+    }
+    return c;
+}
+function respond(c, name) {
+    const r = f.responses[name]; c.reply(r.status, r.body);
+}
+function buttons(root) { return root.children.flatMap(x => x.tag === 'button' ? [x] : buttons(x)); }
+function inspect(root, revision) {
+    const b = buttons(root).find(b => b.textContent === 'Inspect ' + f.fact + ' · revision ' + revision);
+    assert.ok(b, 'missing inspection action ' + revision);
+    b.onclick();
+    return b;
+}
+function sourcePanel(root) { return root.children.at(-1); }
+function close(root) {
+    const b = buttons(root).find(b=>b.textContent === 'Close source');
+    assert.ok(b); b.onclick();
+}
+function unchanged(draft, cid, receipt, grants) {
+    assert.equal(message.value, draft);
+    assert.equal(window._activeConversationId, cid);
+    assert.equal(selected.value, cid);
+    assert.equal(result.textContent, receipt);
+    assert.deepEqual([!!calc.checked, !!docs.checked], grants);
+}
+(async()=>{
+    window.sendHomeChat();
+    const send = take('/api/chat','POST');
+    assert.equal(JSON.parse(send.options.body).message, f.question);
+    respond(send, 'first');
+    await tick();
+    respond(take('/api/conversations/' + f.oldCid), 'oldHistory');
+    await tick();
+    assert.equal(calls.length, 0, 'render must not read fact history automatically');
+    assert.match(result.textContent, /Evidence supplied: 1 item/);
+    assert.match(result.textContent, /Cited source: fact_/);
+    assert.equal(buttons(answer).length, 1);
+    assert.equal(buttons(history).length, 1);
+    message.value = 'unsent synthetic draft';
+    calc.checked = docs.checked = true;
+    const receipt = result.textContent;
+    const b = inspect(answer, 1);
+    const read = take(f.route);
+    b.onclick();
+    assert.equal(calls.length, 0, 'duplicate click while open must not refetch');
+    respond(read, 'currentBefore');
+    await tick();
+    assert.match(sourcePanel(answer).textContent, /Current as of this read/);
+    assert.ok(sourcePanel(answer).textContent.includes(f.old));
+    assert.ok(sourcePanel(answer).children.some(x => x.tag === 'p' && x.textContent === f.old));
+    assert.equal(sourcePanel(answer).children.some(x=>x.tag === 'b'), false);
+    unchanged('unsent synthetic draft', f.oldCid, receipt, [true,true]);
+    close(answer);
+    inspect(answer,1);
+    const late = take(f.route);
+    close(answer);
+    inspect(answer,1);
+    const reopened = take(f.route);
+    respond(late,'currentBefore');
+    await tick();
+    assert.match(sourcePanel(answer).textContent,/Reading cited/);
+    respond(reopened,'historyAfter');
+    await tick();
+    assert.match(sourcePanel(answer).textContent,/Historical \(not current\)/);
+    assert.ok(sourcePanel(answer).textContent.includes(f.old));
+    assert.ok(!sourcePanel(answer).textContent.includes(f.new));
+    assert.doesNotMatch(sourcePanel(answer).textContent,/previous_statement|memory_store|dashboard-operator/);
+
+    // Same-conversation reopen cancels outstanding inspection and restores exact old reference.
+    close(answer);
+    inspect(history,1);
+    const stale = take(f.route);
+    window.resumeSelectedConversation();
+    respond(take('/api/conversations/' + f.oldCid + '/resume','POST'),'resume');
+    await tick();
+    respond(take('/api/conversations/' + f.oldCid),'reopenedHistory');
+    await tick();
+    respond(stale,'currentBefore');
+    await tick();
+    assert.equal(answer.hidden,true);
+    assert.equal(buttons(history).length,1);
+    inspect(history,1);
+    respond(take(f.route),'historyAfter');
+    await tick();
+    assert.match(sourcePanel(history).textContent,/Historical \(not current\)/);
+    assert.ok(sourcePanel(history).textContent.includes(f.old));
+    assert.ok(!sourcePanel(history).textContent.includes(f.new));
+    close(history);
+
+    // If the selection changes before a resume, old reads cannot populate a later view.
+    inspect(history,1);
+    const cross = take(f.route);
+    selected.value = f.freshCid;
+    listeners.change();
+    respond(cross,'historyAfter');
+    await tick();
+    assert.equal(buttons(history).length,1);
+    inspect(history,1);
+    assert.equal(calls.length,0);
+    // New actual ordinary reply; previous-history inspection may not populate it.
+    selected.value = f.oldCid;
+    inspect(history,1);
+    const beforeSend = take(f.route);
+    window.setDocumentReviewConversation(null);
+    selected.value = '';
+    message.value = f.question;
+    window.sendHomeChat();
+    respond(take('/api/chat','POST'),'second');
+    await tick();
+    respond(take('/api/conversations/' + f.freshCid),'freshHistory');
+    await tick();
+    respond(beforeSend,'historyAfter');
+    await tick();
+    assert.equal(buttons(answer).length,1);
+    assert.equal(calls.length,0);
+    assert.ok(result.textContent.includes(f.new));
+    inspect(answer,2);
+    respond(take(f.route),'historyAfter');
+    await tick();
+    assert.match(sourcePanel(answer).textContent,/Current as of this read/);
+    assert.ok(sourcePanel(answer).textContent.includes(f.new));
+    assert.ok(!sourcePanel(answer).textContent.includes(f.old));
+    close(answer);
+
+    // Each retry is explicit; no raw diagnostics, no substitution.
+    for (const [name, pattern] of [['denied',/authentication denied/], ['missing',/not found/],
+        ['currentBefore',/Exact cited revision not found/]]) {
+        inspect(answer,2); respond(take(f.route),name); await tick();
+        assert.match(sourcePanel(answer).textContent,pattern);
+        assert.ok(!sourcePanel(answer).textContent.includes(f.old));
+        assert.ok(!sourcePanel(answer).textContent.includes(f.new));
+        close(answer);
+    }
+    inspect(answer,2); take(f.route).malformed(); await tick();
+    assert.match(sourcePanel(answer).textContent,/response is invalid/); close(answer);
+    inspect(answer,2); take(f.route).reject(Error('private diagnostic')); await tick();
+    assert.match(sourcePanel(answer).textContent,/unavailable/);
+    assert.doesNotMatch(sourcePanel(answer).textContent,/private diagnostic/); close(answer);
+    inspect(answer,2);
+    const bad = structuredClone(f.responses.historyAfter.body);
+    bad.revisions.push(bad.revisions[1]);
+    take(f.route).reply(200,bad);
+    await tick();
+    assert.match(sourcePanel(answer).textContent,/response is invalid/); close(answer);
+
+    // Only structured cited facts, never merely supplied evidence or documents.
+    const valid = f.responses.second.body.answer_sources[0];
+    const doc = {source_id:'doc_'+'a'.repeat(64),chunk_id:'doc_'+'a'.repeat(64)+':document-v1:0',
+        revision:1, filename:'fixture.txt', page:1};
+    window.renderChatFactSources('chat-answer-fact-sources',[valid, {...valid,revision:'2'}, doc,
+        {...valid,revision:'02'}, {...valid,revision:0}, {...valid,revision:2.5},
+        {...valid,source_id:f.fact+'\n'}, {...valid,chunk_id:'different'}]);
+    assert.equal(buttons(answer).length,1);
+    // A subsequent ordinary send in the SAME conversation supersedes a
+    // pending inspection, and a document citation retains its full label.
+    inspect(answer,2);
+    const superseded = take(f.route);
+    message.value = 'next explicit message';
+    window.sendHomeChat();
+    const next = take('/api/chat','POST');
+    assert.equal(JSON.parse(next.options.body).conversation_id,f.freshCid);
+    next.reply(200,{success:true,reply:'document response',evidence_supplied:[valid,doc],answer_sources:[doc]});
+    await tick();
+    respond(superseded,'historyAfter');
+    await tick();
+    assert.match(result.textContent,/Evidence supplied: 2 item/);
+    assert.ok(result.textContent.includes('Cited source: fixture.txt · revision 1 · page/location 1 · '+doc.chunk_id));
+    assert.ok(!result.textContent.includes(f.fact));
+    assert.equal(answer.hidden,true);
+    assert.equal(window._chatFactInspection,null);
+    assert.equal(calls.length,0);
+})().catch(e => {process.stderr.write(String(e.stack)); process.exitCode=1;});
+"""
+    result = subprocess.run([node, "-e", harness], input=fixture, capture_output=True,
+                            text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stderr

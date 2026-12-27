@@ -576,6 +576,9 @@ CONTROL_PANEL_TEMPLATE = """
         <!-- Dashboard Tab -->
         <div id="chat" class="tab-content active"><div class="card"><h2>Chat</h2>
                 <div id="chat-history" role="log" aria-live="polite" style="min-height: 240px; max-height: 480px; overflow: auto; white-space: pre-wrap; background: var(--bg-dark); padding: 12px; border-radius: 8px; margin-bottom: 12px;">Conversation history will appear here.</div>
+                {% if contained_dashboard %}
+                <div id="chat-history-fact-sources" hidden style="margin-bottom: 8px;"></div>
+                {% endif %}
                 <div id="chat-document-drop-zone" class="input-group" style="margin-bottom: 12px; border: 1px dashed var(--border); border-radius: 8px; padding: 8px;" role="group" aria-label="Chat message and document intake">
                     <label for="api-chat-message">Message</label>
                     <p id="chat-document-drop-hint" style="font-size: 12px; color: var(--text-secondary);">Drop files here or choose Add to Memory to review and explicitly save to shared memory. Files are not chat attachments.</p>
@@ -752,6 +755,9 @@ CONTROL_PANEL_TEMPLATE = """
                         </div>
                     </div>
                     <div role="status" id="api-chat-result" style="margin-top: 8px; padding: 10px; background: var(--bg-dark); border-radius: 8px; font-size: 13px; min-height: 40px; white-space: pre-wrap;"></div>
+                    {% if contained_dashboard %}
+                    <div id="chat-answer-fact-sources" hidden style="margin-top: 8px;"></div>
+                    {% endif %}
                     {% if contained_dashboard and restricted_identity and restricted_token %}
                     <details id="inclusion-check" oninput="clearLocalTotal()" onchange="clearLocalTotal()">
                         <summary>Check a total on this device</summary>
@@ -2417,6 +2423,10 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.setDocumentReviewConversation = function(id, navigating) {
             if (navigating || window._activeConversationId !== id) {
+                if (window.clearChatFactSources) {
+                    window.clearChatFactSources('chat-history-fact-sources');
+                    window.clearChatFactSources('chat-answer-fact-sources');
+                }
                 var selection = document.getElementById('local-coordination-mode');
                 if (selection) selection.value = '';
                 if (window.renderLocalReviewAvailability) window.renderLocalReviewAvailability();
@@ -2450,6 +2460,7 @@ CONTROL_PANEL_TEMPLATE = """
         var documentConversationSelect = document.getElementById('conversation-select');
         if (documentConversationSelect && documentConversationSelect.addEventListener) {
             documentConversationSelect.addEventListener('change', function() {
+                if (window.closeChatFactInspection) window.closeChatFactInspection();
                 window.invalidateDocumentAssociationReviews();
                 if (window._discardPlan) window._discardPlan();
             });
@@ -2765,6 +2776,7 @@ CONTROL_PANEL_TEMPLATE = """
                 return request === window._historyRequest && epoch === window._coordinationEpoch &&
                     id === window._activeConversationId;
             }
+            if (window.clearChatFactSources) window.clearChatFactSources('chat-history-fact-sources');
             if (!id) { view.textContent = ''; return; }
             containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id))
                 .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
@@ -2773,19 +2785,176 @@ CONTROL_PANEL_TEMPLATE = """
                     if (!data.success) throw new Error(data.error || 'History unavailable');
                     if (!data.conversation || data.conversation.conversation_id !== id)
                         throw new Error('History does not match this conversation.');
+                    var citedFacts = [];
                     view.textContent = ((data.conversation || {}).messages || []).map(function(m) {
                         var text = (m.role === 'user' ? 'You' : 'Elysia') + ': ' + m.content;
-                        (m.source_references || []).forEach(function(source) {
-                            text += '\\nSource: ' + (source.filename || source.source_id) +
+                        (Array.isArray(m.source_references) ? m.source_references : []).forEach(function(source) {
+                            if (!source || typeof source.source_id !== 'string' || typeof source.chunk_id !== 'string') return;
+                            if (m.role === 'assistant') citedFacts.push(source);
+                            text += '\\nCited source: ' + (source.filename || source.source_id) +
                                 (source.revision ? ' · revision ' + source.revision : '') +
                                 (source.page ? ' · page/location ' + source.page : '') + ' · ' + source.chunk_id;
                         });
                         return text;
                     }).join('\\n\\n');
+                    if (window.renderChatFactSources) window.renderChatFactSources('chat-history-fact-sources', citedFacts);
                     view.scrollTop = view.scrollHeight;
                 })
                 .catch(function(err) { if (current()) view.textContent = 'Could not load saved history: ' + err; });
         };
+        // Inspection is a separate operator-triggered local read, never chat input or a grant.
+        window.closeChatFactInspection = function() {
+            const prior = window._chatFactInspection;
+            window._chatFactInspection = null;
+            if (prior) prior.panel.remove();
+        };
+
+        window.clearChatFactSources = function(id) {
+            const root = document.getElementById(id);
+            if (!root) return;
+            if (window._chatFactInspection && window._chatFactInspection.root === root)
+                window.closeChatFactInspection();
+            root.textContent = '';
+            root.hidden = true;
+        };
+
+        window.chatFactReference = function(source) {
+            if (!source || typeof source.source_id !== 'string' || source.source_id.length !== 21 ||
+                !/^fact_[0-9a-f]{16}$/.test(source.source_id) || source.chunk_id !== source.source_id ||
+                source.filename != null || source.page != null) return null;
+            const raw = source.revision;
+            const revision = typeof raw === 'number' ? raw :
+                typeof raw === 'string' && /^[1-9][0-9]{0,15}$/.test(raw) && String(Number(raw)) === raw
+                    ? Number(raw) : NaN;
+            if (!Number.isSafeInteger(revision) || revision < 1) return null;
+            return {id: source.source_id, revision: revision};
+        };
+
+        window.renderChatFactSources = function(id, sources) {
+            window.clearChatFactSources(id);
+            const root = document.getElementById(id);
+            if (!CONTAINED_DASHBOARD || !root || !Array.isArray(sources)) return;
+            const unique = new Map();
+            sources.forEach(function(source) {
+                const ref = window.chatFactReference(source);
+                if (ref) unique.set(ref.id + ':' + ref.revision, ref);
+            });
+            if (!unique.size) return;
+            root.hidden = false;
+            const label = document.createElement('p');
+            label.textContent = 'Inspect cited saved facts (read-only)';
+            root.appendChild(label);
+            const buttons = document.createElement('div');
+            buttons.style.maxHeight = '144px';
+            buttons.style.overflow = 'auto';
+            root.appendChild(buttons);
+            unique.forEach(function(ref) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = 'Inspect ' + ref.id + ' · revision ' + ref.revision;
+                button.onclick = function() { window.inspectChatFactRevision(root, button, ref); };
+                buttons.appendChild(button);
+            });
+        };
+
+        window.inspectChatFactRevision = async function(root, button, ref) {
+            const selection = document.getElementById('conversation-select');
+            const conversation = window._activeConversationId || '';
+            if (!CONTAINED_DASHBOARD || window._chatNavigationPending || !root.contains(button) ||
+                (selection && selection.value !== conversation)) return;
+            if (window._chatFactInspection && window._chatFactInspection.button === button) return;
+            window.closeChatFactInspection();
+            const panel = document.createElement('div');
+            panel.style.marginTop = '8px';
+            panel.style.maxHeight = '240px';
+            panel.style.overflow = 'auto';
+            panel.style.whiteSpace = 'pre-wrap';
+            const heading = document.createElement('p');
+            heading.textContent = ref.id + ' · cited revision ' + ref.revision;
+            const note = document.createElement('p');
+            note.setAttribute('role', 'status');
+            note.textContent = 'Reading cited revision…';
+            const statement = document.createElement('p');
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.textContent = 'Close source';
+            panel.appendChild(heading);
+            panel.appendChild(note);
+            panel.appendChild(statement);
+            panel.appendChild(close);
+            root.appendChild(panel);
+            const state = {root: root, panel: panel, button: button};
+            const epoch = window._coordinationEpoch;
+            window._chatFactInspection = state;
+            close.onclick = function() {
+                if (window._chatFactInspection === state) window.closeChatFactInspection();
+            };
+            function current() {
+                return window._chatFactInspection === state && epoch === window._coordinationEpoch &&
+                    (window._activeConversationId || '') === conversation && root.contains(button) &&
+                    (!selection || selection.value === conversation);
+            }
+            try {
+                if (!restrictedReady()) {
+                    note.textContent = 'Cited revision unavailable: operator authentication required.';
+                    return;
+                }
+                const response = await containedWorkflowFetch('/api/restricted/v1/facts/' + encodeURIComponent(ref.id) + '/history',
+                    {method: 'GET', cache: 'no-store'});
+                if (!current()) return;
+                if (response.status === 401 || response.status === 403) {
+                    note.textContent = 'Cited revision unavailable: operator authentication denied.';
+                    return;
+                }
+                if (response.status === 404) {
+                    note.textContent = 'Cited fact not found.';
+                    return;
+                }
+                if (!response.ok) {
+                    note.textContent = 'Cited revision unavailable. Close and reopen to retry.';
+                    return;
+                }
+                let data;
+                try { data = await response.json(); } catch (_) { data = null; }
+                if (!current()) return;
+                const invalid = 'Cited revision response is invalid. No statement shown.';
+                if (!data || data.ok !== true || data.operation !== 'facts.history' || data.fact_id !== ref.id ||
+                    !Array.isArray(data.revisions) || !data.revisions.length) {
+                    note.textContent = invalid;
+                    return;
+                }
+                let selected = null, latest = 0, currentRevision = 0;
+                const seen = new Set();
+                for (const row of data.revisions) {
+                    if (!row || row.fact_id !== ref.id || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
+                        seen.has(row.revision) || typeof row.current !== 'boolean' ||
+                        typeof row.statement !== 'string' || row.statement.length > 4000 ||
+                        Array.from(row.statement).length > 2000 || !row.statement.trim() || row.statement.includes(String.fromCharCode(0)) ||
+                        (row.current && currentRevision)) {
+                        note.textContent = invalid;
+                        return;
+                    }
+                    seen.add(row.revision);
+                    latest = Math.max(latest, row.revision);
+                    if (row.current) currentRevision = row.revision;
+                    if (row.revision === ref.revision) selected = row;
+                }
+                if (currentRevision !== latest) {
+                    note.textContent = invalid;
+                    return;
+                }
+                if (!selected) {
+                    note.textContent = 'Exact cited revision not found. No substitute shown.';
+                    return;
+                }
+                note.textContent = (selected.current ? 'Current' : 'Historical (not current)') +
+                    ' as of this read · saved statement, not independent factual verification.';
+                statement.textContent = selected.statement;
+            } catch (_) {
+                if (current()) note.textContent = 'Cited revision unavailable. Close and reopen to retry.';
+            }
+        };
+
         window.refreshConversations = function() {
             var sel = document.getElementById('conversation-select');
             var status = document.getElementById('conversation-continuity-status');
@@ -4685,6 +4854,8 @@ CONTROL_PANEL_TEMPLATE = """
             const epoch = window._coordinationEpoch;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
+            if (window.closeChatFactInspection) window.closeChatFactInspection();
+            if (window.clearChatFactSources) window.clearChatFactSources('chat-answer-fact-sources');
             if (!restrictedReady()) { if (el) el.textContent = 'Saved-fact lookup unavailable: operator authentication required.'; return; }
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a search query first.'; return; }
             window._chatPending = true;
@@ -4762,6 +4933,8 @@ CONTROL_PANEL_TEMPLATE = """
             if (window._chatPending || window._chatNavigationPending) return;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
+            if (window.closeChatFactInspection) window.closeChatFactInspection();
+            if (window.clearChatFactSources) window.clearChatFactSources('chat-answer-fact-sources');
             const calculatorGrant = document.getElementById('allow-labor-calculator');
             const documentsGrant = document.getElementById('allow-documents-search');
             const docsFolder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
@@ -4842,15 +5015,18 @@ CONTROL_PANEL_TEMPLATE = """
                         text += '\\n\\ntools_executed: ' + JSON.stringify(data.tools_executed, null, 2);
                     }
                     if (data.evidence_supplied && data.evidence_supplied.length) {
-                        text += '\\n\\nevidence: ' + data.evidence_supplied.length + ' item(s); model=' + (data.model || '');
-                        (data.answer_sources || []).forEach(function(source) {
-                            text += '\\nSource: ' + (source.filename || source.source_id) +
-                                (source.revision ? ' · revision ' + source.revision : '') +
-                                (source.page ? ' · page/location ' + source.page : '') +
-                                ' · ' + source.chunk_id;
-                        });
+                        text += '\\n\\nEvidence supplied: ' + data.evidence_supplied.length + ' item(s); model=' + (data.model || '');
                     }
+                    const cited = data.success && !data.error && res.status < 400 && Array.isArray(data.answer_sources)
+                        ? data.answer_sources : [];
+                    cited.forEach(function(source) {
+                        if (!source || typeof source.source_id !== 'string' || typeof source.chunk_id !== 'string') return;
+                        text += '\\nCited source: ' + (source.filename || source.source_id) +
+                            (source.revision ? ' · revision ' + source.revision : '') +
+                            (source.page ? ' · page/location ' + source.page : '') + ' · ' + source.chunk_id;
+                    });
                     if (el) el.textContent = text;
+                    if (window.renderChatFactSources) window.renderChatFactSources('chat-answer-fact-sources', cited);
                     var status = document.getElementById('conversation-continuity-status');
                     if (status && data.conversation_id) {
                         status.textContent = 'Active ' + data.conversation_id +
@@ -4875,6 +5051,8 @@ CONTROL_PANEL_TEMPLATE = """
             const epoch = window._coordinationEpoch;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
+            if (window.closeChatFactInspection) window.closeChatFactInspection();
+            if (window.clearChatFactSources) window.clearChatFactSources('chat-answer-fact-sources');
             const documentsGrant = document.getElementById('allow-documents-search');
             const docsFolder = ((document.getElementById('documents-search-folder') || {}).value || '').trim();
             if (!toolsOpen) { if (el) el.textContent = 'Open Optional tools and authorize local.documents.search for this request.'; return; }

@@ -759,6 +759,9 @@ def test_saved_fact_lookup_rendered_handler(tmp_path):
         match = re.search(r"^        window\." + name + r" = (?:async )?function\(\) \{.*?^        \};", script, flags=re.S | re.M)
         assert match, name
         handlers.append(match.group(0))
+    match = re.search(r"^        window\.savedFactMatchReferences = function\(matches\) \{.*?^        \};", script, flags=re.S | re.M)
+    assert match
+    handlers.append(match.group(0))
     for name in ("restrictedHeaders", "restrictedReady"):
         match = re.search(r"^        function " + name + r"\(\) \{.*?^        \}", script, flags=re.S | re.M)
         assert match, name
@@ -766,7 +769,7 @@ def test_saved_fact_lookup_rendered_handler(tmp_path):
     mode = re.search(r"var CONTAINED_DASHBOARD = (true|false);", script).group(0)
     # Use synthetic credentials in the Node harness, never dump the page token.
     mode += "\nvar RESTRICTED_IDENTITY = 'dashboard-operator';\nvar RESTRICTED_TOKEN = 'synthetic-token-only';"
-    harness = """
+    harness = r"""
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
@@ -807,23 +810,24 @@ async function check() {
     assert.deepEqual(requests[0], {url: '/api/chat', headers: {Accept: 'application/json', 'Content-Type': 'application/json', 'X-Elysia-Identity': 'dashboard-operator', 'X-Elysia-Token': 'synthetic-token-only'}, body: {
         message: 'Veridia', use_local_model: false, saved_facts_only: true}});
     assert.equal(calculator.checked || documents.checked, false);
-    reply({success: true, provider: 'restricted-memory', reply: 'fact-1 revision 2: <b>Glasshaven</b>'});
+    reply({success: true, provider: 'restricted-memory', reply: 'untrusted copy',
+        matches: [{fact_id:'fact_0123456789abcdef',revision:2,current:true,statement:'<b>Glasshaven</b>'}]});
     await pending;
-    assert.match(result.textContent, /no model.*fact-1 revision 2: <b>Glasshaven<\/b>/);
+    assert.match(result.textContent, /no model.*[\s\S]*fact_0123456789abcdef revision 2: <b>Glasshaven<\/b>/);
     assert.equal(window._activeConversationId, 'existing-conversation');
     assert.equal(window._chatPending, false);
     const absent = window.lookupSavedFacts();
-    reply({success: true, provider: 'restricted-memory', reply: 'No current durable fact matched that wording.'});
+    reply({success: true, provider: 'restricted-memory', reply: 'untrusted copy', matches: []});
     await absent;
     assert.match(result.textContent, /No current durable fact/);
     const failed = window.lookupSavedFacts();
     reply({success: false, error: 'restricted runtime is not attached'}, 503);
     await failed;
-    assert.match(result.textContent, /unavailable.*restricted runtime is not attached/);
+    assert.match(result.textContent, /unavailable.*memory not ready/);
     const rejected = window.lookupSavedFacts();
     reject(new Error('synthetic connection failure'));
     await rejected;
-    assert.match(result.textContent, /unavailable.*synthetic connection failure/);
+    assert.match(result.textContent, /unavailable.*connection failed/);
     const malformed = window.lookupSavedFacts();
     reply(null);
     await malformed;
@@ -1799,3 +1803,317 @@ def test_chat_fact_correction_handoff_rendered_controls(tmp_path):
     assert 'id="return-to-chat-from-fact-correction" hidden' in html
     normal = _panel(_memory(tmp_path / "normal.json")).app.test_client().get("/").get_data(as_text=True)
     assert 'id="return-to-chat-from-fact-correction"' not in normal
+
+
+def test_saved_fact_lookup_review_controls_rendered(tmp_path):
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
+    html = panel.app.test_client().get("/").get_data(as_text=True)
+    assert "Inspect retrieved saved statements (read-only; no model)" in html, (
+        "BASELINE_RED: no-model saved-fact results lack structured review controls"
+    )
+
+
+def test_no_model_saved_fact_review_continuity_round_trip(tmp_path, monkeypatch):
+    """Actual no-model Flask receipts through rendered lookup/inspection/correction JS."""
+    from project_guardian.local_memory_chat import LOCAL_MODEL_ENV, LocalOllama
+    from test_ea11a_local_chat_circuit import _save_fact, _link, FACT_FIELD
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js required for rendered JS")
+    monkeypatch.delenv(LOCAL_MODEL_ENV, raising=False)
+    model_calls = []
+    conversation_calls = []
+
+    def forbid_model(*args, **kwargs):
+        model_calls.append("unexpected")
+        pytest.fail("no-model review must not invoke a model")
+
+    def forbid_conversation(*args, **kwargs):
+        conversation_calls.append("unexpected")
+        pytest.fail("no-model review must not access the conversation/task store")
+
+    monkeypatch.setattr(LocalOllama, "generate", forbid_model)
+    monkeypatch.setattr(LocalOllama, "_request", forbid_model)
+    old = ORIGINAL + " <b>literal fixture</b>"
+    new = CORRECTED
+    path = tmp_path / "memory.json"
+    config = {"contained_startup": True, "disposable_root": str(tmp_path)}
+    tag = _link("harbor_choice", ["harbor city"], project="veridia")
+    panel = _panel(_memory(path), config=config)
+    panel.orchestrator.ask_ai = forbid_model
+    monkeypatch.setattr(panel, "_conversation_store", forbid_conversation)
+    client = panel.app.test_client()
+    auth = _auth(panel)
+    fact = _save_fact(panel, old, [tag])
+    unrelated = _save_fact(panel, "Fictional astronomer logged Saturn in the observatory.")
+    route = f"/api/restricted/v1/facts/{fact}/history"
+    unrelated_route = f"/api/restricted/v1/facts/{unrelated}/history"
+    lookup = {"message": OTHER_WORDING, "use_local_model": False, "saved_facts_only": True}
+    responses = {}
+
+    def capture(name, response, expected=200):
+        assert response.status_code == expected, response.get_json()
+        responses[name] = {"status": response.status_code, "body": response.get_json()}
+        return response.get_json()
+
+    before = path.read_bytes()
+    # Existing ordinary Send is unavailable; no-model lookup is deliberate.
+    capture("ordinaryUnavailable", client.post("/api/chat", headers=auth,
+        json={"message": OTHER_WORDING, "use_local_model": True}), 503)
+    first = capture("first", client.post("/api/chat", headers=auth, json=lookup))
+    assert [(x["fact_id"], x["revision"], x["statement"], x["current"]) for x in first["matches"]] == [
+        (fact, 1, old, True)]
+    assert not first.get("conversation_id") and not first.get("tools_executed")
+    capture("currentBefore", client.get(route, headers=auth))
+    prior_unrelated = capture("unrelatedBefore", client.get(unrelated_route, headers=auth))["revisions"]
+    capture("freshBefore", client.get(route, headers=auth))
+    capture("store", client.get("/api/restricted/v1/memory-store", headers=auth))
+    capture("deniedLookup", client.post("/api/chat", json=lookup), 401)
+    capture("noMatches", client.post("/api/chat", headers=auth,
+        json={**lookup, "message": "ultraviolet mandolin"}))
+    assert responses["noMatches"]["body"]["matches"] == []
+    assert path.read_bytes() == before
+    body = {"statement": new, "expected_revision": 1, "expected_statement": old, FACT_FIELD: [tag]}
+    capture("corrected", client.post(f"/api/restricted/v1/facts/{fact}/corrections", headers=auth, json=body))
+    corrected_bytes = path.read_bytes()
+    capture("conflict", client.post(f"/api/restricted/v1/facts/{fact}/corrections", headers=auth, json=body), 409)
+    assert path.read_bytes() == corrected_bytes
+
+    # Fresh panel over the persisted store, still no model and no conversation access.
+    restored = _panel(_memory(path), config=config)
+    restored.orchestrator.ask_ai = forbid_model
+    monkeypatch.setattr(restored, "_conversation_store", forbid_conversation)
+    client = restored.app.test_client()
+    auth = _auth(restored)
+    second = capture("second", client.post("/api/chat", headers=auth, json=lookup))
+    assert [(x["fact_id"], x["revision"], x["statement"], x["current"]) for x in second["matches"]] == [
+        (fact, 2, new, True)]
+    past = capture("historyAfter", client.get(route, headers=auth))
+    assert [(x["revision"], x["statement"], x["current"]) for x in past["revisions"]] == [
+        (1, old, False), (2, new, True)]
+    assert client.get(unrelated_route, headers=auth).get_json()["revisions"] == prior_unrelated
+    capture("deniedHistory", client.get(route, headers={**auth, "X-Elysia-Token": "wrong"}), 401)
+    capture("missingHistory", client.get("/api/restricted/v1/facts/fact_0000000000000000/history", headers=auth), 404)
+    assert path.read_bytes() == corrected_bytes and not model_calls and not conversation_calls
+    html = client.get("/").get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1).replace(
+        restored._dashboard_operator_token(), "synthetic-token-only")
+    fixture = json.dumps({"script": script, "responses": responses, "fact": fact,
+        "route": route, "old": old, "new": new, "question": OTHER_WORDING, "correctionBody": body})
+    harness = r"""
+const assert = require('node:assert/strict'), vm = require('node:vm');
+const f = JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+const calls = [], listeners = {};
+let focused;
+class Element {
+    constructor(tag='div') {
+        this.tag=tag; this.children=[]; this.value=''; this.style={}; this.hidden=false;
+        this.attributes={}; this._text=''; const c=new Set();
+        this.classList={contains:x=>c.has(x),add:x=>c.add(x),remove:x=>c.delete(x)};
+    }
+    set textContent(v) { this._text=String(v); this.children.forEach(c=>c.parent=null); this.children=[]; }
+    get textContent() {return this._text+this.children.map(c=>c.textContent).join('');}
+    appendChild(c) {c.parent=this;this.children.push(c);return c;}
+    contains(c) {return c===this||this.children.some(x=>x.contains(c));}
+    remove() {if(this.parent){this.parent.children=this.parent.children.filter(x=>x!==this);this.parent=null;}}
+    addEventListener(name,fn) {listeners[name]=fn;}
+    setAttribute(name,v) {this.attributes[name]=v;}
+    getAttribute(name) {return this.attributes[name];}
+    removeAttribute(name) {delete this.attributes[name];}
+    focus() {focused=this;}
+    set innerHTML(v) {throw Error('unsafe DOM HTML write');}
+}
+const names=['api-chat-message','api-chat-result','chat-history','conversation-select','chat-answer-fact-sources',
+    'chat-history-fact-sources','allow-labor-calculator','allow-documents-search','local-coordination-mode',
+    'chat-optional-tools','documents-search-folder','conversation-continuity-status',
+    'chat','memory','chat-tab','memory-tab','return-to-chat-from-fact-correction',
+    'restricted-fact-statement','restricted-fact-query','restricted-fact-correction','restricted-fact-id',
+    'restricted-fact-selected-statement','restricted-fact-matches','restricted-fact-history','restricted-fact-status',
+    'restricted-memory-store','save-restricted-fact','correct-restricted-fact',
+    ...['save','correct'].flatMap(mode=>['concept','aliases','project','approve','clear','review-status']
+        .map(k=>'restricted-fact-'+mode+'-'+k))];
+const elements=Object.fromEntries(names.map(k=>[k,new Element()]));
+const field=k=>elements['restricted-fact-'+k], answer=elements['chat-answer-fact-sources'],
+    result=elements['api-chat-result'], msg=elements['api-chat-message'], choice=elements['conversation-select'],
+    calc=elements['allow-labor-calculator'], docs=elements['allow-documents-search'],
+    review=elements['local-coordination-mode'];
+for(const tab of ['chat','memory']){
+    elements[tab].classList.add('tab-content');elements[tab+'-tab'].classList.add('tab');
+    elements[tab+'-tab'].setAttribute('aria-controls',tab);
+}
+elements.chat.classList.add('active');elements['chat-tab'].classList.add('active');
+elements['return-to-chat-from-fact-correction'].hidden=true;
+elements['chat-optional-tools'].open=true;
+const document={
+    body:{setAttribute(){}},createElement:t=>new Element(t),getElementById:k=>elements[k]||null,
+    querySelectorAll:s=>s==='.tab-content'?[elements.chat,elements.memory]:
+        s==='.tab'?[elements['chat-tab'],elements['memory-tab']]:[],
+    addEventListener:(n,fn)=>{listeners[n]=fn;}
+};
+const window={location:{href:'http://localhost/'}};
+const context={window,document,console:{log(){},error(){}},localStorage:{getItem:()=>null},
+    setInterval(){},setTimeout(){},fetch(url,opts={}){
+        assert.ok(['/api/chat',f.route,'/api/restricted/v1/memory-store',
+            '/api/restricted/v1/facts/'+f.fact+'/corrections'].includes(url),'unexpected request '+url);
+        return new Promise((resolve,reject)=>calls.push({url,opts,reject,
+            reply(status,body){resolve({status,ok:status>=200&&status<300,json:async()=>body,text:async()=>JSON.stringify(body)});},
+            invalid(){resolve({status:200,ok:true,json:async()=>{throw Error('private diagnostic');}});}
+        }));
+    }};
+vm.runInNewContext(f.script,context);
+window.setDocumentReviewConversation(null);
+const tick=()=>new Promise(setImmediate);
+function take(url,method='GET'){
+    const c=calls.shift();assert.equal(c?.url,url);assert.equal(c.opts.method||'GET',method);
+    assert.equal(c.opts.headers['X-Elysia-Identity'],'dashboard-operator');
+    assert.equal(c.opts.headers['X-Elysia-Token'],'synthetic-token-only');
+    return c;
+}
+function respond(c,key){const r=f.responses[key];c.reply(r.status,r.body);}
+function beginLookup(){
+    const pending=window.lookupSavedFacts(),req=take('/api/chat','POST');
+    assert.deepEqual(JSON.parse(req.opts.body),{message:msg.value,use_local_model:false,saved_facts_only:true});
+    return {pending,req};
+}
+async function lookup(key){const x=beginLookup();respond(x.req,key);await x.pending;}
+function buttons(root){return root.children.flatMap(c=>c.tag==='button'?[c]:buttons(c));}
+function inspect(revision){
+    const b=buttons(answer).find(x=>x.textContent==='Inspect '+f.fact+' · revision '+revision);
+    assert.ok(b);b.onclick();const r=take(f.route);assert.equal(r.opts.cache,'no-store');assert.equal(r.opts.body,undefined);
+    return r;
+}
+function panel(){return answer.children.at(-1);}
+function close(){buttons(answer).find(b=>b.textContent==='Close source').onclick();}
+function action(){return buttons(answer).find(b=>b.textContent==='Review correction in Memory'&&!b.hidden);}
+function startHandoff(){const b=action();assert.ok(b);b.onclick();const r=take(f.route);
+    assert.equal(r.opts.cache,'no-store');assert.equal(r.opts.body,undefined);return r;}
+function noControls(){assert.equal(answer.hidden,true);assert.equal(buttons(answer).length,0);}
+function home(){assert.ok(elements.chat.classList.contains('active'));}
+function memory(){assert.ok(elements.memory.classList.contains('active'));}
+function notice(){return panel().children.at(-1).textContent;}
+(async()=>{
+    // Initial ordinary no-conversation use; explicit lookup revokes one-turn grants.
+    msg.value=f.question;calc.checked=docs.checked=true;review.value='facts';
+    const first=beginLookup();window.lookupSavedFacts();window.sendHomeChat();
+    assert.equal(calls.length,0,'busy lookup must not send again');
+    respond(first.req,'first');await first.pending;
+    assert.equal(window._activeConversationId,null);assert.equal(choice.value,'');
+    assert.equal(calc.checked||docs.checked,false);assert.equal(review.value,'');
+    assert.match(result.textContent,/Retrieved saved statements/);assert.ok(result.textContent.includes(f.old));
+    assert.doesNotMatch(result.textContent,/Cited source|memory_store|previous_statement|dashboard-operator/);
+    assert.match(answer.textContent,/Inspect retrieved saved statements/);
+    assert.equal(buttons(answer).length,1);assert.equal(calls.length,0,'no automatic history read');
+    const oldReceipt=result.textContent;
+    msg.value='unsent draft after lookup';calc.checked=docs.checked=true;
+    const initial=inspect(1);respond(initial,'currentBefore');await tick();
+    assert.match(panel().textContent,/retrieved revision 1/);assert.match(panel().textContent,/Current as of this read/);
+    assert.ok(panel().children.some(x=>x.tag==='p'&&x.textContent===f.old));assert.ok(action());
+    assert.equal(panel().children.some(x=>x.tag==='b'),false);
+    field('correction').value='existing unfinished replacement';
+    action().onclick();assert.match(notice(),/unfinished correction/);assert.equal(calls.length,0);
+    field('correction').value='';field('correct-concept').value='unfinished association';
+    action().onclick();assert.match(notice(),/unfinished correction/);assert.equal(calls.length,0);
+    window.clearRestrictedFactApproval('correct');
+    window._restrictedCorrectPending=true;action().onclick();assert.match(notice(),/busy/);
+    window._restrictedCorrectPending=false;assert.equal(calls.length,0);
+    field('statement').value='Independent unsaved fact';
+    const denied=startHandoff();respond(denied,'deniedHistory');await tick();
+    assert.match(notice(),/authentication denied/);home();
+    const confirm=startHandoff();respond(confirm,'freshBefore');await tick();
+    respond(take('/api/restricted/v1/memory-store'),'store');await tick();
+    memory();assert.equal(window._restrictedFactId,f.fact);assert.equal(window._restrictedFactRevision,1);
+    assert.equal(window._restrictedFactStatement,f.old);assert.equal(field('correction').value,'');
+    assert.equal(focused,field('correction'));assert.equal(field('statement').value,'Independent unsaved fact');
+    assert.equal(window._restrictedFactApprovals.correct,undefined);assert.equal(calls.length,0);
+    // Sole write: explicit existing conditional correction with fresh association review.
+    field('correction').value=f.new;field('correct-concept').value='harbor_choice';
+    field('correct-aliases').value='harbor city';field('correct-project').value='veridia';
+    field('correct-approve').checked=true;window.reviewRestrictedFactAssociation('correct');
+    window.correctRestrictedFact();
+    const write=take('/api/restricted/v1/facts/'+f.fact+'/corrections','POST');
+    assert.deepEqual(JSON.parse(write.opts.body),f.correctionBody);
+    respond(write,'corrected');await tick();
+    respond(take(f.route),'historyAfter');await tick();
+    assert.equal(window._restrictedFactRevision,2);assert.equal(field('correction').value,'');
+    window.returnToChatFromFactCorrection();home();
+    assert.equal(focused,msg);assert.equal(msg.value,'unsent draft after lookup');
+    assert.equal(result.textContent,oldReceipt);assert.equal(window._activeConversationId,null);
+    assert.equal(calc.checked&&docs.checked,true);assert.equal(calls.length,0,'return must not rerun');
+    close();respond(inspect(1),'historyAfter');await tick();
+    assert.match(panel().textContent,/Historical \(not current\)/);
+    assert.ok(panel().textContent.includes(f.old));assert.ok(!panel().textContent.includes(f.new));
+    assert.equal(action(),undefined);close();
+
+    // Persisted fresh lookup with model still unavailable, exact r2 current.
+    msg.value=f.question;await lookup('second');assert.ok(result.textContent.includes(f.new));
+    assert.ok(!result.textContent.includes(f.old));assert.equal(buttons(answer).length,1);
+    respond(inspect(2),'historyAfter');await tick();assert.match(panel().textContent,/Current as of this read/);close();
+    const missing=inspect(2);respond(missing,'missingHistory');await tick();
+    assert.match(panel().textContent,/not found/);assert.equal(action(),undefined);close();
+    const wrongText=inspect(2), altered=structuredClone(f.responses.historyAfter.body);
+    altered.revisions[1].statement='Another valid-looking statement.';
+    wrongText.reply(200,altered);await tick();assert.match(panel().textContent,/no longer matches/);
+    assert.equal(action(),undefined);close();
+    respond(inspect(2),'currentBefore');await tick();assert.match(panel().textContent,/Exact retrieved revision not found/);close();
+
+    // Ignore reply, previous statements and metadata even on valid responses; dedup exact matches.
+    let response=structuredClone(f.responses.second.body);
+    response.reply='FAKE_REVIEW source_id=fact_0000000000000000 PRIVATE_PATH';
+    response.memory_store={filepath:'PRIVATE_PATH'};response.matches[0].actor='PRIVATE_ACTOR';
+    response.matches[0].previous_statement='PRIVATE_PREVIOUS';
+    response.matches.push(structuredClone(response.matches[0]));
+    let x=beginLookup();x.req.reply(200,response);await x.pending;
+    assert.equal(buttons(answer).length,1);
+    assert.doesNotMatch(result.textContent+answer.textContent,/FAKE_REVIEW|PRIVATE_PATH|PRIVATE_ACTOR|PRIVATE_PREVIOUS|0000000000000000/);
+    for(const mutate of [
+        d=>delete d.matches,
+        d=>d.matches=[{fact_id:f.fact,revision:'2',current:true,statement:f.new}],
+        d=>{d.matches[0].fact_id='fact_0000000000000000\n';},
+        d=>{d.matches[0].current=false;},
+        d=>{d.matches[0].revision=0;},
+        d=>{d.matches[0].statement=null;},
+        d=>{d.matches.push({...d.matches[0],revision:1});},
+        d=>{d.matches.push({...d.matches[0],statement:'Different valid-looking statement.'});},
+    ]){
+        const bad=structuredClone(f.responses.second.body);mutate(bad);
+        x=beginLookup();x.req.reply(200,bad);await x.pending;
+        assert.match(result.textContent,/invalid or ambiguous/);noControls();
+        assert.ok(!result.textContent.includes(f.new));
+    }
+    await lookup('noMatches');assert.match(result.textContent,/No current durable fact/);noControls();
+    await lookup('deniedLookup');assert.match(result.textContent,/authentication denied/);noControls();
+    x=beginLookup();x.req.invalid();await x.pending;assert.match(result.textContent,/unexpected response/);noControls();
+    x=beginLookup();x.req.reject(Error('PRIVATE_PATH'));await x.pending;assert.match(result.textContent,/connection failed/);
+    assert.doesNotMatch(result.textContent,/PRIVATE_PATH/);noControls();
+
+    // Lookup selection generation fences even away-and-back without navigation.
+    x=beginLookup();choice.value='fixture-other';listeners.change();choice.value='';listeners.change();
+    respond(x.req,'second');await x.pending;assert.match(result.textContent,/selection changed/);noControls();
+    await lookup('second');choice.value='fixture-other';listeners.change();noControls();
+    choice.value='';listeners.change();noControls();
+
+    // Old history read and revalidation cannot surface after a new explicit lookup.
+    await lookup('second');const delayed=inspect(2);
+    x=beginLookup();respond(delayed,'historyAfter');await tick();respond(x.req,'first');await x.pending;
+    assert.equal(buttons(answer).length,1);assert.ok(result.textContent.includes(f.old));
+    respond(inspect(1),'currentBefore');await tick();
+    const pendingHandoff=startHandoff();x=beginLookup();respond(pendingHandoff,'freshBefore');await tick();
+    respond(x.req,'second');await x.pending;home();assert.equal(buttons(answer).length,1);
+    // Same-conversation ordinary Send invalidates an outstanding inspection;
+    // the explicit Send fails honestly without triggering any fallback.
+    const stale=inspect(2);window.sendHomeChat();const ordinary=take('/api/chat','POST');
+    assert.equal(JSON.parse(ordinary.opts.body).use_local_model,true);
+    respond(stale,'historyAfter');respond(ordinary,'ordinaryUnavailable');await tick();
+    noControls();assert.equal(calls.length,0);
+    // New conversation epoch may start an independent lookup while old one is pending.
+    const prior=beginLookup();window.setDocumentReviewConversation('fixture-new');choice.value='fixture-new';
+    const fresh=beginLookup();respond(fresh.req,'second');await fresh.pending;
+    respond(prior.req,'first');await prior.pending;
+    assert.ok(result.textContent.includes(f.new));assert.ok(!result.textContent.includes(f.old));
+    assert.equal(window._activeConversationId,'fixture-new');assert.equal(calls.length,0);
+})().catch(e=>{process.stderr.write(String(e.stack));process.exitCode=1;});
+"""
+    result = subprocess.run([node, "-e", harness], input=fixture, capture_output=True,
+                            text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stderr

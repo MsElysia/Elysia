@@ -2465,6 +2465,9 @@ CONTROL_PANEL_TEMPLATE = """
         if (documentConversationSelect && documentConversationSelect.addEventListener) {
             documentConversationSelect.addEventListener('change', function() {
                 if (window.closeChatFactInspection) window.closeChatFactInspection();
+                window._savedFactsSelectionGeneration = (window._savedFactsSelectionGeneration || 0) + 1;
+                if (window._chatAnswerFactReviewKind === 'retrieved' && window.clearChatFactSources)
+                    window.clearChatFactSources('chat-answer-fact-sources');
                 window.invalidateDocumentAssociationReviews();
                 if (window._discardPlan) window._discardPlan();
             });
@@ -2814,6 +2817,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
 
         window.clearChatFactSources = function(id) {
+            if (id === 'chat-answer-fact-sources') window._chatAnswerFactReviewKind = null;
             const root = document.getElementById(id);
             if (!root) return;
             if (window._chatFactInspection && window._chatFactInspection.root === root)
@@ -2834,19 +2838,39 @@ CONTROL_PANEL_TEMPLATE = """
             return {id: source.source_id, revision: revision};
         };
 
-        window.renderChatFactSources = function(id, sources) {
+        // A deterministic lookup returns current fact records, not model citations.
+        // Admit the complete result or no review controls; conflicting duplicate IDs are ambiguous.
+        window.savedFactMatchReferences = function(matches) {
+            if (!Array.isArray(matches)) return null;
+            const unique = new Map();
+            for (const row of matches) {
+                if (!row || typeof row.fact_id !== 'string' || row.fact_id.length !== 21 ||
+                    !/^fact_[0-9a-f]{16}$/.test(row.fact_id) || !Number.isSafeInteger(row.revision) ||
+                    row.revision < 1 || row.current !== true || typeof row.statement !== 'string' ||
+                    row.statement.length > 4000 || Array.from(row.statement).length < 12 ||
+                    Array.from(row.statement).length > 2000 || !row.statement.trim() ||
+                    row.statement.includes(String.fromCharCode(0))) return null;
+                const prior = unique.get(row.fact_id);
+                if (prior && (prior.revision !== row.revision || prior.statement !== row.statement)) return null;
+                if (!prior) unique.set(row.fact_id, {id: row.fact_id, revision: row.revision, statement: row.statement});
+            }
+            return Array.from(unique.values());
+        };
+
+        window.renderChatFactReviewControls = function(id, refs, retrieved) {
             window.clearChatFactSources(id);
             const root = document.getElementById(id);
-            if (!CONTAINED_DASHBOARD || !root || !Array.isArray(sources)) return;
+            if (!CONTAINED_DASHBOARD || !root || !Array.isArray(refs)) return;
             const unique = new Map();
-            sources.forEach(function(source) {
-                const ref = window.chatFactReference(source);
+            refs.forEach(function(ref) {
                 if (ref) unique.set(ref.id + ':' + ref.revision, ref);
             });
             if (!unique.size) return;
+            if (id === 'chat-answer-fact-sources') window._chatAnswerFactReviewKind = retrieved ? 'retrieved' : 'cited';
             root.hidden = false;
             const label = document.createElement('p');
-            label.textContent = 'Inspect cited saved facts (read-only)';
+            label.textContent = retrieved ? 'Inspect retrieved saved statements (read-only; no model)' :
+                'Inspect cited saved facts (read-only)';
             root.appendChild(label);
             const buttons = document.createElement('div');
             buttons.style.maxHeight = '144px';
@@ -2856,24 +2880,29 @@ CONTROL_PANEL_TEMPLATE = """
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.textContent = 'Inspect ' + ref.id + ' · revision ' + ref.revision;
-                button.onclick = function() { window.inspectChatFactRevision(root, button, ref); };
+                button.onclick = function() { window.inspectChatFactRevision(root, button, ref, retrieved); };
                 buttons.appendChild(button);
             });
         };
 
+        window.renderChatFactSources = function(id, sources) {
+            window.renderChatFactReviewControls(id, Array.isArray(sources) ? sources.map(window.chatFactReference) : [], false);
+        };
+
         // Use exactly the same strict history admission for inspection and correction handoff.
-        async function readCitedFactRevision(ref) {
+        async function readCitedFactRevision(ref, retrieved) {
+            const label = retrieved ? 'Retrieved' : 'Cited';
             try {
-                if (!restrictedReady()) return {error: 'Cited revision unavailable: operator authentication required.'};
+                if (!restrictedReady()) return {error: label + ' revision unavailable: operator authentication required.'};
                 const response = await containedWorkflowFetch('/api/restricted/v1/facts/' + encodeURIComponent(ref.id) + '/history',
                     {method: 'GET', cache: 'no-store'});
                 if (response.status === 401 || response.status === 403)
-                    return {error: 'Cited revision unavailable: operator authentication denied.'};
-                if (response.status === 404) return {error: 'Cited fact not found.'};
-                if (!response.ok) return {error: 'Cited revision unavailable. Close and reopen to retry.'};
+                    return {error: label + ' revision unavailable: operator authentication denied.'};
+                if (response.status === 404) return {error: label + ' fact not found.'};
+                if (!response.ok) return {error: label + ' revision unavailable. Close and reopen to retry.'};
                 let data;
                 try { data = await response.json(); } catch (_) { data = null; }
-                const invalid = {error: 'Cited revision response is invalid. No statement shown.'};
+                const invalid = {error: label + ' revision response is invalid. No statement shown.'};
                 if (!data || data.ok !== true || data.operation !== 'facts.history' || data.fact_id !== ref.id ||
                     !Array.isArray(data.revisions) || !data.revisions.length) return invalid;
                 let selected = null, latest = 0, currentRevision = 0;
@@ -2890,15 +2919,16 @@ CONTROL_PANEL_TEMPLATE = """
                     if (row.revision === ref.revision) selected = row;
                 }
                 if (currentRevision !== latest) return invalid;
-                if (!selected) return {error: 'Exact cited revision not found. No substitute shown.'};
+                if (!selected) return {error: 'Exact ' + label.toLowerCase() + ' revision not found. No substitute shown.'};
                 // Only the selected fields, never the entire history or metadata.
                 return {row: {revision: selected.revision, statement: selected.statement, current: selected.current}};
             } catch (_) {
-                return {error: 'Cited revision unavailable. Close and reopen to retry.'};
+                return {error: label + ' revision unavailable. Close and reopen to retry.'};
             }
         }
 
-        window.inspectChatFactRevision = async function(root, button, ref) {
+        window.inspectChatFactRevision = async function(root, button, ref, retrieved) {
+            const kind = retrieved ? 'retrieved' : 'cited';
             const selection = document.getElementById('conversation-select');
             const conversation = window._activeConversationId || '';
             if (!CONTAINED_DASHBOARD || window._chatNavigationPending || !root.contains(button) ||
@@ -2911,10 +2941,10 @@ CONTROL_PANEL_TEMPLATE = """
             panel.style.overflow = 'auto';
             panel.style.whiteSpace = 'pre-wrap';
             const heading = document.createElement('p');
-            heading.textContent = ref.id + ' · cited revision ' + ref.revision;
+            heading.textContent = ref.id + ' · ' + kind + ' revision ' + ref.revision;
             const note = document.createElement('p');
             note.setAttribute('role', 'status');
-            note.textContent = 'Reading cited revision…';
+            note.textContent = 'Reading ' + kind + ' revision…';
             const statement = document.createElement('p');
             const close = document.createElement('button');
             close.type = 'button';
@@ -2935,10 +2965,14 @@ CONTROL_PANEL_TEMPLATE = """
                     (window._activeConversationId || '') === conversation && root.contains(button) &&
                     (!selection || selection.value === conversation);
             }
-            const inspected = await readCitedFactRevision(ref);
+            const inspected = await readCitedFactRevision(ref, retrieved);
             if (!current()) return;
             if (inspected.error) { note.textContent = inspected.error; return; }
             const row = inspected.row;
+            if (retrieved && row.statement !== ref.statement) {
+                note.textContent = 'Retrieved revision no longer matches the saved lookup statement. No statement shown.';
+                return;
+            }
             note.textContent = (row.current ? 'Current' : 'Historical (not current)') +
                 ' as of this read · saved statement, not independent factual verification.';
             statement.textContent = row.statement;
@@ -2976,9 +3010,9 @@ CONTROL_PANEL_TEMPLATE = """
                 const readGeneration = restrictedFactReadGeneration;
                 const tabGeneration = window._factHandoffTabGeneration;
                 handoff.disabled = true;
-                handoffStatus.textContent = 'Rechecking the exact cited revision…';
+                handoffStatus.textContent = 'Rechecking the exact ' + kind + ' revision…';
                 try {
-                    const fresh = await readCitedFactRevision(ref);
+                    const fresh = await readCitedFactRevision(ref, retrieved);
                     if (!current()) return;
                     if (tabGeneration !== window._factHandoffTabGeneration || !chat.classList.contains('active') ||
                         readGeneration !== restrictedFactReadGeneration) {
@@ -2989,7 +3023,7 @@ CONTROL_PANEL_TEMPLATE = """
                     if (nowBlocked) { handoffStatus.textContent = nowBlocked; return; }
                     if (fresh.error) { handoffStatus.textContent = fresh.error; return; }
                     if (!fresh.row.current || fresh.row.revision !== row.revision || fresh.row.statement !== row.statement) {
-                        handoffStatus.textContent = 'The cited revision is no longer the exact current statement. No correction selected. Close and reopen the citation to review.';
+                        handoffStatus.textContent = 'The ' + kind + ' revision is no longer the exact current statement. No correction selected. Close and reopen the source to review.';
                         handoff.hidden = true;
                         return;
                     }
@@ -4918,12 +4952,24 @@ CONTROL_PANEL_TEMPLATE = """
         window.lookupSavedFacts = async function() {
             if (!CONTAINED_DASHBOARD || window._chatPending || window._chatNavigationPending) return;
             const epoch = window._coordinationEpoch;
+            const choice = document.getElementById('conversation-select');
+            const conversation = window._activeConversationId || '';
+            const selectionGeneration = window._savedFactsSelectionGeneration;
             const msg = (document.getElementById('api-chat-message') || {}).value;
             const el = document.getElementById('api-chat-result');
             if (window.closeChatFactInspection) window.closeChatFactInspection();
             if (window.clearChatFactSources) window.clearChatFactSources('chat-answer-fact-sources');
             if (!restrictedReady()) { if (el) el.textContent = 'Saved-fact lookup unavailable: operator authentication required.'; return; }
             if (!msg || !msg.trim()) { if (el) el.textContent = 'Enter a search query first.'; return; }
+            if (choice && choice.value !== conversation) {
+                if (el) el.textContent = 'Saved-fact lookup unavailable: resume the selected conversation or return to the active selection.';
+                return;
+            }
+            function current() {
+                return epoch === window._coordinationEpoch && selectionGeneration === window._savedFactsSelectionGeneration &&
+                    conversation === (window._activeConversationId || '') && (!choice || choice.value === conversation);
+            }
+            function report(message) { if (current() && el) el.textContent = message; }
             window._chatPending = true;
             try {
                 const selection = document.getElementById('local-coordination-mode');
@@ -4933,25 +4979,53 @@ CONTROL_PANEL_TEMPLATE = """
                 const documentsGrant = document.getElementById('allow-documents-search');
                 if (calculatorGrant) calculatorGrant.checked = false;
                 if (documentsGrant) documentsGrant.checked = false;
-                if (el) el.textContent = 'Looking up saved facts (no model)...';
+                report('Looking up saved facts (no model)...');
                 const response = await fetch('/api/chat', {
                     method: 'POST',
                     headers: restrictedHeaders(),
                     body: JSON.stringify({message: msg, use_local_model: false, saved_facts_only: true})
                 });
-                const data = await response.json();
-                if (epoch !== window._coordinationEpoch) return;
-                if (!response.ok || !data.success || data.error) {
-                    if (el) el.textContent = 'Saved-fact lookup unavailable: ' + (data.error || ('HTTP ' + response.status));
-                } else if (data.provider !== 'restricted-memory' || typeof data.reply !== 'string') {
-                    if (el) el.textContent = 'Saved-fact lookup unavailable: unexpected response.';
-                } else {
-                    if (el) el.textContent = 'Saved facts (no model): ' + data.reply;
+                if (!current()) return;
+                if (response.status === 401 || response.status === 403) {
+                    report('Saved-fact lookup unavailable: operator authentication denied.');
+                    return;
                 }
-            } catch (err) {
-                if (epoch === window._coordinationEpoch && el) el.textContent = 'Saved-fact lookup unavailable: ' + err;
+                if (!response.ok) {
+                    report(response.status === 409 || response.status === 503
+                        ? 'Saved-fact lookup unavailable: memory not ready. Reopen/restart and retry.'
+                        : 'Saved-fact lookup unavailable: request failed.');
+                    return;
+                }
+                let data;
+                try { data = await response.json(); } catch (_) { data = null; }
+                if (!current()) return;
+                if (!data || data.success !== true || data.error || data.provider !== 'restricted-memory' ||
+                    typeof data.reply !== 'string') {
+                    report('Saved-fact lookup unavailable: unexpected response.');
+                    return;
+                }
+                const refs = window.savedFactMatchReferences(data.matches);
+                if (!refs) {
+                    report('Saved-fact lookup unavailable: invalid or ambiguous matches. No statements shown.');
+                    return;
+                }
+                if (!refs.length) {
+                    report('Saved facts (no model): No current durable fact matched that wording.');
+                    return;
+                }
+                // Render only the admitted structured facts, never reply text, scores,
+                // paths, previous statements or other response metadata.
+                report('Saved facts (no model): Retrieved saved statements, not independent factual verification.\\n' +
+                    refs.map(function(ref) { return ref.id + ' revision ' + ref.revision + ': ' + ref.statement; }).join('\\n'));
+                if (window.renderChatFactReviewControls)
+                    window.renderChatFactReviewControls('chat-answer-fact-sources', refs, true);
+            } catch (_) {
+                report('Saved-fact lookup unavailable: connection failed.');
             } finally {
-                if (epoch === window._coordinationEpoch) window._chatPending = false;
+                if (epoch === window._coordinationEpoch) {
+                    if (!current() && el) el.textContent = 'Saved-fact lookup canceled: conversation selection changed. Run the lookup again.';
+                    window._chatPending = false;
+                }
             }
         };
 

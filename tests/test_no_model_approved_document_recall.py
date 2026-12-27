@@ -21,6 +21,17 @@ MODE = {'approved_associations': True}
 QUERY = 'Which coating did we decide on?'
 RAW = b'Client selected water-based deck finish.'
 
+SCOPE_QUERIES = (
+    'Which coating for project Larkspur and Moonbeam?',
+    'Which coating for projects Larkspur and Moonbeam?',
+    'Which coating for PROJECTS Larkspur and Moonbeam?',
+    'Which coating for the projects Larkspur and Moonbeam?',
+    'Which coating across projects Larkspur and unknown?',
+    'Which coating across projects?',
+    'Which coating for projects-Larkspur?',
+    'Which coating for projects’ Larkspur?',
+)
+
 
 def panel_for(path):
     return _panel(_memory(path), config={'contained_startup': True, 'disposable_root': str(path.parent)})
@@ -151,6 +162,26 @@ def test_actual_approved_document_no_model_recall(tmp_path, monkeypatch):
         'denied': denied,
     }
     assert not forbidden and path.read_bytes() == before
+    # Add genuine independently imported lexical matches (including a
+    # receipt-approved literal match) after the previous response snapshots.
+    scoped_approved = upload(panel, 'approved-literal.txt', b'Coating reference for a project.', [LINK])
+    scoped_ordinary = upload(panel, 'ordinary-literal.txt', b'Coating projects reference for Larkspur and Moonbeam.')
+    scope_before = path.read_bytes()
+    scope_snapshots = []
+    for query in SCOPE_QUERIES:
+        chat_response = search(panel, query)
+        library_response = search(panel, query, {})
+        for response in (chat_response, library_response):
+            assert response['body']['complete'] is True
+            ids = {row['source_id'] for row in response['body']['matches']}
+            assert {scoped_approved['source_id'], scoped_ordinary['source_id']} <= ids
+            assert target['source_id'] not in ids
+            assert all('recall_reason' not in row for row in response['body']['matches'])
+        keys = ('source_id', 'chunk_id', 'filename', 'page', 'text', 'score')
+        assert [tuple(row[k] for k in keys) for row in chat_response['body']['matches']] == [
+            tuple(row[k] for k in keys) for row in library_response['body']['matches']]
+        scope_snapshots.append({'query': query, 'chat': chat_response, 'library': library_response})
+    assert not forbidden and path.read_bytes() == scope_before
     harness = r"""
 const assert=require('node:assert/strict'),vm=require('node:vm'),f=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 const calls=[];
@@ -194,6 +225,24 @@ async function chat(query,response){
     assert.doesNotMatch(libOut.textContent,/Recall: operator-approved association/);
     await chat('deck finish for project Larkspur',f.responses.scope);
     assert.match(out.textContent,/unscoped/);assert.doesNotMatch(out.textContent,/Recall: operator-approved association/);
+    for(const scope of f.scopeSnapshots){
+        await chat(scope.query,scope.chat);
+        lib.value=scope.query;const pending=window.searchImportedDocuments();
+        take(scope.query,false).respond(scope.library.status,scope.library.body);await pending;
+        for(const [element,response] of [[out,scope.chat],[libOut,scope.library]]){
+            assert.match(element.textContent,/unscoped/);
+            assert.doesNotMatch(element.textContent,/Recall: operator-approved association|invalid or ambiguous/);
+            assert.ok(!element.textContent.includes(f.target.source_id));
+            for(const row of response.body.matches){
+                assert.ok(element.textContent.includes(row.source_id));
+                assert.ok(element.textContent.includes(row.chunk_id));
+                assert.ok(element.textContent.includes(row.filename));
+                assert.ok(element.textContent.includes('page/location '+row.page));
+                assert.ok(element.textContent.includes(row.text));
+            }
+        }
+        assert.equal(prior.textContent,'prior receipt');assert.equal(msg.value,scope.query);
+    }
     for(const mutate of [
         r=>r.recall_reason='private reason',r=>r.recall_reason=true,
         r=>r.recall_reason=null,r=>r.page=2,r=>r.filename='item.md',
@@ -217,8 +266,45 @@ async function chat(query,response){
     rendered = subprocess.run([node, '-e', harness], input=json.dumps({
         'script': script, 'query': QUERY, 'responses': responses,
         'target': responses['approved']['body']['matches'][0],
+        'scopeSnapshots': scope_snapshots,
     }), text=True, encoding='utf-8', capture_output=True, timeout=30)
     assert rendered.returncode == 0, rendered.stderr
+    assert not forbidden and path.read_bytes() == scope_before
+
+
+@pytest.mark.parametrize('query', SCOPE_QUERIES)
+def test_explicit_project_cues_preserve_literal_document_results(tmp_path, query):
+    path = tmp_path / 'memory.json'
+    panel = panel_for(path)
+    alias_only = upload(panel, 'topic.txt', RAW, [LINK])
+    approved_literal = upload(panel, 'approved-literal.txt',
+                              b'Coating reference for a project.', [LINK])
+    ordinary_literal = upload(panel, 'ordinary-literal.txt',
+                              b'Coating projects reference for Larkspur and Moonbeam.')
+    library = DocumentLibrary(panel._runtime_memory_core())
+    before = path.read_bytes()
+    originals = {r['source_id']: (library.root / r['managed_copy']).read_bytes()
+                 for r in (alias_only, approved_literal, ordinary_literal)}
+    default = matches(panel, query, {})
+    recalled = matches(panel, query)
+    keys = ('source_id', 'chunk_id', 'filename', 'page', 'text', 'score')
+    def identity(rows):
+        return [tuple(row[k] for k in keys) for row in rows]
+    assert {row['source_id'] for row in default} == {
+        approved_literal['source_id'], ordinary_literal['source_id']}
+    # Preserve both lexical identities, including an approved receipt whose
+    # passage itself matches. Never add or mark a topical alias on scope cues.
+    assert identity(recalled) == identity(default)
+    assert all('recall_reason' not in row for row in recalled)
+    # An unrelated word containing "project" must not disable actual recall.
+    for control in ('Which coating for projectors?', 'Which coating for projections?'):
+        hits = matches(panel, control)
+        row = next(r for r in hits if r['source_id'] == alias_only['source_id'])
+        approved_match(row, alias_only, RAW)
+        assert row['score'] == 0
+    assert path.read_bytes() == before
+    for receipt in (alias_only, approved_literal, ordinary_literal):
+        assert (library.root / receipt['managed_copy']).read_bytes() == originals[receipt['source_id']]
 
 
 def test_approved_document_recall_mixed_limit_and_partial(tmp_path, monkeypatch):

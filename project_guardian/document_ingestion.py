@@ -1268,9 +1268,12 @@ class DocumentLibrary:
         # evidence presented as if it were scoped.
         admit_approved = approved_associations
         if approved_associations:
-            from .approved_fact_recall import approved_project_scope
-            explicit, queried, unsupported = approved_project_scope(query, ())
-            admit_approved = not (explicit or queried or unsupported)
+            # No document project identities are available to resolve. Use
+            # the shared project parser's case-folded word boundaries, but
+            # treat both singular and plural cues as unscoped literal-only.
+            # Do not change that parser's fact/model-context behavior.
+            cue_words = set(re.findall(r'[a-z0-9]+', query.casefold()))
+            admit_approved = cue_words.isdisjoint({'project', 'projects'})
         completed = {r['source_id']: r for r in self.receipts() if r.get('status') == 'completed'}
         # Count chunk identities across the entire store before scoring. A
         # duplicate ID cannot establish the unique binding required by the

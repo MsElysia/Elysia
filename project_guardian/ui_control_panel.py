@@ -1066,6 +1066,9 @@ CONTROL_PANEL_TEMPLATE = """
                 <div id="restricted-fact-matches" style="margin: 8px 0;"></div>
                 <p style="font-size: 12px; color: var(--text-secondary);">Selected fact: <span id="restricted-fact-id">none</span></p>
                 <p id="restricted-fact-selected-statement"></p>
+                {% if contained_dashboard %}
+                <button type="button" id="return-to-chat-from-fact-correction" hidden onclick="returnToChatFromFactCorrection()">Return to Chat</button>
+                {% endif %}
                 <div class="input-group">
                     <label>Correction:</label>
                     <input type="text" id="restricted-fact-correction" oninput="invalidateRestrictedFactApproval('correct')" placeholder="Replacement statement" autocomplete="off">
@@ -1307,6 +1310,7 @@ CONTROL_PANEL_TEMPLATE = """
                 tab.classList.remove('active');
                 tab.removeAttribute('aria-current');
             });
+            window._factHandoffTabGeneration = (window._factHandoffTabGeneration || 0) + 1;
             tabContent.classList.add('active');
             target.classList.add('active');
             target.setAttribute('aria-current', 'page');
@@ -2857,6 +2861,43 @@ CONTROL_PANEL_TEMPLATE = """
             });
         };
 
+        // Use exactly the same strict history admission for inspection and correction handoff.
+        async function readCitedFactRevision(ref) {
+            try {
+                if (!restrictedReady()) return {error: 'Cited revision unavailable: operator authentication required.'};
+                const response = await containedWorkflowFetch('/api/restricted/v1/facts/' + encodeURIComponent(ref.id) + '/history',
+                    {method: 'GET', cache: 'no-store'});
+                if (response.status === 401 || response.status === 403)
+                    return {error: 'Cited revision unavailable: operator authentication denied.'};
+                if (response.status === 404) return {error: 'Cited fact not found.'};
+                if (!response.ok) return {error: 'Cited revision unavailable. Close and reopen to retry.'};
+                let data;
+                try { data = await response.json(); } catch (_) { data = null; }
+                const invalid = {error: 'Cited revision response is invalid. No statement shown.'};
+                if (!data || data.ok !== true || data.operation !== 'facts.history' || data.fact_id !== ref.id ||
+                    !Array.isArray(data.revisions) || !data.revisions.length) return invalid;
+                let selected = null, latest = 0, currentRevision = 0;
+                const seen = new Set();
+                for (const row of data.revisions) {
+                    if (!row || row.fact_id !== ref.id || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
+                        seen.has(row.revision) || typeof row.current !== 'boolean' ||
+                        typeof row.statement !== 'string' || row.statement.length > 4000 ||
+                        Array.from(row.statement).length > 2000 || !row.statement.trim() || row.statement.includes(String.fromCharCode(0)) ||
+                        (row.current && currentRevision)) return invalid;
+                    seen.add(row.revision);
+                    latest = Math.max(latest, row.revision);
+                    if (row.current) currentRevision = row.revision;
+                    if (row.revision === ref.revision) selected = row;
+                }
+                if (currentRevision !== latest) return invalid;
+                if (!selected) return {error: 'Exact cited revision not found. No substitute shown.'};
+                // Only the selected fields, never the entire history or metadata.
+                return {row: {revision: selected.revision, statement: selected.statement, current: selected.current}};
+            } catch (_) {
+                return {error: 'Cited revision unavailable. Close and reopen to retry.'};
+            }
+        }
+
         window.inspectChatFactRevision = async function(root, button, ref) {
             const selection = document.getElementById('conversation-select');
             const conversation = window._activeConversationId || '';
@@ -2894,65 +2935,90 @@ CONTROL_PANEL_TEMPLATE = """
                     (window._activeConversationId || '') === conversation && root.contains(button) &&
                     (!selection || selection.value === conversation);
             }
-            try {
-                if (!restrictedReady()) {
-                    note.textContent = 'Cited revision unavailable: operator authentication required.';
+            const inspected = await readCitedFactRevision(ref);
+            if (!current()) return;
+            if (inspected.error) { note.textContent = inspected.error; return; }
+            const row = inspected.row;
+            note.textContent = (row.current ? 'Current' : 'Historical (not current)') +
+                ' as of this read · saved statement, not independent factual verification.';
+            statement.textContent = row.statement;
+            if (!row.current) return;
+            const handoff = document.createElement('button');
+            handoff.type = 'button';
+            handoff.textContent = 'Review correction in Memory';
+            const handoffStatus = document.createElement('p');
+            handoffStatus.setAttribute('role', 'status');
+            panel.appendChild(handoff);
+            panel.appendChild(handoffStatus);
+            handoff.onclick = async function() {
+                if (!current() || handoff.disabled) return;
+                const chat = document.getElementById('chat');
+                const correction = document.getElementById('restricted-fact-correction');
+                const returnButton = document.getElementById('return-to-chat-from-fact-correction');
+                const memory = document.getElementById('memory');
+                const memoryTab = document.getElementById('memory-tab');
+                if (!chat || !chat.classList.contains('active') || !correction || !returnButton ||
+                    !memory || !memory.classList.contains('tab-content') || !memoryTab ||
+                    !memoryTab.classList.contains('tab') || memoryTab.getAttribute('aria-controls') !== 'memory') {
+                    handoffStatus.textContent = 'Correction handoff unavailable. Open Memory to review the form.';
                     return;
                 }
-                const response = await containedWorkflowFetch('/api/restricted/v1/facts/' + encodeURIComponent(ref.id) + '/history',
-                    {method: 'GET', cache: 'no-store'});
-                if (!current()) return;
-                if (response.status === 401 || response.status === 403) {
-                    note.textContent = 'Cited revision unavailable: operator authentication denied.';
-                    return;
+                function blocked() {
+                    if (window._restrictedSavePending || window._restrictedCorrectPending ||
+                        window._chatPending || window._chatNavigationPending || correction.disabled)
+                        return 'Correction handoff unavailable while Chat or Memory is busy. Finish the current action first.';
+                    if (restrictedCorrectionDraftPending())
+                        return 'Memory has an unfinished correction or association. Finish it, or clear the replacement and use Clear association in Memory, then retry.';
+                    return '';
                 }
-                if (response.status === 404) {
-                    note.textContent = 'Cited fact not found.';
-                    return;
-                }
-                if (!response.ok) {
-                    note.textContent = 'Cited revision unavailable. Close and reopen to retry.';
-                    return;
-                }
-                let data;
-                try { data = await response.json(); } catch (_) { data = null; }
-                if (!current()) return;
-                const invalid = 'Cited revision response is invalid. No statement shown.';
-                if (!data || data.ok !== true || data.operation !== 'facts.history' || data.fact_id !== ref.id ||
-                    !Array.isArray(data.revisions) || !data.revisions.length) {
-                    note.textContent = invalid;
-                    return;
-                }
-                let selected = null, latest = 0, currentRevision = 0;
-                const seen = new Set();
-                for (const row of data.revisions) {
-                    if (!row || row.fact_id !== ref.id || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
-                        seen.has(row.revision) || typeof row.current !== 'boolean' ||
-                        typeof row.statement !== 'string' || row.statement.length > 4000 ||
-                        Array.from(row.statement).length > 2000 || !row.statement.trim() || row.statement.includes(String.fromCharCode(0)) ||
-                        (row.current && currentRevision)) {
-                        note.textContent = invalid;
+                const reason = blocked();
+                if (reason) { handoffStatus.textContent = reason; return; }
+                const readGeneration = restrictedFactReadGeneration;
+                const tabGeneration = window._factHandoffTabGeneration;
+                handoff.disabled = true;
+                handoffStatus.textContent = 'Rechecking the exact cited revision…';
+                try {
+                    const fresh = await readCitedFactRevision(ref);
+                    if (!current()) return;
+                    if (tabGeneration !== window._factHandoffTabGeneration || !chat.classList.contains('active') ||
+                        readGeneration !== restrictedFactReadGeneration) {
+                        handoffStatus.textContent = 'Correction handoff canceled: navigation or Memory selection changed. Review again.';
                         return;
                     }
-                    seen.add(row.revision);
-                    latest = Math.max(latest, row.revision);
-                    if (row.current) currentRevision = row.revision;
-                    if (row.revision === ref.revision) selected = row;
+                    const nowBlocked = blocked();
+                    if (nowBlocked) { handoffStatus.textContent = nowBlocked; return; }
+                    if (fresh.error) { handoffStatus.textContent = fresh.error; return; }
+                    if (!fresh.row.current || fresh.row.revision !== row.revision || fresh.row.statement !== row.statement) {
+                        handoffStatus.textContent = 'The cited revision is no longer the exact current statement. No correction selected. Close and reopen the citation to review.';
+                        handoff.hidden = true;
+                        return;
+                    }
+                    // Fence earlier Memory reads before selecting the exact confirmed revision.
+                    restrictedFactReadGeneration += 1;
+                    selectRestrictedFact(ref.id, ref.revision, row.statement);
+                    ['matches', 'history'].forEach(function(name) {
+                        const box = document.getElementById('restricted-fact-' + name);
+                        if (box) box.textContent = '';
+                    });
+                    window.invalidateRestrictedFactApproval('correct');
+                    setRestrictedStatus('Review correction for current ' + ref.id + ' · revision ' + ref.revision +
+                        '. Enter a replacement and explicitly Correct fact to save. No change has been made.', false);
+                    returnButton.hidden = false;
+                    handoffStatus.textContent = 'Exact current revision selected in Memory. No change has been made.';
+                    window.showTab('memory');
+                    correction.focus();
+                } finally {
+                    handoff.disabled = false;
                 }
-                if (currentRevision !== latest) {
-                    note.textContent = invalid;
-                    return;
-                }
-                if (!selected) {
-                    note.textContent = 'Exact cited revision not found. No substitute shown.';
-                    return;
-                }
-                note.textContent = (selected.current ? 'Current' : 'Historical (not current)') +
-                    ' as of this read · saved statement, not independent factual verification.';
-                statement.textContent = selected.statement;
-            } catch (_) {
-                if (current()) note.textContent = 'Cited revision unavailable. Close and reopen to retry.';
-            }
+            };
+        };
+
+        window.returnToChatFromFactCorrection = function() {
+            const button = document.getElementById('return-to-chat-from-fact-correction');
+            if (button) button.hidden = true;
+            window.showTab('chat');
+            const message = document.getElementById('api-chat-message');
+            if (message) message.focus();
         };
 
         window.refreshConversations = function() {
@@ -5339,9 +5405,18 @@ CONTROL_PANEL_TEMPLATE = """
             }
             return body;
         }
+        function restrictedCorrectionDraftPending() {
+            const replacement = document.getElementById('restricted-fact-correction');
+            const approved = factReviewField('correct', 'approve');
+            return (replacement && replacement.value !== '') || (approved && approved.checked) ||
+                !!window._restrictedFactApprovals.correct ||
+                ['concept', 'aliases', 'project'].some(function(name) { return factReviewValue('correct', name) !== ''; });
+        }
+
         function selectRestrictedFact(factId, revision, statement) {
             if (window._restrictedFactId !== (factId || '') ||
                 window._restrictedFactRevision !== revision || window._restrictedFactStatement !== statement) {
+                restrictedFactReadGeneration += 1;
                 var history = document.getElementById('restricted-fact-history');
                 if (history) history.textContent = '';
                 window.invalidateRestrictedFactApproval('correct');
@@ -5380,7 +5455,10 @@ CONTROL_PANEL_TEMPLATE = """
                 var button = document.createElement('button');
                 button.type = 'button';
                 button.textContent = (match.fact_id || '') + ' (score ' + match.score + '): ' + (match.statement || '');
-                button.onclick = function() { selectRestrictedFact(match.fact_id, match.revision, match.statement); };
+                button.onclick = function() {
+                    restrictedFactReadGeneration += 1;
+                    selectRestrictedFact(match.fact_id, match.revision, match.statement);
+                };
                 row.appendChild(button);
                 box.appendChild(row);
             });

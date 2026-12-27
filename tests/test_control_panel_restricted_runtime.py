@@ -1247,7 +1247,8 @@ def test_chat_cited_fact_inspection_rendered_controls(tmp_path):
     assert 'id="chat-answer-fact-sources"' not in normal
 
 
-def test_chat_cited_fact_inspection_round_trip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("handoff", [False, True])
+def test_chat_cited_fact_inspection_round_trip(tmp_path, monkeypatch, handoff):
     """Actual Flask answer/history/correction responses consumed by rendered JS."""
     from project_guardian.local_memory_chat import LocalOllama
     from test_ea11a_local_chat_circuit import _save_fact, _link, _citations, FACT_FIELD, PROJECT_QUERY
@@ -1279,6 +1280,7 @@ def test_chat_cited_fact_inspection_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(LocalOllama, "_request", forbidden)
     tag = _link("surface_choice", ["sealant"], project="larkspur")
     fact = _save_fact(panel, old, [tag])
+    other = _save_fact(panel, "Fictional astronomer logged Saturn in the observatory.")
     route = f"/api/restricted/v1/facts/{fact}/history"
     responses = {}
 
@@ -1295,10 +1297,20 @@ def test_chat_cited_fact_inspection_round_trip(tmp_path, monkeypatch):
     assert first["reply"] == old and first["answer_sources"][0]["revision"] == 1
     capture("oldHistory", client.get("/api/conversations/" + old_cid, headers=auth))
     initial = capture("currentBefore", client.get(route, headers=auth))
+    capture("freshBefore", client.get(route, headers=auth))
+    other_matches = capture("otherMatches", client.post("/api/restricted/v1/facts/retrieve",
+        headers=auth, json={"query": "Fictional astronomer logged Saturn in the observatory"}))
+    assert other_matches["matches"][0]["fact_id"] == other
+    capture("store", client.get("/api/restricted/v1/memory-store", headers=auth))
     assert initial["revisions"][0]["statement"] == old and initial["revisions"][0]["current"]
     assert path.read_bytes() == before and len(captured) == 1
+    correction_body = {"statement": new, "expected_revision": 1, "expected_statement": old, FACT_FIELD: [tag]}
     capture("correction", client.post(f"/api/restricted/v1/facts/{fact}/corrections",
-        headers=auth, json={"statement": new, FACT_FIELD: [tag]}))
+        headers=auth, json=correction_body))
+    corrected_bytes = path.read_bytes()
+    capture("conflict", client.post(f"/api/restricted/v1/facts/{fact}/corrections",
+        headers=auth, json=correction_body), 409)
+    assert path.read_bytes() == corrected_bytes and len(captured) == 1
     # Re-open existing store and conversation through the actual routes.
     restored = _panel(_memory(path), config=config)
     client = restored.app.test_client()
@@ -1327,16 +1339,20 @@ def test_chat_cited_fact_inspection_round_trip(tmp_path, monkeypatch):
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1).replace(
         restored._dashboard_operator_token(), "synthetic-token-only")
     fixture = json.dumps({"script": script, "responses": responses, "fact": fact, "route": route,
-        "old": old, "new": new, "question": PROJECT_QUERY, "oldCid": old_cid, "freshCid": fresh_cid})
+        "old": old, "new": new, "question": PROJECT_QUERY, "oldCid": old_cid, "freshCid": fresh_cid,
+        "handoff": handoff, "other": other, "correctionBody": correction_body})
     harness = r"""
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const f = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const calls = [], listeners = {};
+let focused = null;
 class Element {
     constructor(tag = 'div') {
         this.tag = tag; this.children = []; this.value = ''; this.style = {};
         this.hidden = false; this.attributes = {}; this._text = '';
+        const classes = new Set();
+        this.classList = {contains: x => classes.has(x), add: x => classes.add(x), remove: x => classes.delete(x)};
     }
     set textContent(value) {
         this._text = String(value);
@@ -1349,13 +1365,31 @@ class Element {
     contains(c) { return c === this || this.children.some(x => x.contains(c)); }
     addEventListener(name, fn) { listeners[name] = fn; }
     setAttribute(name, value) { this.attributes[name] = value; }
+    getAttribute(name) { return this.attributes[name]; }
+    removeAttribute(name) { delete this.attributes[name]; }
+    focus() { focused = this; }
     set innerHTML(value) { throw Error('unsafe fixture DOM innerHTML write: ' + value); }
 }
 const names = ['api-chat-message', 'api-chat-result', 'chat-history', 'conversation-select',
     'chat-answer-fact-sources', 'chat-history-fact-sources', 'allow-labor-calculator',
     'allow-documents-search', 'local-coordination-mode', 'chat-optional-tools',
-    'documents-search-folder', 'conversation-continuity-status'];
+    'documents-search-folder', 'conversation-continuity-status',
+    'chat', 'memory', 'chat-tab', 'memory-tab', 'return-to-chat-from-fact-correction',
+    'restricted-fact-statement', 'restricted-fact-query', 'restricted-fact-correction',
+    'restricted-fact-id', 'restricted-fact-selected-statement', 'restricted-fact-matches',
+    'restricted-fact-history', 'restricted-fact-status', 'restricted-memory-store',
+    'save-restricted-fact', 'correct-restricted-fact',
+    ...['save','correct'].flatMap(mode => ['concept','aliases','project','approve','clear','review-status']
+        .map(field => 'restricted-fact-' + mode + '-' + field))];
 const elements = Object.fromEntries(names.map(id => [id, new Element()]));
+for (const tab of ['chat','memory']) {
+    elements[tab].classList.add('tab-content');
+    elements[tab+'-tab'].classList.add('tab');
+    elements[tab+'-tab'].setAttribute('aria-controls',tab);
+}
+elements.chat.classList.add('active');
+elements['chat-tab'].classList.add('active');
+elements['return-to-chat-from-fact-correction'].hidden = true;
 const message = elements['api-chat-message'], result = elements['api-chat-result'];
 const answer = elements['chat-answer-fact-sources'], history = elements['chat-history-fact-sources'];
 const selected = elements['conversation-select'];
@@ -1365,7 +1399,8 @@ disclosure.open = true;
 message.value = f.question;
 const document = {
     body: {setAttribute() {}}, createElement: tag => new Element(tag),
-    getElementById: id => elements[id] || null, querySelectorAll: () => [],
+    getElementById: id => elements[id] || null, querySelectorAll: selector => selector === '.tab-content'
+        ? [elements.chat,elements.memory] : selector === '.tab' ? [elements['chat-tab'],elements['memory-tab']] : [],
     addEventListener: (name, fn) => { listeners[name] = fn; }
 };
 const window = {location: {href: 'http://localhost/'}};
@@ -1373,9 +1408,11 @@ const context = {window, document, console: {log(){}, error(){}},
     localStorage:{getItem:()=>null}, setInterval(){}, setTimeout(){},
     fetch(url, options = {}) {
         assert.ok(url === f.route || url === '/api/chat' ||
-            url.startsWith('/api/conversations/'), 'unexpected request ' + url);
+            url.startsWith('/api/conversations/') || url === '/api/restricted/v1/facts/retrieve' ||
+            url === '/api/restricted/v1/memory-store' || url === '/api/restricted/v1/facts/' + f.fact + '/corrections',
+            'unexpected request ' + url);
         return new Promise((resolve, reject) => calls.push({url, options, reject,
-            reply(status, body) {resolve({ok:status >= 200 && status < 300, status, json:async()=>body});},
+            reply(status, body) {resolve({ok:status >= 200 && status < 300, status, json:async()=>body, text:async()=>JSON.stringify(body)});},
             malformed() {resolve({ok:true,status:200,json:async()=>{throw Error('private diagnostic');}});}
         }));
     }};
@@ -1391,7 +1428,7 @@ function take(url, method = 'GET') {
     assert.equal(c.options.headers['X-Elysia-Token'], 'synthetic-token-only');
     assert.equal(c.options.headers['X-Elysia-Identity'], 'dashboard-operator');
     if (url === f.route) {
-        assert.equal(c.options.cache, 'no-store');
+        if (c.options.cache !== undefined) assert.equal(c.options.cache, 'no-store');
         assert.equal(c.options.body, undefined);
     }
     return c;
@@ -1445,6 +1482,189 @@ function unchanged(draft, cid, receipt, grants) {
     assert.ok(sourcePanel(answer).children.some(x => x.tag === 'p' && x.textContent === f.old));
     assert.equal(sourcePanel(answer).children.some(x=>x.tag === 'b'), false);
     unchanged('unsent synthetic draft', f.oldCid, receipt, [true,true]);
+    if (f.handoff) {
+        const field = name => elements['restricted-fact-' + name];
+        const correction = field('correction'), save = field('statement');
+        const returnButton = elements['return-to-chat-from-fact-correction'];
+        const action = () => {
+            const button = buttons(answer).find(x=>x.textContent === 'Review correction in Memory' && !x.hidden);
+            assert.ok(button,'current fact must offer handoff');
+            return button;
+        };
+        const notice = () => sourcePanel(answer).children.at(-1).textContent;
+        const home = () => assert.ok(elements.chat.classList.contains('active'));
+        const memory = () => assert.ok(elements.memory.classList.contains('active'));
+        const clearCorrection = () => { correction.value=''; window.clearRestrictedFactApproval('correct'); };
+        const openCurrent = async () => {
+            close(answer); inspect(answer,1);
+            const read=take(f.route); assert.equal(read.options.cache,'no-store');
+            respond(read,'currentBefore'); await tick();
+        };
+        const startHandoff = () => {
+            action().onclick();
+            const read=take(f.route);
+            assert.equal(read.options.cache,'no-store');
+            assert.equal(read.options.body,undefined);
+            return read;
+        };
+        const recover = async (name,pattern) => {
+            const read = startHandoff();
+            respond(read,name); await tick();
+            home(); assert.match(notice(),pattern);
+        };
+        // Normal Memory retrieval establishes another selection. Save form may
+        // hold an unrelated valid draft/approval; handoff must not disturb it.
+        field('query').value='Fictional astronomer logged Saturn in the observatory';
+        window.retrieveRestrictedFacts();
+        respond(take('/api/restricted/v1/facts/retrieve','POST'),'otherMatches'); await tick();
+        assert.equal(window._restrictedFactId,f.other);
+        save.value='A separate unsaved synthetic statement.';
+        field('save-concept').value='unrelated_choice';
+        field('save-aliases').value='unrelated phrase';
+        field('save-approve').checked=true;
+        window.reviewRestrictedFactAssociation('save');
+        const saveApproval=JSON.stringify(window._restrictedFactApprovals.save);
+        assert.ok(saveApproval);
+        const saveUnchanged = () => {
+            assert.equal(save.value,'A separate unsaved synthetic statement.');
+            assert.equal(field('save-concept').value,'unrelated_choice');
+            assert.equal(field('save-aliases').value,'unrelated phrase');
+            assert.equal(field('save-approve').checked,true);
+            assert.equal(JSON.stringify(window._restrictedFactApprovals.save),saveApproval);
+        };
+        correction.value='Do not overwrite this other draft';
+        action().onclick(); home(); assert.match(notice(),/unfinished correction/);
+        assert.equal(correction.value,'Do not overwrite this other draft');
+        assert.equal(calls.length,0);
+        clearCorrection();
+        for (const name of ['correct-concept','correct-aliases','correct-project']) {
+            field(name).value='retained association';
+            action().onclick(); assert.match(notice(),/unfinished correction/);
+            assert.equal(field(name).value,'retained association'); assert.equal(calls.length,0);
+            clearCorrection();
+        }
+        field('correct-approve').checked=true;
+        action().onclick(); assert.match(notice(),/unfinished correction/); assert.equal(calls.length,0);
+        clearCorrection();
+        for (const flag of ['_restrictedSavePending','_restrictedCorrectPending','_chatPending']) {
+            window[flag]=true; action().onclick(); assert.match(notice(),/busy/);
+            assert.equal(calls.length,0); window[flag]=false;
+        }
+        await recover('denied',/authentication denied/);
+        const badRead=startHandoff(); badRead.malformed(); await tick();
+        assert.match(notice(),/response is invalid/); home();
+        const ambiguous=startHandoff();
+        const dup=structuredClone(f.responses.currentBefore.body);
+        dup.revisions.push(dup.revisions[0]); ambiguous.reply(200,dup); await tick();
+        assert.match(notice(),/response is invalid/); home();
+        const network=startHandoff(); network.reject(Error('private diagnostic')); await tick();
+        assert.match(notice(),/unavailable/); assert.doesNotMatch(notice(),/private diagnostic/);
+        const formRace=startHandoff(); correction.value='typed while waiting';
+        respond(formRace,'freshBefore'); await tick();
+        assert.match(notice(),/unfinished correction/); assert.equal(correction.value,'typed while waiting');
+        clearCorrection();
+        const selectionRace=startHandoff();
+        window.retrieveRestrictedFacts();
+        const newer=take('/api/restricted/v1/facts/retrieve','POST');
+        respond(selectionRace,'freshBefore'); await tick();
+        assert.match(notice(),/Memory selection changed/); home();
+        respond(newer,'otherMatches'); await tick();
+        const tabRace=startHandoff();
+        window.showTab('memory'); respond(take('/api/restricted/v1/memory-store'),'store'); await tick();
+        window.showTab('chat');
+        respond(tabRace,'freshBefore'); await tick();
+        assert.match(notice(),/navigation or Memory selection changed/); home();
+        const closeRace=startHandoff();
+        await openCurrent();
+        respond(closeRace,'freshBefore'); await tick();
+        home(); assert.equal(window._restrictedFactId,f.other);
+        const crossRace=startHandoff();
+        selected.value=f.freshCid; listeners.change();
+        respond(crossRace,'freshBefore'); await tick();
+        home(); assert.equal(window._restrictedFactId,f.other);
+        selected.value=f.oldCid;
+        inspect(answer,1); respond(take(f.route),'currentBefore'); await tick();
+        const stale=startHandoff();
+        respond(stale,'historyAfter'); await tick();
+        assert.match(notice(),/no longer the exact current statement/); home();
+        assert.equal(window._restrictedFactId,f.other);
+        assert.equal(buttons(answer).some(x=>x.textContent==='Review correction in Memory' && !x.hidden),false);
+        await openCurrent();
+        // Same revision but a different statement cannot be handed off.
+        const changed=startHandoff();
+        const different=structuredClone(f.responses.currentBefore.body);
+        different.revisions[0].statement='Different valid-looking statement.';
+        changed.reply(200,different); await tick();
+        assert.match(notice(),/no longer the exact current statement/); home();
+        await openCurrent();
+        // Older outstanding Memory retrieval is explicitly fenced on success.
+        window.retrieveRestrictedFacts();
+        const preceding=take('/api/restricted/v1/facts/retrieve','POST');
+        const confirmed=startHandoff();
+        action().onclick(); assert.equal(calls.length,0,'duplicate handoff while pending');
+        respond(confirmed,'freshBefore'); await tick();
+        respond(take('/api/restricted/v1/memory-store'),'store'); await tick();
+        memory(); assert.equal(window._restrictedFactId,f.fact);
+        assert.equal(window._restrictedFactRevision,1);
+        assert.equal(window._restrictedFactStatement,f.old);
+        assert.equal(field('selected-statement').textContent,f.old);
+        assert.equal(correction.value,''); assert.equal(focused,correction);
+        assert.equal(returnButton.hidden,false);
+        assert.equal(window._restrictedFactApprovals.correct,undefined);
+        assert.match(field('status').textContent,/No change has been made/);
+        saveUnchanged(); unchanged('unsent synthetic draft',f.oldCid,receipt,[true,true]);
+        respond(preceding,'otherMatches'); await tick();
+        assert.equal(window._restrictedFactId,f.fact);
+        assert.equal(calls.length,0,'handoff itself must not write');
+        // Even the same selected revision must not reuse a pending replacement.
+        correction.value='same selection draft';
+        window.returnToChatFromFactCorrection(); home();
+        action().onclick(); assert.match(notice(),/unfinished correction/);
+        assert.equal(correction.value,'same selection draft'); assert.equal(calls.length,0);
+        clearCorrection();
+        respond(startHandoff(),'freshBefore'); await tick();
+        respond(take('/api/restricted/v1/memory-store'),'store'); await tick();
+        memory();
+
+        function authorCorrection() {
+            correction.value=f.new;
+            field('correct-concept').value='surface_choice';
+            field('correct-aliases').value='sealant';
+            field('correct-project').value='larkspur';
+            field('correct-approve').checked=true;
+            window.reviewRestrictedFactAssociation('correct');
+            assert.ok(window._restrictedFactApprovals.correct);
+            window.correctRestrictedFact();
+            const write=take('/api/restricted/v1/facts/'+f.fact+'/corrections','POST');
+            assert.deepEqual(JSON.parse(write.options.body),f.correctionBody);
+            return write;
+        }
+        // Alternative branch: backend has meanwhile changed r1. Existing
+        // explicit writer's conditional conflict must retain the operator draft.
+        respond(authorCorrection(),'conflict'); await tick();
+        assert.equal(correction.value,f.new); assert.equal(window._restrictedFactId,'');
+        assert.equal(field('correct-approve').checked,false);
+        assert.equal(calls.length,0);
+        saveUnchanged();
+        returnButton.onclick = window.returnToChatFromFactCorrection;
+        returnButton.onclick(); home(); assert.equal(focused,message);
+        // Same fact with unfinished replacement/association still cannot be selected.
+        action().onclick(); assert.match(notice(),/unfinished correction/); assert.equal(calls.length,0);
+        clearCorrection();
+        // Reset to the pre-correction snapshot for the success branch.
+        respond(startHandoff(),'freshBefore'); await tick();
+        respond(take('/api/restricted/v1/memory-store'),'store'); await tick();
+        memory();
+        respond(authorCorrection(),'correction'); await tick();
+        const writtenHistory=take(f.route); respond(writtenHistory,'historyAfter'); await tick();
+        assert.equal(window._restrictedFactRevision,2);
+        assert.equal(correction.value,''); assert.equal(field('correct-approve').checked,false);
+        assert.equal(window._restrictedFactApprovals.correct,undefined);
+        saveUnchanged();
+        window.returnToChatFromFactCorrection(); home(); assert.equal(focused,message);
+        unchanged('unsent synthetic draft',f.oldCid,receipt,[true,true]);
+        assert.equal(calls.length,0,'return must not rerun Chat');
+    }
     close(answer);
     inspect(answer,1);
     const late = take(f.route);
@@ -1457,6 +1677,7 @@ function unchanged(draft, cid, receipt, grants) {
     respond(reopened,'historyAfter');
     await tick();
     assert.match(sourcePanel(answer).textContent,/Historical \(not current\)/);
+    assert.equal(buttons(answer).some(x=>x.textContent==='Review correction in Memory'),false);
     assert.ok(sourcePanel(answer).textContent.includes(f.old));
     assert.ok(!sourcePanel(answer).textContent.includes(f.new));
     assert.doesNotMatch(sourcePanel(answer).textContent,/previous_statement|memory_store|dashboard-operator/);
@@ -1569,3 +1790,12 @@ function unchanged(draft, cid, receipt, grants) {
     result = subprocess.run([node, "-e", harness], input=fixture, capture_output=True,
                             text=True, encoding="utf-8", timeout=30)
     assert result.returncode == 0, result.stderr
+
+
+def test_chat_fact_correction_handoff_rendered_controls(tmp_path):
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
+    html = panel.app.test_client().get("/").get_data(as_text=True)
+    assert 'Review correction in Memory' in html, "BASELINE_RED: inspected citation lacks direct correction handoff"
+    assert 'id="return-to-chat-from-fact-correction" hidden' in html
+    normal = _panel(_memory(tmp_path / "normal.json")).app.test_client().get("/").get_data(as_text=True)
+    assert 'id="return-to-chat-from-fact-correction"' not in normal

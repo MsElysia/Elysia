@@ -212,7 +212,8 @@ def _ordinary_observation_identity_keys(entry: Mapping[str, Any]) -> Tuple[Tuple
     applying it here would discard legitimately scoped ordinary outcomes.
     Match the stored entry ID as well as the writer's scope independently, so
     a damaged alias or conflicting success cannot make a second observation.
-    Missing legacy metadata alone is not a duplicate.
+    If neither identity is usable, compare only exact retained JSON rows.
+    A unique incomplete legacy row keeps its existing diagnostic credit.
     """
     keys = []
     entry_id = entry.get("entry_id")
@@ -223,6 +224,14 @@ def _ordinary_observation_identity_keys(entry: Mapping[str, Any]) -> Tuple[Tuple
     if (all(isinstance(value, str) and value for value in (rid, cap, tc))
             and isinstance(ck, str)):
         keys.append(("scope", rid, cap, tc, ck))
+    if not keys:
+        # Rows come from the JSON store. Canonicalize object member order
+        # (also nested objects), without coercing types or repairing fields.
+        # This digest identifies copies for scoring only, not receipt proof.
+        # Do not expose row contents in diagnostics or persist a new ID.
+        canonical_row = json.dumps(entry, sort_keys=True, ensure_ascii=True,
+                                   separators=(",", ":"))
+        keys.append(("keyless-row", hashlib.sha256(canonical_row.encode("ascii")).hexdigest()))
     return tuple(keys)
 
 

@@ -427,21 +427,21 @@ def _score_feedback(store, *, read_only=False):
         read_only_history=read_only)
 
 
-def _feedback_recommendations(store):
+def _feedback_recommendations(store, *, ctx=_DUP_CTX, objective="Extract fictional records"):
     available = list_composable_capabilities()
     steps = [{"capability": _DUP_CAP, "expected_outcome": "Extract verified table rows"},
              {"capability": "compose.extract_fields", "expected_outcome": "Extract labels"}]
-    proposal = {"objective": "Extract fictional records", "steps": steps}
+    proposal = {"objective": objective, "steps": steps}
     ranked = store.rank_capabilities(steps, available_capabilities=available,
-        strategy_context=_DUP_CTX)
+        strategy_context=ctx)
     replanned = rank_replan_candidates(steps, available_capabilities=available,
-        outcome_store=store, strategy_context=_DUP_CTX)
+        outcome_store=store, strategy_context=ctx)
     plan = validate_proposed_plan(proposal, available, outcome_store=store,
-        strategy_context=_DUP_CTX)
+        strategy_context=ctx)
     replan = validate_replan_proposal(proposal, original_objective=proposal["objective"],
         available_capabilities=available, evaluation={"met": False, "category": "incorrect_result",
         "replanning_recommended": True}, failed_capability="compose.extract_fields",
-        outcome_store=store, strategy_context=_DUP_CTX)
+        outcome_store=store, strategy_context=ctx)
     for validation in (plan, replan):
         assert validation["executable"] is False
         assert validation["authorization_inherited"] is False
@@ -600,4 +600,98 @@ def test_ordinary_writer_scopes_and_legacy_diagnostics_are_preserved(tmp_path):
         "compose.extract_fields", explicit=field_ctx))["sample_size"] == 1
     assert reopened.stats_for(_DUP_CAP, task_class=_DUP_CTX["task_class"])["sample_size"] == 1
     assert reopened.stats_for("legacy.fixture", task_class="legacy_diagnostic")["sample_size"] == 1
+    assert _feedback_snapshot(reopened) == before
+
+
+@pytest.mark.parametrize("damage", ["both-missing", "both-nonstring", "scope-incomplete"])
+@pytest.mark.parametrize("order", ["appended", "reordered-keys-first"])
+def test_repeated_keyless_observation_cannot_promote_plan(tmp_path, damage, order):
+    import copy
+
+    store = _duplicate_store(tmp_path)
+    ctx = dict(_DUP_CTX, task_class="independent_public_table")
+    # Exact writer-seeded receipt/instance numbers from independent TEST.
+    receipts = [_seed_feedback(store, number, instance, ctx=ctx)
+                for number, instance in ((31, 1), (32, 2), (33, 3))]
+    damaged, second, third = copy.deepcopy(receipts)
+    if damage == "both-missing":
+        damaged.pop("entry_id")
+        damaged.pop("receipt_id")
+    elif damage == "both-nonstring":
+        damaged["entry_id"] = ["unavailable"]
+        damaged["receipt_id"] = ["unavailable"]
+    else:
+        damaged.pop("entry_id")
+        damaged.pop("task_class")
+    raw = json.loads(store.path.read_text(encoding="utf-8"))
+
+    def replace_entries(entries):
+        raw["entries"] = entries
+        store.path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+
+    def snapshot():
+        return {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in store.path.parent.iterdir() if p.is_file()}
+
+    def score(expected_samples, raw_entries):
+        before = snapshot()
+        reopened = _duplicate_store(tmp_path)
+        strategy = build_strategy_context(_DUP_CAP, explicit=ctx)
+        ordinary = reopened.stats_for(_DUP_CAP, strategy_context=strategy)
+        readonly = reopened.stats_for(_DUP_CAP, strategy_context=strategy, read_only_history=True)
+        ranked, plan, replan = _feedback_recommendations(
+            reopened, ctx=ctx, objective="Extract public table records")
+        print(f"{damage}/{order} raw={raw_entries} "
+              f"normal={ordinary['sample_size']}/{ordinary['reliability']} "
+              f"readonly={readonly['sample_size']}/{readonly['reliability']} "
+              f"bonus={ranked['history_bonus']} plan={plan['recommendation_basis']} "
+              f"replan={replan['recommendation_basis']}")
+        assert snapshot() == before
+        assert ordinary["raw_entry_count"] == raw_entries
+        assert ordinary["sample_size"] == ordinary["verified_success_count"] == expected_samples
+        assert ordinary["failure_count"] == 0 and ordinary["mean_duration_ms"] == 100
+        assert ordinary["reliability"] == readonly["reliability"] == "unknown"
+        assert ordinary["observed_success_rate_numerator"] is None
+        assert ordinary["observed_success_rate_denominator"] is None
+        assert readonly["sample_size"] == 2
+        assert ordinary["authorization_granted"] is readonly["authorization_granted"] is False
+        assert ranked["history_bonus"] == 0
+        assert ranked["recommendation_basis"] == plan["recommendation_basis"] == replan["recommendation_basis"] == "current_suitability"
+
+    # The unique incomplete row retains its existing ordinary diagnostic credit.
+    replace_entries([damaged, second, third])
+    score(3, 3)
+
+    duplicate = copy.deepcopy(damaged)
+    if order == "reordered-keys-first":
+        # JSON object member ordering is not observation identity, including
+        # nested context objects. No field or value changes in the copy.
+        duplicate["strategy_context"] = dict(reversed(list(duplicate["strategy_context"].items())))
+        duplicate = dict(reversed(list(duplicate.items())))
+        assert duplicate == damaged
+        replace_entries([duplicate, second, damaged, third])
+    else:
+        replace_entries([damaged, second, third, duplicate])
+    # Only the independent good rows count; the malformed copies have no
+    # additional observation to contribute, whichever comes first.
+    score(2, 4)
+
+
+def test_distinct_incomplete_observations_keep_ordinary_diagnostics(tmp_path):
+    store = _duplicate_store(tmp_path)
+    rows = [_seed_feedback(store, n, n) for n in (1, 2, 3)]
+    # These are different retained rows, not two copies. The limited fix must
+    # not convert absence of identity metadata into one global duplicate key.
+    for row in rows[:2]:
+        row.pop("entry_id")
+        row.pop("receipt_id")
+    raw = json.loads(store.path.read_text(encoding="utf-8"))
+    raw["entries"] = rows
+    store.path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    before = _feedback_snapshot(store)
+    reopened = _duplicate_store(tmp_path)
+    ordinary = _score_feedback(reopened)
+    assert ordinary["sample_size"] == 3 and ordinary["reliability"] == "unknown"
+    assert ordinary["task_instance_count"] == 3 and ordinary["authorization_granted"] is False
+    assert _score_feedback(reopened, read_only=True)["sample_size"] == 1
     assert _feedback_snapshot(reopened) == before

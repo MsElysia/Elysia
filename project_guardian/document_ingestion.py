@@ -1161,7 +1161,8 @@ class DocumentLibrary:
             self._verify_passages(receipt, payload, records)
         return True
 
-    def _verified_matches(self, ranked, completed, limit, distinct, *, search_deadline):
+    def _verified_matches(self, ranked, completed, limit, distinct, *, search_deadline,
+                          reserve_approved=False):
         if not ranked or limit <= 0:
             return []
         with self.memory._save_file_lock:
@@ -1178,13 +1179,18 @@ class DocumentLibrary:
         if not isinstance(saved, list) or any(not isinstance(r, dict) for r in saved):
             return []
 
+        def has_recall(row):
+            if distinct:
+                return bool(row.get('recall_reasons'))
+            return reserve_approved and row.get('recall_reason') == 'approved_association'
+
         checked, seen, matches = {}, set(), []
         exhausted = None
         for row in ranked:
             if len(matches) >= limit:
-                if not distinct or any(m.get('recall_reasons') for m in matches):
+                if not (distinct or reserve_approved) or any(has_recall(m) for m in matches):
                     break
-                if not row.get('recall_reasons'):
+                if not has_recall(row):
                     continue
             if distinct and row['text'] in seen:
                 continue
@@ -1234,33 +1240,43 @@ class DocumentLibrary:
         self._verified_source_proofs = proofs if matches else {}
         return matches
 
-    def search(self, query, limit=6, *, context_distinct=False):
+    def search(self, query, limit=6, *, context_distinct=False, approved_associations=False):
         """Return verified matches, or raise SearchBudgetExceeded with verified partials.
 
-        Default search stays lexical; chat can request approved association recall.
+        Default search stays lexical. Explicit no-model recall may include only
+        receipt-approved associations; model context retains its existing mode.
         The deadline bounds new source verification, not lock acquisition or
         non-interruptible reads, ranking, process cleanup and final checks.
         """
         # Import holds the same lock through durable receipt publication.
         with _LOCK:
             self._verified_source_proofs = {}
-            return self._search(query, limit, context_distinct=context_distinct)
+            return self._search(query, limit, context_distinct=context_distinct,
+                                approved_associations=approved_associations is True and not context_distinct)
 
-    def _search(self, query, limit, *, context_distinct):
+    def _search(self, query, limit, *, context_distinct, approved_associations=False):
         search_deadline = time.monotonic() + SEARCH_VERIFY_BUDGET_SEC
         from .context_vocabulary import expansion_terms, related_match
         expansion = expansion_terms(query) if context_distinct else None
         terms = _context_search_terms if context_distinct else (
             lambda text: set(re.findall(r'\w{3,}', text.casefold())))
         tokens = terms(query) - {'the', 'what', 'which', 'does', 'and', 'from', 'with'}
-        if not tokens and not context_distinct:
+        if not tokens and not (context_distinct or approved_associations):
             return []
+        # Documents have no authenticated project identity. A project cue,
+        # known or unknown, permits literal search only, never topical alias
+        # evidence presented as if it were scoped.
+        admit_approved = approved_associations
+        if approved_associations:
+            from .approved_fact_recall import approved_project_scope
+            explicit, queried, unsupported = approved_project_scope(query, ())
+            admit_approved = not (explicit or queried or unsupported)
         completed = {r['source_id']: r for r in self.receipts() if r.get('status') == 'completed'}
         # Count chunk identities across the entire store before scoring. A
         # duplicate ID cannot establish the unique binding required by the
         # final context boundary, even if the other row is malformed.
         chunk_counts = {}
-        if context_distinct:
+        if context_distinct or admit_approved:
             for entry in self.memory.memory_log:
                 if not isinstance(entry, dict) or entry.get('category') != 'document_chunk':
                     continue
@@ -1287,14 +1303,26 @@ class DocumentLibrary:
             if context_distinct:
                 row.pop('recall_reasons', None)
             reasons = (_document_recall_reasons(completed[meta['source_id']], row, query)
-                       if context_distinct and chunk_counts.get(row['chunk_id']) == 1 else [])
+                       if (context_distinct or admit_approved)
+                       and chunk_counts.get(row['chunk_id']) == 1 else [])
             # Place inferred-only candidates after literal and approved hits.
             # They still go through the same bounded original/receipt verifier.
             if overlap or reasons or related_match(expansion, text):
+                if approved_associations:
+                    # Never forward a stored chunk's recall claims or other
+                    # arbitrary metadata. Only the authenticated receipt's
+                    # validated association can add this fixed reason marker.
+                    row = {key: row[key] for key in (
+                        'source_id', 'chunk_id', 'chunk_number', 'processing_version',
+                        'content_sha256', 'filename', 'page', 'start', 'end', 'trust', 'text'
+                    ) if key in row}
                 row['score'] = len(overlap) / max(len(tokens), 1)
                 if reasons:
-                    row['score'] = max(row['score'], 0.85)
-                    row['recall_reasons'] = reasons
+                    if context_distinct:
+                        row['score'] = max(row['score'], 0.85)
+                        row['recall_reasons'] = reasons
+                    else:
+                        row['recall_reason'] = 'approved_association'
                 found.append(row)
         if context_distinct:
             ranked = sorted(found, key=lambda x: (
@@ -1303,7 +1331,8 @@ class DocumentLibrary:
         else:
             ranked = sorted(found, key=lambda x: (-x['score'], x['chunk_id']))
         matches = self._verified_matches(
-            ranked, completed, limit, context_distinct, search_deadline=search_deadline)
+            ranked, completed, limit, context_distinct, search_deadline=search_deadline,
+            reserve_approved=admit_approved)
         if matches:
             from project_guardian.runtime_activity import record
             record('Document evidence retrieved')

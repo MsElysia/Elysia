@@ -2793,7 +2793,7 @@ CONTROL_PANEL_TEMPLATE = """
             return typeof query === 'string' && !!query.trim() && Array.from(query.trim()).length <= 800;
         }
 
-        function formatImportedDocumentSearch(data) {
+        function formatImportedDocumentSearch(data, approvedAssociations = false) {
             // The existing authenticated route verifies originals and receipt
             // integrity. Admit only its bounded document-v1 result shape here.
             // Reject the whole response on ambiguity, not merely the bad row.
@@ -2820,6 +2820,10 @@ CONTROL_PANEL_TEMPLATE = """
                     Array.from(row.text).length > 1200 ||
                     !Number.isSafeInteger(row.start) || row.start < 0 || !Number.isSafeInteger(row.end) ||
                     row.end - row.start !== Array.from(row.text).length) return null;
+                const approved = approvedAssociations && Object.hasOwn(row, 'recall_reason');
+                if (approved && (row.recall_reason !== 'approved_association' ||
+                    row.chunk_number !== 0 || row.page !== 1 || row.start !== 0 ||
+                    !row.filename.toLowerCase().endsWith('.txt'))) return null;
                 chunks.add(row.chunk_id);
                 // Match receipt-admitted filenames, including legacy names
                 // with controls. Escape only their display label; the receipt
@@ -2833,21 +2837,26 @@ CONTROL_PANEL_TEMPLATE = """
                         : c).join('');
                 const label = filename === row.filename ? filename : filename + ' (escaped filename)';
                 lines.push([label + ' · page/location ' + row.page, 'Source: ' + row.source_id,
-                    'Chunk: ' + row.chunk_id, 'Passage:', row.text].join(newline));
+                    'Chunk: ' + row.chunk_id,
+                    ...(approved ? ['Recall: operator-approved association (not factual verification or project membership).'] : []),
+                    'Passage:', row.text].join(newline));
             }
-            const heading = 'Saved documents (no model): retrieved untrusted document excerpts, not a generated answer, independent verification of claims, or authorization.';
+            const heading = 'Saved documents (no model): retrieved untrusted document excerpts, not a generated answer, independent verification of claims, or authorization. Documents are unscoped; a match does not establish project membership.' +
+                (approvedAssociations ? ' Includes receipt-approved recall phrases, but project cues use literal document search only.' : '');
             const incomplete = 'Document search incomplete: verification work limit reached. Narrow the query and retry; additional matching evidence may exist.';
             const notice = data.complete ? (lines.length ? '' : 'No verified document matches for this query.') :
                 incomplete + (lines.length ? '' : ' No verified partial matches were returned; absence is not established.');
             return [heading, notice, ...lines].filter(Boolean).join(newline + newline);
         }
 
-        async function requestImportedDocumentSearch(query) {
+        async function requestImportedDocumentSearch(query, approvedAssociations = false) {
             try {
+                const body = {query: query};
+                if (approvedAssociations === true) body.approved_associations = true;
                 const response = await fetch('/api/documents/search', {
                     method: 'POST',
                     headers: restrictedHeaders(),
-                    body: JSON.stringify({query: query})
+                    body: JSON.stringify(body)
                 });
                 if (response.status === 401 || response.status === 403)
                     return 'Saved document search unavailable: operator authentication denied.';
@@ -2855,7 +2864,7 @@ CONTROL_PANEL_TEMPLATE = """
                     return 'Saved document search unavailable: request failed.';
                 let data;
                 try { data = await response.json(); } catch (_) { data = null; }
-                return formatImportedDocumentSearch(data) ||
+                return formatImportedDocumentSearch(data, approvedAssociations === true) ||
                     'Saved document search unavailable: invalid or ambiguous response. No excerpts shown.';
             } catch (_) {
                 return 'Saved document search unavailable: connection failed.';
@@ -2914,7 +2923,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (window.renderLocalReviewAvailability) window.renderLocalReviewAvailability();
                 window.clearChatToolGrants();
                 report('Searching saved documents (no model)…');
-                const text = await requestImportedDocumentSearch(query);
+                const text = await requestImportedDocumentSearch(query, true);
                 if (current()) report(text);
                 else if (generation === window._chatDocumentLookupGeneration && epoch === window._coordinationEpoch)
                     window.invalidateChatDocumentLookup();
@@ -7392,11 +7401,14 @@ class UIControlPanel:
             if denied is not None:
                 return denied
             from project_guardian.document_ingestion import DocumentLibrary, SearchBudgetExceeded
-            query = (request.get_json(silent=True) or {}).get('query')
+            body = request.get_json(silent=True)
+            query = body.get('query') if isinstance(body, dict) else None
             if not isinstance(query, str) or not 1 <= len(query.strip()) <= 800:
                 return jsonify({'success': False, 'error': 'Enter a query of 1 to 800 characters'}), 400
             try:
-                matches = DocumentLibrary(self._runtime_memory_core()).search(query)
+                library = DocumentLibrary(self._runtime_memory_core())
+                matches = (library.search(query, approved_associations=True)
+                           if body.get('approved_associations') is True else library.search(query))
             except SearchBudgetExceeded as exc:
                 return jsonify({'success': True, 'matches': exc.matches,
                                 'complete': False, 'warning': str(exc)})

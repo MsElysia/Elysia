@@ -70,7 +70,7 @@ def test_no_model_imported_document_lookup_round_trip(tmp_path, monkeypatch):
         return result
     def search(key, text=query, headers=None, status=200):
         return capture(key, client.post(route, headers=auth if headers is None else headers,
-                                        json={"query": text}), status)
+                                        json={"query": text, "approved_associations": True}), status)
     def refs(data):
         return [(r["source_id"], r["chunk_id"], r["page"], r["filename"], r["text"]) for r in data["matches"]]
     before = path.read_bytes()
@@ -198,7 +198,7 @@ function take(url=f.route){
 function respond(c,key){const r=f.responses[key];c.reply(r.status,r.body);}
 function begin(text=f.query){
     msg.value=text;const pending=window.searchSavedDocumentsFromChat(),req=take();
-    assert.deepEqual(JSON.parse(req.opts.body),{query:text});return {pending,req};
+    assert.deepEqual(JSON.parse(req.opts.body),{query:text,approved_associations:true});return {pending,req};
 }
 async function lookup(key,text=f.query){const x=begin(text);respond(x.req,key);await x.pending;}
 function noPassages(){assert.ok(!result.textContent.includes(f.textA));assert.ok(!result.textContent.includes(f.textB));}
@@ -374,7 +374,8 @@ def test_imported_document_lookup_renders_valid_multiple_chunks_and_page(tmp_pat
     saved = client.post("/api/documents", headers=auth, data={"file": (io.BytesIO(raw), name)})
     assert saved.status_code == 200, saved.get_json()
     before = path.read_bytes()
-    result = client.post("/api/documents/search", headers=auth, json={"query": "Veridia compass"})
+    result = client.post("/api/documents/search", headers=auth,
+                         json={"query": "Veridia compass", "approved_associations": True})
     assert result.status_code == 200, result.get_json()
     rows = result.get_json()["matches"]
     assert rows and {r["filename"] for r in rows} == {name}
@@ -386,13 +387,13 @@ def test_imported_document_lookup_renders_valid_multiple_chunks_and_page(tmp_pat
     assert path.read_bytes() == before
     html = client.get("/").get_data(as_text=True)
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
-    formatter = re.search(r"^        function formatImportedDocumentSearch\(data\) \{.*?^        \};?$",
+    formatter = re.search(r"^        function formatImportedDocumentSearch\(data, approvedAssociations = false\) \{.*?^        \};?$",
                           script, re.S | re.M)
     assert formatter
     harness = r"""
 const assert=require('node:assert/strict'),vm=require('node:vm'),f=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 const c={};vm.runInNewContext(f.formatter,c);
-const result=c.formatImportedDocumentSearch(f.response);
+const result=c.formatImportedDocumentSearch(f.response,true);
 assert.ok(result);for(const row of f.response.matches){
     assert.ok(result.includes(row.source_id));assert.ok(result.includes(row.chunk_id));
     assert.ok(result.includes('page/location '+row.page));assert.ok(result.includes(row.text));

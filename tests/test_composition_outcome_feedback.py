@@ -22,6 +22,7 @@ from project_guardian.capability_composition import (
     list_composable_capabilities,
     rank_replan_candidates,
     validate_proposed_plan,
+    validate_replan_proposal,
 )
 from project_guardian.composition_outcome_feedback import (
     DEFAULT_MIN_ATTEMPTS,
@@ -389,3 +390,214 @@ def test_missing_search_failure_ingested(tmp_path: Path):
     assert stats["failure_count"] >= 1
     classes = stats["failure_class_counts"]
     assert "insufficient_evidence" in classes
+
+
+# #88: score retained observations, not copies of the same outcome.
+_DUP_CAP = "compose.extract_records"
+_DUP_CTX = {
+    "task_class": "structured_table_extraction",
+    "required_output_type": "structured_records",
+    "input_structure": "markdown_table",
+    "verification_mode": "source_span",
+}
+
+
+def _feedback_snapshot(store):
+    return {p.name: p.read_bytes() for p in store.path.parent.iterdir() if p.is_file()}
+
+
+def _duplicate_store(tmp_path):
+    return OutcomeFeedbackStore(resolve_outcome_feedback_root(tmp_path),
+        min_attempts=4, min_task_instances=3, max_observations_per_instance=2)
+
+
+def _seed_feedback(store, number, instance, *, capability=_DUP_CAP, ctx=_DUP_CTX):
+    result = store.ingest_receipt(
+        _receipt(number, capability),
+        conversation_id=f"conv_{instance:016x}" if instance is not None else None,
+        strategy_context=ctx, evaluation={"met": True}, duration_ms=100,
+    )
+    assert result["ingested"] is True and result["authorization_granted"] is False
+    return result["entry"]
+
+
+def _score_feedback(store, *, read_only=False):
+    return store.stats_for(_DUP_CAP,
+        strategy_context=build_strategy_context(_DUP_CAP, explicit=_DUP_CTX),
+        read_only_history=read_only)
+
+
+def _feedback_recommendations(store):
+    available = list_composable_capabilities()
+    steps = [{"capability": _DUP_CAP, "expected_outcome": "Extract verified table rows"},
+             {"capability": "compose.extract_fields", "expected_outcome": "Extract labels"}]
+    proposal = {"objective": "Extract fictional records", "steps": steps}
+    ranked = store.rank_capabilities(steps, available_capabilities=available,
+        strategy_context=_DUP_CTX)
+    replanned = rank_replan_candidates(steps, available_capabilities=available,
+        outcome_store=store, strategy_context=_DUP_CTX)
+    plan = validate_proposed_plan(proposal, available, outcome_store=store,
+        strategy_context=_DUP_CTX)
+    replan = validate_replan_proposal(proposal, original_objective=proposal["objective"],
+        available_capabilities=available, evaluation={"met": False, "category": "incorrect_result",
+        "replanning_recommended": True}, failed_capability="compose.extract_fields",
+        outcome_store=store, strategy_context=_DUP_CTX)
+    for validation in (plan, replan):
+        assert validation["executable"] is False
+        assert validation["authorization_inherited"] is False
+        assert validation["authorization_granted"] is False
+        assert validation["selected_next_capability"] == _DUP_CAP
+        assert validation["objective"] == proposal["objective"]
+        assert validation["ranked_alternatives"][0]["authorization_granted"] is False
+    assert len(ranked) == len(replanned) == 1
+    assert ranked[0]["authorization_granted"] is False
+    assert replanned[0] == ranked[0]
+    return ranked[0], plan, replan
+
+
+@pytest.mark.parametrize("damage", [
+    "exact-copy", "same-entry-conflict", "same-scoped-receipt-new-entry",
+    "missing-entry-id-copy", "malformed-entry-id-copy", "malformed-receipt-id-copy",
+    "wrong-context-copy", "wrong-capability-copy", "nonhost-copy",
+])
+def test_duplicate_retained_feedback_cannot_promote_plan(tmp_path, damage):
+    import copy
+
+    store = _duplicate_store(tmp_path)
+    original = _seed_feedback(store, 1, 1)
+    _seed_feedback(store, 2, 2)
+    _seed_feedback(store, 3, 3)
+    pristine = _score_feedback(store)
+    assert pristine["sample_size"] == 3 and pristine["reliability"] == "unknown"
+    cold, cold_plan, cold_replan = _feedback_recommendations(store)
+    assert cold["history_bonus"] == 0
+    assert cold_plan["recommendation_basis"] == cold_replan["recommendation_basis"] == "current_suitability"
+
+    # The writer is idempotent. Only a disposable fixture emulates duplicated
+    # retained rows, as might occur in an imported/restored or damaged file.
+    copy_row = copy.deepcopy(original)
+    if damage == "same-entry-conflict":
+        copy_row.update(task_instance_id="conv_0000000000000004", duration_ms=9000,
+                        success=False, verification_status="failed",
+                        failure_category="incorrect_result", failure_class="unsuccessful_execution")
+    elif damage == "same-scoped-receipt-new-entry":
+        copy_row["entry_id"] = "out_" + "f" * 20
+        copy_row["duration_ms"] = 9000
+    elif damage == "missing-entry-id-copy":
+        copy_row.pop("entry_id")
+    elif damage == "malformed-entry-id-copy":
+        copy_row["entry_id"] = ["not", "an", "identity"]
+    elif damage == "malformed-receipt-id-copy":
+        copy_row["receipt_id"] = ["not", "an", "identity"]
+    elif damage == "wrong-context-copy":
+        copy_row["comparison_key"] = "ck_" + "f" * 16
+    elif damage == "wrong-capability-copy":
+        copy_row["capability"] = "compose.extract_fields"
+    elif damage == "nonhost-copy":
+        copy_row["provenance"] = "model_claim"
+    raw = json.loads(store.path.read_text(encoding="utf-8"))
+    raw["entries"].append(copy_row)
+    store.path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    before = _feedback_snapshot(store)
+
+    # Read the exact retained bytes again via an ordinary reopened store.
+    reopened = _duplicate_store(tmp_path)
+    normal = _score_feedback(reopened)
+    readonly = _score_feedback(reopened, read_only=True)
+    ranked, plan, replan = _feedback_recommendations(reopened)
+    print(f"{damage}: normal={normal['sample_size']}/{normal['reliability']} "
+          f"readonly={readonly['sample_size']}/{readonly['reliability']} "
+          f"history_bonus={ranked['history_bonus']} "
+          f"plan={plan['recommendation_basis']} replan={replan['recommendation_basis']}")
+    assert _feedback_snapshot(reopened) == before
+    # All ambiguous copies are excluded; never choose one contradictory row.
+    # The independent good receipts still contribute their actual observations.
+    assert normal["raw_entry_count"] == (3 if damage in {
+        "wrong-context-copy", "wrong-capability-copy", "nonhost-copy"} else 4)
+    if damage == "wrong-context-copy":
+        assert reopened.stats_for(_DUP_CAP, comparison_key=copy_row["comparison_key"])["sample_size"] == 0
+    elif damage == "wrong-capability-copy":
+        assert reopened.stats_for(copy_row["capability"])["sample_size"] == 0
+    assert normal["sample_size"] == readonly["sample_size"] == 2
+    assert normal["verified_success_count"] == 2 and normal["failure_count"] == 0
+    assert normal["mean_duration_ms"] == 100 and normal["task_instance_count"] == 2
+    assert normal["reliability"] == readonly["reliability"] == "unknown"
+    assert normal["observed_success_rate_numerator"] is None
+    assert normal["observed_success_rate_denominator"] is None
+    assert normal["authorization_granted"] is readonly["authorization_granted"] is False
+    assert ranked["history_bonus"] == 0 and ranked["usefulness_score"] == cold["usefulness_score"]
+    assert ranked["recommendation_basis"] == plan["recommendation_basis"] == replan["recommendation_basis"] == "current_suitability"
+
+
+def test_distinct_writer_feedback_measures_without_overcounting_correlated_retries(tmp_path):
+    store = _duplicate_store(tmp_path)
+    first = _seed_feedback(store, 1, 1)
+    before = _feedback_snapshot(store)
+    retry = store.ingest_receipt(_receipt(1, _DUP_CAP), conversation_id="conv_0000000000000001",
+        strategy_context=_DUP_CTX, evaluation={"met": True}, duration_ms=100)
+    assert retry["ingested"] is False and retry["idempotent"] is True and retry["entry"] == first
+    assert _feedback_snapshot(store) == before
+    entries = [first] + [_seed_feedback(store, n, instance)
+        for n, instance in ((2, 1), (3, 1), (4, 2), (5, 3))]
+    assert len({e["entry_id"] for e in entries}) == len({e["receipt_id"] for e in entries}) == 5
+    before = _feedback_snapshot(store)
+    reopened = _duplicate_store(tmp_path)
+    normal, readonly = _score_feedback(reopened), _score_feedback(reopened, read_only=True)
+    for stats in (normal, readonly):
+        assert stats["raw_entry_count"] == 5
+        assert stats["sample_size"] == 4  # 3 distinct receipts from one instance capped at 2
+        assert stats["task_instance_count"] == 3
+        assert stats["observed_success_rate_numerator"] == stats["observed_success_rate_denominator"] == 4
+        assert stats["reliability"] == "measured" and stats["authorization_granted"] is False
+    ranked, plan, replan = _feedback_recommendations(reopened)
+    assert ranked["history_bonus"] > 0
+    assert ranked["recommendation_basis"] == plan["recommendation_basis"] == replan["recommendation_basis"] == "measured_history"
+    assert _feedback_snapshot(reopened) == before
+
+
+def test_ordinary_writer_scopes_and_legacy_diagnostics_are_preserved(tmp_path):
+    store = _duplicate_store(tmp_path)
+    first = _seed_feedback(store, 42, 1)
+    alternate_ctx = dict(_DUP_CTX, input_structure="csv_table")
+    alternate = _seed_feedback(store, 42, 1, ctx=alternate_ctx)
+    field_ctx = dict(_DUP_CTX, required_output_type="structured_fields")
+    fields = _seed_feedback(store, 42, 1, capability="compose.extract_fields", ctx=field_ctx)
+    # Current writer permits distinct capability/context entries for one
+    # receipt and assigns different deterministic entry IDs. Do not impose
+    # synthesis/read-only global receipt uniqueness on ordinary scoring.
+    assert first["receipt_id"] == alternate["receipt_id"] == fields["receipt_id"]
+    assert len({first["entry_id"], alternate["entry_id"], fields["entry_id"]}) == 3
+    anonymous = _seed_feedback(store, 43, None, capability="legacy.fixture",
+        ctx={"task_class": "legacy_diagnostic"})
+    assert anonymous["task_instance_id"] is None
+    assert anonymous["strategy_context"]["context_complete"] is False
+    before = _feedback_snapshot(store)
+    reopened = _duplicate_store(tmp_path)
+    assert _score_feedback(reopened)["sample_size"] == 1
+    assert reopened.stats_for(_DUP_CAP, strategy_context=build_strategy_context(
+        _DUP_CAP, explicit=alternate_ctx))["sample_size"] == 1
+    assert reopened.stats_for(_DUP_CAP, task_class=_DUP_CTX["task_class"])["sample_size"] == 2
+    assert reopened.stats_for("compose.extract_fields", strategy_context=build_strategy_context(
+        "compose.extract_fields", explicit=field_ctx))["sample_size"] == 1
+    # The intentionally stricter existing read-only path is unchanged.
+    assert _score_feedback(reopened, read_only=True)["sample_size"] == 0
+    diagnostic = reopened.stats_for("legacy.fixture", task_class="legacy_diagnostic")
+    assert diagnostic["sample_size"] == diagnostic["verified_success_count"] == 1
+    assert diagnostic["task_instance_count"] == 0
+    assert diagnostic["reliability"] == "unknown" and diagnostic["authorization_granted"] is False
+    assert _feedback_snapshot(reopened) == before
+
+    # Damage only the first scope. Legitimate other contexts/capabilities
+    # of the same receipt must remain creditable in normal scoring.
+    raw = json.loads(reopened.path.read_text(encoding="utf-8"))
+    raw["entries"].append(dict(first, entry_id="out_" + "e" * 20))
+    reopened.path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+    before = _feedback_snapshot(reopened)
+    assert _score_feedback(reopened)["sample_size"] == 0
+    assert reopened.stats_for(_DUP_CAP, strategy_context=build_strategy_context(
+        _DUP_CAP, explicit=alternate_ctx))["sample_size"] == 1
+    assert reopened.stats_for("compose.extract_fields", strategy_context=build_strategy_context(
+        "compose.extract_fields", explicit=field_ctx))["sample_size"] == 1
+    assert reopened.stats_for(_DUP_CAP, task_class=_DUP_CTX["task_class"])["sample_size"] == 1
+    assert reopened.stats_for("legacy.fixture", task_class="legacy_diagnostic")["sample_size"] == 1
+    assert _feedback_snapshot(reopened) == before

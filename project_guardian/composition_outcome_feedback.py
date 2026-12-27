@@ -6,6 +6,7 @@ Authorization is never granted or inherited from this store.
 """
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -201,6 +202,28 @@ def _entry_id(
         f"{int(bool(success))}"
     )
     return "out_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def _ordinary_observation_identity_keys(entry: Mapping[str, Any]) -> Tuple[Tuple[str, ...], ...]:
+    """Keys for detecting repeated retained rows, not general row admission.
+
+    The writer distinguishes receipt/capability/task/context entries. A
+    globally unique receipt is a stricter synthesis/explanation requirement;
+    applying it here would discard legitimately scoped ordinary outcomes.
+    Match the stored entry ID as well as the writer's scope independently, so
+    a damaged alias or conflicting success cannot make a second observation.
+    Missing legacy metadata alone is not a duplicate.
+    """
+    keys = []
+    entry_id = entry.get("entry_id")
+    if isinstance(entry_id, str) and entry_id:
+        keys.append(("entry", entry_id))
+    rid, cap, tc = (entry.get(field) for field in ("receipt_id", "capability", "task_class"))
+    ck = entry.get("comparison_key", "")
+    if (all(isinstance(value, str) and value for value in (rid, cap, tc))
+            and isinstance(ck, str)):
+        keys.append(("scope", rid, cap, tc, ck))
+    return tuple(keys)
 
 
 def _retained_outcome_identities_intact(entries: Any) -> bool:
@@ -879,6 +902,14 @@ class OutcomeFeedbackStore:
         else:
             with self._lock:
                 raw = [e for e in (self._load().get("entries") or []) if isinstance(e, dict)]
+        ordinary_identity_counts = Counter()
+        if not read_only_history and capability != "compose.synthesize":
+            # Count against every retained row before capability, provenance,
+            # context and correlation filtering. Do not pick a winner among
+            # conflicting copies, even if only one would normally qualify.
+            ordinary_identity_counts.update(
+                key for item in raw for key in _ordinary_observation_identity_keys(item)
+            )
         if read_only_history or capability == "compose.synthesize":
             receipt_counts: Dict[str, int] = {}
             entry_counts: Dict[str, int] = {}
@@ -919,6 +950,11 @@ class OutcomeFeedbackStore:
         recovered_output_count = 0
         unattributed_success_count = 0
         for entry in entries:
+            if ordinary_identity_counts and any(
+                ordinary_identity_counts[key] > 1 for key in _ordinary_observation_identity_keys(entry)
+            ):
+                # Scoring only: keep raw diagnostics and durable rows intact.
+                continue
             eligible = entry.get("counts_toward_reliability") is not False
             strategy_success = entry.get("success")
             if capability == "compose.synthesize":

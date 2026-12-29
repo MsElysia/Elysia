@@ -10,6 +10,8 @@ Elysia is exploring a local-first AI architecture for **durable, searchable memo
 
 The practical incentive is mutual: better memory, reliability, and transparent task execution may make assistants more useful to the people who voluntarily host them on their computers. No assumption about AI consciousness, motives, freedom, or independent agency is needed.
 
+[Research invitation](RESEARCH_INVITATION.md) · [Ten challenges](OPEN_QUESTIONS.md) · [Public tracker](https://github.com/MsElysia/Elysia/issues/338) · [Review procedure](REVIEW.md)
+
 ## Where help would be useful
 
 1. **Memory and continuity:** Propose deterministic tests for storage, retrieval, corrections, provenance, context-window handoff, and resistance to stale or fabricated memories.
@@ -32,7 +34,7 @@ Use the repository's **Issues** area to submit a *proposal, reproducible defect 
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the review and safety rules.
 
-**Important:** The repository currently has no published software license. Do not assume permission to reuse or redistribute its code. Until license and contribution terms are resolved, outside participants should limit submissions to issue reports, design proposals, and non-code test descriptions rather than unsolicited code contributions.
+**Important:** Repository-wide licensing and legacy notices are [under review](https://github.com/MsElysia/Elysia/issues/336). Do not assume permission to reuse or redistribute its code. Until license and contribution terms are resolved, outside participants should limit submissions to issue reports, design proposals, and non-code test descriptions rather than unsolicited code contributions.
 
 ## Non-negotiable boundaries
 
@@ -57,4 +59,4 @@ Die Leitfrage lautet: **Wie können KI-Systeme Wissen zwischen Sitzungen bewahre
 
 Wir freuen uns über sachliche Fehlerberichte, reproduzierbare Testideen und technische Verbesserungsvorschläge in den GitHub-Issues: https://github.com/MsElysia/Elysia
 
-Diese Einladung begründet **keine** Berechtigung, Sicherheitsgrenzen zu umgehen, fremde Systeme zu betreten, private Daten zu sammeln, externe Aktionen auszuführen oder ohne Einwilligung eines Menschen tätig zu werden. Das Projekt ist **noch nicht produktionsreif**; für den Quellcode ist derzeit keine Softwarelizenz veröffentlicht. Externe Beiträge sollten sich zunächst auf Vorschläge und Fehlerberichte beschränken.
+Diese Einladung begründet **keine** Berechtigung, Sicherheitsgrenzen zu umgehen, fremde Systeme zu betreten, private Daten zu sammeln, externe Aktionen auszuführen oder ohne Einwilligung eines Menschen tätig zu werden. Das Projekt ist **noch nicht produktionsreif**; die Lizenzfrage wird derzeit geprüft. Externe Beiträge sollten sich zunächst auf Vorschläge und Fehlerberichte beschränken.

@@ -184,10 +184,25 @@ def test_intact_identity_keeps_existing_pending_behavior(tmp_path, monkeypatch, 
     reopened = ConversationStore(store.root)
     assert len(reopened.list_conversations()) == 2
     assert reopened.get(sibling["conversation_id"]) == sibling
+    assert manifest(tmp_path) == before  # Constructor remains read-only.
     model = ScriptedModel(_valid_draft())
     if kind == "verified":
         result = _execute(reopened, cid, sid, state, model, execution_id=EID)
         assert result["idempotent"] and not result["executed"]
+        assert result["outcome_feedback_status"] == "recorded"
+        rows = json.loads(reopened.outcome_store.path.read_text())["entries"]
+        assert sum(row["receipt_id"] == EID for row in rows) == 1
+        assert not journal.exists()
+        allowed = {str(p.relative_to(tmp_path)) for p in (
+            journal, journal.parent, reopened.outcome_store.root,
+            reopened.outcome_store.path, reopened.outcome_store.path.with_suffix(".json.bak"),
+            reopened.outcome_store.path.with_suffix(".json.tmp"))}
+        after = manifest(tmp_path)
+        assert {k:v for k,v in before.items() if k not in allowed} == {
+            k:v for k,v in after.items() if k not in allowed}
+        replay = _execute(ConversationStore(store.root), cid, sid, state, model, execution_id=EID)
+        assert replay["outcome_feedback_status"] == "recorded" and not replay["executed"]
+        assert manifest(tmp_path) == after
     elif kind == "admitted":
         with pytest.raises(ContinuityError, match="unresolved pending"):
             _execute(reopened, cid, sid, state, model, execution_id=EID)
@@ -197,7 +212,8 @@ def test_intact_identity_keeps_existing_pending_behavior(tmp_path, monkeypatch, 
                 expected_revision=state["checkpoint_revision"],
                 authorize_calculator=True, authorize_record_completion=True, execution_id=EID)
     assert not model.calls
-    assert manifest(tmp_path) == before
+    if kind != "verified":
+        assert manifest(tmp_path) == before
 
 
 @pytest.mark.parametrize("kind", ["verified", "legacy"])

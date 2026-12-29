@@ -174,7 +174,10 @@ def worker(job):
             answer.update(draft=[cache['packs']['value'],cache['labels']['value']])
         elif phase == 'attempt':
             charge('restore')
-            state = json.loads(cp.read_bytes())
+            raw_checkpoint = cp.read_bytes()
+            if hashlib.sha256(raw_checkpoint).hexdigest() != job['checkpoint_digest']:
+                return dict(answer={'checkpoint_rejected': True}, events=events)
+            state = decode_wire(raw_checkpoint)
             charge('retrieve')
             f, cache = state['facts'], state['cache']
             old = cache['packs']['value']
@@ -255,6 +258,8 @@ def admit_answer(packet, events, phase):
         valid = (set(answer) == {'draft'} and type(draft) is list and len(draft) == 2
                  and all(type(v) is int and v >= 0 for v in draft))
     elif phase == 'attempt':
+        if set(answer) == {'checkpoint_rejected'} and answer['checkpoint_rejected'] is True:
+            return answer
         valid = set(answer) == {'candidate'} and type(answer.get('candidate')) is dict
     elif phase in ('commit','replay'):
         valid = (set(answer) == {'inserted','stored'} and type(answer.get('inserted')) is bool
@@ -282,6 +287,8 @@ def run(case, mode, expected, task_id, budget=BUDGET):
         def call(phase, **args):
             t = time.perf_counter_ns()
             job = dict(mode=mode,phase=phase,left=budget-m['sim_tokens'],**args)
+            if phase == 'attempt':
+                job['checkpoint_digest'] = hashlib.sha256(encode(frozen_checkpoint)).hexdigest()
             try:
                 raw = subprocess.run([sys.executable,'-I','-B',str(Path(__file__).resolve()),
                                       '--worker'],cwd=root,input=encode(job),
@@ -342,6 +349,10 @@ def run(case, mode, expected, task_id, budget=BUDGET):
             except (ValueError, KeyError, TypeError, RecursionError):
                 unknown()
                 raise ValueError('worker trace mismatch') from None
+            if answer.get('checkpoint_rejected') is True:
+                # The worker refused the bytes before parsing or using them.
+                m['unsupported'] += 1
+                raise ValueError('checkpoint mismatch')
             if answer.get('exhausted') is True:
                 raise Exhausted
             return answer
@@ -514,8 +525,13 @@ class Checks(unittest.TestCase):
                         return real_run(*args, **kwargs)
                     with patch('subprocess.run', side_effect=wrapper):
                         row = run(CASES[0], mode, oracle(CASES[0]), 'checkpoint-failure')
-                    self.assert_incomplete(row, 'attempt')
-                    self.assertEqual(row['failure'], 'worker timeout or failure')
+                    if defect == 'missing':
+                        self.assert_incomplete(row, 'attempt')
+                    else:
+                        self.assertFalse(row['verified'])
+                        self.assertEqual(row['metrics']['unsupported'], 1)
+                        self.assertGreater(row['metrics']['sim_tokens'], 0)
+                    self.assertEqual(row['failure'], 'worker timeout or failure' if defect == 'missing' else 'checkpoint mismatch')
                     self.assertEqual(row['phases'][-1]['events'], [['restore','']])
                     self.assertEqual([p['phase'] for p in row['phases']], ['draft','verify_draft','attempt'])
 
@@ -580,6 +596,36 @@ class Checks(unittest.TestCase):
                     observed = Counter(kind for p in row['phases'] for kind,_ in p['events'])
                     self.assertEqual(metrics['sim_tokens'], sum(PRICE[k]*n for k,n in observed.items()))
                     self.assertEqual(row['verified'], budget >= (138 if mode == 'full' else 129))
+
+    def test_checkpoint_changed_before_worker_read(self):
+        from unittest.mock import patch
+        real_run = subprocess.run
+        for mode in MODES:
+            for defect in ('private-facts', 'private-root', 'stale'):
+                with self.subTest(mode=mode, defect=defect):
+                    case = next(c for c in CASES if c[0]=='same-packs')
+                    def wrapper(*args, **kwargs):
+                        job = json.loads(kwargs['input'])
+                        if job['phase'] == 'attempt':
+                            path = Path(kwargs['cwd'])/'checkpoint'
+                            state = json.loads(path.read_bytes())
+                            if defect == 'private-facts':
+                                state['facts']['private_note'] = 'SYNTHETIC_WITHDRAWN_CANARY'
+                            elif defect == 'private-root':
+                                state['private_note'] = 'SYNTHETIC_WITHDRAWN_CANARY'
+                            else:
+                                state['facts']['kits'] -= 1
+                            path.write_bytes(encode(state))
+                        return real_run(*args, **kwargs)
+                    with patch('subprocess.run', side_effect=wrapper):
+                        row = run(case, mode, oracle(case), 'changed')
+                    self.assertFalse(row['verified'])
+                    self.assertEqual(row['failure'], 'checkpoint mismatch')
+                    self.assertEqual(row['phases'][-1]['phase'], 'attempt')
+                    self.assertEqual(row['phases'][-1]['events'], [['restore','']])
+                    self.assertEqual(row['metrics']['unsupported'], 1)
+                    self.assertNotIn('result', row)
+                    self.assertNotIn(b'SYNTHETIC_WITHDRAWN_CANARY', encode(row))
 
     def test_duplicate_conflict(self):
         with tempfile.TemporaryDirectory() as d:

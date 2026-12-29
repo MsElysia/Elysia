@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "Please cite Elysia and identify the exact commit and experiment used."
+title: "Elysia"
+type: software
+authors:
+  - name: "Elysia contributors"
+repository-code: "https://github.com/MsElysia/Elysia"
+url: "https://github.com/MsElysia/Elysia/issues/294"
+abstract: >-
+  Experimental local-first AI coordination for source-linked memory,
+  model-independent task continuity and evaluation of complete task costs.
+keywords:
+  - persistent memory
+  - incremental computation
+  - multi-agent systems
+  - AI orchestration
+  - human-AI collaboration
+  - knowledge representation
+  - local-first software

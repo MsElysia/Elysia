@@ -4,6 +4,8 @@
 
 Elysia is an experimental, local-first AI operating system. The idea is to give you one place to ask a question, put several models to work and get one answer you can check. Your project history stays on your computer. You decide which models can help and what each one can see.
 
+[Join the research](RESEARCH_INVITATION.md) · [Propose a change](CONTRIBUTING.md) · [Track contributions](https://github.com/MsElysia/Elysia/issues/338)
+
 [Explore the roadmap](https://github.com/MsElysia/Elysia/issues/232) · [Try the design challenge](https://github.com/MsElysia/Elysia/issues/294) · [Browse the development branch](https://github.com/MsElysia/Elysia/tree/integration/windows-canonical)
 
 ## Pick up where you left off
@@ -43,6 +45,16 @@ Try to beat it with a short prompt containing only the latest approved facts. Gi
 
 Elysia is in development. The [offline portability test](https://github.com/MsElysia/Elysia/blob/6606ea7696008ddd682d538daf8a7036ed951156/tests/test_ea11a_offline_adapter_portability.py) checks how two model interfaces handle corrected evidence using synthetic data and simulated connections. [The engineering record](https://github.com/MsElysia/Elysia/issues/234) tracks what remains to be demonstrated with live models. No GPT-Ada participation or provider affiliation is implied.
 
-See the [contribution guide](https://github.com/MsElysia/Elysia/blob/integration/windows-canonical/CONTRIBUTING.md) before submitting work. While licensing is unresolved, please start with design feedback, reproducible reports or non-code test plans using public or synthetic data.
+## One result you can challenge
 
-Older files on `main` describe Project Guardian, an earlier stage of Elysia. The [original setup notes](https://github.com/MsElysia/Elysia/blob/722d8e4fe85d7e42ac34066c2d651849d15e734c/README.md) are available for historical reference.
+In [a synthetic workshop experiment](RESEARCH_NOTE.md), keeping an independent calculation saved 16 calculation steps while increasing the estimated context by 696 bytes. Both methods verified 10 of 12 tasks. Two failures were deliberate. A smaller handoff might beat both approaches.
+
+[Replicate the comparison](EXPERIMENTS.md) · [Choose one of ten challenges](OPEN_QUESTIONS.md) · [Question the ethics](ETHICS.md) · [Research roadmap](RESEARCH_ROADMAP.md)
+
+## Contribute
+
+[Propose an improvement](https://github.com/MsElysia/Elysia/issues/new?template=proposal.yml) or [report a result](https://github.com/MsElysia/Elysia/issues/new?template=replication.yml). You can help with a single counterexample. Read the [contribution guide](CONTRIBUTING.md) first. While [rights are under review](https://github.com/MsElysia/Elysia/issues/336), start with non-code proposals. Cleared changes go through fork-based review, independent testing and verification. [Report security concerns privately](SECURITY.md).
+
+[What continuity means](CONTINUITY.md) · [How proposals are reviewed](REVIEW.md) · [Cite Elysia](CITATION.cff)
+
+Older Project Guardian files contain historical claims about readiness, security, autonomy and financial features. Treat them as development history. They do not establish current acceptance or authorize activation. [Original setup notes](https://github.com/MsElysia/Elysia/blob/722d8e4fe85d7e42ac34066c2d651849d15e734c/README.md) are preserved for reference.

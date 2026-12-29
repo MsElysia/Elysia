@@ -1,0 +1,46 @@
+name: Report evidence or a bug
+description: Describe a reproducible defect, successful replication or negative result.
+title: "[Replication] "
+body:
+  - type: markdown
+    attributes:
+      value: "Public report. Use synthetic examples. No private data, security details, credentials or unsolicited code."
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Bug report
+        - Independent replication
+        - Negative result
+        - Benchmark comparison
+    validations:
+      required: true
+  - type: input
+    id: reference
+    attributes:
+      label: Revision, environment and related challenge
+      placeholder: "Commit SHA, OS, tool versions, simulated or native"
+    validations:
+      required: true
+  - type: textarea
+    id: claim
+    attributes:
+      label: What did you expect and what happened?
+      description: Distinguish observations from predictions.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How can someone reproduce this?
+      description: Give synthetic inputs, steps, baseline, budget, successes, failures, retries and exclusions where applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: limits
+    attributes:
+      label: Scope and independent checks
+      description: Describe risks, unknowns, any AI assistance and what a person verified. Say if nothing has been checked yet.
+    validations:
+      required: true

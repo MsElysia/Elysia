@@ -1,0 +1,49 @@
+name: Suggest a change
+description: Propose an improvement, a simpler design or an ethical challenge.
+title: "[Proposal] "
+body:
+  - type: markdown
+    attributes:
+      value: "Public report. Use synthetic examples. No private data, security details, credentials or unsolicited code."
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Design or architecture
+        - Feature or usability
+        - Scientific hypothesis
+        - Mathematical argument
+        - Ethical challenge
+        - Performance improvement
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: reference
+    attributes:
+      label: Challenge ID, related issue or design only
+      placeholder: "002 or design only"
+    validations:
+      required: true
+  - type: textarea
+    id: claim
+    attributes:
+      label: What should change and who would benefit?
+      description: Distinguish observations from predictions.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: What is the smallest test that could disprove your idea?
+      description: Include an alternative approach and what would count as failure.
+    validations:
+      required: true
+  - type: textarea
+    id: limits
+    attributes:
+      label: Scope and independent checks
+      description: Describe risks, unknowns, any AI assistance and what a person verified. Say if nothing has been checked yet.
+    validations:
+      required: true

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Discuss the workshop challenge
+    url: https://github.com/MsElysia/Elysia/issues/294
+    about: Ask a question or share a counterexample without submitting code.
+  - name: Security reporting guidance
+    url: https://github.com/MsElysia/Elysia/blob/main/SECURITY.md
+    about: Keep vulnerabilities and sensitive information out of public issues.

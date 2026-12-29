@@ -162,6 +162,60 @@ class OfflineReadinessTests(unittest.TestCase):
                     self.assertFalse(report["tests_executed"])
                     self.assertNotIn(str(self.root), output.getvalue())
 
+    def test_rc_manifest_rejects_direct_mutations_and_named_bindings(self):
+        self.populate("rc-slice")
+        runner = self.root / "scripts/run_windows_intel_rc_tests.py"
+        (self.root / "tests").mkdir(exist_ok=True)
+        (self.root / "tests/a.py").write_text("synthetic", encoding="utf-8")
+        original = "RC_REQUIRED = ['tests/a.py']\n"
+        cases = {
+            "index": "RC_REQUIRED[0] = 'tests/missing.py'",
+            "slice": "RC_REQUIRED[:] = ['tests/missing.py']",
+            "slice delete": "del RC_REQUIRED[:]",
+            "import alias": "import sys as RC_REQUIRED",
+            "function binding": "def RC_REQUIRED(): return []",
+            "match capture": "match ['tests/missing.py']:\n    case RC_REQUIRED: pass",
+            "index augmented": "RC_REQUIRED[0] += '.missing'",
+            "tuple target": "RC_REQUIRED[0], other = ('tests/missing.py', 1)",
+            "item delete": "del RC_REQUIRED[0]",
+            "append": "RC_REQUIRED.append('tests/missing.py')",
+            "extend": "RC_REQUIRED.extend(['tests/missing.py'])",
+            "clear": "RC_REQUIRED.clear()",
+            "dunder mutation": "RC_REQUIRED.__setitem__(0, 'tests/missing.py')",
+            "from import alias": "from sys import argv as RC_REQUIRED",
+            "direct import": "import RC_REQUIRED",
+            "async function": "async def RC_REQUIRED(): return []",
+            "class binding": "class RC_REQUIRED: pass",
+            "exception binding": "try: pass\nexcept Exception as RC_REQUIRED: pass",
+            "star capture": "match []:\n    case [*RC_REQUIRED]: pass",
+            "mapping capture": "match {}:\n    case {**RC_REQUIRED}: pass",
+            "argument binding": "def helper(RC_REQUIRED): pass",
+        }
+        safe_reads = "def main(): return [*RC_REQUIRED]\nlength = len(RC_REQUIRED)\nfirst = RC_REQUIRED[0]\ncopy = RC_REQUIRED.copy()"
+        def available(name, module):
+            return {"module": module, "version": "synthetic", "status": "DISCOVERABLE"}
+
+        with patch.object(checker, "dependency_state", side_effect=available):
+            for label, suffix in {**cases, "read only": safe_reads}.items():
+                with self.subTest(label=label):
+                    runner.write_text(original + suffix + "\nraise RuntimeError('do not execute')",
+                                      encoding="utf-8")
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        code = checker.main(["--root", str(self.root), "--profile", "rc-slice"])
+                    report = json.loads(output.getvalue())
+                    profile = report["profiles"]["rc-slice"]
+                    admitted = label == "read only"
+                    self.assertEqual(checker.rc_required_files(self.root),
+                                     ("tests/a.py",) if admitted else None)
+                    self.assertEqual(code, 0 if admitted else 2)
+                    self.assertEqual(profile["rc_test_list_unreadable"], not admitted)
+                    self.assertEqual(profile["missing_source_files"], [])
+                    self.assertEqual(profile["status"],
+                                     "PREREQUISITES_DISCOVERABLE" if admitted else "BLOCKED")
+                    self.assertEqual(report["acceptance"], "NOT_RUN")
+                    self.assertFalse(report["tests_executed"])
+
     def test_cli_exit_status_and_no_private_path_output(self):
         output = io.StringIO()
         with redirect_stdout(output):

@@ -115,6 +115,39 @@ def cache_directory_state(directory: Path | None) -> str:
         return "UNAVAILABLE"
 
 
+def _rc_manifest_has_other_binding(tree: ast.Module, declaration: ast.Name) -> bool:
+    """Reject explicit competing bindings and direct mutations, not arbitrary code."""
+    name = declaration.id
+    named_bindings = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                      ast.ExceptHandler, ast.MatchAs, ast.MatchStar)
+    mutators = {"append", "clear", "extend", "insert", "pop", "remove", "reverse",
+                "sort", "__init__", "__setitem__", "__delitem__", "__iadd__", "__imul__"}
+    for node in ast.walk(tree):
+        # Assignment, augmented assignment, loop targets, del, walrus, etc.
+        if (isinstance(node, ast.Name) and node.id == name and node is not declaration
+                and isinstance(node.ctx, (ast.Store, ast.Del))):
+            return True
+        # Subscript/attribute targets carry Store/Del on the outer expression,
+        # while the list's Name itself carries Load.
+        if isinstance(node, (ast.Subscript, ast.Attribute)):
+            base = node.value
+            if isinstance(base, ast.Name) and base.id == name:
+                if isinstance(node.ctx, (ast.Store, ast.Del)):
+                    return True
+                if isinstance(node, ast.Attribute) and node.attr in mutators:
+                    return True
+        # These explicit bindings are stored as strings instead of ast.Name.
+        if isinstance(node, named_bindings) and node.name == name:
+            return True
+        if isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) == name:
+            return True
+        if isinstance(node, ast.MatchMapping) and node.rest == name:
+            return True
+        if isinstance(node, ast.arg) and node.arg == name:
+            return True
+    return False
+
+
 def rc_required_files(root: Path) -> tuple[str, ...] | None:
     """Admit one unambiguous portable literal list, without executing the runner."""
     try:
@@ -128,11 +161,8 @@ def rc_required_files(root: Path) -> tuple[str, ...] | None:
         if len(assignments) != 1:
             return None
         assignment = assignments[0]
-        # Do not choose the first of several declarations or ignore a later
-        # annotated, augmented, conditional, or deleted binding.
-        if any(isinstance(node, ast.Name) and node.id == "RC_REQUIRED"
-               and isinstance(node.ctx, (ast.Store, ast.Del))
-               and node is not assignment.targets[0] for node in ast.walk(tree)):
+        # Keep admission conservative even for nested explicit bindings.
+        if _rc_manifest_has_other_binding(tree, assignment.targets[0]):
             return None
         paths = ast.literal_eval(assignment.value)
         if not isinstance(paths, list) or not paths:

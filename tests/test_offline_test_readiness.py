@@ -106,6 +106,62 @@ class OfflineReadinessTests(unittest.TestCase):
         self.assertTrue(report["profiles"]["rc-slice"]["rc_test_list_unreadable"])
         self.assertEqual(report["profiles"]["rc-slice"]["status"], "BLOCKED")
 
+    def test_rc_portable_manifest_admission(self):
+        self.populate("rc-slice")
+        runner = self.root / "scripts/run_windows_intel_rc_tests.py"
+        for name in ("tests/a.py", "tests/sub/b.py", "tests/test space.py"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("synthetic", encoding="utf-8")
+        # Synthetic dependency-discovery evidence only; never import packages.
+        def available(name, module):
+            return {"module": module, "version": "synthetic", "status": "DISCOVERABLE"}
+
+        valid = ["tests/a.py", "tests/sub/b.py", "tests/test space.py"]
+        invalid_paths = [
+            "tests/../outside.py", r"tests/..\outside.py", r"tests/sub\b.py",
+            "tests//a.py", "tests/./a.py", "tests/", "tests/a.py/",
+            "/tests/a.py", "C:/tests/a.py", "tests/C:/a.py",
+            "tests/a.py:stream", "tests/CON.py", "tests/sub/NUL/test.py",
+            "tests/a.py.", "tests/sub /b.py", "tests/bad?.py",
+            "tests/bad\x00.py", "tests/bad\n.py",
+        ]
+        invalid = [repr([path]) for path in invalid_paths] + [
+            repr(["tests/a.py", "tests/a.py"]),
+            repr(["tests/a.py", "tests/A.py"]),
+            "[]", "('tests/a.py',)", "[1]", "compute_list()",
+        ]
+        cases = {"valid": "RC_REQUIRED = " + repr(valid)}
+        cases.update({f"invalid {value!r}": "RC_REQUIRED = " + value for value in invalid})
+        cases.update({
+            "multiple": "RC_REQUIRED = ['tests/a.py']\nRC_REQUIRED = ['tests/missing.py']",
+            "first invalid": "RC_REQUIRED = []\nRC_REQUIRED = ['tests/a.py']",
+            "annotated second": "RC_REQUIRED = ['tests/a.py']\nRC_REQUIRED: list = []",
+            "augmented second": "RC_REQUIRED = ['tests/a.py']\nRC_REQUIRED += ['tests/missing.py']",
+            "conditional second": "RC_REQUIRED = ['tests/a.py']\nif flag: RC_REQUIRED = []",
+            "chained": "RC_REQUIRED = OTHER = ['tests/a.py']",
+            "invalid syntax": "RC_REQUIRED = [",
+        })
+        with patch.object(checker, "dependency_state", side_effect=available):
+            for label, source in cases.items():
+                with self.subTest(label=label):
+                    runner.write_text(source + "\nraise RuntimeError('do not execute')", encoding="utf-8")
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        code = checker.main(["--root", str(self.root), "--profile", "rc-slice"])
+                    report = json.loads(output.getvalue())
+                    profile = report["profiles"]["rc-slice"]
+                    self.assertEqual(checker.rc_required_files(self.root),
+                                     tuple(valid) if label == "valid" else None)
+                    self.assertEqual(code, 0 if label == "valid" else 2)
+                    self.assertEqual(profile["rc_test_list_unreadable"], label != "valid")
+                    self.assertEqual(profile["missing_source_files"], [])
+                    self.assertEqual(profile["status"], "PREREQUISITES_DISCOVERABLE"
+                                     if label == "valid" else "BLOCKED")
+                    self.assertEqual(report["acceptance"], "NOT_RUN")
+                    self.assertFalse(report["tests_executed"])
+                    self.assertNotIn(str(self.root), output.getvalue())
+
     def test_cli_exit_status_and_no_private_path_output(self):
         output = io.StringIO()
         with redirect_stdout(output):

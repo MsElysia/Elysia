@@ -11,7 +11,7 @@ import ast
 import importlib.metadata as metadata
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import sys
 
@@ -116,22 +116,46 @@ def cache_directory_state(directory: Path | None) -> str:
 
 
 def rc_required_files(root: Path) -> tuple[str, ...] | None:
-    """Use the existing RC runner's literal list without importing/executing it."""
+    """Admit one unambiguous portable literal list, without executing the runner."""
     try:
         tree = ast.parse((root / "scripts/run_windows_intel_rc_tests.py").read_text(encoding="utf-8"))
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(
-                isinstance(target, ast.Name) and target.id == "RC_REQUIRED" for target in node.targets
-            ):
-                paths = ast.literal_eval(node.value)
-                if isinstance(paths, list) and paths and all(
-                    isinstance(p, str) and p.startswith("tests/") and
-                    ".." not in Path(p).parts for p in paths
-                ):
-                    return tuple(paths)
+        assignments = [
+            node for node in tree.body if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "RC_REQUIRED"
+        ]
+        if len(assignments) != 1:
+            return None
+        assignment = assignments[0]
+        # Do not choose the first of several declarations or ignore a later
+        # annotated, augmented, conditional, or deleted binding.
+        if any(isinstance(node, ast.Name) and node.id == "RC_REQUIRED"
+               and isinstance(node.ctx, (ast.Store, ast.Del))
+               and node is not assignment.targets[0] for node in ast.walk(tree)):
+            return None
+        paths = ast.literal_eval(assignment.value)
+        if not isinstance(paths, list) or not paths:
+            return None
+        seen = set()
+        for path in paths:
+            if not isinstance(path, str) or not path.startswith("tests/"):
+                return None
+            # Check raw components before pathlib can normalize dots, empty
+            # segments or host-specific separators. Reject Windows aliases and
+            # names that cannot be used as ordinary files on both platforms.
+            if any(part in ("", ".", "..") or part.endswith((" ", "."))
+                   or re.search(r'[<>:"\\|?*\x00-\x1f\x7f\ud800-\udfff]', part)
+                   or PureWindowsPath(part).is_reserved()
+                   for part in path.split("/")):
+                return None
+            key = path.casefold()
+            if key in seen:
+                return None
+            seen.add(key)
+        return tuple(paths)
     except (OSError, SyntaxError, ValueError, TypeError, UnicodeError):
-        pass
-    return None
+        return None
 
 
 def inspect(root: Path, selected: tuple[str, ...], wheelhouse: Path | None = None,

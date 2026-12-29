@@ -223,6 +223,49 @@ def disclosures(state):
     return int(b'SYNTHETIC_WITHDRAWN_CANARY' in encode(state))
 
 
+def decode_wire(data):
+    """Reject ambiguous keys and nonfinite values before admitting child output."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError('duplicate wire key')
+            result[key] = value
+        return result
+
+    def invalid(_):
+        raise ValueError('nonfinite wire value')
+
+    result = json.loads(data, object_pairs_hook=pairs, parse_constant=invalid)
+    # parse_float may overflow even when the spelling is valid JSON.
+    encode(result)
+    return result
+
+
+def admit_answer(packet, events, phase):
+    """Validate the envelope; result correctness remains the independent oracle's job."""
+    if (type(packet) is not dict or set(packet) != {'answer','events'}
+            or not same(packet['events'], events) or type(packet['answer']) is not dict):
+        raise ValueError('worker trace mismatch')
+    answer = packet['answer']
+    if set(answer) == {'exhausted'} and answer['exhausted'] is True:
+        return answer
+    if phase == 'draft':
+        draft = answer.get('draft')
+        valid = (set(answer) == {'draft'} and type(draft) is list and len(draft) == 2
+                 and all(type(v) is int and v >= 0 for v in draft))
+    elif phase == 'attempt':
+        valid = set(answer) == {'candidate'} and type(answer.get('candidate')) is dict
+    elif phase in ('commit','replay'):
+        valid = (set(answer) == {'inserted','stored'} and type(answer.get('inserted')) is bool
+                 and type(answer.get('stored')) is dict)
+    else:
+        valid = False
+    if not valid:
+        raise ValueError('worker trace mismatch')
+    return answer
+
+
 def run(case, mode, expected, task_id, budget=BUDGET):
     expected = dict(expected, task=task_id)
     frozen_checkpoint = expected_checkpoint(case, task_id)
@@ -247,45 +290,61 @@ def run(case, mode, expected, task_id, budget=BUDGET):
             except subprocess.TimeoutExpired as exc:
                 stderr = exc.stderr or b''
                 raw = None
-            # Streamed charge records survive a worker crash or timeout.
+            except OSError:
+                stderr = b''
+                raw = None
+            # Record the phase before touching any checkpoint metadata or reply.
+            # A failed stat/read or invalid envelope cannot erase observed work.
             events = []
-            incomplete = False
-            for line in stderr.splitlines():
+            record = dict(phase=phase,events=events,
+                          cumulative_ns=time.perf_counter_ns()-start,
+                          worker_roundtrip_ns=time.perf_counter_ns()-t)
+            log.append(record)
+            incomplete = not isinstance(stderr, bytes)
+            for line in (stderr.splitlines() if isinstance(stderr, bytes) else []):
                 try:
-                    kind,node = json.loads(line)
-                    if kind not in PRICE or node not in (DEPS if kind in ('compute','reuse') else ('',)):
+                    event = decode_wire(line)
+                    if type(event) is not list or len(event) != 2:
                         raise ValueError('event')
-                    tick(kind)
-                except (ValueError, TypeError, Exhausted):
+                    kind,node = event
+                    if type(kind) is not str or type(node) is not str or kind not in PRICE or node not in (DEPS if kind in ('compute','reuse') else ('',)):
+                        raise ValueError('event')
+                except (ValueError, TypeError, RecursionError):
                     incomplete = True
                     continue
+                # Preserve a valid observed event even if accounting cannot finish.
                 events.append([kind,node])
-                if phase == 'attempt' and kind == 'restore':
-                    m['checkpoint_bytes_read'] += (Path(root)/'checkpoint').stat().st_size
-                if phase == 'attempt' and kind == 'retrieve':
-                    m['context_bytes'] += len(encode(state['facts']))
-                    if mode == 'reuse':
-                        m['context_bytes'] += len(encode(state['cache']['labels']))
-            log.append(dict(phase=phase,events=events,
-                            cumulative_ns=time.perf_counter_ns()-start,
-                            worker_roundtrip_ns=time.perf_counter_ns()-t))
+                try:
+                    tick(kind)
+                    if phase == 'attempt' and kind == 'restore':
+                        m['checkpoint_bytes_read'] += (Path(root)/'checkpoint').stat().st_size
+                    if phase == 'attempt' and kind == 'retrieve':
+                        m['context_bytes'] += len(encode(state['facts']))
+                        if mode == 'reuse':
+                            m['context_bytes'] += len(encode(state['cache']['labels']))
+                except (OSError, ValueError, KeyError, TypeError, Exhausted):
+                    incomplete = True
+            record['cumulative_ns'] = time.perf_counter_ns()-start
+            record['worker_roundtrip_ns'] = time.perf_counter_ns()-t
+
             def unknown():
-                # Preserve observed phase records, but do not claim complete resource totals.
+                # Observed phases remain, but complete resource totals are unknown.
                 for key in ('sim_tokens','context_bytes','checkpoint_bytes_read', *PRICE):
                     m[key] = None
+
             if raw is None or raw.returncode:
                 unknown()
                 raise ValueError('worker timeout or failure')
             try:
-                packet = json.loads(raw.stdout)
-                if incomplete or packet['events'] != events:
+                if incomplete:
                     raise ValueError('worker trace mismatch')
-            except (ValueError, KeyError, TypeError):
+                answer = admit_answer(decode_wire(raw.stdout), events, phase)
+            except (ValueError, KeyError, TypeError, RecursionError):
                 unknown()
                 raise ValueError('worker trace mismatch') from None
-            if packet['answer'].get('exhausted'):
+            if answer.get('exhausted') is True:
                 raise Exhausted
-            return packet['answer']
+            return answer
         try:
             request = fixture(case)
             request['task'] = task_id
@@ -423,6 +482,104 @@ class Checks(unittest.TestCase):
         self.assertEqual(r['phases'][0]['events'], [['retrieve','']])
         self.assertIsNone(r['metrics']['sim_tokens'])
         self.assertGreater(r['metrics']['elapsed_ns'], 0)
+
+    def assert_incomplete(self, row, phase):
+        self.assertFalse(row['verified'])
+        self.assertNotIn('result', row)
+        self.assertEqual(row['phases'][-1]['phase'], phase)
+        self.assertGreater(row['phases'][-1]['worker_roundtrip_ns'], 0)
+        self.assertLessEqual(row['phases'][-1]['cumulative_ns'], row['metrics']['elapsed_ns'])
+        for key in ('sim_tokens','context_bytes','checkpoint_bytes_read', *PRICE):
+            self.assertIsNone(row['metrics'][key], key)
+        self.assertNotIn(b'SYNTHETIC_WITHDRAWN_CANARY', encode(row))
+        summary = summarize([row])
+        self.assertEqual((summary['started'], summary['verified']), (1,0))
+        self.assertIsNone(summary['totals']['sim_tokens'])
+        self.assertIsNone(summary['per_verified']['sim_tokens'])
+
+    def test_real_child_checkpoint_failure(self):
+        from unittest.mock import patch
+        real_run = subprocess.run
+        for mode in MODES:
+            for defect in ('missing','corrupt'):
+                with self.subTest(mode=mode, defect=defect):
+                    def wrapper(*args, **kwargs):
+                        job = json.loads(kwargs['input'])
+                        if job['phase'] == 'attempt':
+                            checkpoint = Path(kwargs['cwd'])/'checkpoint'
+                            if defect == 'missing':
+                                checkpoint.unlink()
+                            else:
+                                checkpoint.write_bytes(b'SYNTHETIC_WITHDRAWN_CANARY')
+                        return real_run(*args, **kwargs)
+                    with patch('subprocess.run', side_effect=wrapper):
+                        row = run(CASES[0], mode, oracle(CASES[0]), 'checkpoint-failure')
+                    self.assert_incomplete(row, 'attempt')
+                    self.assertEqual(row['failure'], 'worker timeout or failure')
+                    self.assertEqual(row['phases'][-1]['events'], [['restore','']])
+                    self.assertEqual([p['phase'] for p in row['phases']], ['draft','verify_draft','attempt'])
+
+    def test_real_child_malformed_replies(self):
+        from unittest.mock import patch
+        real_run = subprocess.run
+        # Run genuine children and mutate only their transport response; never their source.
+        controls = [
+            ('attempt', 'list'), ('attempt', 'null'), ('attempt', 'exhausted-false'),
+            ('attempt', 'candidate-list'), ('attempt', 'extra'), ('attempt', 'nonfinite'),
+            ('attempt', 'duplicate-key'), ('attempt', 'json'), ('attempt', 'event'),
+            ('draft', 'list'), ('commit', 'list'), ('replay', 'list'),
+        ]
+        for mode in MODES:
+            for phase, defect in controls:
+                with self.subTest(mode=mode, phase=phase, defect=defect):
+                    observed = []
+                    def wrapper(*args, **kwargs):
+                        job = json.loads(kwargs['input'])
+                        response = real_run(*args, **kwargs)
+                        if job['phase'] != phase:
+                            return response
+                        self.assertEqual(response.returncode, 0)
+                        packet = json.loads(response.stdout)
+                        observed.extend(packet['events'])
+                        if defect == 'list':
+                            packet['answer'] = []
+                        elif defect == 'null':
+                            packet['answer'] = None
+                        elif defect == 'exhausted-false':
+                            packet['answer'] = {'exhausted':False}
+                        elif defect == 'candidate-list':
+                            packet['answer'] = {'candidate':[]}
+                        elif defect == 'extra':
+                            packet['private'] = 'SYNTHETIC_WITHDRAWN_CANARY'
+                        elif defect == 'nonfinite':
+                            packet['answer']['candidate']['packs'] = float('inf')
+                        elif defect == 'duplicate-key':
+                            response.stdout = response.stdout.replace(b'"answer":', b'"answer":null,"answer":', 1)
+                            return response
+                        elif defect == 'json':
+                            response.stdout = b'SYNTHETIC_WITHDRAWN_CANARY'
+                            return response
+                        elif defect == 'event':
+                            response.stderr += b'["retrieve","SYNTHETIC_WITHDRAWN_CANARY"]\n'
+                        response.stdout = json.dumps(packet).encode()
+                        return response
+                    with patch('subprocess.run', side_effect=wrapper):
+                        row = run(CASES[0], mode, oracle(CASES[0]), 'bad-response')
+                    self.assert_incomplete(row, phase)
+                    self.assertEqual(row['failure'], 'worker trace mismatch')
+                    self.assertEqual(row['phases'][-1]['events'], observed)
+                    self.assertTrue(observed)
+
+    def test_budget_boundaries(self):
+        for mode in MODES:
+            for budget in (0,1,2,65,66,67,68,69,70,150,220):
+                with self.subTest(mode=mode, budget=budget):
+                    row = run(CASES[0], mode, oracle(CASES[0]), 'boundary', budget)
+                    metrics = row['metrics']
+                    self.assertLessEqual(metrics['sim_tokens'], budget)
+                    observed = Counter(kind for p in row['phases'] for kind,_ in p['events'])
+                    self.assertEqual(metrics['sim_tokens'], sum(PRICE[k]*n for k,n in observed.items()))
+                    self.assertEqual(row['verified'], budget >= (138 if mode == 'full' else 129))
 
     def test_duplicate_conflict(self):
         with tempfile.TemporaryDirectory() as d:

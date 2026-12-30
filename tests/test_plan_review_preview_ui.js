@@ -11,12 +11,13 @@ const result = {success: true, validated: {objective: goal, constraints: [], ste
 ]}};
 
 function panel(id = 'A') {
-    const elements = new Map(), calls = [];
+    const elements = new Map(), calls = [], downloads = [];
     function field(key) {
         if (!elements.has(key)) elements.set(key, {value: '', textContent: '', style: {}, appendChild() {}});
         return elements.get(key);
     }
-    const document = {getElementById: field, createElement: () => ({})};
+    const document = {getElementById: field, createElement: tag => tag === 'a'
+        ? {click() { downloads.push({url:this.href, name:this.download}); }} : {}};
     function Option(text, value) { this.text = text; this.value = value; }
     const window = {_activeConversationId: id, invalidateDocumentAssociationReviews() {}};
     function containedWorkflowFetch(url, options = {}) {
@@ -57,7 +58,7 @@ function panel(id = 'A') {
         await tick();
         assert(window._planValidated);
     }
-    return {window, calls, field, load, propose, ready, take};
+    return {window, calls, downloads, field, load, propose, ready, take};
 }
 
 
@@ -209,4 +210,171 @@ test('invalid shape or delayed return cannot show false offline readiness', asyn
     q.reply(checked); await pending;
     assert.equal(p.field('plan-review-result').textContent,'');
     assert.equal(p.field('plan-offline-review').hidden,true);
+});
+
+async function preparePair(p, response = offline) {
+    p.window.proposeCapabilityPlan(false, false, true);
+    p.take('/api/composition/propose').reply(response);
+    await tick();
+    const field = name => p.field('plan-offline-' + name);
+    return {
+        selectA:field('sequencing-select'), selectB:field('verification-select'),
+        questionA:field('sequencing'), questionB:field('verification'),
+        a:field('sequencing-reply'), b:field('verification-reply'),
+        box:field('paste'), status:field('handoff-status')
+    };
+}
+const answerA = '  ' + JSON.stringify({request_id:sequence,
+    advice:{step:1, reason:'missing_input', decision:'check'}}, null, 2) + '\n';
+const answerB = JSON.stringify({advice:{decision:'defer',check:null,operation:null},request_id:verification});
+function paste(ui, raw) {
+    ui.box.value = raw;
+    ui.box.oninput();
+}
+
+test('manual handoff selects each question, routes either order verbatim and waits for local check', async () => {
+    const p = panel(); await p.load();
+    const ui = await preparePair(p);
+    for (const id of ['sequencing-select','verification-select','paste','handoff-status'])
+        assert(source.includes('id="plan-offline-' + id + '"'));
+    const selections = [];
+    for (const [button, question] of [[ui.selectA,ui.questionA],[ui.selectB,ui.questionB]]) {
+        question.focus = () => { question.focused = true; };
+        question.select = () => { assert(question.focused); selections.push(question.value); };
+        button.onclick();
+    }
+    assert.deepEqual(selections,[offline.offline_review.sequencing,offline.offline_review.verification]);
+    paste(ui, answerB);
+    assert.equal(ui.b.value, answerB); assert.equal(ui.a.value,''); assert.equal(ui.box.value,'');
+    paste(ui, answerA);
+    assert.equal(ui.a.value, answerA); assert.equal(ui.box.value,'');
+    assert.equal(p.calls.length,0);
+    const checkedPromise = p.window.receiveOfflinePlanReviews();
+    const request = p.take('/api/composition/receive-reviews');
+    assert.deepEqual(request.body,{conversation_id:'A',batch_id:batch,sequencing:answerA,verification:answerB});
+    assert.equal(ui.box.disabled,true);
+    ui.selectA.onclick();
+    assert.equal(selections.length,2);
+    request.reply(checked); await checkedPromise;
+    assert.equal(ui.box.value,''); assert.equal(ui.status.textContent,'');
+    assert.equal(p.window._offlinePlanPair,null);
+});
+
+test('mismatches, duplicate keys, invalid envelopes and oversized input never fill a reply or overwrite edits', async () => {
+    const p = panel(); await p.load();
+    const ui = await preparePair(p);
+    for (const raw of ['{}','[', 'bad', answerA + answerB, ' '.repeat(768)+answerA,
+        answerA.replace(sequence,batch), answerA.replace(sequence,verification),
+        answerA.replace('"step": 1','"step": 8, "step": 1'),
+        answerA.replace('"request_id"', '"request_id":"wrong","request_id"'),
+        answerA.replace('"step": 1','"step": false'), answerB.replace('defer','check'),
+        answerB.replace('"check":null','"other":null'), answerB.replace('defer','approve')]) {
+        paste(ui,raw);
+        assert.equal(ui.a.value,''); assert.equal(ui.b.value,'');
+        assert.equal(ui.box.value,raw); assert(ui.status.textContent);
+    }
+    ui.a.value = 'manual'; ui.b.value = ' ';
+    paste(ui,answerA); assert.equal(ui.a.value,'manual'); assert.equal(ui.box.value,answerA);
+    paste(ui,answerB); assert.equal(ui.b.value,' '); assert.equal(ui.box.value,answerB);
+    assert.equal(p.calls.length,0);
+});
+
+test('stale handoff events, changed prompts and stale task state cannot route to a new review', async () => {
+    const p = panel(); await p.load();
+    const ui = await preparePair(p);
+    const oldSelect = ui.selectA.onclick, oldPaste = ui.box.oninput;
+    ui.box.value='unfinished';
+    await p.load(3);
+    assert.equal(ui.box.value,'');
+    const fresh = await preparePair(p);
+    fresh.questionA.focus = fresh.questionA.select = () => assert.fail('stale selection');
+    fresh.box.value = answerA;
+    oldSelect(); oldPaste();
+    assert.equal(fresh.a.value,''); assert.equal(fresh.box.value,answerA);
+    const original = fresh.questionA.value;
+    fresh.questionA.value = 'changed';
+    fresh.selectA.onclick(); paste(fresh,answerA);
+    assert.equal(fresh.a.value,'');
+    fresh.questionA.value = original;
+    p.field('task-state-expected-revision').value = '4';
+    fresh.selectA.onclick(); paste(fresh,answerB);
+    assert.equal(fresh.b.value,''); assert.equal(p.calls.length,0);
+});
+
+test('expired handoff cannot select or route, and fresh replies can start with sequencing', async t => {
+    let now = 2000000;
+    t.mock.method(Date, 'now', () => now);
+    const p = panel(); await p.load();
+    const ui = await preparePair(p);
+    ui.questionB.focus = ui.questionB.select = () => assert.fail('expired question selected');
+    now += 15 * 60 * 1000;
+    ui.selectB.onclick(); paste(ui,answerA);
+    assert.equal(ui.a.value,''); assert.match(ui.status.textContent,/expired/);
+    const fresh = await preparePair(p);
+    const check = JSON.stringify({request_id:verification,
+        advice:{decision:'check',operation:'find evidence',check:'source_match'}});
+    paste(fresh,answerA); paste(fresh,check);
+    assert.equal(fresh.a.value,answerA); assert.equal(fresh.b.value,check);
+    assert.equal(p.calls.length,0);
+});
+
+test('saved review has no planner, stays separate from proposals and checks a pair once', async () => {
+    const p = panel(); await p.load(); await p.ready();
+    const saved = {...offline, review_saved_plan:true, executed:false, planner_calls:0};
+    delete saved.validated;
+    const request = () => {
+        p.window.proposeCapabilityPlan(false, false, true, true);
+        const q = p.take('/api/composition/propose');
+        assert.deepEqual(q.body, {conversation_id:'A', goal, constraints:[],
+            completion_condition:condition, expected_revision:2, prepare_offline_review:true, review_saved_plan:true});
+        assert.equal(p.field('plan-review-saved-run').disabled,true);
+        return q;
+    };
+    for (const invalid of [offline,{...saved,executed:true},{...saved,validated:result.validated}]) {
+        request().reply(invalid); await tick();
+        assert.equal(p.window._planValidated,null);
+        assert.equal(p.window._offlinePlanPair,null);
+    }
+    request().reply(saved); await tick();
+    assert.equal(p.field('plan-review-saved-run').disabled,false);
+    assert.equal(p.window._planValidated,null);
+    assert.equal(p.field('plan-offline-review').hidden,false);
+    const box = p.field('plan-offline-paste');
+    paste({box},answerB); paste({box},answerA);
+    const pending = p.window.receiveOfflinePlanReviews();
+    const receive = p.take('/api/composition/receive-reviews');
+    assert.deepEqual(receive.body, {conversation_id:'A',batch_id:batch,sequencing:answerA,verification:answerB});
+    receive.reply(checked); await pending;
+    assert.match(p.field('plan-review-result').textContent,/first pending step/);
+    assert.equal(p.window._offlinePlanPair,null);
+    const fresh = await preparePair(p,saved);
+    assert.equal(p.window._offlinePlanPair,null);
+    assert.equal(fresh.questionA.value,'');
+});
+
+test('save only the inspected role, revoke URLs, never export a new, stale or modified task', async t => {
+    const files = [], revoked = [];
+    t.mock.method(URL,'createObjectURL', file => {files.push(file); return 'blob:local' + files.length;});
+    t.mock.method(URL,'revokeObjectURL', url => revoked.push(url));
+    t.mock.method(globalThis,'setTimeout', cb => cb());
+    const p = panel(); await p.load();
+    const ui = await preparePair(p);
+    const saveA = p.field('plan-offline-sequencing-file').onclick;
+    const saveB = p.field('plan-offline-verification-file').onclick;
+    assert.equal(files.length,0);
+    ui.b.value = 'sensitive reply';
+    saveB(); saveA();
+    assert.deepEqual(p.downloads, [
+        {url:'blob:local1', name:'elysia-verification-' + verification.slice(0,8) + '.txt'},
+        {url:'blob:local2', name:'elysia-sequencing-' + sequence.slice(0,8) + '.txt'}
+    ]);
+    assert.deepEqual(revoked,['blob:local1','blob:local2']);
+    assert.equal(await files[0].text(),offline.offline_review.verification);
+    assert.equal(await files[1].text(),offline.offline_review.sequencing);
+    assert.equal(files[0].type,'text/plain;charset=utf-8');
+    ui.questionA.value += ' extra data'; saveA(); saveB();
+    await p.load(3); saveA();
+    assert.equal(p.field('plan-offline-sequencing-file').onclick,null);
+    await preparePair(p); saveB();
+    assert.equal(files.length,2); assert.equal(p.calls.length,0);
 });

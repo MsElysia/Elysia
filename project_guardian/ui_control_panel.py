@@ -706,7 +706,8 @@ CONTROL_PANEL_TEMPLATE = """
                                     <div style="margin-bottom: 8px;">
                                         <button type="button" id="plan-review-preview-run" onclick="proposeCapabilityPlan(false, true)">Preview review prompts (no extra calls)</button>
                                         <button type="button" id="plan-review-run" onclick="proposeCapabilityPlan(true, true)">Propose and review locally</button>
-                                        <button type="button" id="plan-review-offline-run" onclick="proposeCapabilityPlan(false, false, true)">Prepare two offline reviews</button>
+                                        <button type="button" id="plan-review-offline-run" onclick="proposeCapabilityPlan(false, false, true)">Prepare two reviews with local planner</button>
+                                        <button type="button" id="plan-review-saved-run" onclick="proposeCapabilityPlan(false, false, true, true)">Review saved plan without Ollama</button>
                                         <label for="plan-review-checker">Checker</label>
                                         <select id="plan-review-checker"><option value="">Configured planner (same model)</option></select>
                                         <button type="button" id="plan-review-list" onclick="loadPlanCheckers()">List installed models</button>
@@ -720,11 +721,22 @@ CONTROL_PANEL_TEMPLATE = """
                                         </details>
                                         <details id="plan-offline-review" hidden>
                                             <summary>Manually exchange two review questions</summary>
-                                            <p>Even generic plan structure can reveal what you are doing. Inspect each question before manually copying it. Nothing is sent or copied automatically. Request IDs match replies, not reviewer identities. Advice never authorizes work.</p>
-                                            <label>Sequencing question<textarea id="plan-offline-sequencing" readonly rows="5" style="width:100%"></textarea></label>
-                                            <label>Verification question<textarea id="plan-offline-verification" readonly rows="5" style="width:100%"></textarea></label>
-                                            <label>Sequencing JSON reply<textarea id="plan-offline-sequencing-reply" maxlength="768" rows="3" style="width:100%"></textarea></label>
-                                            <label>Verification JSON reply<textarea id="plan-offline-verification-reply" maxlength="768" rows="3" style="width:100%"></textarea></label>
+                                            <p>Inspect each question before sharing. Even the plan structure can identify your work. Copy or attach each question to a separate chat. Ask each reviewer to answer the attached question in JSON. Elysia sends nothing automatically. Replies expire in 15 minutes. Delete downloaded files when done.</p>
+                                            <label for="plan-offline-sequencing">Reviewer A · Sequencing</label>
+                                            <button type="button" id="plan-offline-sequencing-select">Select question A</button>
+                                            <button type="button" id="plan-offline-sequencing-file">Save question A as .txt</button>
+                                            <textarea id="plan-offline-sequencing" readonly rows="4" style="width:100%"></textarea>
+                                            <label for="plan-offline-verification">Reviewer B · Verification</label>
+                                            <button type="button" id="plan-offline-verification-select">Select question B</button>
+                                            <button type="button" id="plan-offline-verification-file">Save question B as .txt</button>
+                                            <textarea id="plan-offline-verification" readonly rows="4" style="width:100%"></textarea>
+                                            <label>Paste one JSON reply at a time, in either order. Elysia matches request IDs and fills only empty fields.
+                                                <textarea id="plan-offline-paste" rows="2" autocomplete="off" spellcheck="false" style="width:100%"></textarea>
+                                            </label>
+                                            <div id="plan-offline-handoff-status" role="status"></div>
+                                            <label>Reply A · Sequencing<textarea id="plan-offline-sequencing-reply" autocomplete="off" spellcheck="false" rows="3" style="width:100%"></textarea></label>
+                                            <label>Reply B · Verification<textarea id="plan-offline-verification-reply" autocomplete="off" spellcheck="false" rows="3" style="width:100%"></textarea></label>
+                                            <p>You can also enter replies directly. Reviewer identities remain unverified. Advice never authorizes work.</p>
                                             <button type="button" id="plan-offline-receive" onclick="receiveOfflinePlanReviews()">Check both replies locally</button>
                                         </details>
                                     </div>
@@ -4438,6 +4450,16 @@ CONTROL_PANEL_TEMPLATE = """
             window._offlineReceiveRequest = null;
             var offline = document.getElementById('plan-offline-review');
             if (offline) { offline.hidden = true; offline.open = false; }
+            var paste = document.getElementById('plan-offline-paste');
+            if (paste) { paste.oninput = null; paste.value = ''; }
+            var handoff = document.getElementById('plan-offline-handoff-status');
+            if (handoff) handoff.textContent = '';
+            ['sequencing', 'verification'].forEach(function(role) {
+                var button = document.getElementById('plan-offline-' + role + '-select');
+                if (button) button.onclick = null;
+                var save = document.getElementById('plan-offline-' + role + '-file');
+                if (save) save.onclick = null;
+            });
             ['plan-offline-sequencing', 'plan-offline-verification',
                 'plan-offline-sequencing-reply', 'plan-offline-verification-reply'].forEach(function(id) {
                 var el = document.getElementById(id);
@@ -4453,7 +4475,7 @@ CONTROL_PANEL_TEMPLATE = """
             });
             var result = document.getElementById('plan-review-result');
             if (result) result.textContent = '';
-            ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+            ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-saved-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                 var el = document.getElementById(id);
                 if (el) el.disabled = false;
             });
@@ -4561,7 +4583,96 @@ CONTROL_PANEL_TEMPLATE = """
             window._planStatus('Selected step ' + (window._selectedPlanStepId || 'none') + ' for evaluate/replan.');
         };
 
-        window.proposeCapabilityPlan = function(runReview, previewReview, offlineReview) {
+        window._bindOfflineHandoff = function(pair, prompts, ids, started) {
+            var el = name => document.getElementById('plan-offline-' + name);
+            var box = el('paste'), status = el('handoff-status');
+            var roles = ['sequencing', 'verification'];
+            var questions = roles.map(role => prompts[role]);
+            function current() {
+                if (window._offlinePlanPair !== pair || window._offlineReceiveRequest ||
+                    !window._planIsCurrent(pair.owner)) return false;
+                var elapsed = Date.now() - started;
+                if (elapsed < 0 || elapsed >= 15 * 60 * 1000 ||
+                    roles.some((role, i) => el(role).value !== questions[i])) {
+                    status.textContent = 'Questions expired or changed. Prepare a new pair.';
+                    return false;
+                }
+                return true;
+            }
+            roles.forEach(function(role, index) {
+                el(role + '-file').onclick = function() {
+                    if (!current()) return;
+                    // Save only this inspected question, never the response or the DOM.
+                    var url;
+                    try {
+                        var file = new Blob([questions[index]], {type: 'text/plain;charset=utf-8'});
+                        var link = document.createElement('a');
+                        url = URL.createObjectURL(file);
+                        link.href = url;
+                        link.download = 'elysia-' + role + '-' + ids[index].slice(0, 8) + '.txt';
+                        link.click();
+                        status.textContent = 'Requested ' + link.download + '. Inspect it before attaching.';
+                    } catch (_) {
+                        status.textContent = 'Could not save the question. Select it to copy manually.';
+                    } finally {
+                        if (url) setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+                    }
+                };
+                el(role + '-select').onclick = function() {
+                    if (!current()) return;
+                    el(role).focus();
+                    if (current()) el(role).select();
+                };
+            });
+            function matchesRole(index, advice) {
+                if (!advice || Object.keys(advice).length !== 3) return false;
+                if (advice.decision === 'defer') {
+                    return index === 0 ? advice.step === null && advice.reason === null
+                                       : advice.operation === null && advice.check === null;
+                }
+                if (advice.decision !== 'check') return false;
+                if (index === 0) {
+                    return Number.isInteger(advice.step) && advice.step >= 1 && advice.step <= 12 &&
+                        ['missing_input', 'prerequisites', 'duplicate_work'].includes(advice.reason);
+                }
+                return ['find evidence', 'calculate a cost', 'extract values', 'extract records',
+                        'sum amounts', 'summarize', 'draft'].includes(advice.operation) &&
+                    ['source_match', 'completeness', 'duplicate_inputs', 'recalculate'].includes(advice.check);
+            }
+            box.disabled = false;
+            box.oninput = function() {
+                if (!current()) return;
+                var raw = box.value;
+                status.textContent = '';
+                if (!raw) return;
+                if (raw.length > 768 || new TextEncoder().encode(raw).length > 768) {
+                    status.textContent = 'Each reply must fit within 768 bytes.';
+                    return;
+                }
+                // Route only. Never reserialize a reply or infer an ID from prose.
+                // The closed format has five keys and no colons in its values.
+                // Counting separators also rejects duplicate keys lost by JSON.parse.
+                var reply;
+                try { reply = JSON.parse(raw); } catch (_) {}
+                var index = reply ? ids.indexOf(reply.request_id) : -1;
+                if (index < 0 || raw.split(':').length !== 6 ||
+                    Object.keys(reply).length !== 2 || !matchesRole(index, reply.advice)) {
+                    status.textContent = 'Paste one complete JSON reply for these questions. Check the request ID and fields.';
+                    return;
+                }
+                var target = el(roles[index] + '-reply');
+                var label = index === 0 ? 'A' : 'B';
+                if (target.value || target.disabled) {
+                    status.textContent = 'Reply ' + label + ' is already filled. Clear it first to replace it.';
+                    return;
+                }
+                target.value = raw;
+                box.value = '';
+                status.textContent = 'Placed reply ' + label + '. Review both replies before checking.';
+            };
+        };
+
+        window.proposeCapabilityPlan = function(runReview, previewReview, offlineReview, savedReview) {
             if (window._reviewRequest || window._offlineReceiveRequest) return;
             var checker = (document.getElementById('plan-review-checker') || {}).value;
             var goalEl = document.getElementById('plan-goal-input');
@@ -4609,14 +4720,16 @@ CONTROL_PANEL_TEMPLATE = """
             }
             if (runReview === true || previewReview === true || offlineReview === true) {
                 window._reviewRequest = owner;
-                ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-saved-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                     var el = document.getElementById(id);
                     if (el) el.disabled = true;
                 });
             }
             if (previewReview === true) body.preview_review_prompts = true;
             if (offlineReview === true) body.prepare_offline_review = true;
-            window._planStatus('Proposing plan via local model (not an execution grant)...');
+            if (savedReview === true) body.review_saved_plan = true;
+            var offlineStarted = Date.now();
+            window._planStatus(savedReview === true ? 'Reading the saved plan…' : 'Proposing plan via local model…');
             if (view) view.textContent = 'Working...';
             containedWorkflowFetch('/api/composition/propose', {
                 method: 'POST',
@@ -4630,16 +4743,24 @@ CONTROL_PANEL_TEMPLATE = """
                     if (!data.success) {
                         window._planValidated = null;
                         if (view) view.textContent = JSON.stringify(data, null, 2);
-                        window._planStatus('Plan failed: ' + (data.error || ('HTTP ' + res.status)));
+                        if (data.error === 'saved_plan_unavailable') {
+                            window._planStatus('Open a previously applied plan with all prerequisites still pending. Typed steps alone cannot be reviewed.');
+                        } else {
+                            window._planStatus('Plan failed: ' + (data.error || ('HTTP ' + res.status)));
+                        }
                         return;
                     }
-                    window._planValidated = data.validated || null;
+                    window._planValidated = savedReview === true ? null : (data.validated || null);
                     window._displayPlanReview(data);
                     if (offlineReview === true && data.review_status === 'offline') {
                         var offline = data.offline_review;
                         var valid = offline && typeof offline.batch_id === 'string' &&
                             /^[0-9a-f]{32}$/.test(offline.batch_id) && data.review_calls === 0 &&
-                            data.planner_calls === 1 && data.authorization_granted === false &&
+                            (savedReview === true ?
+                                data.review_saved_plan === true && data.planner_calls === 0 &&
+                                    data.executed === false && !data.validated && !data.proposed :
+                                data.planner_calls === 1 && data.review_saved_plan === undefined) &&
+                            data.authorization_granted === false &&
                             ['sequencing', 'verification'].every(function(role) {
                                 return typeof offline[role] === 'string' && offline[role].length > 0 &&
                                     new TextEncoder().encode(offline[role]).length <= 4096 &&
@@ -4664,15 +4785,23 @@ CONTROL_PANEL_TEMPLATE = """
                             } catch (_) { valid = false; }
                         }
                         if (valid) {
-                            window._offlinePlanPair = {owner: owner, batch: offline.batch_id};
+                            window._offlinePlanPair = {owner: owner, batch: offline.batch_id, saved: savedReview === true};
                             document.getElementById('plan-offline-sequencing').value = offline.sequencing;
                             document.getElementById('plan-offline-verification').value = offline.verification;
+                            window._bindOfflineHandoff(window._offlinePlanPair, offline, ids, offlineStarted);
                             document.getElementById('plan-offline-review').hidden = false;
                             document.getElementById('plan-offline-review').open = true;
                         } else {
                             var status = document.getElementById('plan-review-result');
                             if (status) status.textContent = 'Offline review unavailable; prepare a new pair.';
                         }
+                    }
+                    if (savedReview === true) {
+                        if (view) view.textContent = '';
+                        window._planStatus(window._offlinePlanPair ?
+                            'Saved plan only. Steps count from the first pending step. No model calls or changes.' :
+                            'Saved review unavailable. Reload the task and try again.');
+                        return;
                     }
                     var lines = [];
                     lines.push('Authorization granted by plan: ' + String(data.authorization_granted === true));
@@ -4715,7 +4844,7 @@ CONTROL_PANEL_TEMPLATE = """
                 .finally(function() {
                     if (window._reviewRequest !== owner) return;
                     window._reviewRequest = null;
-                    ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                    ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-saved-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                         var el = document.getElementById(id);
                         if (el) el.disabled = false;
                     });
@@ -4738,6 +4867,7 @@ CONTROL_PANEL_TEMPLATE = """
             }
             window._offlineReceiveRequest = pair;
             button.disabled = true;
+            document.getElementById('plan-offline-paste').disabled = true;
             field('sequencing').disabled = field('verification').disabled = true;
             var current = function() {
                 return window._offlineReceiveRequest === pair && window._offlinePlanPair === pair &&
@@ -4771,7 +4901,8 @@ CONTROL_PANEL_TEMPLATE = """
                     status.textContent = 'Offline review unavailable. Prepare a new pair.';
                     return;
                 }
-                var advice = ['Checked advisory only; no authorization, execution or reviewer identity verification.'];
+                var advice = ['Checked advisory only. Reviewer identity is unverified. No authorization or execution.'];
+                if (pair.saved) advice.push('Step numbers count from the first pending step in the saved plan.');
                 ['sequencing','verification'].forEach(function(role) {
                     var entry = data.advice[role];
                     advice.push(role + ': ' + (entry.status === 'deferred' ? 'deferred' : entry.advice));
@@ -4787,6 +4918,7 @@ CONTROL_PANEL_TEMPLATE = """
                 if (window._offlineReceiveRequest === pair) {
                     window._offlineReceiveRequest = null;
                     button.disabled = false;
+                    document.getElementById('plan-offline-paste').disabled = false;
                     field('sequencing').disabled = field('verification').disabled = false;
                 }
             }
@@ -7690,15 +7822,19 @@ class UIControlPanel:
             data = request.get_json(silent=True) or {}
             if type(data) is not dict:
                 return jsonify({"success": False, "error": "invalid_plan_request"}), 400
-            offline_requested = "prepare_offline_review" in data
+            saved_review = "review_saved_plan" in data
+            offline_requested = "prepare_offline_review" in data or saved_review
             if offline_requested:
                 if not local_owner_host():
                     return jsonify({"success": False, "error": "local_dashboard_required"}), 403
                 try:
                     data = local_owner_json(cached=True)
-                    if (type(data) is not dict or set(data) != {
-                            "conversation_id", "goal", "constraints", "completion_condition",
-                            "expected_revision", "prepare_offline_review"}
+                    fields = {"conversation_id", "goal", "constraints", "completion_condition",
+                              "expected_revision", "prepare_offline_review"}
+                    if saved_review:
+                        fields.add("review_saved_plan")
+                    if (type(data) is not dict or set(data) != fields
+                            or (saved_review and data["review_saved_plan"] is not True)
                             or data["prepare_offline_review"] is not True
                             or type(data["conversation_id"]) is not str
                             or type(data["goal"]) is not str
@@ -7867,6 +8003,21 @@ class UIControlPanel:
                 try:
                     store = self._conversation_store(initialize=False)
                 except (ValueError, OSError, RecursionError):
+                    return stale()
+
+            if saved_review:
+                # Use only this checkpoint's pending plan. No planner, model
+                # inventory, history ranking, replacement plan or fallback.
+                try:
+                    with task_guard():
+                        pair = exchange.prepare_saved(record, checkpoint, reservation=reservation)
+                        if pair is None:
+                            return rejected("saved_plan_unavailable", 422)
+                        return jsonify({"success": True, "review_saved_plan": True,
+                                        "offline_review": pair, "review_status": "offline",
+                                        "planner_calls": 0, "review_calls": 0,
+                                        "authorization_granted": False, "executed": False})
+                except PlanReviewStale:
                     return stale()
 
             capabilities = list_composable_capabilities()

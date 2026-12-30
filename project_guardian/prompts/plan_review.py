@@ -6,6 +6,8 @@ the local planner. Even a plan's shape can be identifying.
 """
 from __future__ import annotations
 
+import json
+
 from .prompt_builder import build_prompt_bundle
 
 # Closed vocabulary. Never fall back to passing through a capability name,
@@ -94,10 +96,47 @@ def plan_review_previews(proposal, validated):
     return _drafts_for_shape(_plan_shape(proposal, validated))
 
 
-def _drafts_for_shape(shape):
+def _saved_plan_shape(record):
+    """Project an admitted task's pending plan, including bound input edges."""
+    from ..capability_composition import dependency_index
+
+    steps = record.get("task_steps", [])
+    pending = [s for s in steps if s["status"] == "pending"]
+    if not 1 <= len(pending) <= 12:
+        return None
+    graph = dependency_index(steps)
+    shape, positions = [], {}
+    for number, step in enumerate(pending, 1):
+        operation = _OPERATIONS.get(step.get("planned_capability"))
+        deps = graph[step["step_id"]]
+        # Never drop an edge to a completed, missing or later step, or
+        # infer plan structure from free-form task descriptions.
+        if not operation or len(deps) > 8 or not deps.issubset(positions):
+            return None
+        shape.append({"step": number, "operation": operation,
+                      "requires": sorted(positions[d] for d in deps)})
+        positions[step["step_id"]] = number
+    return shape
+
+
+def _manual_question(_role, task, context, contract):
+    # An outside reviewer has no Elysia runtime, tools, private task or
+    # local prompt profile. The exchange appends its one-use reply example.
+    return {"text": (
+        "Review only this plan structure. You have no original request or records. "
+        "Give advice only. Do not execute or claim approval.\n"
+        + task + "\n" + json.dumps(context, sort_keys=True)
+        + "\nReturn only one JSON object with request_id and advice, no Markdown. "
+        "Copy request_id exactly from the example. Inside advice use exactly these fields "
+        "and choose one allowed value per field for a check. If unsure, defer as shown.\n"
+        + json.dumps(contract) + "\nExample for defer:")}
+
+
+def _drafts_for_shape(shape, *, manual=False):
+    render = _manual_question if manual else _preview
     if not shape:
         return None
-    sequencing = _preview(
+    sequencing = render(
         "orchestrator",
         "Which step deserves a prerequisite check first? Use only the displayed "
         "step numbers. Use prerequisites only for a step with dependencies. "
@@ -107,7 +146,7 @@ def _drafts_for_shape(shape):
          "reason": " or ".join(REASONS) + " or null"},
     )
     # The critic needs neither the proposed sequence nor the first reviewer's view.
-    verification = _preview(
+    verification = render(
         "critic",
         "Identify one likely source of error and an independent way to catch it "
         "before accepting the result. Choose one of the listed operations. "

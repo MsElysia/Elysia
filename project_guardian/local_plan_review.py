@@ -11,7 +11,7 @@ from time import monotonic
 from contextlib import nullcontext
 
 from .local_memory_chat import ChatBoundaryError, LocalOllama, _unique_json_object, canonical
-from .prompts.plan_review import CHECKS, REASONS, _drafts_for_shape, _plan_shape
+from .prompts.plan_review import CHECKS, REASONS, _drafts_for_shape, _plan_shape, _saved_plan_shape
 
 
 def _advice(role, raw, shape):
@@ -193,7 +193,20 @@ class OfflinePlanExchange:
         if reservation is None:
             reservation = self.begin(record, checkpoint)
         shape = _plan_shape(proposal, validated)
-        drafts = _drafts_for_shape(shape)
+        if shape and (type(proposal.get("objective")) is not str
+                      or proposal["objective"].strip() != validated.get("objective")
+                      or validated.get("objective") != record["objective"].strip()
+                      or validated.get("constraints") != constraints):
+            self.retire(cid, reservation)
+            raise PlanReviewStale("plan does not match current task")
+        return self._publish(cid, snapshot, reservation, shape)
+
+    def prepare_saved(self, record, checkpoint, *, reservation):
+        cid, snapshot, _ = self._snapshot(record, checkpoint)
+        return self._publish(cid, snapshot, reservation, _saved_plan_shape(record))
+
+    def _publish(self, cid, snapshot, reservation, shape):
+        drafts = _drafts_for_shape(shape, manual=True)
         with self._lock:
             entry = self._pending.get(cid)
             if entry is not None and (entry[0] <= monotonic() or entry[2] != snapshot):
@@ -204,12 +217,6 @@ class OfflinePlanExchange:
             if not drafts:
                 del self._pending[cid]
                 return None
-            if (type(proposal.get("objective")) is not str
-                    or proposal["objective"].strip() != validated.get("objective")
-                    or validated.get("objective") != record["objective"].strip()
-                    or validated.get("constraints") != constraints):
-                del self._pending[cid]
-                raise PlanReviewStale("plan does not match current task")
             tickets, prompts = {}, {}
             for role, fields in (("sequencing", ("step", "reason")),
                                  ("verification", ("operation", "check"))):
@@ -220,9 +227,7 @@ class OfflinePlanExchange:
                 tickets[role] = ticket
                 example = canonical({"request_id": tickets[role], "advice": {
                     "decision": "defer", fields[0]: None, fields[1]: None}})
-                prompts[role] = (drafts[role]["text"] +
-                    "\n\nOffline response format: wrap the three fields above inside advice. "
-                    "Return only one JSON object. Echo request_id exactly. Example for defer:\n" + example)
+                prompts[role] = drafts[role]["text"] + "\n" + example
                 if len(prompts[role].encode()) > 4096:
                     del self._pending[cid]
                     return None

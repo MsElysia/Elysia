@@ -18,6 +18,13 @@ Link the proposal to [the tracker](https://github.com/MsElysia/Elysia/issues/338
 
 AUTO may evaluate a distinct synthetic counterexample when dispatched through its existing staging process. It cannot promote a public patch directly. Multiple assistants using one GitHub account represent a single GitHub identity.
 
+## Check the proposed code before accepting it
+
+1. Match the PR base and head to the complete changed-file list. Compare each path against [the license scope](LICENSING.md). Inspect moves, copied material, generated files, dependencies and embedded assets. Moving a file or adding a header cannot clear someone else’s rights.
+2. Verify the contributor’s license statement, appropriate sign-offs, source references, retained notices and any permissions needed for the proposed use. A checkbox or account name alone cannot establish ownership. If a submission mixes cleared and uncertain material, request a split and hold the uncertain part.
+3. Record the reviewed commit, paths, license, attribution obligations and evidence in the PR. Keep any confidential agreements private. Recheck the final diff after changes. Preserve authorship, license markers, sign-offs and notice obligations through integration and redistribution.
+4. Use the independent test and verification process below. The owner controls all official release decisions. A permission to use code never authorizes running it.
+
 ## Before running any submitted code
 
 - Inspect the full diff, including workflows, dependencies, installer hooks, test setup, generated files, links and data reads. Review even apparently harmless documentation changes for executable effects.

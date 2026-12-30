@@ -34,7 +34,7 @@ Use the repository's **Issues** area to submit a *proposal, reproducible defect 
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the review and safety rules.
 
-**Important:** Repository-wide licensing and legacy notices are [under review](https://github.com/MsElysia/Elysia/issues/336). Do not assume permission to reuse or redistribute its code. Until license and contribution terms are resolved, outside participants should limit submissions to issue reports, design proposals, and non-code test descriptions rather than unsolicited code contributions.
+**Code is welcome.** Submit original modules and tests through a fork under the [scoped Apache-2.0 terms](LICENSING.md). A responsible human contributor must verify rights, disclose AI assistance and sign off. Check the terms of any existing files separately. See [the first contribution example](contributions/README.md).
 
 ## Non-negotiable boundaries
 
@@ -59,4 +59,4 @@ Die Leitfrage lautet: **Wie können KI-Systeme Wissen zwischen Sitzungen bewahre
 
 Wir freuen uns über sachliche Fehlerberichte, reproduzierbare Testideen und technische Verbesserungsvorschläge in den GitHub-Issues: https://github.com/MsElysia/Elysia
 
-Diese Einladung begründet **keine** Berechtigung, Sicherheitsgrenzen zu umgehen, fremde Systeme zu betreten, private Daten zu sammeln, externe Aktionen auszuführen oder ohne Einwilligung eines Menschen tätig zu werden. Das Projekt ist **noch nicht produktionsreif**; die Lizenzfrage wird derzeit geprüft. Externe Beiträge sollten sich zunächst auf Vorschläge und Fehlerberichte beschränken.
+Diese Einladung begründet **keine** Berechtigung, Sicherheitsgrenzen zu umgehen, fremde Systeme zu betreten, private Daten zu sammeln, externe Aktionen auszuführen oder ohne Einwilligung eines Menschen tätig zu werden. Das Projekt ist **noch nicht produktionsreif**. Eigener neuer Code ist unter den [beschriebenen Apache-2.0-Bedingungen](LICENSING.md) willkommen. Für bestehende Dateien gelten die jeweiligen bisherigen Rechte. Bitte die [Hinweise zu Pull Requests](CONTRIBUTING.md) beachten.

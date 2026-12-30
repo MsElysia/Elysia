@@ -55,7 +55,9 @@ The earlier [six-case research pilot #337](RESEARCH_NOTE.md) ran two rounds: bot
 
 ## Contribute
 
-[Propose an improvement](https://github.com/MsElysia/Elysia/issues/new?template=proposal.yml) or [report a result](https://github.com/MsElysia/Elysia/issues/new?template=replication.yml). You can help with a single counterexample. Read the [contribution guide](CONTRIBUTING.md) first. While [rights are under review](https://github.com/MsElysia/Elysia/issues/336), start with non-code proposals. Cleared changes go through fork-based review, independent testing and verification. [Report security concerns privately](SECURITY.md).
+**[Submit original code](CONTRIBUTING.md)** through a pull request from your fork. Start with [a first contribution](contributions/README.md) and read the [Apache-2.0 scope and existing-file exceptions](LICENSING.md). The owner controls official merges and releases. Outside contributions undergo independent testing and review.
+
+[Propose an improvement](https://github.com/MsElysia/Elysia/issues/new?template=proposal.yml) · [Report a result](https://github.com/MsElysia/Elysia/issues/new?template=replication.yml) · [Report security concerns privately](SECURITY.md)
 
 [What continuity means](CONTINUITY.md) · [How proposals are reviewed](REVIEW.md) · [Cite Elysia](CITATION.cff)
 

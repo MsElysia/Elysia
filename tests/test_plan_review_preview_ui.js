@@ -83,6 +83,31 @@ test('ordinary stays opt-out; explicit preview uses loaded revision; late refres
     assert.equal(p.field('plan-order-prompt').value, '');
     assert.equal(p.window._planValidated, null);
 });
+test('failed record review shows the heading hint only on the same task after refresh', async () => {
+    for (const switchTask of [false, true]) {
+        const p = panel(); await p.load();
+        p.field('authorize-step-compose-extract-records').checked = true;
+        p.field('authorize-step-record').checked = true;
+        const running = p.window.executeBoundStep('step1');
+        const request = p.take('/api/conversations/A/task-steps/step1/execute');
+        assert.equal(request.body.authorize_compose_extract_records, true);
+        assert.equal(p.field('authorize-step-compose-extract-records').checked, false);
+        const error = 'Check column 3 for quantity.';
+        request.reply({success:false, saved:true, failure_recorded:true,
+            capability:'compose.extract_records', checkpoint_saved:false, error});
+        await tick();
+        const reload = p.take('/api/conversations/A');
+        if (switchTask) p.window._activeConversationId = 'B';
+        reload.reply({success:true,conversation:{conversation_id:'A',checkpoint_revision:2,
+            objective:goal,completion_condition:condition,outstanding_steps:['Extract']}});
+        await running;
+        const text = p.field('task-state-save-status').textContent;
+        assert.equal(text.includes(error), !switchTask);
+        assert.equal(text.includes('Step still pending'), !switchTask);
+        assert.equal(p.calls.length, 0);
+    }
+});
+
 test('checker inventory and review cannot cross conversation or revision; same-name label', async () => {
     const p = panel(); await p.load();
     const select = p.field('plan-review-checker');

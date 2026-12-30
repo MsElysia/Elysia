@@ -64,6 +64,15 @@ class SynthesisAttemptError(ContinuityError):
         self.index_saved = index_saved
 
 
+class RecordExtractionIncomplete(ContinuityError):
+    """Extraction ran and its failure was saved without advancing the step."""
+
+    def __init__(self, message: str, *, execution_id: str, model_attempted: bool):
+        super().__init__(message)
+        self.execution_id = execution_id
+        self.model_attempted = model_attempted
+
+
 class CalculatorFeedbackUnavailableError(ContinuityError):
     """Retained learning credit is present but invalid or unavailable."""
 
@@ -3653,8 +3662,19 @@ class ConversationStore:
                     self._persist_step_failure_unlocked(
                         record, step=target, execution_id=execution_id
                     )
-                    raise ContinuityError(
-                        "compose.extract_records incomplete: no verified records"
+                    detail = "compose.extract_records incomplete: no verified records"
+                    hint = extracted.get("column_suggestion")
+                    if hint:
+                        detail += (
+                            f". Local AI suggests checking column {hint['column']} "
+                            f"for {hint['field']}. Verify the heading before adding it "
+                            "to the field labels and retrying."
+                        )
+                    elif extracted.get("model_attempted"):
+                        detail += ". Local AI provided no usable heading suggestion."
+                    raise RecordExtractionIncomplete(
+                        detail, execution_id=execution_id,
+                        model_attempted=extracted.get("model_attempted") is True,
                     )
                 # Compact records for durable storage (no full excerpt bodies).
                 compact_records = []

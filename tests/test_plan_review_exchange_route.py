@@ -1189,3 +1189,288 @@ def test_saved_projection_keeps_bound_edges_and_refuses_partial_shapes():
     for steps in ([second, first], [second], [dict(first, status="completed"), second],
                   [dict(first, planned_capability="unsupported"), second]):
         assert _saved_plan_shape({"task_steps": steps}) is None
+
+
+_SHARE = {"use_facts": False, "notes": ["Gather quotes first.", "Check tax separately.", "Unused park note."]}
+_FOCUS = {"step": 2, "operation": "extract values", "sequencing_notes": [1], "verification_notes": [2]}
+_DECISION = {"next": "sequencing", "reason": "dependency"}
+
+
+def _post_review(rig, route, body):
+    return rig.panel.app.test_client().post(route, json=body, headers=rig.headers)
+
+
+def _coordinated(rig, body):
+    rig.replies.append(_FOCUS)
+    response = _post_review(rig, PROPOSE, dict(body, coordinate_review=_SHARE))
+    assert response.status_code == 200, response.json
+    info = response.json["coordination"]
+    assert info["status"] == "selected" and info["selection_calls"] == 1 and info["fact_count"] == 0
+    assert response.json["planner_calls"] == int("review_saved_plan" not in body)
+    pair = response.json["offline_review"]
+    return pair, dict(reply(body, pair), evaluate_with_local_ai=True)
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_coordinated_role_files_and_evaluation(actual_wire, tmp_path, saved):
+    from test_conversation_store_containment import snapshot
+
+    rig = actual_wire
+    body = _saved_request(rig) if saved else prepare(rig)
+    if not saved:
+        rig.replies.append({"objective": PRIVATE, "steps": [
+            {"capability": "local.documents.search", "expected_outcome": PRIVATE},
+            {"capability": "compose.extract_fields", "expected_outcome": RULE, "depends_on": [0]},
+            {"capability": "compose.synthesize", "expected_outcome": "Other task"}]})
+    before = snapshot(tmp_path)
+    pair, request = _coordinated(rig, body)
+    a, b = pair["sequencing"], pair["verification"]
+    first, second, unused = _SHARE["notes"]
+    assert first in a and second not in a and second in b and first not in b
+    assert "find evidence" in a and "find evidence" not in b and "extract values" in a and "extract values" in b
+    assert all(secret not in a + b for secret in (unused, PRIVATE, RULE, "summarize", body["conversation_id"],
+                                                   pair["batch_id"], rig.headers["X-Elysia-Token"]))
+    assert all(note in str(rig.calls[-1][1]["messages"]) for note in _SHARE["notes"])
+    decision = _DECISION if saved else {"next": "verification", "reason": "evidence"}
+    rig.replies.append(decision)
+    result = _post_review(rig, RETURN, request)
+    assert result.status_code == 200 and result.json["authorization_granted"] is result.json["executed"] is False
+    info = result.json["coordination"]
+    assert info["status"] == "evaluated" and info["next"] == decision["next"]
+    assert info["evaluation_calls"] == 1 and info["recommendation"]
+    messages = str(rig.calls[-1][1]["messages"])
+    assert "prerequisites" in messages and "source_match" in messages and pair["batch_id"] not in messages
+    assert _post_review(rig, RETURN, request).status_code == 409
+    assert len(rig.calls) == (2 if saved else 3) and snapshot(tmp_path) == before
+
+
+def test_coordinated_flags_targets_and_correctable_paste(actual_wire):
+    rig = actual_wire
+    body = _saved_request(rig)
+    for bad in (True, None, {"use_facts": 1, "notes": []}, dict(_SHARE, provider="unknown"),
+                dict(_SHARE, notes=["ok", 2])):
+        assert _post_review(rig, PROPOSE, dict(body, coordinate_review=bad)).status_code == 400
+    assert not rig.wire
+    manual = _post_review(rig, PROPOSE, body).json["offline_review"]
+    assert _post_review(rig, RETURN, dict(reply(body, manual), evaluate_with_local_ai=True)).status_code in (400, 409)
+    assert not rig.wire
+    pair, request = _coordinated(rig, body)
+    wire = list(rig.wire)
+    assert _post_review(rig, RETURN, reply(body, pair)).status_code in (400, 409)
+    for flag in (False, 1, "true", None):
+        assert _post_review(rig, RETURN, dict(request, evaluate_with_local_ai=flag)).status_code == 400
+    for role, advice in (("sequencing", dict(decision="check", step=1, reason="missing_input")),
+                         ("verification", dict(decision="check", operation="find evidence", check="source_match"))):
+        altered = json.dumps(dict(json.loads(request[role]), advice=advice))
+        assert _post_review(rig, RETURN, {**request, role: altered}).status_code == 400
+    assert rig.wire == wire
+    rig.replies.append(_DECISION)
+    assert _post_review(rig, RETURN, request).status_code == 200
+    assert len(rig.calls) == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"step": True}, {"step": 3}, {"operation": "draft"}, {"sequencing_notes": [1, 1]},
+    {"verification_notes": [4]}, {"verification_notes": [False]}, {"extra": PRIVATE},
+])
+def test_coordinated_invalid_focus_withholds_both_files(actual_wire, change):
+    rig = actual_wire
+    rig.replies = [{**_FOCUS, **change}]
+    result = _post_review(rig, PROPOSE, dict(_saved_request(rig), coordinate_review=_SHARE))
+    assert result.status_code == 503 and "offline_review" not in result.json
+    assert len(rig.calls) == 1 and PRIVATE not in result.text
+
+
+@pytest.mark.parametrize("case", ["extra", "deferral", "unavailable"])
+def test_coordinated_no_bad_verdict_or_replay(actual_wire, case):
+    rig = actual_wire
+    pair, request = _coordinated(rig, _saved_request(rig))
+    if case == "deferral":
+        request["sequencing"] = pair["sequencing"].splitlines()[-1]
+    if case == "unavailable":
+        rig.tags = []
+    rig.replies.append(dict(_DECISION, extra=PRIVATE) if case == "extra" else _DECISION)
+    response = _post_review(rig, RETURN, request)
+    assert response.status_code == 200 and PRIVATE not in response.text
+    assert response.json["authorization_granted"] is response.json["executed"] is False
+    assert set(response.json["advice"]) == {"sequencing", "verification"}
+    info = response.json["coordination"]
+    assert info["status"] == "unavailable" and info["next"] == "manual" and info["recommendation"]
+    assert info["evaluation_calls"] == len(rig.calls) - 1 == int(case != "unavailable")
+    assert _post_review(rig, RETURN, request).status_code == 409
+
+
+@pytest.mark.parametrize("selecting", [True, False])
+@pytest.mark.parametrize("phase", ["/api/tags", "/api/show", "/api/chat"])
+def test_coordinated_expiry_prevents_publication(actual_wire, monkeypatch, selecting, phase):
+    from project_guardian import local_plan_review as reviews
+
+    rig, clock = actual_wire, [0]
+    monkeypatch.setattr(reviews, "monotonic", lambda: clock[0])
+    body = _saved_request(rig)
+    target, request = ((PROPOSE, dict(body, coordinate_review=_SHARE)) if selecting
+                       else (RETURN, _coordinated(rig, body)[1]))
+    rig.replies.append(_FOCUS if selecting else _DECISION)
+    rig.after_response = lambda route: clock.__setitem__(0, 900) if route == phase else None
+    result = _post_review(rig, target, request)
+    assert result.status_code == 409 and not {"offline_review", "advice"} & result.json.keys()
+    assert len(rig.calls) == int(not selecting) + int(phase == "/api/chat")
+
+
+@pytest.mark.parametrize("selecting", [True, False])
+def test_coordinated_replacement_during_inference_preserves_new_pair(actual_wire, selecting):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    rig, started, resume = actual_wire, Event(), Event()
+    body = _saved_request(rig)
+    target, request = ((PROPOSE, dict(body, coordinate_review=_SHARE)) if selecting
+                       else (RETURN, _coordinated(rig, body)[1]))
+    rig.replies.append(_FOCUS if selecting else _DECISION)
+
+    def pause(route):
+        if route == "/api/chat":
+            started.set()
+            assert resume.wait(15)
+
+    rig.after_response = pause
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        original = pool.submit(_post_review, rig, target, request)
+        try:
+            assert started.wait(5)
+            if not selecting:
+                assert pool.submit(_post_review, rig, RETURN, request).result(5).status_code == 409
+            fresh = pool.submit(_post_review, rig, PROPOSE, body).result(5)
+            assert fresh.status_code == 200
+        finally:
+            resume.set()
+        result = original.result(5)
+        assert result.status_code == 409 and not {"offline_review", "advice"} & result.json.keys()
+    assert _post_review(rig, RETURN, reply(body, fresh.json["offline_review"])).status_code == 200
+    assert len(rig.calls) == (1 if selecting else 2)
+
+
+_PRIVATE_FACT = "Cedar-River-36 seminar order must omit the cobalt surcharge."
+
+
+def _with_facts(rig):
+    body = _saved_request(rig)
+    rig.replies.append(_FOCUS)
+    response = _post_review(rig, PROPOSE, dict(body, coordinate_review=dict(_SHARE, use_facts=True)))
+    assert response.status_code == 200, response.json
+    assert response.json["coordination"]["fact_count"] == 1
+    assert "cobalt" not in response.text
+    return dict(reply(body, response.json["offline_review"]), evaluate_with_local_ai=True,
+                use_review_facts=True)
+
+
+def test_coordinated_matching_facts_local_only_and_current(actual_wire, tmp_path):
+    from test_conversation_store_containment import snapshot
+
+    rig = actual_wire
+    source = rig.save("Cedar-River-36 seminar order included a retired magenta fee.")
+    rig.save(_PRIVATE_FACT, source)
+    rig.save("Herons winter near a lagoon.")
+    request = _with_facts(rig)
+    before = snapshot(tmp_path)
+    rig.replies.append({"next": "verification", "reason": "evidence"})
+    response = _post_review(rig, RETURN, request)
+    assert response.status_code == 200 and "cobalt" not in response.text
+    assert response.json["coordination"]["next"] == "verification"
+    assert len(rig.calls) == 2
+    for _, payload in rig.calls:
+        data = json.loads(payload["messages"][1]["content"])
+        assert data["facts"] == [{"revision": 2, "statement": _PRIVATE_FACT}]
+        assert all(x not in str(payload) for x in ("magenta", "Herons", source, request["batch_id"]))
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("phase", ["before", "/api/tags", "/api/show", "/api/chat"])
+def test_coordinated_correction_stops_evaluation_or_publication(actual_wire, phase):
+    rig = actual_wire
+    source = rig.save(_PRIVATE_FACT)
+    request = _with_facts(rig)
+    rig.replies.append(_DECISION)
+
+    def correct(stage):
+        if stage == phase:
+            rig.after_response = None
+            rig.save("Cedar-River-36 seminar order now includes freight.", source)
+
+    rig.after_response = correct
+    correct("before")
+    result = _post_review(rig, RETURN, request)
+    assert result.status_code == 409 and "advice" not in result.json
+    assert "coordination" not in result.json and "cobalt" not in result.text
+    assert len(rig.calls) == (2 if phase == "/api/chat" else 1)
+    assert _post_review(rig, RETURN, request).status_code == 409
+
+
+def test_coordinated_new_fact_during_selection_invalidates_files(actual_wire):
+    rig = actual_wire
+    rig.save(_PRIVATE_FACT)
+    body = _saved_request(rig)
+    rig.replies.append(_FOCUS)
+    def add(stage):
+        if stage == "/api/chat":
+            rig.save("Cedar-River-36 seminar order requires a second quote.")
+    rig.after_response = add
+    response = _post_review(rig, PROPOSE, dict(body, coordinate_review=dict(_SHARE, use_facts=True)))
+    assert response.status_code == 409 and "offline_review" not in response.json
+    assert len(rig.calls) == 1
+
+
+def test_coordinated_no_unsolicited_facts_or_model_substitution(actual_wire, monkeypatch):
+    rig = actual_wire
+    def forbidden():
+        pytest.fail("No memory read authorized")
+    monkeypatch.setattr(rig.panel, "_restricted_adapter", forbidden)
+    _, request = _coordinated(rig, _saved_request(rig))
+    rig.tags[0]["digest"] = "c" * 64
+    response = _post_review(rig, RETURN, request)
+    assert response.status_code == 409 and "advice" not in response.json
+    assert len(rig.calls) == 1
+
+
+def test_coordinated_deferral_must_seek_clarification(actual_wire):
+    rig = actual_wire
+    pair, request = _coordinated(rig, _saved_request(rig))
+    for role in ("sequencing", "verification"):
+        request[role] = pair[role].splitlines()[-1]
+    rig.replies.append({"next": "clarify", "reason": "scope"})
+    result = _post_review(rig, RETURN, request)
+    assert result.status_code == 200 and result.json["coordination"]["next"] == "clarify"
+    assert result.json["executed"] is result.json["authorization_granted"] is False
+
+
+def test_coordinated_facts_require_separate_evaluation_permission(actual_wire, monkeypatch):
+    rig = actual_wire
+    rig.save(_PRIVATE_FACT)
+    request = _with_facts(rig)
+    without = {k: v for k, v in request.items() if k != "use_review_facts"}
+    with monkeypatch.context() as local:
+        local.setattr(rig.panel, "_restricted_adapter", lambda: pytest.fail("No fresh fact permission"))
+        for body in (without, dict(request, use_review_facts=1), dict(request, use_review_facts=False)):
+            assert _post_review(rig, RETURN, body).status_code == 400
+    assert len(rig.calls) == 1
+    rig.replies.append(_DECISION)
+    assert _post_review(rig, RETURN, request).status_code == 200
+    assert len(rig.calls) == 2
+
+
+def test_coordinated_only_selected_step_and_dependency_chain_are_shared(actual_wire):
+    rig = actual_wire
+    body = prepare(rig)
+    rig.replies.extend([{"objective": PRIVATE, "steps": [
+        {"capability": "local.documents.search", "expected_outcome": PRIVATE},
+        {"capability": "calculator.labor", "expected_outcome": PRIVATE},
+        {"capability": "compose.extract_records", "expected_outcome": RULE, "depends_on": [0]},
+        {"capability": "compose.aggregate_usd", "expected_outcome": RULE, "depends_on": [2]}]},
+        {"step": 4, "operation": "calculate a cost", "sequencing_notes": [], "verification_notes": []}])
+    response = _post_review(rig, PROPOSE, dict(body, coordinate_review={"use_facts": False, "notes": []}))
+    assert response.status_code == 200, response.json
+    files = response.json["offline_review"]
+    assert "calculate a cost" in files["verification"] and "calculate a cost" not in files["sequencing"]
+    assert "sum amounts" not in files["verification"]
+    assert all(name in files["sequencing"] for name in ("find evidence", "extract records", "sum amounts"))
+    assert '"step": 4' in files["sequencing"] and '"step": 2' not in files["sequencing"]

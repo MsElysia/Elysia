@@ -711,7 +711,17 @@ CONTROL_PANEL_TEMPLATE = """
                                         <label for="plan-review-checker">Checker</label>
                                         <select id="plan-review-checker"><option value="">Configured planner (same model)</option></select>
                                         <button type="button" id="plan-review-list" onclick="loadPlanCheckers()">List installed models</button>
-                                        <div id="plan-review-result" style="white-space: pre-wrap; font-size: 12px;"></div>
+                                        <details style="margin: 8px 0;">
+                                            <summary>Coordinate with local AI</summary>
+                                            <p>Private task text and saved facts stay local. One local AI request selects context for each file. A second evaluates both replies when you ask. Planning from scratch adds one request.</p>
+                                            <label style="display: block;"><input id="plan-coordinate-saved" type="checkbox" autocomplete="off"> Use the previously applied plan</label>
+                                            <label style="display: block;"><input id="plan-coordinate-facts" type="checkbox" autocomplete="off"> Use matching saved facts for local guidance</label>
+                                            <label for="plan-coordinate-notes">Optional notes safe to share with either reviewer</label>
+                                            <textarea id="plan-coordinate-notes" rows="3" style="width:100%" autocomplete="off" spellcheck="false" aria-describedby="plan-coordinate-guide"></textarea>
+                                            <p id="plan-coordinate-guide">Up to four notes, one per line, 180 UTF-8 bytes each. Any note may appear in either file. Inspect both questions before sharing.</p>
+                                            <button type="button" id="plan-coordinate-run" onclick="prepareCoordinatedReview()">Prepare two questions with local AI</button>
+                                        </details>
+                                        <div id="plan-review-result" role="status" style="white-space: pre-wrap; font-size: 12px;"></div>
                                         <details id="plan-review-preview" hidden>
                                             <summary>Inspect both local review prompts</summary>
                                             <label for="plan-order-prompt">Sequencing prompt</label>
@@ -4552,7 +4562,10 @@ CONTROL_PANEL_TEMPLATE = """
                 if (el) { el.value = ''; el.disabled = false; }
             });
             var receive = document.getElementById('plan-offline-receive');
-            if (receive) receive.disabled = false;
+            if (receive) {
+                receive.disabled = false;
+                receive.textContent = 'Check both replies locally';
+            }
             var preview = document.getElementById('plan-review-preview');
             if (preview) { preview.hidden = true; preview.open = false; }
             ['plan-order-prompt', 'plan-check-prompt'].forEach(function(id) {
@@ -4561,7 +4574,7 @@ CONTROL_PANEL_TEMPLATE = """
             });
             var result = document.getElementById('plan-review-result');
             if (result) result.textContent = '';
-            ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-saved-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+            ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-saved-run', 'plan-coordinate-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                 var el = document.getElementById(id);
                 if (el) el.disabled = false;
             });
@@ -4634,6 +4647,12 @@ CONTROL_PANEL_TEMPLATE = """
 
         window._discardPlan = function(keepChecker) {
             window._clearPlanReview(keepChecker === true);
+            var notes = document.getElementById('plan-coordinate-notes');
+            if (notes) notes.value = '';
+            ['plan-coordinate-saved','plan-coordinate-facts'].forEach(function(id) {
+                var option = document.getElementById(id);
+                if (option) option.checked = false;
+            });
             window._planOwner = null;
             window._planValidated = null;
             window._invalidateRecommendation();
@@ -4758,7 +4777,12 @@ CONTROL_PANEL_TEMPLATE = """
             };
         };
 
-        window.proposeCapabilityPlan = function(runReview, previewReview, offlineReview, savedReview) {
+        window.prepareCoordinatedReview = function() {
+            var saved = document.getElementById('plan-coordinate-saved').checked === true;
+            window.proposeCapabilityPlan(false, false, true, saved, true);
+        };
+
+        window.proposeCapabilityPlan = function(runReview, previewReview, offlineReview, savedReview, coordination) {
             if (window._reviewRequest || window._offlineReceiveRequest) return;
             var checker = (document.getElementById('plan-review-checker') || {}).value;
             var goalEl = document.getElementById('plan-goal-input');
@@ -4769,6 +4793,18 @@ CONTROL_PANEL_TEMPLATE = """
             if (!goal || goal === '—') {
                 window._planStatus('Enter a goal before proposing a plan.');
                 return;
+            }
+            var options, reviewStatus = document.getElementById('plan-review-result');
+            if (coordination === true) {
+                if (runReview || previewReview || offlineReview !== true) return;
+                // Capture one request before discarding the previous task view.
+                var notes = document.getElementById('plan-coordinate-notes').value
+                    .split('\\n').map(line => line.trim()).filter(Boolean);
+                if (notes.length > 4 || notes.some(note => new TextEncoder().encode(note).length > 180)) {
+                    reviewStatus.textContent = 'Use at most four notes of up to 180 UTF-8 bytes each.';
+                    return;
+                }
+                options = {notes: notes, use_facts: document.getElementById('plan-coordinate-facts').checked === true};
             }
             window._discardPlan(true);
             var previewGeneration = window._recommendationGeneration;
@@ -4800,20 +4836,28 @@ CONTROL_PANEL_TEMPLATE = """
                     body.completion_condition = owner.completionCondition;
                 }
             }
+            if (offlineReview === true) body.prepare_offline_review = true;
+            if (savedReview === true) body.review_saved_plan = true;
+            if (options) {
+                body.coordinate_review = options;
+                if (new TextEncoder().encode(JSON.stringify(body)).length > 4096) {
+                    reviewStatus.textContent = 'Task and notes exceed 4,096 bytes. Shorten them and try again.';
+                    return;
+                }
+                reviewStatus.textContent = 'Selecting context with local AI…';
+            }
             if (runReview === true) {
                 body.run_local_reviews = true;
                 if (checker) body.checker_model = checker;
             }
             if (runReview === true || previewReview === true || offlineReview === true) {
                 window._reviewRequest = owner;
-                ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-saved-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-saved-run', 'plan-coordinate-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                     var el = document.getElementById(id);
                     if (el) el.disabled = true;
                 });
             }
             if (previewReview === true) body.preview_review_prompts = true;
-            if (offlineReview === true) body.prepare_offline_review = true;
-            if (savedReview === true) body.review_saved_plan = true;
             var offlineStarted = Date.now();
             window._planStatus(savedReview === true ? 'Reading the saved plan…' : 'Proposing plan via local model…');
             if (view) view.textContent = 'Working...';
@@ -4826,6 +4870,18 @@ CONTROL_PANEL_TEMPLATE = """
                 .then(function(res) {
                     if (!current()) return;
                     var data = res.data || {};
+                    if (options && (data.success !== true || res.status !== 200 || data.review_status !== 'offline')) {
+                        var message = 'Local AI could not select context. Check the local model and try again.';
+                        if (data.error === 'saved_plan_unavailable') message = 'Apply a supported plan or prepare a fresh one.';
+                        if (data.error === 'local_model_not_configured') message = 'Configure a local model before coordinating.';
+                        if (data.error === 'invalid_offline_review_options') message = 'Check the task and notes, then prepare again.';
+                        if (data.error === 'review_context_unavailable') message = 'Review the plan and saved facts or retry without facts.';
+                        if (res.status === 409) message = 'Task changed or expired. Reload before preparing new questions.';
+                        if (view) view.textContent = '';
+                        reviewStatus.textContent = message;
+                        window._planStatus('');
+                        return;
+                    }
                     if (!data.success) {
                         window._planValidated = null;
                         if (view) view.textContent = JSON.stringify(data, null, 2);
@@ -4837,16 +4893,24 @@ CONTROL_PANEL_TEMPLATE = """
                         return;
                     }
                     window._planValidated = savedReview === true ? null : (data.validated || null);
-                    window._displayPlanReview(data);
+                    if (!options) window._displayPlanReview(data);
                     if (offlineReview === true && data.review_status === 'offline') {
                         var offline = data.offline_review;
-                        var valid = offline && typeof offline.batch_id === 'string' &&
+                        var selection = data.coordination;
+                        var valid = (options ?
+                            selection && selection.status === 'selected' && selection.selection_calls === 1 &&
+                            Number.isInteger(selection.fact_count) && selection.fact_count >= 0 &&
+                            selection.fact_count <= (options.use_facts ? 4 : 0) : selection === undefined) &&
+                            offline && typeof offline.batch_id === 'string' &&
                             /^[0-9a-f]{32}$/.test(offline.batch_id) && data.review_calls === 0 &&
                             (savedReview === true ?
                                 data.review_saved_plan === true && data.planner_calls === 0 &&
                                     data.executed === false && !data.validated && !data.proposed :
                                 data.planner_calls === 1 && data.review_saved_plan === undefined) &&
                             data.authorization_granted === false &&
+                            (!options || ((data.executed === undefined || data.executed === false) &&
+                              (savedReview === true || (data.validated && Array.isArray(data.validated.steps) &&
+                               data.validated.steps.length > 0)))) &&
                             ['sequencing', 'verification'].every(function(role) {
                                 return typeof offline[role] === 'string' && offline[role].length > 0 &&
                                     new TextEncoder().encode(offline[role]).length <= 4096 &&
@@ -4871,7 +4935,15 @@ CONTROL_PANEL_TEMPLATE = """
                             } catch (_) { valid = false; }
                         }
                         if (valid) {
-                            window._offlinePlanPair = {owner: owner, batch: offline.batch_id, saved: savedReview === true};
+                            window._offlinePlanPair = {owner: owner, batch: offline.batch_id,
+                                saved: savedReview === true, coordinated: !!options,
+                                useFacts: !!(options && options.use_facts)};
+                            if (options) {
+                                reviewStatus.textContent = 'Local AI selected context for two files using ' +
+                                    selection.fact_count + (selection.fact_count === 1 ? ' saved fact.' : ' saved facts.');
+                                document.getElementById('plan-offline-receive').textContent = options.use_facts ?
+                                    'Evaluate both replies with local AI and saved facts' : 'Evaluate both replies with local AI';
+                            }
                             document.getElementById('plan-offline-sequencing').value = offline.sequencing;
                             document.getElementById('plan-offline-verification').value = offline.verification;
                             window._bindOfflineHandoff(window._offlinePlanPair, offline, ids, offlineStarted);
@@ -4879,13 +4951,20 @@ CONTROL_PANEL_TEMPLATE = """
                             document.getElementById('plan-offline-review').open = true;
                         } else {
                             var status = document.getElementById('plan-review-result');
-                            if (status) status.textContent = 'Offline review unavailable; prepare a new pair.';
+                            if (status) status.textContent = 'Review unavailable. Prepare a new pair.';
+                            if (options) {
+                                window._planValidated = null;
+                                if (view) view.textContent = '';
+                                window._planStatus('');
+                                return;
+                            }
                         }
                     }
                     if (savedReview === true) {
                         if (view) view.textContent = '';
                         window._planStatus(window._offlinePlanPair ?
-                            'Saved plan only. Steps count from the first pending step. No model calls or changes.' :
+                            (options ? 'Saved plan. Steps count from the first pending step.' :
+                                'Saved plan only. Steps count from the first pending step. No model calls or changes.') :
                             'Saved review unavailable. Reload the task and try again.');
                         return;
                     }
@@ -4925,12 +5004,17 @@ CONTROL_PANEL_TEMPLATE = """
                     window._planStatus('Plan validated. Apply to task state, then authorize each step separately.');
                 })
                 .catch(function(err) {
-                    if (current()) window._planStatus('Propose failed: ' + err);
+                    if (!current()) return;
+                    if (options) {
+                        reviewStatus.textContent = 'Could not prepare the questions. Reload the task and try again.';
+                        if (view) view.textContent = '';
+                        window._planStatus('');
+                    } else window._planStatus('Propose failed: ' + err);
                 })
                 .finally(function() {
                     if (window._reviewRequest !== owner) return;
                     window._reviewRequest = null;
-                    ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-saved-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
+                    ['plan-review-run', 'plan-review-preview-run', 'plan-review-offline-run', 'plan-review-saved-run', 'plan-coordinate-run', 'plan-review-checker', 'plan-review-list'].forEach(function(id) {
                         var el = document.getElementById(id);
                         if (el) el.disabled = false;
                     });
@@ -4951,6 +5035,8 @@ CONTROL_PANEL_TEMPLATE = """
                 status.textContent = 'Paste both bounded JSON replies.';
                 return;
             }
+            if (pair.coordinated) body.evaluate_with_local_ai = true;
+            if (pair.useFacts) body.use_review_facts = true;
             window._offlineReceiveRequest = pair;
             button.disabled = true;
             document.getElementById('plan-offline-paste').disabled = true;
@@ -4959,7 +5045,7 @@ CONTROL_PANEL_TEMPLATE = """
                 return window._offlineReceiveRequest === pair && window._offlinePlanPair === pair &&
                     window._planIsCurrent(pair.owner);
             };
-            status.textContent = 'Checking both replies locally…';
+            status.textContent = pair.coordinated ? 'Evaluating replies with local AI…' : 'Checking both replies locally…';
             try {
                 var response = await containedWorkflowFetch('/api/composition/receive-reviews', {
                     method: 'POST', body: JSON.stringify(body), cache: 'no-store', redirect: 'error'
@@ -4982,9 +5068,21 @@ CONTROL_PANEL_TEMPLATE = """
                         return entry && (entry.status === 'deferred' ||
                             (entry.status === 'check' && typeof entry.advice === 'string' && entry.advice.length <= 512));
                     });
+                var verdict = data && data.coordination;
+                if (valid && pair.coordinated) {
+                    valid = verdict && typeof verdict.recommendation === 'string' &&
+                        verdict.recommendation.trim() && verdict.recommendation.length <= 640 &&
+                        ((verdict.status === 'evaluated' && verdict.evaluation_calls === 1 &&
+                          (verdict.next === 'clarify' || (['sequencing', 'verification'].includes(verdict.next) &&
+                            data.advice[verdict.next].status === 'check'))) ||
+                         (verdict.status === 'unavailable' && [0, 1].includes(verdict.evaluation_calls) &&
+                          verdict.next === 'manual'));
+                } else if (verdict !== undefined) valid = false;
                 if (!valid) {
                     window._clearPlanReview(true);
-                    status.textContent = 'Offline review unavailable. Prepare a new pair.';
+                    status.textContent = response.status === 409 ?
+                        'Task changed or questions expired. Reload and prepare a new pair.' :
+                        'Review unavailable. Prepare a new pair.';
                     return;
                 }
                 var advice = ['Checked advisory only. Reviewer identity is unverified. No authorization or execution.'];
@@ -4993,6 +5091,10 @@ CONTROL_PANEL_TEMPLATE = """
                     var entry = data.advice[role];
                     advice.push(role + ': ' + (entry.status === 'deferred' ? 'deferred' : entry.advice));
                 });
+                if (pair.coordinated) {
+                    advice.unshift((verdict.status === 'evaluated' ? 'Next step suggested by local AI — ' :
+                        'Local evaluation unavailable — ') + verdict.recommendation);
+                }
                 window._clearPlanReview(true);
                 status.textContent = advice.join('\\n');
             } catch (_) {
@@ -7965,7 +8067,8 @@ class UIControlPanel:
             if type(data) is not dict:
                 return jsonify({"success": False, "error": "invalid_plan_request"}), 400
             saved_review = "review_saved_plan" in data
-            offline_requested = "prepare_offline_review" in data or saved_review
+            coordinate = "coordinate_review" in data
+            offline_requested = "prepare_offline_review" in data or saved_review or coordinate
             if offline_requested:
                 if not local_owner_host():
                     return jsonify({"success": False, "error": "local_dashboard_required"}), 403
@@ -7975,6 +8078,10 @@ class UIControlPanel:
                               "expected_revision", "prepare_offline_review"}
                     if saved_review:
                         fields.add("review_saved_plan")
+                    if coordinate:
+                        from project_guardian.plan_review_coordination import checked_options
+                        fields.add("coordinate_review")
+                        options = checked_options(data["coordinate_review"])
                     if (type(data) is not dict or set(data) != fields
                             or (saved_review and data["review_saved_plan"] is not True)
                             or data["prepare_offline_review"] is not True
@@ -8147,6 +8254,59 @@ class UIControlPanel:
                 except (ValueError, OSError, RecursionError):
                     return stale()
 
+            def coordinated_proposal(result, model, proposal=None, validated=None):
+                from project_guardian.plan_review_coordination import LocalReviewTurn
+                from project_guardian.prompts.plan_review import _plan_shape, _saved_plan_shape
+                if not model:
+                    return rejected("local_model_not_configured", 503)
+                shape = (_saved_plan_shape(record) if saved_review
+                         else _plan_shape(proposal, validated))
+                if not shape:
+                    return rejected("saved_plan_unavailable" if saved_review else
+                                    "review_context_unavailable", 422)
+                purposes = ([s["description"] for s in record["task_steps"] if s["status"] == "pending"]
+                            if saved_review else [s["expected_outcome"] for s in validated["steps"]])
+                try:
+                    adapter = self._restricted_adapter() if options["use_facts"] else None
+                    turn = LocalReviewTurn(record, task_guard, model, adapter)
+                except PlanReviewStale:
+                    return stale()
+                except Exception:
+                    return rejected("review_context_unavailable", 422)
+                try:
+                    focus = turn.select(shape, purposes, options["notes"])
+                except PlanReviewStale:
+                    return stale()
+                except Exception:
+                    # The transport may normalize a guard failure. Reobserve
+                    # before reporting a model problem rather than a stale task.
+                    try:
+                        with turn.guard():
+                            pass
+                    except Exception:
+                        return stale()
+                    return rejected("local_selection_unavailable", 503)
+                try:
+                    with turn.guard():
+                        if saved_review:
+                            pair = exchange.prepare_saved(record, checkpoint, reservation=reservation,
+                                                          focus=focus)
+                        else:
+                            pair = exchange.prepare(proposal, validated, record, checkpoint,
+                                                    reservation=reservation, focus=focus)
+                        if pair is None:
+                            return rejected("review_context_unavailable", 422)
+                        result.update(offline_review=pair, review_status="offline", review_calls=0,
+                                      planner_calls=planner_calls(), executed=False,
+                                      coordination={"status": "selected", "selection_calls": turn.calls,
+                                                    "fact_count": len(turn.facts)})
+                        return jsonify(result)
+                except Exception:
+                    return stale()
+
+            if saved_review and coordinate:
+                return coordinated_proposal({"success": True, "review_saved_plan": True,
+                                             "authorization_granted": False}, configured_local_model_name())
             if saved_review:
                 # Use only this checkpoint's pending plan. No planner, model
                 # inventory, history ranking, replacement plan or fallback.
@@ -8331,6 +8491,8 @@ class UIControlPanel:
                     "Outcome history cannot authorize tools."
                 ),
             }
+            if coordinate:
+                return coordinated_proposal(result, model_name, proposed, validated)
             try:
                 if run_review:
                     result.update(review_local_plan(proposed, validated, model_name, checker or model_name,
@@ -8364,8 +8526,16 @@ class UIControlPanel:
             import re
             try:
                 body = local_owner_json()
-                if (type(body) is not dict or set(body) != {
-                        "conversation_id", "batch_id", "sequencing", "verification"}
+                fields = {"conversation_id", "batch_id", "sequencing", "verification"}
+                evaluate = "evaluate_with_local_ai" in body
+                review_facts = "use_review_facts" in body
+                if evaluate:
+                    fields.add("evaluate_with_local_ai")
+                    if review_facts:
+                        fields.add("use_review_facts")
+                if (type(body) is not dict or set(body) != fields
+                        or (evaluate and body["evaluate_with_local_ai"] is not True)
+                        or (review_facts and body["use_review_facts"] is not True)
                         or type(body["conversation_id"]) is not str
                         or type(body["batch_id"]) is not str
                         or not re.fullmatch(r"[0-9a-f]{32}", body["batch_id"])
@@ -8377,19 +8547,51 @@ class UIControlPanel:
             except Exception:
                 return jsonify({"success": False, "error": "invalid_offline_review_reply"}), 400
             exchange = offline_exchange()
+            batch = body["batch_id"]
             try:
-                with offline_observed(cid) as (_, record, checkpoint):
-                    advice = exchange.receive(body["batch_id"], body["sequencing"],
-                                              body["verification"], record, checkpoint)
-                    return jsonify({"success": True, "advice": advice, "executed": False,
-                                    "authorization_granted": False})
+                with offline_observed(cid) as (store, record, checkpoint):
+                    checked = exchange.receive(batch, body["sequencing"], body["verification"],
+                                               record, checkpoint, evaluate=evaluate,
+                                               use_facts=review_facts)
+                    if not evaluate:
+                        return jsonify({"success": True, "advice": checked, "executed": False,
+                                        "authorization_granted": False})
+                    advice, shape, focus = checked
             except PlanReviewStale:
                 return jsonify({"success": False, "error": "offline_review_unavailable"}), 409
             except (ValueError, RecursionError, TypeError):
                 return jsonify({"success": False, "error": "invalid_offline_review_reply"}), 400
             except Exception:
-                exchange.retire(cid)
+                exchange.retire(cid, batch)
                 return jsonify({"success": False, "error": "offline_review_unavailable"}), 503
+
+            @_offline_contextmanager
+            def current_pair():
+                with offline_observed(cid, store):
+                    exchange.require_current(cid, batch)
+                    yield
+
+            # A valid pair is already consumed. Evaluate outside the store
+            # lock. Only normalized, plan-bound choices go to the local model.
+            try:
+                from project_guardian.plan_review_coordination import LocalReviewTurn
+                adapter = self._restricted_adapter() if review_facts else None
+                turn = LocalReviewTurn(record, current_pair, focus.model, adapter, focus=focus)
+                try:
+                    decision = turn.evaluate(shape, focus, advice)
+                except PlanReviewStale:
+                    raise
+                except Exception:
+                    decision = {"status": "unavailable", "evaluation_calls": turn.calls,
+                                "next": "manual",
+                                "recommendation": "Local evaluation unavailable. Review the two replies manually."}
+                with turn.guard():
+                    return jsonify({"success": True, "advice": advice, "coordination": decision,
+                                    "executed": False, "authorization_granted": False})
+            except Exception:
+                return jsonify({"success": False, "error": "offline_review_unavailable"}), 409
+            finally:
+                exchange.retire(cid, batch)
 
         @self.app.route('/api/composition/evaluate-step', methods=['POST'])
         def api_composition_evaluate_step():

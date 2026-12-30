@@ -58,9 +58,16 @@ let calls = [], previewCalls = [];
 let hashes = [];
 let saveHandler;
 let previewHandler;
+let suggestHandler, savedFields;
+const suggestCalls = [];
 global.fetch = (url, options) => {
   if (url === '/api/documents/preview') { previewCalls.push(options.body.file.name); return previewHandler(options.body.file); }
+  if (url === '/api/documents/suggest-association') {
+    suggestCalls.push(options);
+    return suggestHandler(options.body.file);
+  }
   if (url !== '/api/documents') throw Error('unexpected ' + url);
+  savedFields = options.body;
   const file = options.body.file;
   calls.push(file.name); hashes.push(options.body.preview_sha256);
   return saveHandler(file);
@@ -214,7 +221,7 @@ const reset = async fileNames => {
   function reviewElement() {
     const events = {};
     return {value:'', textContent:'', checked:false, appendChild(){}, remove(){},
-      addEventListener(name, fn){events[name]=fn;}, fire(name){events[name]();}};
+      addEventListener(name, fn){events[name]=fn;}, fire(name){return events[name]();}};
   }
   elements['document-association-reviews'] = reviewElement();
   document.createElement = reviewElement;
@@ -240,9 +247,111 @@ const reset = async fileNames => {
   approved.review.clear.fire('click');
   await savePreviewedDocuments();
   assert(calls.length === priorSaves+1 && !names().length, 'explicit untagged save after approval invalidation failed');
-  delete document.createElement;
   elements['conversation-select'].value = 'A';
   chatPreserved();
+
+  // A local suggestion is a separate, optional preview, never durable consent.
+  const newReview = async (overrides = {}) => {
+    previewHandler = f => Promise.resolve({ok:true,json:async()=>({success:true,
+      preview:{...previewFor(f),preview_text:'Use satin on east wall',association_available:true,file_type:'.txt',...overrides}})});
+    await previewSelectedDocuments([file('scope.txt')]);
+    return _documentPreviewQueue[0];
+  };
+  const suggested = (f, overrides = {}) => ({ok:true, status:200, json:async()=>({
+    success:true, source_id:previewFor(f).source_id, preview_sha256:previewFor(f).sha256,
+    suggestion:{concept:'wall_finish',aliases:['coating','wall color'],evidence:'satin on east wall'}, ...overrides
+  })});
+  const associationKey = 'approved_document_association_v1';
+  const auth = {'X-Preview-Test':'synthetic'};
+  global.restrictedUploadHeaders = () => auth;
+  for (const override of [{file_type:'.pdf'},{chunk_count:2},{association_available:false},{association_available:'true'},{already_imported:true}]) {
+    assert(!(await newReview(override)).review?.suggest, 'ineligible file offered AI association');
+  }
+  let item = await newReview();
+  let r = item.review;
+  assert(r.suggest && r.suggest.textContent === 'Suggest with local AI' && !suggestCalls.length, 'explicit local suggestion missing');
+  suggestHandler = f => Promise.resolve(suggested(f));
+  await r.suggest.fire('click');
+  const request = suggestCalls[0];
+  assert(request.method==='POST' && request.headers===auth && request.body.file===item.file &&
+    JSON.stringify(request.body.preview_sha256)===JSON.stringify([item.preview.sha256]) &&
+    JSON.stringify(request.body.authorize_local_suggestion)==='["true"]' && !request.body[associationKey],
+    'suggestion request not bound to exact file, consent and preview');
+  assert(!r.useSuggestion.hidden && r.proposal.textContent.includes('wall color') &&
+    r.proposal.textContent.includes('satin on east wall') &&
+    !r.concept.value && !r.aliases.value && !item.approval && !r.approve.checked, 'suggestion was applied or approved automatically');
+  await savePreviewedDocuments();
+  assert(!savedFields[associationKey] && !savedFields.authorize_local_suggestion && !names().length, 'ignored proposal affected ordinary import');
+  item = await newReview();
+  r = item.review;
+  await r.suggest.fire('click');
+  r.useSuggestion.fire('click');
+  assert(r.concept.value==='wall_finish' && r.aliases.value==='coating, wall color' &&
+    !r.approve.checked && !item.approval && r.useSuggestion.hidden, 'use should only populate editable fields');
+  const beforeReview = calls.length;
+  await savePreviewedDocuments();
+  assert(calls.length===beforeReview && names().length===1, 'unapproved suggestion dispatched');
+  r.aliases.value = 'owner phrase'; r.aliases.fire('input');
+  r.approve.checked = true; r.approve.fire('change');
+  await savePreviewedDocuments();
+  const payload = JSON.parse(savedFields[associationKey][0]);
+  assert(payload.preview_sha256===item.preview.sha256 && payload.links.length===1 &&
+    !('evidence' in payload.links[0]) && payload.links[0].aliases.join()==='owner phrase' && payload.links[0].state==='selected_existing' &&
+    !savedFields.authorize_local_suggestion, 'save did not use only the reviewed edit');
+
+  r = (await newReview()).review;
+  await r.suggest.fire('click');
+  r.aliases.value = 'manual entry'; r.aliases.fire('input');
+  r.useSuggestion.fire('click');
+  const beforeEdit = suggestCalls.length;
+  await r.suggest.fire('click');
+  assert(!r.concept.value && r.aliases.value==='manual entry' && r.useSuggestion.hidden &&
+    suggestCalls.length===beforeEdit, 'suggestion overwrote or ignored existing edits');
+
+  for (const handler of [
+    f => suggested(f, {source_id:'wrong'}), f => suggested(f, {preview_sha256:'0'.repeat(64)}),
+    f => suggested(f, {suggestion:{concept:'bad',aliases:['one,two'],evidence:'satin'}}),
+    f => suggested(f, {suggestion:{concept:'bad',aliases:['one','two','three','four'],evidence:'satin'}}),
+    f => suggested(f, {suggestion:{concept:'bad',aliases:['one'],evidence:'absent quote'}}),
+    () => ({ok:false,status:503,json:async()=>({error:'private detail'})}),
+    () => Promise.reject(Error('private detail'))
+  ]) {
+    suggestHandler = handler;
+    r = (await newReview()).review;
+    await r.suggest.fire('click');
+    assert(r.useSuggestion.hidden && !r.suggest.disabled && !r.concept.value && !r.aliases.value &&
+      r.proposal.textContent && !r.proposal.textContent.includes('private detail'), 'invalid or failed suggestion not contained');
+    await savePreviewedDocuments();
+    assert(!names().length && !savedFields[associationKey], 'suggestion failure blocked ordinary save');
+  }
+  for (const action of ['edit','clear','switch','replace','save','failedSave']) {
+    item = await newReview();
+    r = item.review;
+    let finish;
+    suggestHandler = () => new Promise(resolve => { finish = resolve; });
+    const count = suggestCalls.length;
+    const pending = r.suggest.fire('click');
+    r.suggest.fire('click');
+    assert(suggestCalls.length===count+1, 'duplicate AI request');
+    if (action==='edit') { r.concept.value='mine'; r.concept.fire('input'); }
+    if (action==='clear') r.clear.fire('click');
+    if (action==='switch') for (const id of ['B','A']) {
+      elements['conversation-select'].value = id; listeners['conversation-select:change']();
+    }
+    if (action==='replace') await newReview();
+    if (action==='save' || action==='failedSave') {
+      saveHandler = f => response(f,{ok:action==='save'});
+      await savePreviewedDocuments();
+      saveHandler = f => response(f);
+    }
+    const priorText = r.proposal.textContent;
+    finish(suggested(item.file));
+    await pending;
+    r.useSuggestion.fire('click');
+    assert(r.useSuggestion.hidden && r.proposal.textContent===priorText &&
+      r.concept.value===(action==='edit'?'mine':'') && !r.aliases.value && !item.approval, 'late suggestion applied after '+action);
+  }
+  delete document.createElement;
 
   calls = []; previewCalls = [];
   // A structurally plausible completed receipt belonging to B cannot clear A.

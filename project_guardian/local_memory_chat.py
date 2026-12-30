@@ -42,10 +42,29 @@ class ChatBoundaryError(ValueError):
     pass
 
 
+# A local reviewer may select a hint. Only these host-written messages can
+# reach the operator. No reviewer explanation or draft is included.
+DRAFT_REVIEW_GUIDANCE = {
+    "missed_requirement": (
+        "The local reviewer flagged a missed requirement. "
+        "List the required details and exclusions, then try again."
+    ),
+    "unsupported_claim": (
+        "The local reviewer flagged an unsupported claim. "
+        "Supply the relevant facts or ask for placeholders."
+    ),
+    "uncertain": (
+        "The local reviewer could not verify the draft. "
+        "Split the request or seek a separate review with a stronger model if available."
+    ),
+}
+
+
 # Fixed, audited chat validation and refusal messages. An exception's type
 # alone does not make arbitrary dependency text safe to publish or record.
 # Keep the allowlist exact (no prefix matching of path/record-bearing details).
 _PUBLIC_CHAT_FAILURES = frozenset({
+    *DRAFT_REVIEW_GUIDANCE.values(),
     'A cited approval changed. Review the matching facts together.',
     'Both names refer to the same model. Select a different reviewer.',
     'Cannot inspect conversation storage layout',
@@ -1548,6 +1567,16 @@ class LocalOllama:
             or not info["model_info"].get("general.architecture")
         ):
             raise ChatBoundaryError("selected model is not verifiably local")
+        # Explicit host preference. Request unloading after each generation
+        # without cutting evidence, reducing context or selecting a peer.
+        resource_options = {}
+        if os.environ.get("ELYSIA_LOCAL_LOW_MEMORY") == "1":
+            resource_options["keep_alive"] = 0
+            thinking = info.get("thinking")
+            values = thinking.get("values") if type(thinking) is dict else None
+            if (json_mode and self.model == "qwen3:0.6b" and type(values) is list
+                    and any(v is False for v in values) and any(v is True for v in values)):
+                resource_options["think"] = False
         # A correction may have committed during the model inventory/show probes.
         with self.generation_guard():
             pass
@@ -1559,6 +1588,7 @@ class LocalOllama:
                 "stream": False,
                 "messages": list(messages),
                 **({"format": "json"} if json_mode else {}),
+                **resource_options,
                 "options": {"temperature": 0, "num_predict": self._output_limit, "num_ctx": 8192},
             },
         )

@@ -25,8 +25,8 @@ def rig(tmp_path, monkeypatch):
     client = panel.app.test_client()
     headers = _auth(panel)
     rig = SimpleNamespace(panel=panel, client=client, headers=headers, reopen=reopen, path=path,
-                          calls=[], replies=[], hook=None, tags=[{"name": A, "digest": "a"*64},
-                                                               {"name": B, "digest": "b"*64}])
+                          calls=[], instructions=[], replies=[], hook=None,
+                          tags=[{"name": A, "digest": "a"*64}, {"name": B, "digest": "b"*64}])
 
     def wire(model, method, route, payload=None):
         if (method, route) == ("GET", "/api/tags"):
@@ -38,6 +38,7 @@ def rig(tmp_path, monkeypatch):
         messages = payload["messages"]
         assert [m["role"] for m in messages] == ["system", "user"]
         assert len(chat.canonical(messages).encode()) <= chat.PROMPT_BYTE_CAP
+        rig.instructions.append(messages[0]["content"])
         rig.calls.append((model.model, json.loads(messages[1]["content"])))
         if rig.hook:
             rig.hook(len(rig.calls))
@@ -151,6 +152,86 @@ def test_draft_failure_never_returns_rejected_content(rig, verdict):
     assert "REJECTED_MARKER" not in str(rig.reopen()._conversation_store().get(res.json["conversation_id"]))
 
 
+@pytest.mark.parametrize("verdict,expected", [
+    ({"accept": False}, "The second model did not accept the draft. Review the request and constraints."),
+    ({"accept": False, "reason": "missed_requirement"},
+     "The local reviewer flagged a missed requirement. List the required details and exclusions, then try again."),
+    ({"accept": False, "reason": "unsupported_claim"},
+     "The local reviewer flagged an unsupported claim. Supply the relevant facts or ask for placeholders."),
+    ({"accept": False, "reason": "uncertain"},
+     "The local reviewer could not verify the draft. Split the request or seek a separate review with a stronger model if available."),
+])
+def test_draft_rejection_gives_only_fixed_guidance(rig, verdict, expected):
+    rig.save(ORIGINAL)
+    before = rig.path.read_bytes()
+    rig.replies = [{"checks": ["CHECK_MARKER"]}, {"draft": "REJECTED_MARKER"}, verdict]
+    res = rig.send("draft", "Write a fictional reminder.")
+    assert res.status_code == 400 and res.json["error"] == expected
+    assert res.json["reply"] is None and res.json["success"] is False
+    assert res.json["memory_written"] is False and res.json["tools_executed"] == []
+    assert res.json["authorization_inherited"] is False and res.json["provider"] == "local-ollama"
+    assert [model for model, _ in rig.calls] == [B, A, B]
+    for code in ("missed_requirement", "unsupported_claim", "uncertain"):
+        assert code in rig.instructions[-1]
+    assert rig.path.read_bytes() == before
+    saved = rig.reopen()._conversation_store().get(res.json["conversation_id"])
+    assert [m["role"] for m in saved["messages"]] == ["user"]
+    assert "MARKER" not in res.text and "MARKER" not in str(saved)
+
+
+@pytest.mark.parametrize("verdict", [
+    {"accept": True, "reason": "uncertain"},
+    {"accept": 0, "reason": "uncertain"},
+    {"accept": "false", "reason": "uncertain"},
+    {"accept": False, "reason": "REVIEW_MARKER"},
+    {"accept": False, "reason": "missed_requirement "},
+    {"accept": False, "reason": None},
+    {"accept": False, "reason": ["uncertain"]},
+    {"accept": False, "reason": {"text": "REVIEW_MARKER"}},
+    {"accept": False, "reason": "uncertain", "text": "REVIEW_MARKER"},
+    '{"accept":false,"reason":"REVIEW_MARKER","reason":"uncertain"}',
+    '{"accept":true,"accept":false,"reason":"uncertain"}',
+])
+def test_malformed_draft_reason_withholds_all_review_content(rig, verdict):
+    rig.replies = [{"checks": ["CHECK_MARKER"]}, {"draft": "REJECTED_MARKER"}, verdict]
+    res = rig.send("draft", "Write a fictional reminder.")
+    assert res.status_code == 400 and res.json["reply"] is None
+    assert res.json["error"] == "Local review returned an invalid response. No answer was accepted."
+    assert len(rig.calls) == 3 and res.json["tools_executed"] == []
+    saved = rig.reopen()._conversation_store().get(res.json["conversation_id"])
+    assert "MARKER" not in res.text and "MARKER" not in str(saved)
+    assert [m["role"] for m in saved["messages"]] == ["user"]
+
+
+def test_reason_never_changes_other_worker_schemas(rig):
+    rig.save(ORIGINAL)
+    coded_rejection = {"accept": False, "reason": "uncertain"}
+    for mode in ("facts", "draft"):
+        rig.replies = [coded_rejection]
+        res = rig.send(mode)
+        assert res.status_code == 400 and res.json["reply"] is None
+        assert res.json["error"] == "Local review returned an invalid response. No answer was accepted."
+    assert len(rig.calls) == 2
+    assert all("missed_requirement" not in text for text in rig.instructions)
+
+
+def test_tight_review_budget_preserves_full_legacy_request(rig, monkeypatch):
+    question = "Write a fictional reminder."
+    content = "The work begins on Monday. " * 24 + "Exclude freight."
+    replies = [{"checks": ["Exclude freight."]}, {"draft": content}, {"accept": True}]
+    rig.replies = list(replies)
+    full = rig.send("draft", question)
+    assert full.status_code == 200 and "missed_requirement" in rig.instructions[-1]
+    final_bytes = full.json["coordination"]["calls"][-1]["prompt_bytes"]
+    monkeypatch.setattr(chat, "PROMPT_BYTE_CAP", final_bytes - 1)
+    rig.replies = list(replies)
+    bounded = rig.send("draft", question)
+    assert bounded.status_code == 200 and bounded.json["reply"].endswith(content)
+    assert len(rig.calls) == 6 and rig.calls[:3] == rig.calls[3:]
+    assert "missed_requirement" not in rig.instructions[-1]
+    assert '{"accept":true} or {"accept":false}' in rig.instructions[-1]
+
+
 @pytest.mark.parametrize("stage", [1,2])
 def test_fact_correction_during_generation(rig, stage):
     source = rig.save(ORIGINAL)
@@ -249,7 +330,7 @@ vm.runInNewContext(require('node:fs').readFileSync(0, 'utf8'), {
  window, document:{getElementById:id=>elements[id]}, restrictedReady:()=>true,
  restrictedHeaders:()=>({}), addLog(){}, fetch(url, options){
    requests.push(JSON.parse(options.body));
-   return new Promise(resolve=>{respond=data=>resolve({status:200,json:async()=>data})});
+   return new Promise(resolve=>{respond=(data,status=200)=>resolve({status,json:async()=>data})});
  }
 });
 const tick = ()=>new Promise(setImmediate);
@@ -278,6 +359,14 @@ const tick = ()=>new Promise(setImmediate);
  await tick();
  assert.equal(result.textContent,'New conversation');
  assert.equal(window._chatPending,false);
+ mode.value='draft';
+ window.sendLocalModelChat();
+ const advice='The local reviewer flagged an unsupported claim. Supply the relevant facts or ask for placeholders.';
+ respond({success:false,reply:null,error:advice},400);
+ await tick();
+ assert.equal(result.textContent,advice);
+ assert.equal(mode.value,'');
+ assert.equal(requests.length,4);
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
     subprocess.run(["node", "-e", harness], input="\n".join(handlers), text=True,
@@ -382,3 +471,60 @@ def test_ordinary_chat_explicit_token_limit_is_withheld(rig, monkeypatch):
     assert len(rig.calls) == 1
     assert [m["role"] for m in rig.reopen()._conversation_store().get(
         response.json["conversation_id"])["messages"]] == ["user"]
+
+
+@pytest.mark.parametrize("setting,thinking,disable", [
+    ("1", {"values": [False, True]}, True),
+    ("1", {"values": [True]}, False),
+    ("1", {"values": [0, 1]}, False),
+    ("1", {"values": ["low", "high"]}, False),
+    ("1", None, False),
+    ("true", {"values": [False, True]}, False),
+    (None, {"values": [False, True]}, False),
+])
+def test_small_primary_with_explicit_peer_and_optional_unload(rig, monkeypatch, setting, thinking, disable):
+    small = "qwen3:0.6b"
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", small)
+    monkeypatch.setenv("ELYSIA_LOCAL_REVIEW_MODEL", A)
+    if setting is None:
+        monkeypatch.delenv("ELYSIA_LOCAL_LOW_MEMORY", raising=False)
+    else:
+        monkeypatch.setenv("ELYSIA_LOCAL_LOW_MEMORY", setting)
+    rig.tags[1]["name"] = small
+    sent = []
+    original = chat.LocalOllama._request
+
+    def wire(model, method, route, payload=None):
+        result = original(model, method, route, payload)
+        if route == "/api/show":
+            result["thinking"] = thinking
+        if route == "/api/chat":
+            sent.append(payload)
+        return result
+
+    monkeypatch.setattr(chat.LocalOllama, "_request", wire)
+    rig.replies = [{"answer": "Hello."}]
+    assert rig.send(None, "Hello.").status_code == 200
+    assert [p["model"] for p in sent] == [small]
+    rig.replies = [{"checks": ["Mention pickup."]}, {"draft": "Ready for pickup."}, {"accept": True}]
+    result = rig.send("draft", "Draft a note about pickup.")
+    assert result.status_code == 200 and result.json["reply"].endswith("Ready for pickup.")
+    assert [p["model"] for p in sent] == [small, A, small, A]
+    for payload in sent:
+        if setting == "1":
+            assert type(payload["keep_alive"]) is int and payload["keep_alive"] == 0
+        else:
+            assert "keep_alive" not in payload
+        if disable and payload["model"] == small:
+            assert payload["think"] is False
+        else:
+            assert "think" not in payload
+        assert payload["options"]["num_ctx"] == 8192 and payload["format"] == "json"
+
+
+def test_small_primary_never_chooses_its_own_peer(rig, monkeypatch):
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", "qwen3:0.6b")
+    monkeypatch.setenv("ELYSIA_LOCAL_LOW_MEMORY", "1")
+    rig.tags[1]["name"] = "qwen3:0.6b"
+    result = rig.send("draft", "Draft a note.")
+    assert result.status_code == 503 and result.json["reply"] is None and rig.calls == []

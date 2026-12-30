@@ -683,7 +683,7 @@ CONTROL_PANEL_TEMPLATE = """
                                     </label>
                                     <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; margin-top: 4px;">
                                         <input type="checkbox" id="authorize-step-compose-extract-records">
-                                        Authorize compose.extract_records for the selected bound step (this request only)
+                                        Authorize compose.extract_records for the selected bound step (this request only). If a required heading is missing, the configured local model may review unmatched headings and field labels.
                                     </label>
                                     <label style="display: flex; align-items: center; gap: 8px; font-size: 12px; margin-top: 4px;">
                                         <input type="checkbox" id="authorize-step-record">
@@ -4264,7 +4264,9 @@ CONTROL_PANEL_TEMPLATE = """
                             if (reload) return reload.then(function() {
                                 if (id !== window._currentTaskConversation() ||
                                     refreshGeneration !== window._taskStateLoadGeneration || !saveStatus) return;
-                                if (data.checkpoint_saved === false || data.index_saved === false) {
+                                if (data.capability === 'compose.extract_records') {
+                                    saveStatus.textContent = 'Attempt saved. Step still pending. ' + data.error;
+                                } else if (data.checkpoint_saved === false || data.index_saved === false) {
                                     saveStatus.textContent = 'Draft failed. The attempt was saved, but ' +
                                         (data.checkpoint_saved === false ? 'the checkpoint' : 'the conversation list') +
                                         ' could not be refreshed. Review the saved task before retrying.';
@@ -9230,8 +9232,8 @@ class UIControlPanel:
             if denial is not None:
                 return denial
             from project_guardian.conversation_continuity import (
-                CalculatorFeedbackUnavailableError, ContinuityError, StaleTaskEditError,
-                SynthesisAttemptError,
+                CalculatorFeedbackUnavailableError, ContinuityError, RecordExtractionIncomplete,
+                StaleTaskEditError, SynthesisAttemptError,
             )
 
             data = request.get_json(silent=True) or {}
@@ -9349,6 +9351,14 @@ class UIControlPanel:
                     "compose_extract_records_authorized_this_request": authorize_compose_extract_records,
                     "record_completion_authorized_this_request": authorize_record,
                 })
+            except RecordExtractionIncomplete as exc:
+                return jsonify({
+                    "success": False, "verified": False, "advanced": False,
+                    "capability": "compose.extract_records", "execution_id": exc.execution_id,
+                    "executed": True, "model_attempted": exc.model_attempted,
+                    "saved": True, "failure_recorded": True, "checkpoint_saved": False,
+                    "index_saved": True, "error": str(exc), "authorization_inherited": False,
+                }), 400
             except SynthesisAttemptError as exc:
                 # Saving an attempt is distinct from completing its step.
                 return jsonify({

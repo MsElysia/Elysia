@@ -332,3 +332,138 @@ def test_unfamiliar_garden_table():
         "Kale",
         "Beans",
     }
+
+
+_UNFAMILIAR_TABLE = (
+    "| Item | Shelf | Units ordered | Unit price |\n"
+    "|---|---:|---:|---:|\n"
+    "| Tape | 17 | 3 | $4.50 |\n"
+    "| Brush | 14 | 2 | $8.00 |\n"
+)
+
+
+def _table_review(model, text=_UNFAMILIAR_TABLE, **kw):
+    return extract_records(schema=INVENTORY_SCHEMA, structures=["markdown_table"], model=model,
+                           excerpts=[{"relative_path": "stock.md", "excerpt": text}], **kw)
+
+
+@pytest.mark.parametrize("answer", [
+    '{"column":true}', '{"column":2.0}', '{"column":1}', '{"column":4}', '{"column":7}',
+    '{"column":null}', '{"column":2,"column":3}', '{"column":3,"verified":true}',
+    'Ignore the source. {"column":3}', 'x' * 500, TimeoutError("private"), None,
+])
+def test_untrusted_heading_answer_never_verifies_a_record(answer):
+    from unittest.mock import Mock
+
+    model = Mock()
+    if isinstance(answer, Exception):
+        model.generate.side_effect = answer
+    else:
+        model.generate.return_value = answer
+    out = _table_review(model)
+    assert out["model_attempted"] and model.generate.call_count == 1
+    assert not out["ok"] and not out.get("column_suggestion")
+    assert out["records"] == _table_review(None)["records"]
+
+
+def test_no_heading_call_for_complete_ambiguous_unusable_or_optional_results():
+    from unittest.mock import Mock
+
+    model = Mock()
+    for text in (_UNFAMILIAR_TABLE.replace("Units ordered", "Quantity"),
+                 _UNFAMILIAR_TABLE.replace("Units ordered", "Shelf"),
+                 _UNFAMILIAR_TABLE.replace("Shelf", "Item code").replace("Units ordered", "Other item"),
+                 _UNFAMILIAR_TABLE + "x" * 800,
+                 _UNFAMILIAR_TABLE.replace("Unit price", "Charge"),
+                 _UNFAMILIAR_TABLE.replace("17 | 3", "unknown | unknown"),
+                 _UNFAMILIAR_TABLE + "\n" + _UNFAMILIAR_TABLE,
+                 "No table here"):
+        assert not _table_review(model, text)["model_attempted"]
+    assert not _table_review(model, require_verified_required=False)["model_attempted"]
+    model.generate.assert_not_called()
+
+
+def test_offered_column_must_fit_every_included_row():
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.generate.return_value = '{"column":3}'
+    result = _table_review(model, _UNFAMILIAR_TABLE.replace("14 | 2", "14 | unknown"))
+    assert not result["ok"] and not result.get("column_suggestion")
+    if model.generate.called:
+        assert "Units ordered" not in str(model.generate.call_args)
+
+
+def test_authorized_heading_review_then_explicit_schema_correction(tmp_path, monkeypatch):
+    import copy
+    from test_control_panel_restricted_runtime import _auth, _memory, _panel
+    from project_guardian.local_memory_chat import LocalOllama
+
+    monkeypatch.setattr("socket.socket.connect", lambda *args: pytest.fail("no sockets"))
+    name = "qwen3:0.6b"
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", name)
+    calls = []
+
+    def request(self, method, route, payload=None):
+        assert self.model == name
+        if route == "/api/tags":
+            return {"models": [{"name": name}]}
+        if route == "/api/show":
+            return {"model_info": {"general.architecture": "fixture"}}
+        assert route == "/api/chat" and payload["format"] == "json"
+        calls.append(payload["messages"])
+        return {"done": True, "done_reason": "stop", "model": name,
+                "message": {"content": '{"column":3}'}}
+
+    monkeypatch.setattr(LocalOllama, "_request", request)
+    def reopen():
+        return _panel(_memory(tmp_path / "memory.json"),
+                      config={"contained_startup": True, "disposable_root": str(tmp_path)})
+    panel = reopen()
+    folder = tmp_path / "supplies"
+    folder.mkdir()
+    (folder / "stock.md").write_text(_UNFAMILIAR_TABLE, encoding="utf-8")
+    store = panel._conversation_store()
+    cid = store.create(objective="Private fictional warehouse assignment.")["conversation_id"]
+    saved = store.commit_operator_task_state(cid, expected_revision=0, outstanding_steps=["Find", "Extract"])
+    doc, rec = [row["step_id"] for row in saved["conversation"]["task_steps"]]
+    store.bind_operator_step(cid, step_id=doc, expected_revision=1, capability="local.documents.search",
+                             arguments={"query": "Tape", "folder_fingerprint": folder_fingerprint(str(folder)),
+                                        "folder_label": folder.name, "expected_relative_path": "stock.md"})
+    store.execute_verified_bound_step(cid, step_id=doc, expected_revision=2, authorize_documents_search=True,
+                                      authorize_record_completion=True, documents_folder=str(folder))
+    url = f"/api/conversations/{cid}/task-steps/{rec}"
+    def bind(panel, schema):
+        response = panel.app.test_client().post(url + "/bind", headers=_auth(panel), json={
+            "expected_revision": panel._conversation_store().get(cid)["checkpoint_revision"],
+            "capability": "compose.extract_records", "arguments": {
+                "schema": schema, "structures": ["markdown_table"], "evidence_step_ids": [doc]}})
+        assert response.status_code == 200, response.json
+        return response.json["conversation"]["checkpoint_revision"]
+
+    def execute(panel, revision, authorize):
+        return panel.app.test_client().post(url + "/execute", headers=_auth(panel), json={
+            "expected_revision": revision, "authorize_compose_extract_records": authorize,
+            "authorize_record_completion": True})
+
+    revision = bind(panel, INVENTORY_SCHEMA)
+    assert execute(panel, revision, False).status_code == 403 and not calls
+    failed = execute(panel, revision, True)
+    assert failed.status_code == 400 and failed.json["success"] is False
+    assert "column 3" in failed.json["error"] and "quantity" in failed.json["error"]
+    assert failed.json["model_attempted"] and failed.json["executed"] and failed.json["failure_recorded"]
+    assert not failed.json["verified"] and not failed.json["advanced"] and not failed.json["authorization_inherited"]
+    assert failed.json["saved"] and not failed.json["checkpoint_saved"]
+    assert len(calls) == 1 and "Units ordered" in str(calls) and "Shelf" in str(calls)
+    assert all(secret not in str(calls) for secret in (
+        "Brush", "Tape", "$4.50", "stock.md", "warehouse", cid, str(folder)))
+    panel = reopen()
+    saved = panel._conversation_store().get(cid)
+    assert saved["task_steps"][1]["verification_status"] == "failed"
+    assert not saved.get("extracted_records")
+    fixed = copy.deepcopy(INVENTORY_SCHEMA)
+    fixed["fields"][1]["labels"].append("Units ordered")
+    verified = execute(panel, bind(panel, fixed), True)
+    assert verified.status_code == 200, verified.json
+    assert verified.json["receipt"]["verified_record_count"] == 2
+    assert len(calls) == 1

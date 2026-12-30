@@ -566,7 +566,7 @@ CONTROL_PANEL_TEMPLATE = """
                 <pre id="document-preview" style="white-space: pre-wrap; max-height: 280px; overflow: auto; background: var(--bg-dark); padding: 10px; border-radius: 8px;"></pre>
                 <div id="document-association-reviews"></div>
                 <label for="document-query">Search saved memory</label>
-                <input id="document-query" maxlength="800" placeholder="Search imported document chunks">
+                <input id="document-query" maxlength="800" oninput="invalidateImportedDocumentSearch()" placeholder="Search imported document chunks">
                 <button onclick="searchImportedDocuments()">Search</button>
                 <pre id="document-search-results" style="white-space: pre-wrap; overflow-wrap: anywhere;"></pre>
                 <h3 style="margin-top: 12px;">Saved sources</h3>
@@ -2778,6 +2778,11 @@ CONTROL_PANEL_TEMPLATE = """
         window.importSelectedDocuments = function(files) {
             // Drag/drop and legacy callers: extract & preview first (operator still confirms Save).
             return window.previewSelectedDocuments(files);
+        };
+        window.invalidateImportedDocumentSearch = function() {
+            window._importedLibrarySearchGeneration = (window._importedLibrarySearchGeneration || 0) + 1;
+            const result = document.getElementById('document-search-results');
+            if (result) result.textContent = 'Query changed. Select Search to search saved documents again.';
         };
         window.searchImportedDocuments = function() {
             const result = document.getElementById('document-search-results');

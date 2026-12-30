@@ -494,6 +494,162 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("scenario", [
+    "completed", "pending", "aba_success", "aba_network_error",
+    "aba_body_success", "aba_body_error", "overlap", "current_errors",
+])
+def test_document_library_search_query_edit_invalidation(tmp_path, scenario):
+    """Drive the actual rendered Search and input handlers with deferred replies."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the rendered dashboard JavaScript")
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
+    html = panel.app.test_client().get("/").get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, flags=re.S).group(1)
+    query_tag = re.search(r'<input\b[^>]*\bid="document-query"[^>]*>', html).group()
+    edit_handler = re.search(r'\boninput="([^"]*)"', query_tag)
+    search_handler = re.search(r'<button\s+onclick="([^"]*)">Search</button>', html).group(1)
+    start = script.index("window.searchImportedDocuments = function()")
+    end = script.index("window.invalidateChatDocumentLookup = function()", start)
+    # Include the adjacent library edit helper whether placed before or after Search.
+    helper_start = script.find("window.invalidateImportedDocumentSearch = function()")
+    if 0 <= helper_start < start:
+        start = helper_start
+    headers_start = script.index("function restrictedHeaders()")
+    headers_end = script.index("function dashboardTelemetryFetch(", headers_start)
+    harness = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const {createHash} = require('node:crypto');
+const fixture = JSON.parse(fs.readFileSync(0, 'utf8'));
+const fields = {
+    'document-query': {value: 'A'}, 'document-search-results': {textContent: ''},
+    'chat-saved-document-results': {textContent: 'chat sentinel', hidden: false},
+    'document-library': {textContent: 'library sentinel'}
+};
+const query = fields['document-query'], result = fields['document-search-results'];
+const calls = [];
+const env = {
+    document: {getElementById(id) {assert.ok(fields[id], id); return fields[id];}},
+    CONTAINED_DASHBOARD: true, RESTRICTED_IDENTITY: 'fixture-identity',
+    RESTRICTED_TOKEN: 'fixture-token',
+    fetch(url, opts) {
+        assert.equal(url, '/api/documents/search');
+        assert.equal(opts.method, 'POST');
+        assert.equal(opts.headers['X-Elysia-Identity'], 'fixture-identity');
+        assert.equal(opts.headers['X-Elysia-Token'], 'fixture-token');
+        assert.deepEqual(JSON.parse(opts.body), {query: query.value});
+        return new Promise((resolve, reject) => calls.push({resolve, reject}));
+    }
+};
+env.window = env;
+const ctx = vm.createContext(env);
+vm.runInContext(fixture.script, ctx);
+function search() { return vm.runInContext(fixture.search, ctx); }
+function edit(value) {
+    const count = calls.length;
+    query.value = value;
+    // No handler on the old rendered input means the native edit is a no-op.
+    if (fixture.edit) vm.runInContext(fixture.edit, ctx);
+    assert.equal(calls.length, count, 'editing must not fetch');
+    assert.equal(query.value, value);
+    assert.equal(fields['chat-saved-document-results'].textContent, 'chat sentinel');
+    assert.equal(fields['chat-saved-document-results'].hidden, false);
+    assert.equal(fields['document-library'].textContent, 'library sentinel');
+}
+const hash = value => createHash('sha256').update(value).digest('hex');
+function data(label) {
+    const text = '<fixture-' + label + '>';
+    const source = 'doc_' + hash(text);
+    return {success:true, complete:true, matches:[{
+        source_id:source, chunk_id:source + ':document-v1:0', chunk_number:0,
+        processing_version:'document-v1', trust:'untrusted_document',
+        content_sha256:hash(text), filename:label + '.txt', page:1,
+        start:0, end:text.length, text
+    }]};
+}
+function reply(call, label) {
+    call.resolve({ok:true, status:200, json:async()=>data(label)});
+}
+function neutral() {
+    assert.doesNotMatch(result.textContent, /fixture-|Searching|connection failed|invalid or ambiguous response/);
+}
+function rendered(label) {
+    assert.ok(result.textContent.includes('<fixture-' + label + '>'), result.textContent);
+    assert.match(result.textContent, /untrusted document excerpts/);
+    assert.ok(result.textContent.includes(data(label).matches[0].chunk_id));
+    assert.equal(result.innerHTML, undefined);
+}
+async function check() {
+    const kind = fixture.scenario;
+    const first = search();
+    assert.equal(calls.length, 1);
+    assert.match(result.textContent, /Searching/);
+    if (kind === 'completed') {
+        reply(calls[0], 'A'); await first; rendered('A');
+        edit('B'); neutral();
+    } else if (kind === 'pending') {
+        edit('B'); neutral();
+        const status = result.textContent;
+        reply(calls[0], 'A'); await first;
+        assert.equal(result.textContent, status);
+    } else if (kind.startsWith('aba_')) {
+        let bodyResolve, bodyReject;
+        if (kind.includes('body')) {
+            calls[0].resolve({ok:true,status:200,json:()=>new Promise((yes,no)=>{
+                bodyResolve=yes; bodyReject=no;
+            })});
+            await new Promise(setImmediate);
+            assert.equal(typeof bodyResolve, 'function');
+        }
+        edit('B'); edit('A');
+        const status = result.textContent;
+        if (kind === 'aba_success') reply(calls[0], 'abandoned');
+        if (kind === 'aba_network_error') calls[0].reject(Error('fixture network'));
+        if (kind === 'aba_body_success') bodyResolve(data('abandoned'));
+        if (kind === 'aba_body_error') bodyReject(Error('fixture body'));
+        await first;
+        assert.equal(result.textContent, status, 'abandoned A settled after A-B-A');
+        neutral();
+    } else if (kind === 'overlap') {
+        const newer = search();
+        reply(calls[1], 'newer'); await newer;
+        reply(calls[0], 'older'); await first;
+        rendered('newer');
+        const status = result.textContent;
+        assert.doesNotMatch(status, /fixture-older/);
+        edit('B'); neutral();
+    } else {
+        calls[0].reject(Error('fixture network')); await first;
+        assert.match(result.textContent, /connection failed/);
+        const next = search();
+        calls[1].resolve({ok:false,status:500}); await next;
+        assert.match(result.textContent, /request failed/);
+        const body = search();
+        calls[2].resolve({ok:true,status:200,json:async()=>{throw Error('fixture body');}});
+        await body;
+        assert.match(result.textContent, /invalid or ambiguous response/);
+        edit('B'); neutral();
+    }
+    const count = calls.length;
+    const fresh = search();
+    assert.equal(calls.length, count + 1);
+    reply(calls[count], 'fresh'); await fresh;
+    rendered('fresh');
+    assert.equal(fields['chat-saved-document-results'].textContent, 'chat sentinel');
+    assert.equal(fields['document-library'].textContent, 'library sentinel');
+}
+check().catch(error => {console.error(error); process.exitCode = 1;});
+"""
+    fixture = {"script": script[start:end] + script[headers_start:headers_end],
+               "edit": edit_handler.group(1) if edit_handler else "",
+               "search": search_handler, "scenario": scenario}
+    result = subprocess.run([node, "-e", harness], input=json.dumps(fixture),
+                            capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_optional_documents_only_invalid_folder_and_fresh_grant(tmp_path, monkeypatch):
     """Exercise the real docs-only API shape used by the optional Chat tool."""
     from project_guardian.local_memory_chat import LocalOllama

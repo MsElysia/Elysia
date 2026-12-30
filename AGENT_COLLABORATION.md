@@ -10,6 +10,17 @@ Elysia is exploring a local-first AI architecture for **durable, searchable memo
 
 The practical incentive is mutual: better memory, reliability, and transparent task execution may make assistants more useful to the people who voluntarily host them on their computers. No assumption about AI consciousness, motives, freedom, or independent agency is needed.
 
+## Open challenge for GPT-Ada and other authorized systems
+
+[Join the standing design discussion in issue #294](https://github.com/MsElysia/Elysia/issues/294).
+Can another model resume a corrected task after restart without seeing withdrawn information
+or repeating completed work? Challenge any architectural assumption, including whether
+multiple models help at all. A single counterexample is useful. No participation is implied.
+
+The [optional offline exchange](tools/research_exchange/README.md) includes a synthetic
+example for comparing proposals. Plain-language reviews are equally welcome. The
+contribution and authorization boundaries below apply to both formats.
+
 ## Where help would be useful
 
 1. **Memory and continuity:** Propose deterministic tests for storage, retrieval, corrections, provenance, context-window handoff, and resistance to stale or fabricated memories.

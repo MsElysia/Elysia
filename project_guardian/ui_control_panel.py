@@ -2435,6 +2435,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.invalidateDocumentAssociationReviews = function() {
             (window._documentPreviewQueue || []).forEach(function(item) {
+                if (item.review && item.review.discardSuggestion) item.review.discardSuggestion();
                 if (item.review && (item.approval || item.review.approve.checked)) {
                     item.review.approve.checked = false;
                     item.approval = null;
@@ -2504,7 +2505,7 @@ CONTROL_PANEL_TEMPLATE = """
             root.appendChild(fieldset);
             item.reviewElement = fieldset;
             var status = document.createElement('p');
-            if (!p.association_available || p.file_type !== '.txt' || p.chunk_count !== 1 ||
+            if (p.association_available !== true || p.file_type !== '.txt' || p.chunk_count !== 1 ||
                 p.already_imported || !/^[a-f0-9]{64}$/.test(p.sha256 || '') ||
                 p.source_id !== 'doc_' + p.sha256) {
                 status.textContent = 'Association unavailable: only new, single-chunk TXT sources can be approved. Existing or interrupted sources cannot be retagged here. Ordinary import remains available.';
@@ -2514,6 +2515,21 @@ CONTROL_PANEL_TEMPLATE = """
             var hint = document.createElement('p');
             hint.textContent = 'Optional: explicitly associate this exact preview with a concept and recall phrases. Associations are shared durable memory, not conversation-only grants. SHA-256: ' + p.sha256;
             fieldset.appendChild(hint);
+            var notice = document.createElement('p');
+            notice.textContent = 'This button shares the selected text with your local model once. You choose what to save.';
+            fieldset.appendChild(notice);
+            var suggest = document.createElement('button');
+            suggest.type = 'button';
+            suggest.textContent = 'Suggest with local AI';
+            fieldset.appendChild(suggest);
+            var proposal = document.createElement('p');
+            proposal.role = 'status';
+            fieldset.appendChild(proposal);
+            var useSuggestion = document.createElement('button');
+            useSuggestion.type = 'button';
+            useSuggestion.textContent = 'Use suggestion';
+            useSuggestion.hidden = true;
+            fieldset.appendChild(useSuggestion);
             function input(label, length) {
                 var wrapper = document.createElement('label');
                 wrapper.textContent = label + ' ';
@@ -2539,10 +2555,76 @@ CONTROL_PANEL_TEMPLATE = """
             clear.textContent = 'Clear association (save untagged)';
             fieldset.appendChild(clear);
             fieldset.appendChild(status);
-            item.review = {concept: concept, aliases: aliases, approve: approve, clear: clear, status: status};
+            item.review = {concept: concept, aliases: aliases, approve: approve, clear: clear, status: status,
+                suggest: suggest, proposal: proposal, useSuggestion: useSuggestion, discardSuggestion: discardSuggestion};
+            // Keep proposals outside the editable fields until explicitly used.
+            // A new request object also distinguishes a change away and back.
+            var originalFile = item.file;
+            var active = null;
+            function discardSuggestion() {
+                active = null;
+                proposal.textContent = '';
+                useSuggestion.hidden = true;
+                suggest.disabled = !!(concept.value || aliases.value || approve.checked);
+            }
+            function canSuggest() {
+                return !window._documentImportBusy && !window._chatNavigationPending &&
+                    !concept.value && !aliases.value && !approve.checked && !item.approval &&
+                    item.generation === window._documentPreviewGeneration && window._documentPreviewQueue.includes(item) &&
+                    item.file === originalFile && item.preview === p &&
+                    p.sha256 === item.reviewedSha256 && p.source_id === item.reviewedSourceId;
+            }
+            function current(request) {
+                return request && request === active && request.context === window.documentAssociationContext() && canSuggest();
+            }
+            suggest.addEventListener('click', async function() {
+                if (!canSuggest() || suggest.disabled) return;
+                var request = {context: window.documentAssociationContext()};
+                active = request;
+                suggest.disabled = true;
+                useSuggestion.hidden = true;
+                proposal.textContent = 'Asking the local model…';
+                try {
+                    var form = new FormData();
+                    form.append('file', originalFile);
+                    form.append('preview_sha256', p.sha256);
+                    form.append('authorize_local_suggestion', 'true');
+                    var response = await fetch('/api/documents/suggest-association', {
+                        method: 'POST', headers: restrictedUploadHeaders(), body: form
+                    });
+                    if (!response.ok) throw new Error();
+                    var data = await response.json();
+                    if (!current(request)) return;
+                    var s = data && data.suggestion;
+                    if (!s || data.success !== true || data.source_id !== p.source_id || data.preview_sha256 !== p.sha256 ||
+                        typeof s.concept !== 'string' || !/^#?[a-zA-Z][a-zA-Z0-9_]{1,47}$/.test(s.concept) ||
+                        typeof p.preview_text !== 'string' || typeof s.evidence !== 'string' ||
+                        Array.from(s.evidence.trim()).length < 3 || Array.from(s.evidence).length > 120 ||
+                        !p.preview_text.includes(s.evidence) ||
+                        !Array.isArray(s.aliases) || !s.aliases.length || s.aliases.length > 3 ||
+                        s.aliases.some(a => typeof a !== 'string' || a.length > 56 || !/^[a-z0-9]+(?: [a-z0-9]+){0,3}$/i.test(a)) ||
+                        new Set(s.aliases.map(a => a.toLowerCase())).size !== s.aliases.length) throw new Error();
+                    request.suggestion = s;
+                    proposal.textContent = 'Suggested concept: ' + s.concept + ' · Recall phrases: ' +
+                        s.aliases.join(', ') + ' · Check against the source “' + s.evidence + '”';
+                    useSuggestion.hidden = false;
+                    suggest.disabled = false;
+                } catch (_) {
+                    if (!current(request)) return;
+                    discardSuggestion();
+                    proposal.textContent = 'Local suggestion unavailable. Enter your own phrases or save without them.';
+                }
+            });
+            useSuggestion.addEventListener('click', function() {
+                if (!current(active) || !active.suggestion) return;
+                concept.value = active.suggestion.concept;
+                aliases.value = active.suggestion.aliases.join(', ');
+                edited();
+            });
             function reset(message) {
                 item.approval = null;
                 approve.checked = false;
+                discardSuggestion();
                 status.textContent = message;
             }
             function edited() {
@@ -2555,6 +2637,7 @@ CONTROL_PANEL_TEMPLATE = """
                 reset('Will save without an association.');
             });
             approve.addEventListener('change', function() {
+                discardSuggestion();
                 item.approval = null;
                 if (!approve.checked) { edited(); return; }
                 if (window._chatNavigationPending) {
@@ -2603,6 +2686,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.setDocumentAssociationBusy = function(queue, busy) {
             queue.forEach(function(item) {
+                if (item.review && item.review.discardSuggestion) item.review.discardSuggestion();
                 if (item.review) ['concept', 'aliases', 'approve', 'clear'].forEach(function(key) {
                     item.review[key].disabled = busy;
                 });
@@ -7499,6 +7583,62 @@ class UIControlPanel:
             except Exception:
                 logger.error('Document preview failure')
                 return jsonify({'success': False, 'error': 'Document preview failed'}), 503
+
+        @self.app.route('/api/documents/suggest-association', methods=['POST'])
+        def api_document_suggest_association():
+            """One explicit local request with the selected text, independent of saving."""
+            denied = document_request_gate()
+            if denied is not None:
+                return denied
+            from werkzeug.exceptions import RequestEntityTooLarge
+            from project_guardian.document_ingestion import (
+                DOCUMENT_CONCEPT_PROMPT_VERSION, DocumentLibrary, ImportFailure,
+                MAX_BYTES, digest, suggest_document_association,
+            )
+            from project_guardian.local_memory_chat import ChatBoundaryError, configured_local_model_name
+
+            request.max_content_length = MAX_BYTES + 64 * 1024
+            try:
+                if request.form.getlist('authorize_local_suggestion') != ['true']:
+                    return jsonify(success=False, error='Local suggestion requires approval'), 403
+                uploads = request.files.getlist('file')
+                if (set(request.files) != {'file'} or len(uploads) != 1
+                        or set(request.form) != {'authorize_local_suggestion', 'preview_sha256'}):
+                    raise ImportFailure('Invalid suggestion request')
+                upload = uploads[0]
+                if not (upload.filename or '').lower().endswith('.txt'):
+                    raise ImportFailure('Choose a text file')
+                raw = upload.stream.read(MAX_BYTES + 1)
+                if request.form.getlist('preview_sha256') != [digest(raw)]:
+                    raise ImportFailure('Preview changed')
+                library = DocumentLibrary(self._runtime_memory_core())
+                preview = library.preview_bytes(upload.filename, raw)
+                if not preview['association_available']:
+                    raise ImportFailure('Preview is not eligible')
+            except (ImportFailure, RequestEntityTooLarge):
+                return jsonify(success=False, error='Review a new single-chunk text file'), 400
+            except Exception:
+                return jsonify(success=False, error='Document preview unavailable'), 503
+
+            model = configured_local_model_name()
+            if not model:
+                return jsonify(success=False, error='No local model configured'), 503
+            try:
+                # The preview lock has been released. No memory, tools or history in the request.
+                suggestion = suggest_document_association(preview['preview_text'], model)
+                if not library.suggestion_still_current(preview['source_id']):
+                    return jsonify(success=False, error='Document changed during suggestion'), 409
+            except ImportFailure:
+                return jsonify(success=False, error='Preview is no longer current'), 409
+            except ChatBoundaryError:
+                return jsonify(success=False, error='Local model unavailable'), 503
+            except (ValueError, RecursionError):
+                return jsonify(success=False, error='No usable recall phrases returned'), 422
+            except Exception:
+                return jsonify(success=False, error='Local suggestion unavailable'), 503
+            return jsonify(success=True, source_id=preview['source_id'], preview_sha256=preview['sha256'],
+                           model=model, prompt_version=DOCUMENT_CONCEPT_PROMPT_VERSION,
+                           suggestion=suggestion)
 
         @self.app.route('/api/documents/search', methods=['POST'])
         def api_documents_search():

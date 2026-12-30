@@ -962,6 +962,210 @@ check().catch(error=>{console.error(error);process.exitCode=1;});
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("scenario", [
+    "switch_slow", "switch_error", "switch_mismatch", "switch_malformed",
+    "switch_bad_revision", "switch_bad_step", "switch_bad_next", "switch_bad_title",
+    "late_a_success", "late_a_error", "same_resume", "failed_resume",
+    "same_refresh", "start_new", "direct_switch", "selection_only",
+])
+def test_task_state_navigation_presentation(tmp_path, scenario):
+    """Use authenticated disposable conversations and actual rendered task/navigation handlers."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the rendered dashboard JavaScript")
+    panel = _panel(_memory(tmp_path / "memory.json"),
+                   config={"contained_startup": True, "disposable_root": str(tmp_path)})
+    client = panel.app.test_client()
+    headers = _auth(panel)
+    fixtures = []
+    for label in ("A", "B"):
+        created = client.post("/api/conversations", headers=headers,
+                              json={"title": "Task " + label, "objective": "Objective " + label})
+        assert created.status_code == 201, created.get_json()
+        cid = created.get_json()["conversation_id"]
+        step = "Fixture work " + label
+        saved = client.post(f"/api/conversations/{cid}/task-state", headers=headers,
+                            json={"expected_revision": 0, "outstanding_steps": [step],
+                                  "next_safe_action": step})
+        assert saved.status_code == 200 and saved.get_json()["success"], saved.get_json()
+        response = client.get(f"/api/conversations/{cid}", headers=headers)
+        assert response.status_code == 200 and response.get_json()["success"]
+        fixtures.append(response.get_json())
+    html = client.get("/").get_data(as_text=True)
+    assert re.search(r'<div id="task-state-panel" style="display: none;', html)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    handlers = {}
+    for name in ("resumeSelectedConversation", "startNewConversation", "saveTaskState"):
+        match = re.search(r'<button\b[^>]*\bonclick="(' + name + r'\(\))"', html)
+        assert match, name
+        handlers[name] = match.group(1)
+
+    def section(start, end):
+        a = script.index(start)
+        return script[a:script.index(end, a)]
+
+    rendered = "\n".join([
+        section("window._escapeHtml =", "window.refreshTaskQueue ="),
+        section("window.invalidateDocumentAssociationReviews =", "window.addDocumentAssociationReview ="),
+        section("window.loadChatHistory =", "window._taskStateSnapshot ="),
+        section("window._taskStateSnapshot =", "window.evaluateSelectedPlanStep ="),
+        section("function restrictedHeaders()", "function dashboardTelemetryFetch("),
+        section("function containedWorkflowFetch(", "function setRestrictedStatus("),
+    ])
+    harness = r"""
+const assert=require('node:assert/strict'), vm=require('node:vm'), fs=require('node:fs');
+const f=JSON.parse(fs.readFileSync(0,'utf8'));
+const [a,b]=f.records, A=a.conversation.conversation_id,B=b.conversation.conversation_id;
+const tick=()=>new Promise(setImmediate);
+const fields=new Map(), calls=[], clipboard=[];
+function field(id) {
+    if(!fields.has(id)) fields.set(id,{style:{},value:'',textContent:'',innerHTML:'',appendChild(){},addEventListener(){}});
+    return fields.get(id);
+}
+const view=field('task-state-panel'), status=field('task-state-load-status'), saveStatus=field('task-state-save-status');
+const select=field('conversation-select'); select.value=A;
+view.style.display='none';
+const env={document:{getElementById:field,createElement:()=>({})},_activeConversationId:A,
+    CONTAINED_DASHBOARD:true,RESTRICTED_IDENTITY:'fixture-identity',RESTRICTED_TOKEN:'fixture-token',
+    navigator:{clipboard:{writeText:async text=>{clipboard.push(text);}}},
+    fetch(url,opts={}) {
+        assert.equal(opts.headers['X-Elysia-Identity'],'fixture-identity');
+        assert.equal(opts.headers['X-Elysia-Token'],'fixture-token');
+        return new Promise((resolve,reject)=>calls.push({url,opts,resolve,reject}));
+    }
+};
+env.window=env;
+const ctx=vm.createContext(env);
+vm.runInContext(f.script,ctx);
+function click(name){vm.runInContext(f.handlers[name],ctx);}
+function take(id,method='GET') {
+    const c=calls.shift();assert.equal(c?.url,id);assert.equal(c.opts.method||'GET',method);return c;
+}
+function reply(call,data){call.resolve({ok:true,status:200,json:async()=>data});}
+function load(id){env.loadTaskStatePanel(id);return take('/api/conversations/'+id);}
+const draft={schema:'elysia.compose-synthesis.v1', execution_id:'exec_'+'a'.repeat(16),
+    draft_sha256:'b'.repeat(64), approved:false,text:'A fixture draft'};
+const initial={...a,conversation:{...a.conversation,estimate_draft:draft}};
+function shown(record) {
+    const conv=record.conversation, snap=env._taskStateSnapshot;
+    assert.equal(view.style.display,'block');
+    assert.equal(snap.conversationId,conv.conversation_id);
+    assert.equal(snap.generation,env._taskStateLoadGeneration);
+    assert.equal(snap.revision,conv.checkpoint_revision);
+    assert.equal(field('task-state-title').textContent,conv.title);
+    assert.equal(field('task-state-outstanding').value,conv.outstanding_steps.join('\n'));
+    assert.ok(field('task-steps-list').innerHTML.includes(conv.outstanding_steps[0]));
+}
+function unavailable() {
+    assert.equal(view.style.display,'none','prior task controls remain visible');
+    assert.ok(f.statusPresent,'visible status must be outside the hidden task controls');
+    assert.equal(env._taskStateSnapshot,null,'prior snapshot remains current');
+    assert.match(status.textContent,/task state/i);
+    assert.equal(field('estimate-draft-copy').disabled,true);
+    assert.equal(env._estimateDraftText,'');
+    assert.equal(field('authorize-step-calculator').checked,false);
+}
+function noSave(){
+    click('saveTaskState');assert.equal(calls.length,0,'stale task form dispatched');
+}
+function resume(id){
+    select.value=id;click('resumeSelectedConversation');
+    return take('/api/conversations/'+id+'/resume','POST');
+}
+async function settleResume(req,record) {
+    const id=record.conversation.conversation_id;
+    reply(req,{success:true,conversation_id:id,continuity_recovered:true});
+    await tick();
+    reply(take('/api/conversations/'+id),record); // actual history handler
+    return take('/api/conversations/'+id);
+}
+async function check(){
+    reply(load(A),initial);await tick();shown(a);
+    assert.equal(field('estimate-draft-view').textContent,draft.text);
+    field('task-state-outstanding').value='Unsaved A draft';
+    field('task-state-next-action').value='Unsaved A next';
+    field('authorize-step-calculator').checked=true;
+    const kind=f.scenario;
+    if(kind==='selection_only'){
+        select.value=B;
+        assert.equal(view.style.display,'block');
+        assert.equal(env._activeConversationId,A);
+        assert.equal(field('task-state-outstanding').value,'Unsaved A draft');
+        assert.equal(calls.length,0);return;
+    }
+    if(kind==='same_refresh'){
+        const pending=load(A);
+        assert.equal(field('task-state-outstanding').value,'Unsaved A draft');
+        assert.equal(view.style.display,'block','ordinary refresh should preserve visible draft');
+        noSave();
+        pending.reject(Error('offline'));await tick();
+        unavailable();assert.equal(field('task-state-outstanding').value,'Unsaved A draft');
+        assert.match(status.textContent,/could not load|unavailable/i);noSave();
+        reply(load(A),a);await tick();shown(a);return;
+    }
+    let older;
+    if(kind.startsWith('late_a')) older=load(A);
+    if(kind==='direct_switch'){
+        env.setDocumentReviewConversation(B);select.value=B;
+        unavailable();assert.equal(calls.length,0);noSave();
+        reply(load(B),b);await tick();shown(b);return;
+    }
+    const target=kind==='same_resume'?a:b;
+    let request;
+    if(kind==='start_new'){
+        click('startNewConversation');request=take('/api/conversations','POST');
+    } else request=resume(target.conversation.conversation_id);
+    unavailable();assert.equal(field('task-state-outstanding').value,'Unsaved A draft');
+    noSave();env.copyEstimateDraft();await tick();assert.equal(clipboard.length,0);
+    if(kind==='failed_resume'){
+        request.reject(Error('resume offline'));await tick();
+        unavailable();assert.equal(env._activeConversationId,A);noSave();
+        request=resume(B);unavailable();
+    }
+    let pending;
+    if(kind==='start_new'){
+        reply(request,{success:true,conversation_id:B});await tick();
+        reply(take('/api/conversations/'+B),b);
+        reply(take('/api/conversations'),{success:true,conversations:[{conversation_id:A},{conversation_id:B}]});
+        pending=take('/api/conversations/'+B);
+    }else pending=await settleResume(request,target);
+    unavailable();assert.equal(calls.length,0);noSave();
+    if(kind==='switch_error'||kind==='switch_mismatch'||kind==='switch_malformed'||kind.startsWith('switch_bad_')){
+        if(kind==='switch_error')pending.reject(Error('offline'));
+        else if(kind==='switch_mismatch')reply(pending,a);
+        else {
+            const invalid = {
+                switch_malformed:{task_steps:[{step_id:'step_bad',description:{toString:null}}]},
+                switch_bad_revision:{checkpoint_revision:'1'},
+                switch_bad_step:{task_steps:['not a step']},
+                switch_bad_next:{next_safe_action:['not text']},
+                switch_bad_title:{title:{toString:null}}
+            }[kind];
+            reply(pending,{...b,conversation:{...b.conversation,...invalid}});
+        }
+        await tick();unavailable();assert.match(status.textContent,/could not load|unavailable/i);noSave();
+        // Existing explicit resume is the recovery entry point.
+        pending=await settleResume(resume(B),b);
+    }
+    reply(pending,target);await tick();shown(target);
+    assert.equal(field('authorize-step-calculator').checked,false);
+    if(older){
+        const before=JSON.stringify(env._taskStateSnapshot);
+        if(kind==='late_a_success')reply(older,initial);else older.reject(Error('late A'));
+        await tick();shown(b);assert.equal(JSON.stringify(env._taskStateSnapshot),before);
+    }
+    assert.equal(calls.length,0);
+}
+check().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+    status_at = html.find('id="task-state-load-status"')
+    fixture = {"script": rendered, "handlers": handlers, "scenario": scenario, "records": fixtures,
+               "statusPresent": 0 <= status_at < html.index('id="task-state-panel"')}
+    result = subprocess.run([node, "-e", harness], input=json.dumps(fixture),
+                            capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_optional_documents_only_invalid_folder_and_fresh_grant(tmp_path, monkeypatch):
     """Exercise the real docs-only API shape used by the optional Chat tool."""
     from project_guardian.local_memory_chat import LocalOllama

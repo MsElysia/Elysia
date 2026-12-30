@@ -636,6 +636,7 @@ CONTROL_PANEL_TEMPLATE = """
                                 <button type="button" onclick="saveConversationCheckpoint()">Save checkpoint</button>
                             </div>
                             <p id="conversation-continuity-status" style="font-size: 12px; color: var(--text-secondary); margin-top: 6px;">No conversation selected.</p>
+                            <p id="task-state-load-status" role="status" aria-live="polite" style="font-size: 12px; color: var(--text-secondary); margin-top: 6px;"></p>
                             <div id="task-state-panel" style="display: none; margin-top: 10px; padding: 10px; background: var(--bg-dark); border-radius: 8px;">
                                 <strong style="font-size: 13px;">Task State</strong>
                                 <p style="font-size: 12px; color: var(--text-secondary); margin: 4px 0 8px 0;">Operator edits of outstanding steps and next action become the authoritative continuity checkpoint. Objective and constraints stay read-only here.</p>
@@ -2443,6 +2444,8 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.setDocumentReviewConversation = function(id, navigating) {
             if (navigating || window._activeConversationId !== id) {
+                if (window._hideTaskStatePresentation)
+                    window._hideTaskStatePresentation('Task state unavailable until the current conversation loads. Start or resume to retry.');
                 if (window.invalidateChatDocumentLookup) window.invalidateChatDocumentLookup();
                 if (window.clearChatFactSources) {
                     window.clearChatFactSources('chat-history-fact-sources');
@@ -2466,9 +2469,9 @@ CONTROL_PANEL_TEMPLATE = """
                 window._chatNavigationPending = !!navigating;
             }
             if (navigating || window._activeConversationId !== id) window.invalidateDocumentAssociationReviews();
-            if ((navigating || window._activeConversationId !== id) && window._discardPlan) {
-                ++window._taskStateLoadGeneration;
-                window._discardPlan();
+            if (navigating || window._activeConversationId !== id) {
+                window._taskStateLoadGeneration = (window._taskStateLoadGeneration || 0) + 1;
+                if (window._discardPlan) window._discardPlan();
             }
             if (window._activeConversationId !== id && window._discardPlan) {
                 var goal = document.getElementById('plan-goal-input');
@@ -3456,6 +3459,26 @@ CONTROL_PANEL_TEMPLATE = """
             if (title) title.textContent = 'Estimate values unavailable';
         };
 
+        window._clearTaskStepGrants = function() {
+            ['calculator', 'documents', 'assemble', 'draft', 'compose-aggregate',
+             'compose-synthesize', 'compose-extract', 'compose-extract-records', 'record'].forEach(function(name) {
+                var grant = document.getElementById('authorize-step-' + name);
+                if (grant) grant.checked = false;
+            });
+        };
+
+        window._hideTaskStatePresentation = function(message) {
+            var panel = document.getElementById('task-state-panel');
+            var loadStatus = document.getElementById('task-state-load-status');
+            if (panel) panel.style.display = 'none';
+            // Keep unsaved input values in the hidden form, but never admit
+            // them as the snapshot for another conversation or a failed read.
+            window._taskStateSnapshot = null;
+            window._clearEstimatePresentation();
+            window._clearTaskStepGrants();
+            if (loadStatus) loadStatus.textContent = message || '';
+        };
+
         window._validEstimateSummary = function(summary, kind) {
             if (!summary || typeof summary !== 'object' || Array.isArray(summary) ||
                 (summary.stale !== undefined && summary.stale !== null && summary.stale !== false) ||
@@ -3518,21 +3541,30 @@ CONTROL_PANEL_TEMPLATE = """
         window.loadTaskStatePanel = function(conversationId) {
             var panel = document.getElementById('task-state-panel');
             var saveStatus = document.getElementById('task-state-save-status');
+            var loadStatus = document.getElementById('task-state-load-status');
             // A late mutation callback for a different conversation cannot clear or restore this one.
-            if (conversationId && conversationId !== window._currentTaskConversation()) return;
+            if (window._chatNavigationPending ||
+                (conversationId && conversationId !== window._currentTaskConversation())) return;
             var generation = ++window._taskStateLoadGeneration;
             if (window._discardPlan) window._discardPlan();
             window._clearEstimatePresentation();
             if (!conversationId) {
-                if (panel) panel.style.display = 'none';
+                window._hideTaskStatePresentation('Start or resume a conversation to load task state.');
                 return;
             }
+            if (!window._taskStateSnapshot || window._taskStateSnapshot.conversationId !== conversationId)
+                window._hideTaskStatePresentation('Loading current task state...');
             if (window._estimateReopenPending.has(conversationId)) return;
             var current = function() {
-                return generation === window._taskStateLoadGeneration &&
+                return !window._chatNavigationPending && generation === window._taskStateLoadGeneration &&
                     conversationId === window._currentTaskConversation() &&
                     !window._estimateReopenPending.has(conversationId);
             };
+            var unavailable = function() {
+                window._hideTaskStatePresentation('Could not load current task state. Resume the conversation to retry.');
+                if (saveStatus) saveStatus.textContent = 'Could not load current task state';
+            };
+            if (loadStatus) loadStatus.textContent = 'Refreshing task state...';
             if (saveStatus) saveStatus.textContent = 'Refreshing task state...';
             return containedWorkflowFetch('/api/conversations/' + encodeURIComponent(conversationId))
                 .then(function(r) {
@@ -3543,16 +3575,47 @@ CONTROL_PANEL_TEMPLATE = """
                     if (!current()) return;
                     if (!data || data.success !== true || !data.conversation ||
                         data.conversation.conversation_id !== conversationId) {
-                        if (saveStatus) saveStatus.textContent = 'Could not load current task state';
+                        unavailable();
                         return;
                     }
+                    // Do not reveal a partially rendered form if any display
+                    // field or step is malformed. Publish only once complete.
+                    if (panel) panel.style.display = 'none';
                     var conv = data.conversation;
                     var ckpt = data.checkpoint || {};
                     var rev = conv.checkpoint_revision || (ckpt.revision || 0) || 0;
                     var steps = conv.outstanding_steps || [];
                     var nextAction = conv.next_safe_action || '';
                     var taskSteps = conv.task_steps || [];
-                    window._taskStateSnapshot = {
+                    // Admit only display shapes this form can render faithfully.
+                    // Missing legacy optional fields retain their existing defaults.
+                    var optionalText = function(value) { return value == null || typeof value === 'string'; };
+                    var optionalRevision = function(value) {
+                        return value == null || (Number.isSafeInteger(value) && value >= 0);
+                    };
+                    var optionalTextList = function(value) {
+                        return value == null || (Array.isArray(value) && value.every(function(item) { return typeof item === 'string'; }));
+                    };
+                    var optionalObject = function(value) {
+                        return value == null || (typeof value === 'object' && !Array.isArray(value));
+                    };
+                    if (!optionalObject(data.checkpoint) || !optionalObject(data.calculator_learning_feedback) ||
+                        !optionalRevision(conv.checkpoint_revision) || !optionalRevision(ckpt.revision) ||
+                        !Number.isSafeInteger(rev) || rev < 0 ||
+                        ![conv.title, conv.objective, conv.completion_condition, conv.next_safe_action,
+                            conv.updated_utc, ckpt.created_utc].every(optionalText) ||
+                        ![conv.outstanding_steps, conv.constraints, data.blocked_plan_steps,
+                            data.historically_blocked_plan_steps, data.plan_evidence_recheck_steps].every(optionalTextList) ||
+                        (conv.task_steps != null && !Array.isArray(conv.task_steps)) ||
+                        taskSteps.some(function(step) {
+                            return !step || typeof step !== 'object' || Array.isArray(step) ||
+                                typeof step.step_id !== 'string' || !step.step_id ||
+                                ![step.description, step.status, step.capability].every(optionalText);
+                        })) {
+                        unavailable();
+                        return;
+                    }
+                    var snapshot = {
                         conversationId: conversationId,
                         // Publish the current generation only after the form renders.
                         generation: null,
@@ -3569,13 +3632,12 @@ CONTROL_PANEL_TEMPLATE = """
                     };
                     if (window._selectedPlanStepId &&
                         (window._selectedPlanStepConversationId !== conversationId ||
-                         window._taskStateSnapshot.stepIds.indexOf(window._selectedPlanStepId) < 0)) {
+                         snapshot.stepIds.indexOf(window._selectedPlanStepId) < 0)) {
                         window._selectedPlanStepId = '';
                         window._selectedPlanStepConversationId = '';
                         var selected = document.getElementById('plan-selected-step');
                         if (selected) selected.textContent = 'none';
                     }
-                    if (panel) panel.style.display = 'block';
                     var titleEl = document.getElementById('task-state-title');
                     var objEl = document.getElementById('task-state-objective');
                     var revEl = document.getElementById('task-state-revision');
@@ -3701,31 +3763,16 @@ CONTROL_PANEL_TEMPLATE = """
                         }
                     }
                     window._renderEstimatePresentation(conv, conversationId);
-                    var calcAuth = document.getElementById('authorize-step-calculator');
-                    var docsAuth = document.getElementById('authorize-step-documents');
-                    var assembleAuth = document.getElementById('authorize-step-assemble');
-                    var draftAuth = document.getElementById('authorize-step-draft');
-                    var composeAggAuth = document.getElementById('authorize-step-compose-aggregate');
-                    var composeSynAuth = document.getElementById('authorize-step-compose-synthesize');
-                    var composeExtAuth = document.getElementById('authorize-step-compose-extract');
-                    var composeExtRecAuth = document.getElementById('authorize-step-compose-extract-records');
-                    var recAuth = document.getElementById('authorize-step-record');
-                    if (calcAuth) calcAuth.checked = false;
-                    if (docsAuth) docsAuth.checked = false;
-                    if (assembleAuth) assembleAuth.checked = false;
-                    if (draftAuth) draftAuth.checked = false;
-                    if (composeAggAuth) composeAggAuth.checked = false;
-                    if (composeSynAuth) composeSynAuth.checked = false;
-                    if (composeExtAuth) composeExtAuth.checked = false;
-                    if (composeExtRecAuth) composeExtRecAuth.checked = false;
-                    if (recAuth) recAuth.checked = false;
-                    window._taskStateSnapshot.generation = generation;
+                    window._clearTaskStepGrants();
+                    snapshot.generation = generation;
+                    window._taskStateSnapshot = snapshot;
+                    if (panel) panel.style.display = 'block';
+                    if (loadStatus) loadStatus.textContent = '';
                     if (saveStatus) saveStatus.textContent = '';
                 })
                 .catch(function(err) {
                     if (!current()) return;
-                    window._clearEstimatePresentation();
-                    if (saveStatus) saveStatus.textContent = 'Could not load current task state';
+                    unavailable();
                 });
         };
 

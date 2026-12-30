@@ -650,6 +650,234 @@ check().catch(error => {console.error(error); process.exitCode = 1;});
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("scenario", [
+    "selected", "older_success", "older_error", "body_success", "body_error",
+    "aba_success", "aba_error", "missing_active", "missing_other", "missing_no_active",
+    "current_error", "navigation", "start", "resume", "new",
+])
+def test_conversation_list_refresh_selection(tmp_path, scenario):
+    """Exercise real rendered Refresh/Resume/Start/Send controls with native-like select semantics."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the rendered dashboard JavaScript")
+    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
+    html = panel.app.test_client().get("/").get_data(as_text=True)
+    script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
+    assert re.search(r'<select id="conversation-select"[^>]*>\s*<option value="">New conversation</option>', html)
+    handlers = {}
+    for name in ("refreshConversations", "resumeSelectedConversation", "startNewConversation",
+                 "saveConversationCheckpoint", "sendHomeChat"):
+        match = re.search(r'<button\b[^>]*\bonclick="(' + name + r'\(\))"', html)
+        assert match, name
+        handlers[name] = match.group(1)
+
+    def section(start, end):
+        a = script.index(start)
+        return script[a:script.index(end, a)]
+
+    rendered = "\n".join([
+        section("window.invalidateDocumentAssociationReviews =", "window.addDocumentAssociationReview ="),
+        section("window.loadChatHistory =", "window._taskStateSnapshot ="),
+        section("window.lookupSavedFacts =", "window.refreshWalletAccounts ="),
+        section("window.sendHomeChat =", "window.refreshDocumentLibrary ="),
+        section("function restrictedHeaders()", "function dashboardTelemetryFetch("),
+        section("function containedWorkflowFetch(", "function setRestrictedStatus("),
+    ])
+    harness = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const fixture = JSON.parse(fs.readFileSync(0, 'utf8'));
+const tick = () => new Promise(setImmediate);
+const calls = [], fields = new Map(), listeners = {};
+// A native select resets to its first option when old options are removed.
+// Programmatic value assignment selects an existing option, even if disabled.
+const choice = {
+    options: [],
+    index: -1,
+    get value() { return this.options[this.index]?.value || ''; },
+    set value(value) { this.index = this.options.findIndex(o => o.value === value); },
+    set innerHTML(markup) {
+        assert.equal(markup, '<option value="">New conversation</option>');
+        this.options = [{value:'', textContent:'New conversation'}];
+        this.index = 0;
+    },
+    appendChild(option) {
+        this.options.push(option);
+        if (option.selected || this.index < 0) this.index = this.options.length - 1;
+    },
+    addEventListener(name, fn) {listeners[name] = fn;}
+};
+choice.innerHTML = '<option value="">New conversation</option>';
+const A = 'conv_aaaaaaaaaaaaaaaa', B = 'conv_bbbbbbbbbbbbbbbb', C = 'conv_cccccccccccccccc';
+for (const id of [A, B, C]) choice.appendChild({value:id,textContent:id});
+choice.value = A;
+fields.set('conversation-select', choice);
+function field(id) {
+    if (!fields.has(id)) fields.set(id, {value:'',textContent:'',appendChild(){}});
+    return fields.get(id);
+}
+field('api-chat-message').value = 'fixture question';
+field('chat-history').textContent = 'history sentinel';
+field('conversation-checkpoint-view').textContent = 'checkpoint sentinel';
+field('conversation-continuity-status').textContent = 'Active fixture';
+field('allow-labor-calculator').checked = true;
+field('chat-optional-tools').open = true;
+const env = {
+    document:{getElementById:field,createElement:()=>({})},
+    CONTAINED_DASHBOARD:true, RESTRICTED_IDENTITY:'fixture-identity',
+    RESTRICTED_TOKEN:'fixture-token', _activeConversationId:A, _coordinationEpoch:1,
+    _savedFactsSelectionGeneration:0, _taskStateLoadGeneration:1,
+    addLog(){}, loadTaskStatePanel(){++this._taskStateLoadGeneration;},
+    fetch(url, opts={}) {
+        assert.equal(opts.headers['X-Elysia-Identity'], 'fixture-identity');
+        assert.equal(opts.headers['X-Elysia-Token'], 'fixture-token');
+        return new Promise((resolve,reject)=>calls.push({url,opts,resolve,reject}));
+    }
+};
+env.window = env;
+const ctx = vm.createContext(env);
+vm.runInContext(fixture.script,ctx);
+const status = field('conversation-continuity-status');
+function click(name) {vm.runInContext(fixture.handlers[name],ctx);}
+function select(id) {
+    assert.ok(choice.options.some(o=>o.value===id && !o.disabled),id);
+    choice.value=id;
+    listeners.change();
+}
+function take(url, method='GET') {
+    const call=calls.shift();
+    assert.equal(call?.url,url);
+    assert.equal(call.opts.method||'GET',method);
+    return call;
+}
+function refresh() {click('refreshConversations');return take('/api/conversations');}
+const row=(id,title=id)=>({conversation_id:id,title});
+function data(rows) {return {success:true,conversations:rows};}
+function reply(call,payload) {call.resolve({ok:true,status:200,json:async()=>payload});}
+function list(call,rows) {reply(call,data(rows));}
+function snapshot() {return JSON.stringify([choice.options,choice.value,status.textContent]);}
+function untouched() {
+    assert.equal(env._activeConversationId,A);
+    assert.equal(field('chat-history').textContent,'history sentinel');
+    assert.equal(field('conversation-checkpoint-view').textContent,'checkpoint sentinel');
+    assert.equal(field('allow-labor-calculator').checked,true);
+    assert.equal(env._taskStateLoadGeneration,1);
+    assert.equal(calls.length,0);
+}
+async function check() {
+    const kind=fixture.scenario;
+    if (kind==='selected') {
+        select(B);
+        list(refresh(),[row(A),row(B,'<selected B>')]); await tick();
+        assert.equal(choice.value,B,'Refresh must preserve explicitly selected B');
+        assert.equal(choice.options.find(o=>o.value===B).textContent,'<selected B>');
+        untouched();
+    } else if (kind.startsWith('older_') || kind.startsWith('body_')) {
+        const older=refresh();
+        let yes,no;
+        if(kind.startsWith('body_')) {
+            older.resolve({ok:true,status:200,json:()=>new Promise((a,b)=>{yes=a;no=b;})});
+            await tick(); assert.equal(typeof yes,'function');
+        }
+        const newer=refresh();
+        list(newer,[row(A,'latest'),row(C)]); await tick();
+        const state=snapshot();
+        if(kind==='older_success') list(older,[row(A,'old'),row(B)]);
+        if(kind==='older_error') older.reject(Error('old connection'));
+        if(kind==='body_success') yes(data([row(A,'old body'),row(B)]));
+        if(kind==='body_error') no(Error('old body'));
+        await tick();
+        assert.equal(snapshot(),state,'older refresh must not replace options/status');
+        untouched();
+    } else if(kind.startsWith('aba_')) {
+        const old=refresh(), state=snapshot();
+        select(B);select(A);
+        if(kind==='aba_success') list(old,[row(A,'abandoned'),row(C)]);
+        else old.reject(Error('abandoned'));
+        await tick();
+        assert.equal(snapshot(),state,'selection round trip invalidates old refresh');
+        untouched();
+    } else if(kind.startsWith('missing_')) {
+        if(kind==='missing_no_active') env._activeConversationId=null;
+        if(kind!=='missing_active') select(B);
+        const active=env._activeConversationId;
+        list(refresh(),[row(C)]); await tick();
+        assert.notEqual(choice.value,'','missing selection must not become New conversation');
+        assert.notEqual(choice.value,active,'missing selection must not become active');
+        assert.ok(choice.options[choice.index]?.disabled,'missing selection is unavailable, not resumable');
+        assert.match(status.textContent,/unavailable/i);
+        // Refresh is not navigation, and cannot silently dispatch existing or new chat.
+        assert.equal(env._activeConversationId,active);
+        assert.equal(field('chat-history').textContent,'history sentinel');
+        assert.equal(field('conversation-checkpoint-view').textContent,'checkpoint sentinel');
+        assert.equal(field('allow-labor-calculator').checked,true);
+        click('sendHomeChat');click('resumeSelectedConversation');click('saveConversationCheckpoint');
+        assert.equal(calls.length,0);
+        list(refresh(),[row(A),row(B),row(C)]);await tick();
+        assert.ok(choice.options[choice.index]?.disabled,'explicit reselect is required');
+        select(B);
+        click('resumeSelectedConversation');
+        reply(take('/api/conversations/'+B+'/resume','POST'),{success:true,conversation_id:B});
+        await tick();
+        assert.equal(env._activeConversationId,B);
+        take('/api/conversations/'+B);
+        assert.equal(field('allow-labor-calculator').checked,false);
+        click('sendHomeChat');
+        const sent=take('/api/chat','POST');
+        assert.equal(JSON.parse(sent.opts.body).conversation_id,B);
+        assert.equal(JSON.parse(sent.opts.body).allow_calculator,false);
+    } else if(kind==='current_error') {
+        refresh().reject(Error('current offline'));await tick();
+        assert.match(status.textContent,/current offline/);
+        list(refresh(),[row(A,'recovered'),row(B)]);await tick();
+        assert.doesNotMatch(status.textContent,/current offline|Could not load/);
+        assert.equal(choice.value,A);
+        assert.equal(choice.options.find(o=>o.value===A).textContent,'recovered');
+        untouched();
+    } else if(kind==='navigation'||kind==='resume') {
+        const old=refresh();
+        select(B);click('resumeSelectedConversation');
+        if(kind==='navigation') {
+            click('refreshConversations');assert.equal(calls.length,1);
+        }
+        reply(take('/api/conversations/'+B+'/resume','POST'),{success:true,conversation_id:B});
+        await tick();
+        take('/api/conversations/'+B);
+        const state=snapshot();
+        old.reject(Error('pre-resume'));await tick();
+        assert.equal(snapshot(),state);
+        assert.equal(env._activeConversationId,B);
+        assert.equal(choice.value,B);
+    } else if(kind==='start') {
+        click('startNewConversation');
+        reply(take('/api/conversations','POST'),{success:true,conversation_id:C});
+        await tick();
+        take('/api/conversations/'+C);
+        list(take('/api/conversations'),[row(A),row(C)]);await tick();
+        assert.equal(choice.value,C);
+        assert.equal(env._activeConversationId,C);
+        assert.match(status.textContent,/Started/);
+        assert.equal(field('allow-labor-calculator').checked,false);
+    } else if(kind==='new') {
+        env._activeConversationId=null;select('');
+        list(refresh(),[row(A),row(B)]);await tick();
+        assert.equal(choice.value,'');
+        assert.equal(env._activeConversationId,null);
+        assert.equal(calls.length,0);
+        click('sendHomeChat');
+        const sent=take('/api/chat','POST');
+        assert.equal(JSON.parse(sent.opts.body).conversation_id,undefined);
+    }
+}
+check().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+    fixture = {"script": rendered, "handlers": handlers, "scenario": scenario}
+    result = subprocess.run([node, "-e", harness], input=json.dumps(fixture),
+                            capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_optional_documents_only_invalid_folder_and_fresh_grant(tmp_path, monkeypatch):
     """Exercise the real docs-only API shape used by the optional Chat tool."""
     from project_guardian.local_memory_chat import LocalOllama

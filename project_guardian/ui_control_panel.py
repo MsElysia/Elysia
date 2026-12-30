@@ -3235,28 +3235,60 @@ CONTROL_PANEL_TEMPLATE = """
             var sel = document.getElementById('conversation-select');
             var status = document.getElementById('conversation-continuity-status');
             if (!sel || window._chatNavigationPending) return;
+            var request = window._conversationListRequest = (window._conversationListRequest || 0) + 1;
             var epoch = window._coordinationEpoch;
+            var selectionGeneration = window._savedFactsSelectionGeneration;
             var selected = sel.value;
-            containedWorkflowFetch('/api/conversations')
+            // Not a valid durable conversation ID or the empty New conversation option.
+            var unavailable = '!unavailable-conversation';
+            function current() {
+                return request === window._conversationListRequest && epoch === window._coordinationEpoch &&
+                    selectionGeneration === window._savedFactsSelectionGeneration &&
+                    !window._chatNavigationPending && selected === sel.value;
+            }
+            return containedWorkflowFetch('/api/conversations')
                 .then(function(r) { return r.json(); })
                 .then(function(data) {
-                    if (epoch !== window._coordinationEpoch || selected !== sel.value) return;
+                    if (!current()) return;
                     if (!data || !data.success) throw new Error((data && data.error) || 'Conversations unavailable');
-                    var rows = data.conversations || [];
-                    var current = window._activeConversationId || '';
+                    var rows = data.conversations;
+                    var ids = new Set();
+                    if (!Array.isArray(rows) || rows.some(function(row) {
+                        if (!row || typeof row.conversation_id !== 'string' || !row.conversation_id ||
+                            row.conversation_id === unavailable || ids.has(row.conversation_id)) return true;
+                        ids.add(row.conversation_id);
+                        return false;
+                    })) throw new Error('Invalid conversation list');
+                    var active = window._activeConversationId || '';
                     sel.innerHTML = '<option value="">New conversation</option>';
                     rows.forEach(function(row) {
                         var opt = document.createElement('option');
-                        opt.value = row.conversation_id || '';
-                        opt.textContent = (row.title || row.conversation_id || 'conversation') +
+                        opt.value = row.conversation_id;
+                        opt.textContent = (row.title || row.conversation_id) +
                             (row.checkpoint_revision ? (' · ckpt r' + row.checkpoint_revision) : '');
-                        if (opt.value === current) opt.selected = true;
                         sel.appendChild(opt);
                     });
-                    if (status && !current) status.textContent = 'No conversation selected.';
+                    if (selected && !ids.has(selected)) {
+                        // Never fall back to the active ID or the blank create sentinel.
+                        var missing = document.createElement('option');
+                        missing.value = unavailable;
+                        missing.textContent = 'Previous selection unavailable — choose a conversation';
+                        missing.disabled = true;
+                        sel.appendChild(missing);
+                        sel.value = unavailable;
+                        if (status) status.textContent = 'Selected conversation unavailable. Choose a listed conversation or Start new.';
+                    } else {
+                        sel.value = selected;
+                        if (status && selected && selected !== active)
+                            status.textContent = 'Selected ' + selected + ' · Resume before sending.';
+                        else if (status && !selected)
+                            status.textContent = active ? 'New conversation selected. Use Start new before sending.' : 'No conversation selected.';
+                        else if (status && /^Could not load conversations:|^Selected conversation unavailable/.test(status.textContent))
+                            status.textContent = 'Conversation list refreshed. Active ' + active + '.';
+                    }
                 })
                 .catch(function(err) {
-                    if (status && epoch === window._coordinationEpoch) status.textContent = 'Could not load conversations: ' + err;
+                    if (status && current()) status.textContent = 'Could not load conversations: ' + err;
                 });
         };
 
@@ -3321,11 +3353,11 @@ CONTROL_PANEL_TEMPLATE = """
             var status = document.getElementById('conversation-continuity-status');
             var view = document.getElementById('conversation-checkpoint-view');
             var id = (sel && sel.value) || '';
-            var navigation = id && window._beginChatNavigation();
-            if (!id) {
+            if (!id || id === '!unavailable-conversation') {
                 if (status) status.textContent = 'Select a saved conversation to resume.';
                 return;
             }
+            var navigation = window._beginChatNavigation();
             containedWorkflowFetch('/api/conversations/' + encodeURIComponent(id) + '/resume', { method: 'POST' })
                 .then(function(r) { return r.json(); })
                 .catch(function(err) { return {error: String(err)}; })

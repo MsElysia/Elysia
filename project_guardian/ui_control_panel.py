@@ -2332,9 +2332,12 @@ CONTROL_PANEL_TEMPLATE = """
             else window.sendApiChat();
         };
         window.refreshDocumentLibrary = function() {
+            var generation = window._documentLibraryRefreshGeneration = (window._documentLibraryRefreshGeneration || 0) + 1;
             fetch('/api/documents', {headers: restrictedHeaders()})
                 .then(function(r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
                 .then(function(data) {
+                    // The shared library belongs to the latest initiated refresh, not the last response.
+                    if (generation !== window._documentLibraryRefreshGeneration) return;
                     document.getElementById('document-library').textContent = (data.documents || []).map(function(d) {
                         return d.filename + ' · ' + d.status + ' · ' + (d.chunk_count || 0) + ' chunks · ' + d.source_id + (d.error ? ' · ' + d.error : '');
                     }).join('\\n') || 'No documents imported.';
@@ -2351,6 +2354,7 @@ CONTROL_PANEL_TEMPLATE = """
                         'Last retrieval: ' + (data.last_successful_retrieval || 'none this session') + '\\n' +
                         (data.events || []).map(function(e) { return e.time + ' · ' + e.event; }).join('\\n');
                 }).catch(function(err) {
+                    if (generation !== window._documentLibraryRefreshGeneration) return;
                     document.getElementById('document-activity').textContent = 'Disconnected or unavailable: ' + err;
                     document.getElementById('document-library').textContent = 'Documents unavailable: ' + err;
                 });

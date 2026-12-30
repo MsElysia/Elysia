@@ -16,7 +16,7 @@ One authoritative Elysia codebase on the canonical GitHub branch, one developmen
 | Preserved pilot | `C:\Users\Owner\Elysia-Verified-Pilot` + `Elysia-Verified-Pilot-Data` |
 | Desktop shortcut | `elysia1` → release `pilot\START_ELYSIA1.bat` |
 
-GitHub `main` remains protected. This workflow **does not** auto-merge `main`.
+Treat `main` as protected by project policy. Verify effective GitHub rules independently before integration. This workflow **does not** auto-merge `main`.
 
 ## Agent workflow (mandatory after each completed local task)
 

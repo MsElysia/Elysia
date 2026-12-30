@@ -308,6 +308,9 @@ class TestDocumentAdmissionContract(unittest.TestCase):
         start = source.index("window.runLocalDocumentsSearch = function()")
         end = source.index("window.refreshWalletAccounts = function()", start)
         browser = source[start:end]
+        start = source.index("window.clearChatToolGrants = function()")
+        end = source.index("window.sendLocalModelChat = function()", start)
+        browser += source[start:end]
         start = source.index("function restrictedHeaders()")
         end = source.index("function restrictedReady()", start)
         browser += source[start:end]
@@ -315,24 +318,87 @@ class TestDocumentAdmissionContract(unittest.TestCase):
 const assert = require('node:assert/strict');
 const fs = require('node:fs'); const vm = require('node:vm');
 const window = {};
+// Model the native details.open boolean and summary's default toggle action.
+function eventTarget(properties = {}) {
+  const listeners = {};
+  return Object.assign(properties, {
+    addEventListener:(name, fn)=>{(listeners[name] ||= []).push(fn);},
+    dispatch:name=>{for (const fn of listeners[name] || []) fn();}
+  });
+}
+const details = eventTarget({open:false});
+const summary = eventTarget();
+function toggleTools() {
+  summary.dispatch('click');
+  details.open = !details.open;
+  details.dispatch('toggle');
+}
 const fields = {'api-chat-message': {value:'needle'}, 'api-chat-result': {},
-  'allow-documents-search': {checked:true}, 'documents-search-folder': {value:'fixture'}};
+  'chat-optional-tools': details, 'chat-optional-tools-summary': summary,
+  'allow-labor-calculator': {checked:true}, 'allow-documents-search': {checked:true},
+  'documents-search-folder': {value:'fixture'}};
+const grant = fields['allow-documents-search'];
+const labor = fields['allow-labor-calculator'];
+const result = fields['api-chat-result'];
 const sent = [];
 vm.runInNewContext(fs.readFileSync(0,'utf8'), {window,
   document:{getElementById:id=>fields[id]}, RESTRICTED_IDENTITY:'dashboard-operator',
   RESTRICTED_TOKEN:'synthetic-token-only',
   fetch:(url,opt)=>{sent.push({url,opt}); return Promise.reject(new Error('synthetic failure'));}});
 (async()=>{
+window.bindChatToolDisclosure();
+assert.equal(grant.checked,false);
+assert.equal(labor.checked,false);
+grant.checked = labor.checked = true;
+window.runLocalDocumentsSearch();
+assert.equal(sent.length,0);
+assert.match(result.textContent,/Open Optional tools/);
+assert.equal(grant.checked,false);
+assert.equal(labor.checked,false);
+toggleTools();
+assert.equal(details.open,true);
+window.runLocalDocumentsSearch();
+assert.equal(sent.length,0);
+assert.match(result.textContent,/Authorize local.documents.search/);
+
+// A missing disclosure fails closed even if stale checkboxes are checked.
+delete fields['chat-optional-tools'];
+grant.checked = labor.checked = true;
+window.runLocalDocumentsSearch();
+assert.equal(sent.length,0);
+assert.match(result.textContent,/Open Optional tools/);
+assert.equal(grant.checked,false);
+assert.equal(labor.checked,false);
+fields['chat-optional-tools'] = details;
+
+// A close and explicit reopen revoke a grant before a new search.
+grant.checked = labor.checked = true;
+toggleTools();
+assert.equal(details.open,false);
+assert.equal(grant.checked,false);
+assert.equal(labor.checked,false);
+toggleTools();
+window.runLocalDocumentsSearch();
+assert.equal(sent.length,0);
+assert.match(result.textContent,/Authorize local.documents.search/);
+
+// A fresh explicit grant permits exactly one synthetic request.
+grant.checked = true;
 window.runLocalDocumentsSearch();
 assert.equal(sent.length,1);
 assert.equal(sent[0].url,'/api/local-documents/search');
 assert.equal(sent[0].opt.headers['X-Elysia-Identity'],'dashboard-operator');
 assert.equal(sent[0].opt.headers['X-Elysia-Token'],'synthetic-token-only');
 assert.equal(JSON.parse(sent[0].opt.body).authorize_search,true);
-assert.equal(fields['allow-documents-search'].checked,false);
+assert.equal(grant.checked,false);
+assert.equal(window._chatPending,true);
 await new Promise(setImmediate);
+assert.equal(window._chatPending,false);
+assert.match(result.textContent,/Error:.*synthetic failure/);
 window.runLocalDocumentsSearch();
 assert.equal(sent.length,1);
+assert.match(result.textContent,/Authorize local.documents.search/);
+assert.equal(grant.checked,false);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         result = subprocess.run([shutil.which("node"), "-e", harness], input=browser,

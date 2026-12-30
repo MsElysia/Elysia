@@ -1,10 +1,20 @@
 ## Proposed change
 
-For outside contributions, prefix the title with `[Contribution]`, link the issue and confirm prior scope and rights clearance. Use a draft against `integration/windows-canonical` for cleared external code. Keep private data out.
+Outside contributors, use `[Contribution]` in the title. Open a draft from your fork against `integration/windows-canonical`. See [the guide](https://github.com/MsElysia/Elysia/blob/main/CONTRIBUTING.md) and [license scope](https://github.com/MsElysia/Elysia/blob/main/LICENSING.md).
 
-- Proposal, expected outcome and alternative considered
-- Base and head SHA, affected paths, source and rights
-- AI assistance and what was independently checked
+- Issue, expected outcome and alternative considered
+- Base and head SHA and affected paths
+- AI assistance and what you independently checked
+
+## Outside code contributions
+
+Check these only if true. If you cannot certify an item, explain the issue before submitting code. Internal maintenance PRs can mark this section inapplicable.
+
+- [ ] I have the right to submit my original contribution and offer it under Apache License 2.0.
+- [ ] I have identified third-party material, its sources, terms, modifications and required notices, including any prior permissions for existing files.
+- [ ] I certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/) and signed off my commits with `git commit -s`.
+
+List paths and applicable terms here. Leave out private correspondence and personal data.
 
 ## Evidence
 

@@ -4,7 +4,7 @@ title: "[Replication] "
 body:
   - type: markdown
     attributes:
-      value: "Public report. Use synthetic examples. No private data, security details, credentials or unsolicited code."
+      value: "Public report. Use synthetic examples. Keep private and security details out. Submit code through a [pull request](https://github.com/MsElysia/Elysia/blob/main/CONTRIBUTING.md)."
   - type: dropdown
     id: category
     attributes:

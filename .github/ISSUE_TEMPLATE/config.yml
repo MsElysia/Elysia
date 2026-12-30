@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Contribute code through a pull request
+    url: https://github.com/MsElysia/Elysia/blob/main/CONTRIBUTING.md
+    about: Check license scope, mark your work and submit from your fork.
   - name: Discuss the workshop challenge
     url: https://github.com/MsElysia/Elysia/issues/294
     about: Ask a question or share a counterexample without submitting code.

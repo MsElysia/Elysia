@@ -3255,30 +3255,40 @@ CONTROL_PANEL_TEMPLATE = """
                     var ids = new Set();
                     if (!Array.isArray(rows) || rows.some(function(row) {
                         if (!row || typeof row.conversation_id !== 'string' || !row.conversation_id ||
-                            row.conversation_id === unavailable || ids.has(row.conversation_id)) return true;
+                            row.conversation_id === unavailable || ids.has(row.conversation_id) ||
+                            (row.title != null && typeof row.title !== 'string') ||
+                            (row.checkpoint_revision != null &&
+                                (!Number.isSafeInteger(row.checkpoint_revision) || row.checkpoint_revision < 0))) return true;
                         ids.add(row.conversation_id);
                         return false;
                     })) throw new Error('Invalid conversation list');
-                    var active = window._activeConversationId || '';
-                    sel.innerHTML = '<option value="">New conversation</option>';
-                    rows.forEach(function(row) {
+                    // Stage every detached option before touching the live select.
+                    // Malformed persisted display metadata must not leave a partial
+                    // list or change the selection to the blank New conversation.
+                    var options = rows.map(function(row) {
                         var opt = document.createElement('option');
                         opt.value = row.conversation_id;
                         opt.textContent = (row.title || row.conversation_id) +
                             (row.checkpoint_revision ? (' · ckpt r' + row.checkpoint_revision) : '');
-                        sel.appendChild(opt);
+                        return opt;
                     });
-                    if (selected && !ids.has(selected)) {
+                    var missingSelection = selected && !ids.has(selected);
+                    if (missingSelection) {
                         // Never fall back to the active ID or the blank create sentinel.
                         var missing = document.createElement('option');
                         missing.value = unavailable;
                         missing.textContent = 'Previous selection unavailable — choose a conversation';
                         missing.disabled = true;
-                        sel.appendChild(missing);
-                        sel.value = unavailable;
+                        options.push(missing);
+                    }
+                    if (!current()) return;
+                    var active = window._activeConversationId || '';
+                    sel.innerHTML = '<option value="">New conversation</option>';
+                    options.forEach(function(opt) { sel.appendChild(opt); });
+                    sel.value = missingSelection ? unavailable : selected;
+                    if (missingSelection) {
                         if (status) status.textContent = 'Selected conversation unavailable. Choose a listed conversation or Start new.';
                     } else {
-                        sel.value = selected;
                         if (status && selected && selected !== active)
                             status.textContent = 'Selected ' + selected + ' · Resume before sending.';
                         else if (status && !selected)

@@ -654,14 +654,58 @@ check().catch(error => {console.error(error); process.exitCode = 1;});
     "selected", "older_success", "older_error", "body_success", "body_error",
     "aba_success", "aba_error", "missing_active", "missing_other", "missing_no_active",
     "current_error", "navigation", "start", "resume", "new",
+    "malformed_title_no_active", "malformed_revision_no_active",
+    "malformed_title_active", "malformed_revision_active",
+    "malformed_title_type", "malformed_revision_type", "malformed_stale",
 ])
 def test_conversation_list_refresh_selection(tmp_path, scenario):
     """Exercise real rendered Refresh/Resume/Start/Send controls with native-like select semantics."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to exercise the rendered dashboard JavaScript")
-    panel = _panel(_memory(tmp_path / "memory.json"), config={"contained_startup": True})
-    html = panel.app.test_client().get("/").get_data(as_text=True)
+    panel = _panel(_memory(tmp_path / "memory.json"),
+                   config={"contained_startup": True, "disposable_root": str(tmp_path)})
+    client = panel.app.test_client()
+    actual_list = {}
+    if scenario.startswith("malformed_"):
+        # Actual persisted index and authenticated route; never inject a malformed
+        # response into the backend or execute a real chat request.
+        headers = _auth(panel)
+        ids = []
+        for title in ("Synthetic A", "Synthetic B"):
+            response = client.post("/api/conversations", json={"title": title}, headers=headers)
+            assert response.status_code == 201, response.get_json()
+            ids.append(response.get_json()["conversation_id"])
+        index_path = tmp_path / "conversations" / "index.json"
+        original = index_path.read_bytes()
+        valid = client.get("/api/conversations", headers=headers)
+        assert valid.status_code == 200
+        assert index_path.read_bytes() == original
+        parsed = json.loads(original)
+        rows = parsed["conversations"]
+        malformed = next(row for row in rows if row["conversation_id"] == ids[0])
+        key = "checkpoint_revision" if "revision" in scenario else "title"
+        if scenario == "malformed_title_type":
+            bad = 42
+        elif scenario == "malformed_revision_type":
+            bad = "7"
+        else:
+            bad = {"toString": None}
+        malformed[key] = bad
+        # Cover both failure before any good row and after one has been formatted.
+        rows.sort(key=lambda row: row["conversation_id"] != ids[0],
+                  reverse=scenario.endswith("_active"))
+        index_path.write_text(json.dumps(parsed), encoding="utf-8")
+        malformed_bytes = index_path.read_bytes()
+        response = client.get("/api/conversations", headers=headers)
+        assert response.status_code == 200
+        payload = response.get_json()
+        assert payload["success"] is True
+        assert any(row["conversation_id"] == ids[0] and row[key] == bad
+                   for row in payload["conversations"])
+        assert index_path.read_bytes() == malformed_bytes
+        actual_list = {"actualIds": ids, "invalidData": payload, "validData": valid.get_json()}
+    html = client.get("/").get_data(as_text=True)
     script = re.search(r"<script>(.*?)</script>", html, re.S).group(1)
     assert re.search(r'<select id="conversation-select"[^>]*>\s*<option value="">New conversation</option>', html)
     handlers = {}
@@ -709,7 +753,8 @@ const choice = {
     addEventListener(name, fn) {listeners[name] = fn;}
 };
 choice.innerHTML = '<option value="">New conversation</option>';
-const A = 'conv_aaaaaaaaaaaaaaaa', B = 'conv_bbbbbbbbbbbbbbbb', C = 'conv_cccccccccccccccc';
+const [A,B] = fixture.actualIds || ['conv_aaaaaaaaaaaaaaaa','conv_bbbbbbbbbbbbbbbb'];
+const C = 'conv_cccccccccccccccc';
 for (const id of [A, B, C]) choice.appendChild({value:id,textContent:id});
 choice.value = A;
 fields.set('conversation-select', choice);
@@ -767,7 +812,46 @@ function untouched() {
 }
 async function check() {
     const kind=fixture.scenario;
-    if (kind==='selected') {
+    if (kind.startsWith('malformed_')) {
+        if (kind==='malformed_revision_active') env._activeConversationId=B;
+        else if (!kind.endsWith('_active')) env._activeConversationId=null;
+        select(B);
+        const active=env._activeConversationId, options=JSON.stringify(choice.options);
+        if(kind==='malformed_stale') {
+            const stale=refresh();
+            reply(refresh(),fixture.validData);await tick();
+            const state=snapshot();
+            reply(stale,fixture.invalidData);await tick();
+            assert.equal(snapshot(),state,'stale malformed list must not write options/status');
+            assert.equal(calls.length,0);
+            return;
+        }
+        reply(refresh(),fixture.invalidData);await tick();
+        assert.equal(choice.value,B,'invalid display metadata must not reset selection');
+        assert.equal(JSON.stringify(choice.options),options,'no partial option rebuild');
+        assert.match(status.textContent,/Could not load conversations:.*Invalid conversation list/);
+        assert.equal(env._activeConversationId,active);
+        assert.equal(field('chat-history').textContent,'history sentinel');
+        assert.equal(field('conversation-checkpoint-view').textContent,'checkpoint sentinel');
+        assert.equal(field('allow-labor-calculator').checked,true);
+        assert.equal(calls.length,0);
+        if(active!==B) {
+            click('sendHomeChat');
+            assert.equal(calls.length,0,'invalid current list must not enable a new/active chat');
+        }
+        // Current errors recover without changing selection, navigation or authority.
+        reply(refresh(),fixture.validData);await tick();
+        assert.equal(choice.value,B);
+        assert.doesNotMatch(status.textContent,/Could not load conversations/);
+        assert.equal(env._activeConversationId,active);
+        click('sendHomeChat');
+        if(active===B) {
+            const dispatched=take('/api/chat','POST');
+            assert.equal(JSON.parse(dispatched.opts.body).conversation_id,B);
+        } else {
+            assert.equal(calls.length,0,'no implicit new/active chat from invalid list');
+        }
+    } else if (kind==='selected') {
         select(B);
         list(refresh(),[row(A),row(B,'<selected B>')]); await tick();
         assert.equal(choice.value,B,'Refresh must preserve explicitly selected B');
@@ -872,7 +956,7 @@ async function check() {
 }
 check().catch(error=>{console.error(error);process.exitCode=1;});
 """
-    fixture = {"script": rendered, "handlers": handlers, "scenario": scenario}
+    fixture = {"script": rendered, "handlers": handlers, "scenario": scenario, **actual_list}
     result = subprocess.run([node, "-e", harness], input=json.dumps(fixture),
                             capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert result.returncode == 0, result.stderr

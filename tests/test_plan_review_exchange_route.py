@@ -1099,3 +1099,93 @@ def test_reconciliation_real_document_verified_and_manual_reopened(actual_wire, 
     before = snapshot(tmp_path)
     assert rig.client.post(RETURN, headers=rig.headers, json=reply(body, send(rig, body))).status_code == 200
     assert snapshot(tmp_path) == before
+
+
+def _saved_request(rig):
+    body = prepare(rig)
+    rig.panel._conversation_store().commit_operator_task_state(
+        body["conversation_id"], expected_revision=0, validated_steps=[
+            {"capability": "local.documents.search", "expected_outcome": PRIVATE},
+            {"capability": "compose.extract_fields", "expected_outcome": RULE, "depends_on": [0]},
+        ])
+    return {**body, "expected_revision": 1, "review_saved_plan": True}
+
+
+def test_saved_review_round_trip_after_restart_without_planner(actual_wire, monkeypatch, tmp_path):
+    from test_conversation_store_containment import snapshot
+    from test_control_panel_restricted_runtime import _auth
+
+    rig = actual_wire
+    body = _saved_request(rig)
+    monkeypatch.delenv("ELYSIA_LOCAL_MODEL", raising=False)
+    panel = rig.reopen()
+    client, headers = panel.app.test_client(), _auth(panel)
+    before = snapshot(tmp_path)
+    result = client.post(PROPOSE, json=body, headers=headers)
+    assert result.status_code == 200, result.json
+    data = result.json
+    assert data["planner_calls"] == data["review_calls"] == 0
+    assert data["review_status"] == "offline" and data["review_saved_plan"] is True
+    assert data["authorization_granted"] is data["executed"] is False
+    assert "validated" not in data and "proposed" not in data
+    pair = data["offline_review"]
+    for secret in (PRIVATE, RULE, body["conversation_id"], "local.documents.search", "step_"):
+        assert secret not in result.text
+    assert '"requires": [1]' in pair["sequencing"] and "requires" not in pair["verification"]
+    both = reply(body, pair)
+    accepted = client.post(RETURN, json=both, headers=headers)
+    assert accepted.status_code == 200 and "Step 2" in accepted.json["advice"]["sequencing"]["advice"]
+    assert accepted.json["executed"] is accepted.json["authorization_granted"] is False
+    assert client.post(RETURN, json=both, headers=headers).status_code == 409
+    assert rig.wire == [] and snapshot(tmp_path) == before
+
+
+def test_saved_review_rejects_missing_manual_mixed_and_stale_without_fallback(actual_wire):
+    rig = actual_wire
+    def post(data):
+        return rig.client.post(PROPOSE, headers=rig.headers, json=data)
+
+    missing = dict(prepare(rig), review_saved_plan=True)
+    assert post(missing).status_code == 422
+    store = rig.panel._conversation_store()
+    store.commit_operator_task_state(missing["conversation_id"], expected_revision=0,
+                                     outstanding_steps=["Find and compare"])
+    assert post(dict(missing, expected_revision=1)).status_code == 422
+    body = _saved_request(rig)
+    for extra in ({"review_saved_plan": 1}, {"review_saved_plan": False},
+                  {"run_local_reviews": True}, {"steps": []}, {"checker_model": "fake"}):
+        assert post({**body, **extra}).status_code == 400
+    assert post({k: v for k, v in body.items() if k != "prepare_offline_review"}).status_code == 400
+    assert post(dict(body, expected_revision=0)).status_code == 409
+    assert rig.client.post(PROPOSE, json=body).status_code == 401
+    assert rig.client.post(PROPOSE, headers={**rig.headers, "Origin": "http://example.invalid"},
+                           json=body).status_code == 403
+    pair = post(body).json["offline_review"]
+    store.update_task_fields(body["conversation_id"], {"constraints": ["New rule"]})
+    assert rig.client.post(RETURN, headers=rig.headers, json=reply(body, pair)).status_code == 409
+    assert rig.wire == []
+
+
+def test_manual_prompts_have_one_external_reply_contract(rig):
+    pair = send(rig, prepare(rig))
+    for role in ("sequencing", "verification"):
+        question = pair[role]
+        assert "inside the Elysia" not in question and "three named fields" not in question
+        assert "one JSON object" in question and "request_id" in question and "advice" in question
+        assert "no Markdown" in question
+        assert len(question.encode()) <= 4096
+        assert set(json.loads(question.splitlines()[-1])) == {"request_id", "advice"}
+
+
+def test_saved_projection_keeps_bound_edges_and_refuses_partial_shapes():
+    from project_guardian.prompts.plan_review import _saved_plan_shape
+
+    first = dict(step_id="step_aaaaaaaaaaaa", status="pending", planned_capability="local.documents.search")
+    second = dict(step_id="step_bbbbbbbbbbbb", status="pending", planned_capability="compose.extract_fields",
+                  capability="compose.extract_fields", arguments={"source_step_ids": [first["step_id"]]})
+    assert _saved_plan_shape({"task_steps": [first, second]}) == [
+        {"step": 1, "operation": "find evidence", "requires": []},
+        {"step": 2, "operation": "extract values", "requires": [1]}]
+    for steps in ([second, first], [second], [dict(first, status="completed"), second],
+                  [dict(first, planned_capability="unsupported"), second]):
+        assert _saved_plan_shape({"task_steps": steps}) is None

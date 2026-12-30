@@ -21,7 +21,23 @@ For example, a private comparison of supplier quotes can become two different qu
 
 Elysia maps the replies back to the actual step numbers locally. For this example, the first role could flag step 2 for missing inputs. The second could suggest recalculating totals. The host ties that check to step 3 even though the checker never got the step order. Neither role can establish that freight was excluded or the amounts are correct. The operator still needs to check the original evidence.
 
-## Runtime contract
+## Two chat windows, no API key
+
+Open **Task State → Plan & Progress** in an active conversation. Choose one path.
+
+- **Prepare two reviews with local planner** makes one local planning request and no review calls.
+- **Review saved plan without Ollama** reuses a previously applied plan, including after a restart. Elysia reads the saved checkpoint without calling a model. It needs 1–12 supported pending steps. Typed tasks alone cannot supply a plan. A missing, completed or later prerequisite prevents review of the remaining plan. Elysia will not silently regenerate it.
+
+Inspect the two questions. Reviewer A sees numbered operations with prerequisites. Reviewer B sees only the kinds of operations. Even this information can identify work. The outside reviewer receives only what you choose to share.
+
+1. Use **Select question** to copy manually, or save each question as a separate text file. Each file contains exactly the displayed question and its reply ID. Keep the full dashboard response private.
+2. Attach one file per chat where permitted. You can ask “Answer the attached question using the specified JSON format.” Each reviewer can be a person or a model. Keep the two answers separate. Delete the downloaded files when done. Expiry cannot erase copies or undo sharing.
+3. Paste one complete JSON reply at a time, in either order, then select **Check both replies locally**. The shared box matches IDs. Correct a malformed reply in its individual field. A request ID cannot prove who answered. The host checks both recommendations against the plan and displays fixed guidance. On a saved plan, step 1 means the first pending step.
+4. Use the results to check the underlying work. No reply can change the plan, grant permission, or trigger another request. A revised task, server restart, superseding pair, successful check or 15-minute expiry requires new questions.
+
+Both paths require the authenticated local dashboard. The saved option sends `prepare_offline_review: true` and `review_saved_plan: true` with the current task identity, objective, constraints, completion condition and revision. The saved response omits any replacement plan. The service accepts no supplied step list. Each question is at most 4,096 UTF-8 bytes. Each manual reply is at most 768 bytes including its envelope. Inside it the same 512-byte advice limit and closed choices apply.
+
+## Local review contract
 
 The existing admitted `POST /api/composition/propose` endpoint accepts `preview_review_prompts: true` for drafts, or the literal JSON boolean `run_local_reviews: true` to request both roles for this call. An optional `checker_model` selects a verified installed local name only when review is requested. Invalid flags, a checker without review, unavailable selected models or nonlocal metadata are refused before planning inference. A conversation-bound opt-in must include the exact loaded constraints, completion condition and expected revision. The host ignores caller-provided prompts, destinations and answers. The configured planner still receives the original goal and any host ranking notes. Neither additional request includes that text, the other reply, or a conversation or memory bundle.
 

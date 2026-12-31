@@ -1,0 +1,179 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {createHash, webcrypto} = require('node:crypto');
+global.window = global;
+Object.defineProperty(global, 'crypto', {value:webcrypto, configurable:true});
+class Element {
+  constructor(tag) { this.tagName=tag; this.children=[]; this.events={}; this.value=''; this.checked=false; this.disabled=false; this._text=''; }
+  set textContent(v) { this._text=v; this.children=[]; }
+  get textContent() { return this._text; }
+  appendChild(child) { this.children.push(child); child.parent=this; return child; }
+  remove() { if(this.parent) this.parent.children=this.parent.children.filter(x=>x!==this); }
+  addEventListener(name, fn) { this.events[name]=fn; }
+  fire(name) { if(this.events[name]) return this.events[name](); }
+}
+const elements = Object.fromEntries(['document-files','document-import-button','document-preview-button',
+  'document-import-status','document-preview','document-association-reviews','conversation-select']
+  .map(id=>[id,new Element(id)]));
+elements['document-files'].files=[];
+global.document={getElementById:id=>elements[id]||null,createElement:tag=>new Element(tag)};
+global.FormData=class { constructor(){this.fields={};} append(k,v){(this.fields[k] ||= []).push(v);} };
+global.restrictedUploadHeaders=()=>({'X-Elysia-Identity':'dashboard-operator','X-Elysia-Token':'offline-fixture'});
+window.refreshDocumentLibrary=()=>{};
+window._activeConversationId='conv-fixture';
+const hash=text=>createHash('sha256').update(text).digest('hex');
+const raw='A'.repeat(1000)+'B'.repeat(1000)+'C'.repeat(700);
+const sha=hash(raw), source='doc_'+sha, version='document-v1';
+const normal={filename:'multi.txt',sha256:sha,source_id:source,file_type:'.txt',page_count:1,chunk_count:3,
+  char_count:raw.length,chunk_settings:{target_chars:1000,overlap_chars:200,processing_version:version},
+  preview_text:raw,already_imported:false,association_available:false,chunk_preview_available:true};
+const row=(n,p=normal)=>{
+  const start=n*1000, text=raw.slice(start,start+1200);
+  return {source_id:p.source_id,preview_sha256:p.sha256,processing_version:version,chunk_number:n,
+    chunk_id:p.source_id+':'+version+':'+n,content_sha256:hash(text),chunk_count:p.chunk_count,
+    page:1,start,end:start+text.length,text};
+};
+let p=normal, chunkCalls=[], saveCalls=[], previewCalls=0;
+let nextChunk=n=>({success:true,chunk:row(n)}), nextSave=()=>({success:true,document:{
+  ...p,status:'completed',duplicate:false}});
+global.fetch=async(url,opt)=>{
+  const fields=opt.body.fields;
+  if(url==='/api/documents/preview') {previewCalls++; return {ok:true,json:async()=>({success:true,preview:p})};}
+  if(url==='/api/documents/preview-chunk') {
+    chunkCalls.push(fields);
+    const response=await nextChunk(Number(fields.chunk_number[0]));
+    return {ok:response.success===true,json:async()=>response};
+  }
+  assert.equal(url,'/api/documents');
+  saveCalls.push(fields);
+  const result=await nextSave();
+  return {ok:result.success===true,json:async()=>result};
+};
+const sourceFile=fs.readFileSync(process.env.ELYSIA_TEST_RENDERED_DASHBOARD||'project_guardian/ui_control_panel.py','utf8');
+const start=sourceFile.indexOf('        window._documentPreviewQueue = [];');
+const end=sourceFile.indexOf('        window.searchImportedDocuments = function()',start);
+assert(start>=0&&end>start);
+eval(sourceFile.slice(start,end));
+async function open(preview=normal) {
+  p=preview;
+  const f={name:p.filename};
+  await previewSelectedDocuments([f]);
+  return _documentPreviewQueue[0];
+}
+function select(r,n) { r.index.value=String(n); r.index.fire('input'); }
+function verify(r, expected) {
+  assert.equal(r.text.textContent,expected.text);
+  assert(r.status.textContent.includes(expected.chunk_id));
+  assert(r.status.textContent.includes(expected.content_sha256));
+  assert(r.status.textContent.includes('Read-only'));
+}
+function sent(item,index) {
+  const fields=chunkCalls.at(-1);
+  assert.deepEqual(fields,{file:[item.file],preview_sha256:[item.reviewedSha256],processing_version:[version],
+    chunk_number:[String(index)],chunk_id:[item.reviewedSourceId+':'+version+':'+index],
+    preview_chunk_count:[String(item.preview.chunk_count)]});
+}
+(async()=>{
+  if(process.argv.includes('--route')){
+    const fixture=JSON.parse(fs.readFileSync(0,'utf8'));
+    const item=await open(fixture.preview);
+    assert(item.chunkReview && !item.review,'actual multi-chunk preview omitted or tagged');
+    const r=item.chunkReview;
+    assert.equal(chunkCalls.length,0,'hidden chunk request');
+    select(r,fixture.index+1);
+    nextChunk=()=>fixture.result;
+    await r.button.fire('click');
+    sent(item,fixture.index); verify(r,fixture.result.chunk);
+    assert.equal(saveCalls.length,0); assert.equal(item.approval,undefined);
+    console.log('PASS exact chunk preview (rendered route payload)');
+    return;
+  }
+  let item=await open(), r=item.chunkReview;
+  assert(r && !item.review,'multi-chunk TXT inspection missing or approval expanded');
+  assert.equal(chunkCalls.length,0);
+  assert(elements['document-preview'].textContent.includes(raw),'aggregate preview lost');
+  select(r,2); await r.button.fire('click');
+  sent(item,1); verify(r,row(1)); assert.equal(chunkCalls.length,1);
+  assert.equal(saveCalls.length,0); assert.equal(item.approval,undefined);
+  for(const invalid of ['',0,-1,'01','1.5','1\n',4,'foo']) {
+    const n=chunkCalls.length; select(r,invalid); await r.button.fire('click');
+    assert.equal(chunkCalls.length,n); assert.equal(r.text.textContent,'');
+  }
+  for(const override of [
+    {source_id:'wrong'},{preview_sha256:'0'.repeat(64)},{processing_version:'document-v2'},
+    {chunk_number:'1'},{chunk_id:'wrong'},{chunk_count:4},{page:2},{start:-1},{start:1001},
+    {end:1199},{text:'wrong'},{content_sha256:'0'.repeat(64)},{content_sha256:'abc'},
+    {text:'X'.repeat(1200)},{text:42},{text:'<script>unsafe</script>'},
+    {text:'\ud800'+'X'.repeat(1199),content_sha256:hash('\ud800'+'X'.repeat(1199))}
+  ]) {
+    nextChunk=n=>({success:true,chunk:{...row(n),...override}});
+    select(r,2); await r.button.fire('click');
+    assert.equal(r.text.textContent,''); assert.match(r.status.textContent,/unavailable/);
+    assert(!r.status.textContent.includes('unsafe'),'unverified content exposed');
+  }
+  nextChunk=()=>({success:false,error:'private error detail'});
+  await r.button.fire('click'); assert.equal(r.text.textContent,'');
+  assert(!r.status.textContent.includes('private error detail'));
+  nextChunk=n=>({success:true,chunk:row(n)});
+  // Only deliberate click fetches; an older response cannot overwrite a newer choice.
+  let resolveOld;
+  nextChunk=()=>new Promise(resolve=>{resolveOld=resolve;});
+  select(r,1); const pending=r.button.fire('click');
+  const n=chunkCalls.length; await r.button.fire('click'); assert.equal(chunkCalls.length,n);
+  select(r,3); nextChunk=i=>({success:true,chunk:row(i)});
+  await r.button.fire('click'); verify(r,row(2));
+  resolveOld({success:true,chunk:row(0)}); await pending; verify(r,row(2));
+  // A reply can also become stale during asynchronous browser hash verification.
+  let hashStarted, finishHash;
+  const started = new Promise(resolve=>{hashStarted=resolve;});
+  Object.defineProperty(global,'crypto',{configurable:true,value:{subtle:{digest:async(alg,bytes)=>{
+    hashStarted(); await new Promise(resolve=>{finishHash=resolve;});
+    return webcrypto.subtle.digest(alg,bytes);
+  }}}});
+  select(r,1);
+  const hashing = r.button.fire('click'); await started;
+  select(r,3);
+  Object.defineProperty(global,'crypto',{configurable:true,value:webcrypto});
+  await r.button.fire('click'); verify(r,row(2));
+  finishHash(); await hashing; verify(r,row(2));
+  // A valid response followed by context navigation cannot persist inspected text.
+  elements['conversation-select'].value='other'; elements['conversation-select'].fire('change');
+  assert.equal(r.text.textContent,''); assert.equal(r.status.textContent,'');
+  elements['conversation-select'].value=''; elements['conversation-select'].fire('change');
+  for(const action of ['switch','replace','save','failedSave']) {
+    item=await open(); r=item.chunkReview; select(r,2);
+    let finish;
+    nextChunk=()=>new Promise(resolve=>{finish=resolve;});
+    const inflight=r.button.fire('click');
+    if(action==='switch') {
+      setDocumentReviewConversation('other',true);
+      setDocumentReviewConversation('conv-fixture',false);
+      window._chatNavigationPending=false;
+    } else if(action==='replace') {
+      await open();
+    } else {
+      nextSave=()=>action==='save'?{success:true,document:{...p,status:'completed',duplicate:false}}:{success:false};
+      await savePreviewedDocuments();
+      const form=saveCalls.at(-1);
+      assert.deepEqual(Object.keys(form).sort(),['file','preview_sha256']);
+    }
+    finish({success:true,chunk:row(1)}); await inflight;
+    assert.equal(r.text.textContent,''); assert.equal(r.status.textContent,'','late output '+action);
+  }
+  nextSave=()=>({success:true,document:{...p,status:'completed',duplicate:false}});
+  for(const override of [
+    {chunk_preview_available:false},{chunk_preview_available:undefined},{chunk_preview_available:'true'},
+    {file_type:'.pdf'},{chunk_count:1},{already_imported:true},{association_available:true},
+    {chunk_settings:{...normal.chunk_settings,processing_version:'other'}},{char_count:undefined}
+  ]) {
+    const candidate=await open({...normal,...override});
+    assert(!candidate.chunkReview,'ineligible preview exposed inspection');
+  }
+  // Ordinary untagged save does not carry chunk fields, even after inspection.
+  item=await open(); r=item.chunkReview; nextChunk=i=>({success:true,chunk:row(i)});
+  select(r,3); await r.button.fire('click'); verify(r,row(2));
+  await savePreviewedDocuments();
+  assert.deepEqual(Object.keys(saveCalls.at(-1)).sort(),['file','preview_sha256']);
+  assert.equal(_documentPreviewQueue.length,0);
+  console.log('PASS exact chunk preview');
+})().catch(err=>{console.error(err);process.exit(1);});

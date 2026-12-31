@@ -855,6 +855,53 @@ class DocumentLibrary:
         with _LOCK:
             return self._association_source_free(source, self._source_receipt(source))
 
+    def _chunk_preview_source_free(self, source, receipt):
+        # A completed/interrupted import or orphan managed data is not a new
+        # upload. Never treat inspection as a repair or admission operation.
+        physical(self.root)
+        return (self._association_source_free(source, receipt)
+                and not any((self.root / (source + ext)).exists()
+                            or (self.root / (source + ext)).is_symlink()
+                            for ext in SUPPORTED))
+
+    def preview_chunk_bytes(self, filename, raw, *, preview_sha256, processing_version,
+                            chunk_number, chunk_id, preview_chunk_count):
+        """Inspect exactly one new TXT chunk without staging or durable writes."""
+        if (not isinstance(filename, str) or not filename or len(filename) > 180
+                or '/' in filename or chr(92) in filename or ':' in filename
+                or Path(filename).suffix.lower() != '.txt'
+                or not raw or len(raw) > MAX_BYTES
+                or type(preview_sha256) is not str or preview_sha256 != digest(raw)
+                or processing_version != VERSION
+                or type(chunk_number) is not int or type(preview_chunk_count) is not int
+                or not 2 <= preview_chunk_count <= MAX_CHUNK_COUNT
+                or not 0 <= chunk_number < preview_chunk_count):
+            raise ImportFailure('Review the current multi-chunk TXT preview')
+        source = 'doc_' + preview_sha256
+        if chunk_id != f'{source}:{VERSION}:{chunk_number}':
+            raise ImportFailure('Review the current multi-chunk TXT preview')
+        with _LOCK:
+            if not self._chunk_preview_source_free(source, self._source_receipt(source)):
+                raise ImportFailure('Review a new multi-chunk TXT source')
+            # TXT uses the exact existing bounded UTF-8 extractor and canonical
+            # overlapping windows. It needs no temporary path, worker or copy.
+            payload = _extract_bytes(raw, None, '.txt', source)
+            rows = payload['chunks']
+            if len(rows) != preview_chunk_count:
+                raise ImportFailure('Review the current multi-chunk TXT preview')
+            text, meta = rows[chunk_number]
+            if (meta['chunk_id'] != chunk_id or meta['content_sha256'] != digest(text.encode('utf-8'))
+                    or not 1 <= len(text) <= CHUNK_SIZE
+                    or not self._chunk_preview_source_free(source, self._source_receipt(source))):
+                raise ImportFailure('Chunk preview unavailable')
+            return {
+                'source_id': source, 'preview_sha256': preview_sha256,
+                'processing_version': VERSION, 'chunk_number': chunk_number,
+                'chunk_id': chunk_id, 'content_sha256': meta['content_sha256'],
+                'chunk_count': len(rows), 'page': meta['page'], 'start': meta['start'],
+                'end': meta['end'], 'text': text,
+            }
+
     def preview_bytes(self, filename, raw):
         with _LOCK:
             return self._preview_bytes(filename, raw)
@@ -906,6 +953,9 @@ class DocumentLibrary:
             # Presentation hint only. import_bytes repeats all authoritative checks.
             'association_available': (
                 extension == '.txt' and len(rows) == 1 and self._association_source_free(source, receipt)
+            ),
+            'chunk_preview_available': (
+                extension == '.txt' and len(rows) > 1 and self._chunk_preview_source_free(source, receipt)
             ),
             'limits': {
                 'max_source_bytes': MAX_BYTES,

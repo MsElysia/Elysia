@@ -2457,6 +2457,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.invalidateDocumentAssociationReviews = function() {
             (window._documentPreviewQueue || []).forEach(function(item) {
+                if (item.chunkReview) item.chunkReview.discard();
                 if (item.review && item.review.discardSuggestion) item.review.discardSuggestion();
                 if (item.review && (item.approval || item.review.approve.checked)) {
                     item.review.approve.checked = false;
@@ -2516,6 +2517,104 @@ CONTROL_PANEL_TEMPLATE = """
                 if (window._discardPlan) window._discardPlan();
             });
         }
+        window.addDocumentChunkPreview = function(item, fieldset) {
+            var p = item.preview, settings = p.chunk_settings;
+            if (p.chunk_preview_available !== true || p.file_type !== '.txt' || p.already_imported !== false ||
+                p.association_available !== false || !window.hasDocumentSourceIdentity(p) ||
+                !window.validDocumentChunkCount(p.chunk_count) || p.chunk_count < 2 ||
+                p.page_count !== 1 || !settings || settings.processing_version !== 'document-v1' ||
+                settings.target_chars !== 1000 || settings.overlap_chars !== 200 ||
+                !Number.isSafeInteger(p.char_count) || p.char_count < 1 || p.char_count > 8388608) return;
+            var file = item.file, count = p.chunk_count, version = settings.processing_version, chars = p.char_count;
+            var label = document.createElement('label');
+            label.textContent = 'Inspect an exact extracted chunk (1–' + count + ') ';
+            var index = document.createElement('input');
+            index.type = 'number'; index.min = '1'; index.max = String(count); index.step = '1'; index.value = '1';
+            label.appendChild(index); fieldset.appendChild(label);
+            var button = document.createElement('button');
+            button.type = 'button'; button.textContent = 'Preview selected chunk'; fieldset.appendChild(button);
+            var status = document.createElement('p');
+            status.role = 'status'; fieldset.appendChild(status);
+            var text = document.createElement('pre'); fieldset.appendChild(text);
+            var active = null, busy = false;
+            function discard() {
+                active = null; status.textContent = ''; text.textContent = '';
+                button.disabled = busy;
+            }
+            function setBusy(value) {
+                busy = value; discard(); index.disabled = busy;
+            }
+            item.chunkReview = {index: index, button: button, status: status, text: text,
+                discard: discard, setBusy: setBusy};
+            index.addEventListener('input', discard);
+            function eligible() {
+                return !busy && !window._documentImportBusy && !window._chatNavigationPending &&
+                    item.generation === window._documentPreviewGeneration &&
+                    window._documentPreviewQueue.includes(item) && item.file === file && item.preview === p &&
+                    p.sha256 === item.reviewedSha256 && p.source_id === item.reviewedSourceId &&
+                    p.chunk_count === count && p.char_count === chars && p.chunk_settings === settings &&
+                    settings.processing_version === version && p.chunk_preview_available === true &&
+                    p.file_type === '.txt' && p.already_imported === false && p.association_available === false;
+            }
+            function current(req) {
+                return req === active && eligible() && index.value === req.selection &&
+                    window.documentAssociationContext() === req.context;
+            }
+            button.addEventListener('click', async function() {
+                if (button.disabled || !eligible()) return;
+                discard();
+                if (typeof index.value !== 'string' || !/^[1-9][0-9]{0,4}$/.test(index.value) ||
+                    index.value !== index.value.trim() || Number(index.value) > count) {
+                    status.textContent = 'Choose a chunk number within the preview.';
+                    return;
+                }
+                if (!window.crypto || !window.crypto.subtle || typeof TextEncoder !== 'function') {
+                    status.textContent = 'Exact chunk verification unavailable in this browser.';
+                    return;
+                }
+                var number = Number(index.value) - 1;
+                var id = p.source_id + ':' + version + ':' + number;
+                var req = {selection: index.value, context: window.documentAssociationContext()};
+                active = req; button.disabled = true; status.textContent = 'Inspecting selected chunk…';
+                try {
+                    var form = new FormData();
+                    form.append('file', file); form.append('preview_sha256', item.reviewedSha256);
+                    form.append('processing_version', version); form.append('chunk_number', String(number));
+                    form.append('chunk_id', id); form.append('preview_chunk_count', String(count));
+                    var response = await fetch('/api/documents/preview-chunk', {
+                        method: 'POST', headers: restrictedUploadHeaders(), body: form
+                    });
+                    if (!response.ok) throw new Error();
+                    var data = await response.json();
+                    if (!current(req)) return;
+                    var c = data && data.chunk;
+                    if (!c || data.success !== true || c.source_id !== item.reviewedSourceId ||
+                        c.preview_sha256 !== item.reviewedSha256 || c.processing_version !== version ||
+                        c.chunk_number !== number || c.chunk_id !== id || c.chunk_count !== count ||
+                        c.page !== 1 || !Number.isSafeInteger(c.start) || !Number.isSafeInteger(c.end) ||
+                        c.start < 0 || c.start % 1000 !== 0 || c.end > chars || c.end <= c.start ||
+                        c.end - c.start !== Math.min(1200, chars - c.start) ||
+                        typeof c.text !== 'string' || c.text.length > 2400 ||
+                        Array.from(c.text).length !== c.end - c.start ||
+                        Array.from(c.text).some(ch => ch.length === 1 &&
+                            ch.charCodeAt(0) >= 0xd800 && ch.charCodeAt(0) <= 0xdfff) ||
+                        typeof c.content_sha256 !== 'string' || c.content_sha256.length !== 64 ||
+                        !/^[a-f0-9]{64}$/.test(c.content_sha256)) throw new Error();
+                    var hash = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(c.text));
+                    if (!current(req)) return;
+                    var hex = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+                    if (hex !== c.content_sha256) throw new Error();
+                    status.textContent = 'Exact chunk ' + (number + 1) + ' of ' + count +
+                        ' · ' + c.chunk_id + ' · SHA-256: ' + hex + ' · Read-only inspection';
+                    text.textContent = c.text;
+                    button.disabled = false;
+                } catch (_) {
+                    if (!current(req)) return;
+                    discard();
+                    status.textContent = 'Exact chunk unavailable. Re-extract the file or retry.';
+                }
+            });
+        };
         window.addDocumentAssociationReview = function(item) {
             var root = document.getElementById('document-association-reviews');
             if (!root || !document.createElement) return;
@@ -2526,6 +2625,7 @@ CONTROL_PANEL_TEMPLATE = """
             fieldset.appendChild(name);
             root.appendChild(fieldset);
             item.reviewElement = fieldset;
+            window.addDocumentChunkPreview(item, fieldset);
             var status = document.createElement('p');
             if (p.association_available !== true || p.file_type !== '.txt' || p.chunk_count !== 1 ||
                 p.already_imported || !/^[a-f0-9]{64}$/.test(p.sha256 || '') ||
@@ -2721,6 +2821,7 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.setDocumentAssociationBusy = function(queue, busy) {
             queue.forEach(function(item) {
+                if (item.chunkReview) item.chunkReview.setBusy(busy);
                 if (item.review && item.review.discardSuggestion) item.review.discardSuggestion();
                 if (item.review) ['concept', 'aliases', 'approve', 'clear'].forEach(function(key) {
                     item.review[key].disabled = busy;
@@ -2729,6 +2830,9 @@ CONTROL_PANEL_TEMPLATE = """
         };
         window.invalidateDocumentPreviewSelection = function(message) {
             window._documentPreviewGeneration += 1;
+            window._documentPreviewQueue.forEach(function(item) {
+                if (item.chunkReview) item.chunkReview.discard();
+            });
             window._documentPreviewQueue = [];
             var reviews = document.getElementById('document-association-reviews');
             if (reviews) reviews.textContent = '';
@@ -2765,6 +2869,9 @@ CONTROL_PANEL_TEMPLATE = """
             var generation = window._documentPreviewGeneration;
             window._documentImportBusy = true;
             window._cancelDocumentQueue = false;
+            window._documentPreviewQueue.forEach(function(item) {
+                if (item.chunkReview) item.chunkReview.discard();
+            });
             window._documentPreviewQueue = [];
             var reviews = document.getElementById('document-association-reviews');
             if (reviews) reviews.textContent = '';
@@ -7832,6 +7939,39 @@ class UIControlPanel:
             except Exception:
                 logger.error('Document preview failure')
                 return jsonify({'success': False, 'error': 'Document preview failed'}), 503
+
+        @self.app.route('/api/documents/preview-chunk', methods=['POST'])
+        def api_documents_preview_chunk():
+            denied = document_request_gate()
+            if denied is not None:
+                return denied
+            import re
+            from werkzeug.exceptions import RequestEntityTooLarge
+            from project_guardian.document_ingestion import DocumentLibrary, ImportFailure, MAX_BYTES
+            request.max_content_length = MAX_BYTES + 64 * 1024
+            try:
+                fields = {'preview_sha256', 'processing_version', 'chunk_number',
+                          'chunk_id', 'preview_chunk_count'}
+                uploads = request.files.getlist('file')
+                if (set(request.files) != {'file'} or len(uploads) != 1
+                        or set(request.form) != fields
+                        or any(len(request.form.getlist(key)) != 1 for key in fields)):
+                    raise ImportFailure('Invalid chunk preview request')
+                values = {key: request.form[key] for key in fields}
+                for key in ('chunk_number', 'preview_chunk_count'):
+                    if not re.fullmatch(r'0|[1-9][0-9]{0,4}', values[key]):
+                        raise ImportFailure('Invalid chunk preview request')
+                    values[key] = int(values[key])
+                upload = uploads[0]
+                library = DocumentLibrary(self._runtime_memory_core())
+                chunk = library.preview_chunk_bytes(upload.filename, upload.stream.read(MAX_BYTES + 1),
+                                                    **values)
+                return jsonify({'success': True, 'chunk': chunk})
+            except (ImportFailure, RequestEntityTooLarge):
+                return jsonify({'success': False, 'error': 'Review the current new multi-chunk TXT preview'}), 400
+            except Exception:
+                logger.error('Document chunk preview unavailable')
+                return jsonify({'success': False, 'error': 'Document chunk preview unavailable'}), 503
 
         @self.app.route('/api/documents/suggest-association', methods=['POST'])
         def api_document_suggest_association():

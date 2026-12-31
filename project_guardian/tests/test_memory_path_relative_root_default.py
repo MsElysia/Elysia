@@ -93,3 +93,25 @@ def test_blank_aliases_use_default_without_mutating_input_or_writing(
     assert config == original
     assert list(tmp_path.rglob("*")) == []
     assert not any(str(tmp_path) in record.getMessage() for record in caplog.records)
+
+
+def test_absolute_root_defaults_and_absolute_explicit_paths_do_not_resolve_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lexical_root = tmp_path / "alias" / ".." / "real"
+    explicit = tmp_path / "outside" / "memory.json"
+
+    def fail_resolve(_path: Path) -> Path:
+        raise OSError("irrelevant root resolution must not run")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+
+    default_result = resolve_memory_paths({}, lexical_root)
+    assert default_result[MEMORY_FILEPATH_KEY] == str(
+        lexical_root / "guardian_memory.json"
+    )
+
+    explicit_result = resolve_memory_paths(
+        {"memory_filepath": str(explicit)}, lexical_root
+    )
+    assert explicit_result[MEMORY_FILEPATH_KEY] == str(explicit)

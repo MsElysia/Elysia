@@ -887,6 +887,11 @@ class UnifiedElysiaSystem:
             for i, item in enumerate(arr):
                 if not isinstance(item, dict):
                     continue
+                # The category is used as a dictionary key by memory statistics.
+                # Reject this whole chunk when the model supplies an explicit
+                # non-string category so malformed data cannot be persisted.
+                if "category" in item and not isinstance(item["category"], str):
+                    return start, end, None, "Invalid condensed memory category"
                 thought = item.get("thought") or item.get("content") or str(item)
                 stored_thought = (
                     thought[:2000] if isinstance(thought, str) else str(thought)

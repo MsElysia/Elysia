@@ -43,9 +43,11 @@ For this match the evidence retains the original `matched_alias` and adds `match
 
 ## Measuring ordinary citation checks
 
-From the repository root run `python -m scripts.benchmark_citation_coverage`. Each result is the median of seven single checks after one warm-up on synthetic in-memory facts. The test excludes disk access, model generation and the initial prompt. Compare on the same machine with the same script on each revision.
+From the repository root run `python -m scripts.benchmark_citation_coverage`. Each result is the median elapsed time for seven runs after one warm-up on synthetic in-memory facts. Each run measures one check except for the three-check correction sequence. The test excludes disk access, model generation and the initial prompt. Compare on the same machine with the same script on each revision.
 
 The plain case has no approvals. The sparse and dense cases each have one unrelated approval. In the dense case all records share the question's topic. The conflict case must reject a partial citation when the last record carries a matching approval.
+
+The plain_conflict case puts an untagged competing label in the final row. The correction case times three checks together using three snapshots of the same source IDs. The first accepts the citation. Revision two introduces an omitted value and must trigger a refusal. Revision three changes that value to an unrelated detail and must allow the citation again. The timer includes the refusal and excludes snapshot construction. A missing refusal or unexpected failure stops the benchmark. This measures verification on supplied snapshots, not the cost of writing corrections or restarting Elysia.
 
 Citation verification still checks source eligibility, shared phrases and project ambiguity against the current snapshot. It skips ordering and fitting a fresh prompt after those checks. Initial retrieval and coordinated review still build their normal evidence bundles.
 

@@ -33,6 +33,10 @@ const row=(n,p=normal)=>{
     chunk_id:p.source_id+':'+version+':'+n,content_sha256:hash(text),chunk_count:p.chunk_count,
     page:1,start,end:start+text.length,text};
 };
+normal.chunk_preview_manifest=Array.from({length:normal.chunk_count},(_,i)=>{
+  const {start,end,content_sha256}=row(i);
+  return {start,end,content_sha256};
+});
 let p=normal, chunkCalls=[], saveCalls=[], previewCalls=0;
 let nextChunk=n=>({success:true,chunk:row(n)}), nextSave=()=>({success:true,document:{
   ...p,status:'completed',duplicate:false}});
@@ -80,10 +84,21 @@ function sent(item,index) {
     assert(item.chunkReview && !item.review,'actual multi-chunk preview omitted or tagged');
     const r=item.chunkReview;
     assert.equal(chunkCalls.length,0,'hidden chunk request');
+    for(const result of fixture.genuine) {
+      select(r,result.chunk.chunk_number+1);
+      nextChunk=()=>result;
+      await r.button.fire('click');
+      sent(item,result.chunk.chunk_number); verify(r,result.chunk);
+    }
     select(r,fixture.index+1);
     nextChunk=()=>fixture.result;
     await r.button.fire('click');
     sent(item,fixture.index); verify(r,fixture.result.chunk);
+    nextChunk=()=>({success:true,chunk:{...fixture.first.chunk,
+      chunk_number:fixture.index,chunk_id:fixture.result.chunk.chunk_id}});
+    await r.button.fire('click');
+    assert.equal(r.text.textContent,'','actual first-window replay mislabeled as selected chunk');
+    assert.match(r.status.textContent,/unavailable/);
     assert.equal(saveCalls.length,0); assert.equal(item.approval,undefined);
     console.log('PASS exact chunk preview (rendered route payload)');
     return;
@@ -94,6 +109,16 @@ function sent(item,index) {
   assert(elements['document-preview'].textContent.includes(raw),'aggregate preview lost');
   select(r,2); await r.button.fire('click');
   sent(item,1); verify(r,row(1)); assert.equal(chunkCalls.length,1);
+  nextChunk=()=>({success:true,chunk:{...row(0),chunk_number:1,chunk_id:row(1).chunk_id}});
+  await r.button.fire('click');
+  assert.equal(r.text.textContent,'','first-window replay mislabeled as second chunk');
+  assert.match(r.status.textContent,/unavailable/);
+  // A different text with a freshly calculated digest must not pass even
+  // when the selected offsets and identity are correct.
+  nextChunk=()=>({success:true,chunk:{...row(1),text:row(0).text,content_sha256:row(0).content_sha256}});
+  await r.button.fire('click');
+  assert.equal(r.text.textContent,'');
+  assert.match(r.status.textContent,/unavailable/);
   assert.equal(saveCalls.length,0); assert.equal(item.approval,undefined);
   for(const invalid of ['',0,-1,'01','1.5','1\n',4,'foo']) {
     const n=chunkCalls.length; select(r,invalid); await r.button.fire('click');
@@ -164,7 +189,15 @@ function sent(item,index) {
   for(const override of [
     {chunk_preview_available:false},{chunk_preview_available:undefined},{chunk_preview_available:'true'},
     {file_type:'.pdf'},{chunk_count:1},{already_imported:true},{association_available:true},
-    {chunk_settings:{...normal.chunk_settings,processing_version:'other'}},{char_count:undefined}
+    {chunk_settings:{...normal.chunk_settings,processing_version:'other'}},{char_count:undefined},
+    {chunk_preview_manifest:undefined},{chunk_preview_manifest:null},{chunk_preview_manifest:[]},
+    {chunk_preview_manifest:normal.chunk_preview_manifest.slice(0,2)},
+    {chunk_preview_manifest:[...normal.chunk_preview_manifest,normal.chunk_preview_manifest[2]]},
+    {chunk_preview_manifest:[normal.chunk_preview_manifest[1],normal.chunk_preview_manifest[0],normal.chunk_preview_manifest[2]]},
+    ...[
+      {start:0},{start:1001},{start:true},{end:2201},{content_sha256:'wrong'},
+      {content_sha256:'A'.repeat(64)},{text:'unexpected'}
+    ].map(override=>({chunk_preview_manifest:normal.chunk_preview_manifest.map((entry,i)=>i===1?{...entry,...override}:entry)}))
   ]) {
     const candidate=await open({...normal,...override});
     assert(!candidate.chunkReview,'ineligible preview exposed inspection');

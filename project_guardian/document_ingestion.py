@@ -935,6 +935,9 @@ class DocumentLibrary:
             preview_parts.append(take)
             size += len(take)
         preview = ''.join(preview_parts)
+        inspectable = (
+            extension == '.txt' and len(rows) > 1 and self._chunk_preview_source_free(source, receipt)
+        )
         return {
             'filename': filename,
             'source_id': source,
@@ -954,9 +957,13 @@ class DocumentLibrary:
             'association_available': (
                 extension == '.txt' and len(rows) == 1 and self._association_source_free(source, receipt)
             ),
-            'chunk_preview_available': (
-                extension == '.txt' and len(rows) > 1 and self._chunk_preview_source_free(source, receipt)
-            ),
+            'chunk_preview_available': inspectable,
+            # Transient ordered proof from this extraction, not a receipt or
+            # approval. Compact numbering may skip whitespace-only windows.
+            **({'chunk_preview_manifest': [
+                {key: meta[key] for key in ('start', 'end', 'content_sha256')}
+                for _, meta in rows
+            ]} if inspectable else {}),
             'limits': {
                 'max_source_bytes': MAX_BYTES,
                 'max_extracted_chars': MAX_EXTRACTED_CHARS,

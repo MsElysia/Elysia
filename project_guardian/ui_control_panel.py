@@ -2526,6 +2526,25 @@ CONTROL_PANEL_TEMPLATE = """
                 settings.target_chars !== 1000 || settings.overlap_chars !== 200 ||
                 !Number.isSafeInteger(p.char_count) || p.char_count < 1 || p.char_count > 8388608) return;
             var file = item.file, count = p.chunk_count, version = settings.processing_version, chars = p.char_count;
+            // Bind the compact ordinal to the original extraction's position and
+            // digest. Whitespace-only windows may be omitted, so ordinal * 1000
+            // is not necessarily the expected start.
+            var manifest = p.chunk_preview_manifest, proofs = [], previous = -1;
+            if (!Array.isArray(manifest) || manifest.length !== count) return;
+            for (var i = 0; i < count; i++) {
+                var entry = manifest[i];
+                if (!entry || typeof entry !== 'object' || Array.isArray(entry) ||
+                    Object.keys(entry).length !== 3 ||
+                    !Number.isSafeInteger(entry.start) || !Number.isSafeInteger(entry.end) ||
+                    entry.start <= previous || entry.start < 0 || entry.start >= chars ||
+                    (i === 0 && entry.start !== 0) || entry.start % 1000 !== 0 ||
+                    entry.end !== Math.min(entry.start + 1200, chars) ||
+                    typeof entry.content_sha256 !== 'string' || entry.content_sha256.length !== 64 ||
+                    !/^[a-f0-9]{64}$/.test(entry.content_sha256)) return;
+                proofs.push({start: entry.start, end: entry.end, content_sha256: entry.content_sha256});
+                previous = entry.start;
+            }
+            if (previous !== Math.floor((chars - 1) / 1000) * 1000) return;
             var label = document.createElement('label');
             label.textContent = 'Inspect an exact extracted chunk (1–' + count + ') ';
             var index = document.createElement('input');
@@ -2553,6 +2572,7 @@ CONTROL_PANEL_TEMPLATE = """
                     window._documentPreviewQueue.includes(item) && item.file === file && item.preview === p &&
                     p.sha256 === item.reviewedSha256 && p.source_id === item.reviewedSourceId &&
                     p.chunk_count === count && p.char_count === chars && p.chunk_settings === settings &&
+                    p.chunk_preview_manifest === manifest &&
                     settings.processing_version === version && p.chunk_preview_available === true &&
                     p.file_type === '.txt' && p.already_imported === false && p.association_available === false;
             }
@@ -2572,7 +2592,7 @@ CONTROL_PANEL_TEMPLATE = """
                     status.textContent = 'Exact chunk verification unavailable in this browser.';
                     return;
                 }
-                var number = Number(index.value) - 1;
+                var number = Number(index.value) - 1, expected = proofs[number];
                 var id = p.source_id + ':' + version + ':' + number;
                 var req = {selection: index.value, context: window.documentAssociationContext()};
                 active = req; button.disabled = true; status.textContent = 'Inspecting selected chunk…';
@@ -2591,6 +2611,8 @@ CONTROL_PANEL_TEMPLATE = """
                     if (!c || data.success !== true || c.source_id !== item.reviewedSourceId ||
                         c.preview_sha256 !== item.reviewedSha256 || c.processing_version !== version ||
                         c.chunk_number !== number || c.chunk_id !== id || c.chunk_count !== count ||
+                        c.start !== expected.start || c.end !== expected.end ||
+                        c.content_sha256 !== expected.content_sha256 ||
                         c.page !== 1 || !Number.isSafeInteger(c.start) || !Number.isSafeInteger(c.end) ||
                         c.start < 0 || c.start % 1000 !== 0 || c.end > chars || c.end <= c.start ||
                         c.end - c.start !== Math.min(1200, chars - c.start) ||

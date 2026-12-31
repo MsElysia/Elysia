@@ -66,6 +66,11 @@ def test_exact_selected_chunks_and_save_unchanged(tmp_path, monkeypatch):
     assert p["chunk_preview_available"] is True and p["association_available"] is False
     before = snapshot(tmp_path)
     assert p["preview_text"] == "".join(t for _, t in rows)[:4000]
+    assert rows[1][0] > 1000  # Compact ordinal 1 is not window offset 1000.
+    assert p["chunk_preview_manifest"] == [
+        {"start": start, "end": start + len(text), "content_sha256": sha(text.encode())}
+        for start, text in rows
+    ]
     results = []
     for index in (0, 1, len(rows) - 1):
         response = post(host, fields(index=index))
@@ -99,6 +104,7 @@ def test_exact_selected_chunks_and_save_unchanged(tmp_path, monkeypatch):
     assert saved.status_code == 200, saved.get_json()
     receipt = saved.get_json()["document"]
     assert receipt["chunk_count"] == len(rows) and DOCUMENT_ASSOCIATION_FIELD not in receipt
+    assert "chunk_preview_manifest" not in receipt
     chunks = {e["metadata"]["chunk_id"]: e for e in host._runtime_memory_core().memory_log
               if e.get("category") == "document_chunk"}
     for result in results:
@@ -106,6 +112,7 @@ def test_exact_selected_chunks_and_save_unchanged(tmp_path, monkeypatch):
         assert row["thought"] == result["text"]
         assert row["metadata"]["content_sha256"] == result["content_sha256"]
     assert preview(host)["chunk_preview_available"] is False
+    assert "chunk_preview_manifest" not in preview(host)
     after = snapshot(tmp_path)
     assert post(host).status_code == 400
     assert post(panel_at(tmp_path)).status_code == 400
@@ -149,8 +156,9 @@ def test_exact_chunk_rejects_invalid_requests_without_writes(tmp_path):
                        chunk_id=f"doc_{sha(invalid)}:{VERSION}:0", preview_chunk_count="2")
     malformed.setlist("file", [(io.BytesIO(invalid), NAME)])
     assert post(host, malformed).status_code == 400
-    assert preview(host, b"short")["chunk_preview_available"] is False
-    assert preview(host, RAW, "synthetic.md")["chunk_preview_available"] is False
+    for ineligible in (preview(host, b"short"), preview(host, RAW, "synthetic.md")):
+        assert ineligible["chunk_preview_available"] is False
+        assert "chunk_preview_manifest" not in ineligible
     assert snapshot(tmp_path) == before
 
 
@@ -192,7 +200,11 @@ def test_exact_chunk_rendered_queue(tmp_path):
     root.mkdir()
     host = panel_at(root)
     p = preview(host)
-    index = len(expected_chunks(RAW)) - 1
+    index = 1
+    first = post(host, fields(index=0))
+    assert first.status_code == 200
+    last = post(host, fields(index=len(expected_chunks(RAW)) - 1))
+    assert last.status_code == 200
     response = post(host, fields(index=index))
     assert response.status_code == 200, response.get_json()
     html = host.app.test_client().get("/").get_data(as_text=True)
@@ -204,7 +216,8 @@ def test_exact_chunk_rendered_queue(tmp_path):
     script = Path(__file__).with_name("test_document_exact_chunk_preview_ui.js")
     before = snapshot(root)
     result = subprocess.run([node, str(script), "--route"], cwd=script.parent.parent,
-        input=json.dumps({"preview": p, "result": response.get_json(), "index": index}),
+        input=json.dumps({"preview": p, "result": response.get_json(), "index": index, "first": first.get_json(),
+                          "genuine": [first.get_json(), response.get_json(), last.get_json()]}),
         env=dict(os.environ, ELYSIA_TEST_RENDERED_DASHBOARD=str(handler)),
         text=True, capture_output=True, timeout=20)
     assert result.returncode == 0, result.stderr

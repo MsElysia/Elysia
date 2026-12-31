@@ -45,7 +45,7 @@ Open **Task State → Plan & Progress → Coordinate with local AI**. This is th
 2. Optionally enable **Use matching saved facts for local guidance**. Elysia finds up to four current matching facts from the objective. Partial, over-budget or ambiguous evidence stops preparation. The local model can use the objective, constraints, completion condition, plan and selected facts. Elysia never inserts that private text into the reviewer files.
 3. Optional notes are the only free text you supply specifically for sharing. Enter up to four short lines, each safe for either reviewer. A note can appear in both files. Avoid personal details, credentials and unique identifiers. The combination of operations and selected notes can still reveal your intent.
 4. Click **Prepare two questions with local AI**. Inspect each exact file before saving and sharing. Reviewer A sees the selected step and the chain of earlier steps it depends on. Reviewer B sees only the chosen operation. The model selects the relevant note numbers for each. Elysia writes the question, the allowed choices and a one-use reply example. Selection failure produces no files.
-5. Manually attach each file to its intended chat. You can also select and copy the text. Paste the replies in either order. Click **Evaluate both replies with local AI**. For a review prepared with facts the button explicitly includes saved facts. Elysia checks them again and rejects changes. No automated website access or upload is involved.
+5. For automatic local handoff, continue to [Run the two local review windows](#run-the-two-local-review-windows). For outside chats, manually attach each file to its intended chat. You can also select and copy the text. Paste the replies in either order. Click **Evaluate both replies with local AI**. For a review prepared with facts the button explicitly includes saved facts. Elysia checks them again and rejects changes. No automated website access or upload is involved.
 6. Review the suggested next check and both underlying recommendations. The model can prioritize sequencing, prioritize verification, or ask for clarification. It cannot select a reviewer who deferred. If both defer, only clarification is available. An unavailable or invalid judgment leaves the validated advice for manual review. A stale review must be prepared again. No decisions are automatically applied.
 
 **Example.** On an equipment reimbursement task, you can supply one note about matching receipts to invoices and another about excluding deposits. The local model might give the first to the reviewer checking extraction and the second to the reviewer checking totals. The evaluator can prioritize double-counting checks without showing either reviewer the saved facts or project name.
@@ -56,16 +56,50 @@ Open **Task State → Plan & Progress → Coordinate with local AI**. This is th
 
 The local dashboard adds `coordinate_review` with a literal Boolean `use_facts` and an array of up to four `notes` (180 UTF-8 bytes each) to the manual proposal request. The existing 4,096-byte total request limit applies. The selector chooses an existing step, a listed operation and two lists of distinct one-based note numbers. The host builds both files from original approved inputs. It never exports local model prose.
 
-The return request requires `evaluate_with_local_ai: true` for coordinated pairs. A fact-backed pair also requires fresh `use_review_facts: true` consent. The service checks role, ticket, visible target and allowed choice before consuming the pair. Errors in pasted JSON can be corrected while the pair is live. After successful validation, one local evaluation is attempted. Model identity, task snapshot, fact revisions, supersession and the original deadline remain binding through evaluation. No reply can grant authority or trigger another review.
+The return request requires `evaluate_with_local_ai: true` for coordinated pairs. A fact-backed pair also requires fresh `use_review_facts: true` consent. The service checks role, ticket, visible target and allowed choice before consuming the pair. Errors in pasted JSON can be corrected while the pair is live. After successful validation, one local evaluation is attempted. Model identity, task snapshot, fact revisions, supersession and the original deadline remain binding through evaluation. A manual reply cannot grant authority or trigger another review.
 
 | Path | Local generations to prepare | Additional generations on return |
 |---|---:|---:|
+| Local review windows with a saved plan | 1 | 4 |
+| Local review windows with a new plan | 2 | 4 |
 | Reuse a saved plan with AI coordination | 1 | 1 |
 | Propose a new plan with AI coordination | 2 | 1 |
 | Manual saved-plan exchange | 0 | 0 |
 | Manual exchange with fresh local plan | 1 | 0 |
 
 These are upper bounds per round, excluding work in the outside chats. The original plan, memory and operator choices remain unchanged. A live run still needs measurement on the target hardware.
+
+## Run the two local review windows
+
+This mode uses Elysia's own browser windows and the existing local Ollama connection. No provider key, extension, account access or file download is needed. It cannot operate a ChatGPT, Claude or Grok tab. Use the manual exchange for outside reviewers.
+
+1. Follow steps 1–4 under **Choose context and evaluate replies with local AI**. Read the questions. Leave the reply fields empty.
+2. On a memory-limited computer, leave **Use a second installed local model for B** unchecked. Both reviewers then use separate requests to the primary model. To use different models, check the box. B uses the existing local peer setting described in [Low-memory review](LOCAL_REVIEW_LOW_MEMORY.md), including the known local pair when applicable. The ordinary planner's **Checker** menu applies to the separate **Propose and review locally** action.
+3. Click **Run local review windows** once. The button explicitly mentions saved facts when they were selected. This starts one round. Elysia opens two fresh windows. If a popup is blocked, that reviewer appears inside the dashboard. Each window receives its own text attachment and displays the reply. Expand **Inspect** to see exactly what was attached.
+4. A checks sequencing, then B checks verification. The primary model compares their checked replies against the private task and any selected facts. It either requests clarification or picks a reviewer with a supported check. Only the chosen reviewer gets a follow-up file. That reviewer selects a concrete question for you or asks for more evidence. The round ends there.
+5. Read the summary and the model names. Check source records yourself before acting. Use **Close reviewer windows** when finished. The application saves no review transcript. A browser or device may retain its own history.
+
+**Stopping and recovery**
+
+- **Stop review** prevents later turns from this dashboard. A request already sent to the local model may finish. Closing or navigating a reviewer window stops the handoff at its next check.
+- If model identity changes, the task or selected facts change, the original 15 minutes elapse, or a response is invalid, prepare a new pair. A failed local judgment leaves the checked reviewer suggestions available for manual assessment. If the peer is unavailable, try again with the second-model box off. No model download, silent switch or automatic retry occurs.
+- The same model in two windows can make the same mistake twice. The second model is optional, and running the two requests sequentially does not guarantee both models fit in memory. The [low-memory setting](LOCAL_REVIEW_LOW_MEMORY.md) can request unloading after generation.
+
+**What the service checks**
+
+The dashboard attaches a browser File to each new review window, reads the attachment and sends the text through the authenticated local workflow. The service requires an exact match to the prepared question and renders its structured content for inference. Routing identifiers and the manual example stay out of reviewer prompts. Matching saved facts are rechecked locally. Only the selector and evaluator receive their text.
+
+The existing reservation tracks the exact file, turn order, role, model identities and original expiry. The browser sends one request at a time to `/api/composition/browser-review` and passes the two unchanged replies to `/api/composition/receive-reviews` with `browser_relay` enabled. Each attachment is at most 4,096 UTF-8 bytes. The browser route allows a 16,384-byte JSON envelope for escaping. A manual reply cannot be substituted into a running automatic round. The follow-up contains only the chosen role's context, a host-defined check and three choices. No reviewer may choose a destination, change a task or authorize execution.
+
+**Verification**
+
+Run the following in a disposable checkout with the repository root and tests directory on the Python import path. Browser tests use Python Playwright and an installed Chromium. Set `ELYSIA_TEST_CHROMIUM` to the executable path if needed. A skipped browser test provides no browser evidence.
+
+```sh
+python -m pytest -q tests/test_browser_review.py tests/test_browser_review_windows.py tests/test_contained_workflow_admission.py
+```
+
+The browser tests route requests to the real Flask test client and simulate Ollama HTTP. For an authorized live trial, compare the same held-out task with manual review. Record correct routing, irrelevant or omitted context, quality of the follow-up, handoffs, time, peak RAM and any failed attempts. Repeat with missing evidence and a changed task. Keep installed acceptance open until the local model succeeds on the target machine.
 
 ## Local review contract
 

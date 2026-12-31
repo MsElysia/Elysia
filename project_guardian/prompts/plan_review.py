@@ -132,8 +132,16 @@ def _manual_question(_role, task, context, contract):
         + json.dumps(contract) + "\nExample for defer:")}
 
 
-def _drafts_for_shape(shape, *, manual=False, focus=None):
+def _window_question(_role, task, context, contract):
+    return {"task": task, "context": context, "contract": contract}
+
+
+def _drafts_for_shape(shape, *, manual=False, focus=None, structured=False):
     render = _manual_question if manual else _preview
+    if structured:
+        if not manual or focus is None:
+            raise ValueError("coordinated file required")
+        render = _window_question
     if not shape:
         return None
     order_context = {"steps": shape}

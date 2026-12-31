@@ -2,7 +2,7 @@
 
 Status: synthetic protocol and simulated transport checks only. Issue #234 remains
 open. This does not authorize model runs, release, provider activation, or private
-data access. The three example domains differ from earlier coating fixtures, but
+data access. The four example domains differ from earlier coating fixtures, but
 their scripted responses are known to the test author; this is **not** a blind
 measurement of a model's semantic understanding.
 
@@ -23,12 +23,18 @@ restart or an installed Windows delivery.
 | Manual | Operator selects a meaningful alias without model assistance |
 | AI-assisted | Explicitly request one suggestion; operator accepts, edits, or rejects; save only the reviewed association, or save untagged |
 
-Use three short ordinary synthetic TXT documents (orchard watering, kiln shutdown,
-lathe lubrication), one nonliteral semantic question, one literal positive
-control, and one absent-topic negative control per document. The synthetic AI arm
-exercises acceptance, correction and an invalid response followed by ordinary
-untagged saving. The AI fixture emits an answer using the actual selected
-evidence; when no evidence exists it emits a deliberately unsupported claim.
+Use four short ordinary synthetic TXT documents (orchard watering, kiln shutdown,
+lathe lubrication, archive storage), one nonliteral semantic question, one
+literal positive control, and one absent-topic negative control per document.
+Each isolated store also contains one separately saved, untagged competing
+near-match document. Both must be retrieved for the literal query, but only
+the target may be cited. The synthetic AI arm exercises acceptance, correction,
+valid suggestion explicitly declined by saving untagged, and a distinct malformed
+response followed by untagged saving. In both fresh and reopened stores, repeat
+the original upload without association and verify the duplicate receipt is
+otherwise identical; try to retag the existing source and verify rejection.
+Both operations must leave the full contained filesystem snapshot unchanged. The AI fixture emits an answer using the actual selected
+evidence (first ranked row only); when no evidence exists it emits a deliberately unsupported claim.
 A correct negative requires that claim to be withheld. Untagged semantic
 abstention is safe but is counted as a recall miss, not a correct answer.
 
@@ -39,16 +45,27 @@ the exact known bytes; require revision 1, filename, page 1, chunk digest and
 exact evidence highlight. For these single-fact fixtures the verified answer must
 be the exact passage and cite that source. Unsupported answers, wrong/missing
 citations, HTTP failures, memory mutations during chat and nonempty executed
-tools fail. Negative answers must explicitly abstain with no cited source; a
-positive abstention is a miss. Report results per arm, case, query and phase;
-all 54 query observations are required, including both phases of each pair.
+tools fail. The fixture requires the canonical exact safe-abstention reply, no cited
+source and an empty evidence bundle; a kind label or partial factual reply
+cannot establish an abstention. A positive abstention is a miss. Report results
+per arm, case, query and phase; all 72 query observations are required, including
+both phases of each pair. A supplied competing near-match row must itself match
+its independently derived source identity and highlight; it cannot replace the
+target citation.
 Only a pair with both correct outcomes contributes to restart-verified success.
 This strict exact-quote fixture is not a general natural-language answer grader.
 
-Record every attempted generation (including rejected suggestion and unsupported
-no-evidence generation), serialized message UTF-8 bytes as a prompt-size proxy,
-transport elapsed seconds, arm elapsed seconds including review, and the
-review decision/association saved. Report malformed and unsupported generations
+Record every attempted generation (including malformed suggestion and unsupported
+no-evidence generation), with a unique case/arm/query/phase key; suggestion uses
+query=suggestion and phase=intake. For this one-attempt-per-stage mock, exactly
+76 generation records are required: 72 chats and four suggestions. Reject
+missing, duplicate, unexpected or malformed attempt records and inconsistent
+failure flags. Each attempted generation must report positive serialized-message
+UTF-8 bytes as a prompt-size proxy and finite nonnegative transport elapsed
+seconds. Unknown real-trial measurements must be marked unavailable, not zero.
+Also record whole arm elapsed seconds, suggestion status/validity, human decision,
+scripted suggestion request, review, alias edits, failed-suggestion fallback and
+save action counts; 12 review rows and 24 repeat-import/retag checks. Report malformed and unsupported generations
 as failed attempts even where safe withholding is the desired final behavior.
 Do not call mocked duration or bytes actual inference time or tokens.
 Token count is unknown in the simulation. No monetary costs are incurred by
@@ -57,9 +74,12 @@ tokens when exposed, otherwise mark unavailable; include all retries, timeouts,
 errors, human review time/edits, elapsed wall time, and compute/cost observations
 from the same trial. Never discard unsuccessful observations from the denominator.
 
-Expected simulated results (not observed unless the route test passes): 18
-queries per arm; manual 9/9 correct query pairs, untagged 6/9, AI-assisted 8/9.
-The rejected AI suggestion must remain in cost accounting. These outcomes
+Expected simulated results (not observed unless the route test passes): 24
+queries per arm; manual 12/12 correct query pairs, untagged 8/12, AI-assisted
+10/12. The malformed AI attempt must remain in cost accounting; valid human
+decline does not count as failed generation. Expected simulated generation
+counts are 24/24/28 (untagged/manual/AI-assisted) and failed attempt counts
+16/8/13 respectively. These outcomes
 demonstrate the mechanics of retrieval using approved aliases, not superiority
 of a local model or any provider.
 

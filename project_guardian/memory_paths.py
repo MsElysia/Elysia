@@ -85,8 +85,18 @@ def resolve_memory_paths(
     mem_dir = p.parent
     vectors_dir = mem_dir / "vectors"
     vector_config = dict(config.get("vector_memory_config") or {})
-    vector_config.setdefault("index_path", str(vectors_dir / "index.faiss"))
-    vector_config.setdefault("metadata_path", str(vectors_dir / "metadata.json"))
+    defaults = {
+        "index_path": str(vectors_dir / "index.faiss"),
+        "metadata_path": str(vectors_dir / "metadata.json"),
+    }
+    for key, default in defaults.items():
+        value = vector_config.get(key)
+        if isinstance(value, str) and not value.strip():
+            # Empty/whitespace overrides are absent; retain derived local paths.
+            vector_config[key] = default
+        else:
+            # Preserve valid explicit paths and all non-string values unchanged.
+            vector_config.setdefault(key, default)
 
     return {
         MEMORY_FILEPATH_KEY: resolved,

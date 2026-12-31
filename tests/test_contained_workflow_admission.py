@@ -14,7 +14,7 @@ ROUTES = [
     *[("POST", STEP + "/" + action) for action in ("bind", "complete", "execute", "reopen")],
     *[("POST", "/api/composition/" + action) for action in (
         "propose", "evaluate-step", "rank-capabilities", "propose-replan", "apply-replan",
-        "outcome-feedback", "check-inclusion", "receive-reviews",
+        "outcome-feedback", "check-inclusion", "receive-reviews", "browser-review",
     )],
     ("GET", "/api/composition/outcome-feedback"),
 ]
@@ -148,7 +148,7 @@ def test_browser_workflow_wrapper_refuses_missing_credentials(tmp_path):
         source.append(match.group())
     # Every production fetch to either workflow family goes through the wrapper.
     assert not re.search(r"\bfetch\('/api/(?:conversations|composition)", html)
-    assert len(re.findall(r"containedWorkflowFetch\('/api/(?:conversations|composition)", html)) == 29
+    assert len(re.findall(r"containedWorkflowFetch\('/api/(?:conversations|composition)", html)) == 30
     harness = r"""
 const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
 const requests = [];
@@ -157,17 +157,21 @@ const ctx = {CONTAINED_DASHBOARD: true, RESTRICTED_IDENTITY: 'dashboard-operator
 vm.runInNewContext(fs.readFileSync(0, 'utf8'), ctx);
 async function check() {
     const route = '/api/conversations/conv_fixture/task-steps/step_fixture/execute';
+    const reviewer = '/api/composition/browser-review';
     const body = JSON.stringify({authorize_calculator:true, authorize_record_completion:true, expected_revision:3});
     await assert.rejects(ctx.containedWorkflowFetch(route, {method:'POST',body}), /authentication/);
+    await assert.rejects(ctx.containedWorkflowFetch(reviewer, {method:'POST',body}), /authentication/);
     assert.equal(requests.length, 0);
     ctx.RESTRICTED_TOKEN = 'synthetic-credential';
     ctx.CONTAINED_DASHBOARD = false;
     await assert.rejects(ctx.containedWorkflowFetch(route, {method:'POST',body}), /authentication/);
+    await assert.rejects(ctx.containedWorkflowFetch(reviewer, {method:'POST',body}), /authentication/);
     assert.equal(requests.length, 0);
     ctx.CONTAINED_DASHBOARD = true;
     await ctx.containedWorkflowFetch(route, {method:'POST',body,headers:{'X-Elysia-Token':'untrusted'}});
     await ctx.containedWorkflowFetch('/api/conversations');
-    assert.equal(requests.length, 2);
+    await ctx.containedWorkflowFetch(reviewer, {method:'POST',body});
+    assert.equal(requests.length, 3);
     for (const {opts} of requests) {
         assert.equal(opts.headers['X-Elysia-Identity'],'dashboard-operator');
         assert.equal(opts.headers['X-Elysia-Token'],'synthetic-credential');
@@ -212,7 +216,8 @@ def test_windows_acceptance_workflow_request_auth(monkeypatch, script, helper):
         seen.append(req)
         return Response()
     monkeypatch.setattr(urllib.request, "urlopen", offline)
-    for path in ("/api/conversations", CID, STEP + "/execute", "/api/composition/rank-capabilities"):
+    for path in ("/api/conversations", CID, STEP + "/execute", "/api/composition/rank-capabilities",
+                 "/api/composition/browser-review"):
         assert scope[helper]("POST", path, {"expected_revision": 1})[0] == 200
     assert scope[helper]("GET", "/api/ping")[0] == 200
     for req in seen[:-1]:

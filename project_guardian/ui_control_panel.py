@@ -730,8 +730,14 @@ CONTROL_PANEL_TEMPLATE = """
                                             <textarea id="plan-check-prompt" readonly rows="5" style="width:100%"></textarea>
                                         </details>
                                         <details id="plan-offline-review" hidden>
-                                            <summary>Manually exchange two review questions</summary>
-                                            <p>Inspect each question before sharing. Even the plan structure can identify your work. Copy or attach each question to a separate chat. Ask each reviewer to answer the attached question in JSON. Elysia sends nothing automatically. Replies expire in 15 minutes. Delete downloaded files when done.</p>
+                                            <summary>Review questions and replies</summary>
+                                            <div id="plan-browser-tools" hidden style="margin:12px 0">
+                                                <p>Run two Elysia chat windows locally. Each reads its own file. Local AI compares both replies and can send one more question to the selected reviewer. Up to four additional requests, one at a time. Blocked popups open here instead.</p>
+                                                <label style="display:block;margin-bottom:8px"><input type="checkbox" id="plan-browser-peer" autocomplete="off"> Use a second installed local model for B. Otherwise both use the primary model.</label>
+                                                <button type="button" id="plan-browser-run">Run local review windows</button>
+                                                <button type="button" id="plan-browser-stop" hidden>Stop review</button>
+                                            </div>
+                                            <p>Inspect each question before sharing. Even the plan structure can identify your work. Copy or attach each question to a separate chat. Ask each reviewer to answer the attached question in JSON. External chats require manual transfer. Replies expire in 15 minutes. Delete downloaded files when done.</p>
                                             <label for="plan-offline-sequencing">Reviewer A · Sequencing</label>
                                             <button type="button" id="plan-offline-sequencing-select">Select question A</button>
                                             <button type="button" id="plan-offline-sequencing-file">Save question A as .txt</button>
@@ -749,6 +755,8 @@ CONTROL_PANEL_TEMPLATE = """
                                             <p>You can also enter replies directly. Reviewer identities remain unverified. Advice never authorizes work.</p>
                                             <button type="button" id="plan-offline-receive" onclick="receiveOfflinePlanReviews()">Check both replies locally</button>
                                         </details>
+                                        <button type="button" id="plan-browser-close" hidden>Close reviewer windows</button>
+                                        <div id="plan-browser-inline" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px"></div>
                                     </div>
                                     <div id="plan-ranking-view" style="font-size: 12px; margin-bottom: 8px; white-space: pre-wrap;"></div>
                                     <div id="plan-validated-view" style="font-size: 12px; margin-bottom: 8px; max-height: 220px; overflow: auto; white-space: pre-wrap; background: #0f172a; padding: 8px; border-radius: 6px;"></div>
@@ -4681,7 +4689,16 @@ CONTROL_PANEL_TEMPLATE = """
 
         window._checkerRequestGeneration = 0;
         window._reviewRequest = null;
-        window._clearPlanReview = function(keepChecker) {
+        window._clearPlanReview = function(keepChecker, keepWindows) {
+            if (!keepWindows && window._closeReviewWindows) window._closeReviewWindows();
+            for (const name of ['tools','run','peer','stop']) {
+                const node = document.getElementById('plan-browser-' + name);
+                if (!node) continue;
+                if (name === 'tools' || name === 'stop') node.hidden = true;
+                if (name === 'peer') node.checked = false;
+                node.disabled = false;
+                node.onclick = null;
+            }
             ++window._checkerRequestGeneration;
             window._reviewRequest = null;
             window._offlinePlanPair = null;
@@ -4830,6 +4847,210 @@ CONTROL_PANEL_TEMPLATE = """
             window._planStatus('Selected step ' + (window._selectedPlanStepId || 'none') + ' for evaluate/replan.');
         };
 
+        // Create only fresh, local review documents. No target URL, opener
+        // protocol, chat history access or listener for third-party messages.
+        window._newReviewWindow = function(index, inline) {
+            const title = index ? 'B · Verification' : 'A · Sequencing';
+            let view;
+            try {
+                view = window.open('', '_blank', 'popup,width=500,height=570,left=' + (40 + index * 520));
+            } catch (_) {}
+            if (!view || view.closed) {
+                const frame = document.createElement('iframe');
+                frame.title = title;
+                frame.style.cssText = 'width:100%;height:340px;border:1px solid #506574;border-radius:8px';
+                inline.appendChild(frame);
+                view = frame.contentWindow;
+            } else {
+                view.opener = null;
+            }
+            const doc = view.document;
+            if (doc.URL !== 'about:blank') throw new Error();
+            doc.title = 'Elysia · ' + title;
+            doc.body.style.cssText = 'background:#12212c;color:#edf5fb;font:16px/1.5 system-ui;margin:20px;overflow-wrap:anywhere';
+            function live() {
+                try { return !view.closed && view.document === doc && doc.URL === 'about:blank'; }
+                catch (_) { return false; }
+            }
+            function add(tag, text, css) {
+                if (!live()) throw new Error();
+                const node = doc.createElement(tag);
+                node.textContent = text;
+                node.style.cssText = css || '';
+                doc.body.appendChild(node);
+                return node;
+            }
+            add('small', 'ELYSIA   /   LOCAL REVIEW', 'color:#8de5cb;letter-spacing:.12em');
+            add('h2', title, 'margin:6px 0');
+            const state = add('div', 'Waiting for the first question…');
+            return {
+                live,
+                close() { if (live() && !view.frameElement) view.close(); },
+                attach(name, text) {
+                    state.textContent = 'Reading question…';
+                    const input = add('input', '', 'display:block;max-width:100%;margin:16px 0 8px');
+                    input.type = 'file';
+                    input.disabled = true;
+                    input.setAttribute('aria-label', 'Review attachment');
+                    const transfer = new view.DataTransfer();
+                    transfer.items.add(new view.File([text], name, {type:'text/plain;charset=utf-8'}));
+                    input.files = transfer.files;
+                    const detail = add('details', '');
+                    const label = doc.createElement('summary');
+                    label.textContent = 'Inspect ' + name;
+                    detail.appendChild(label);
+                    const preview = doc.createElement('pre');
+                    preview.style.whiteSpace = 'pre-wrap';
+                    preview.textContent = text;
+                    detail.appendChild(preview);
+                    return input.files[0].text();
+                },
+                show(model, text) {
+                    state.textContent = 'Reply received from ' + model;
+                    add('p', model + ' · ' + text, 'background:#203946;border-left:3px solid #8de5cb;padding:12px');
+                },
+                finish(text) { if (live()) state.textContent = text; }
+            };
+        };
+
+        window._bindBrowserReview = function(pair, roles, questions, ids, started, current, matchesRole) {
+            const field = name => document.getElementById('plan-browser-' + name);
+            const status = document.getElementById('plan-review-result');
+            const tools = field('tools'), run = field('run'), stop = field('stop');
+            if (!tools || !pair.coordinated) return;
+            tools.hidden = false;
+            run.textContent = pair.useFacts ? 'Run local review windows and evaluate with saved facts' :
+                'Run local review windows';
+            run.onclick = async function() {
+                if (!current()) return;
+                const get = name => document.getElementById('plan-offline-' + name);
+                if (get('paste').value || roles.some(role => get(role + '-reply').value)) {
+                    status.textContent = 'Finish the manual review or clear pasted replies before starting local windows.';
+                    return;
+                }
+                const peer = field('peer').checked;
+                const inline = field('inline');
+                const views = [], controller = new AbortController();
+                const labels = ['A', 'B'], models = [];
+                let summary = '';
+                function dispose() {
+                    window.removeEventListener('pagehide', dispose);
+                    controller.abort();
+                    views.forEach(v => v.close());
+                    inline.replaceChildren();
+                    field('close').hidden = true;
+                    field('close').onclick = null;
+                    window._closeReviewWindows = null;
+                }
+                function owned() {
+                    return window._offlinePlanPair === pair && window._offlineReceiveRequest === pair;
+                }
+                function check() {
+                    const elapsed = Date.now() - started;
+                    if (!owned() || !window._planIsCurrent(pair.owner) || controller.signal.aborted ||
+                        elapsed < 0 || elapsed >= 900000 || views.some(v => !v.live()) ||
+                        roles.some((r,i) => get(r).value !== questions[i])) throw new Error();
+                }
+                function finish(message) {
+                    if (!owned()) return;
+                    window._clearPlanReview(true);
+                    status.textContent = message;
+                }
+                async function post(path, extra) {
+                    check();
+                    const body = {conversation_id:pair.owner.id, batch_id:pair.batch, ...extra};
+                    if (pair.useFacts) body.use_review_facts = true;
+                    const response = await containedWorkflowFetch('/api/composition/' + path, {
+                        method:'POST', cache:'no-store', redirect:'error', signal:controller.signal,
+                        body:JSON.stringify(body)
+                    });
+                    const result = await response.json();
+                    check();
+                    if (!response.ok || !result || result.success !== true ||
+                        result.executed !== false || result.authorization_granted !== false) throw new Error();
+                    return result;
+                }
+                async function send(index, text, phase) {
+                    check();
+                    const role = roles[index];
+                    const file = await views[index].attach('elysia-' + role + '-' + phase + '.txt', text);
+                    if (text !== file) throw new Error();
+                    const data = await post('browser-review', {
+                        role, phase, file_text:file, run_local_review:true, use_peer:peer
+                    });
+                    if (data.role !== role || typeof data.model !== 'string' || !data.model ||
+                        typeof data.reply !== 'string' || !data.reply.trim() ||
+                        new TextEncoder().encode(data.reply).length > 768) throw new Error();
+                    if (models[index] && models[index] !== data.model) throw new Error();
+                    models[index] = data.model;
+                    let display = data.reply;
+                    if (phase === 'initial') {
+                        const entry = JSON.parse(data.reply);
+                        if (entry.request_id !== ids[index] || !matchesRole(index, entry.advice)) throw new Error();
+                        display = entry.advice.decision === 'defer' ? 'Deferred for more information.' :
+                            'Suggested check · ' + (entry.advice.reason || entry.advice.check).replaceAll('_', ' ');
+                    }
+                    views[index].show(data.model, display);
+                    return data.reply;
+                }
+
+                window._offlineReceiveRequest = pair;
+                window._closeReviewWindows = dispose;
+                window.addEventListener('pagehide', dispose);
+                run.disabled = field('peer').disabled = get('receive').disabled = true;
+                get('paste').disabled = true;
+                roles.forEach(role => get(role + '-reply').disabled = true);
+                stop.hidden = false;
+                stop.onclick = () => finish('Review stopped. An active local request may finish. No further turns will run.');
+                try {
+                    for (const i of [0,1]) views.push(window._newReviewWindow(i, inline));
+                    status.textContent = 'Reviewer A is checking sequencing…';
+                    const sequencing = await send(0, questions[0], 'initial');
+                    status.textContent = 'Reviewer B is checking verification…';
+                    const verification = await send(1, questions[1], 'initial');
+                    status.textContent = 'Local AI is deciding who goes next…';
+                    const result = await post('receive-reviews', {
+                        sequencing, verification, evaluate_with_local_ai:true, browser_relay:true
+                    });
+                    const verdict = result.coordination;
+                    const index = roles.indexOf(verdict.next);
+                    const follow = result.follow_up;
+                    if (typeof verdict.recommendation !== 'string' || !verdict.recommendation.trim() ||
+                        verdict.recommendation.length > 640 ||
+                        !(verdict.status === 'evaluated' && verdict.evaluation_calls === 1 &&
+                            (index >= 0 || verdict.next === 'clarify') ||
+                          verdict.status === 'unavailable' && [0,1].includes(verdict.evaluation_calls) &&
+                            verdict.next === 'manual')) throw new Error();
+                    const advice = roles.map((role, i) => {
+                        const entry = result.advice[role];
+                        if (entry.status === 'deferred' && index !== i) return labels[i] + ' (' + models[i] + ') · Deferred';
+                        if (entry.status !== 'check' || typeof entry.advice !== 'string' ||
+                            entry.advice.length > 512) throw new Error();
+                        return labels[i] + ' (' + models[i] + ') · ' + entry.advice;
+                    });
+                    summary = verdict.recommendation + '\\n' + advice.join('\\n');
+                    if (index >= 0) {
+                        if (!follow || follow.role !== verdict.next || typeof follow.file_text !== 'string' ||
+                            !follow.file_text || new TextEncoder().encode(follow.file_text).length > 4096 ||
+                            verdict.recommendation !== result.advice[verdict.next].advice) throw new Error();
+                        status.textContent = 'Next reviewer: ' + labels[index] + ' · Asking one follow-up…';
+                        const answer = await send(index, follow.file_text, 'follow_up');
+                        summary = 'Next reviewer: ' + labels[index] + '\\n' + summary + '\\nFollow-up question · ' + answer;
+                    } else if (follow !== undefined) throw new Error();
+                    check();
+                    views.forEach((v, i) => v.finish(i === index ? 'Selected for follow-up · Complete' : 'Review complete'));
+                    window._clearPlanReview(true, true);
+                    field('close').hidden = false;
+                    field('close').onclick = dispose;
+                    status.textContent = summary + '\\nAdvice only. No work was authorized or executed.';
+                } catch (_) {
+                    if (owned()) finish('Review stopped. Check the task, local models and reviewer windows. ' +
+                        (peer ? 'If the second model is unavailable, leave its box unchecked. ' : '') +
+                        'Prepare a fresh pair to retry.');
+                }
+            };
+        };
+
         window._bindOfflineHandoff = function(pair, prompts, ids, started) {
             var el = name => document.getElementById('plan-offline-' + name);
             var box = el('paste'), status = el('handoff-status');
@@ -4886,6 +5107,7 @@ CONTROL_PANEL_TEMPLATE = """
                         'sum amounts', 'summarize', 'draft'].includes(advice.operation) &&
                     ['source_match', 'completeness', 'duplicate_inputs', 'recalculate'].includes(advice.check);
             }
+            window._bindBrowserReview(pair, roles, questions, ids, started, current, matchesRole);
             box.disabled = false;
             box.oninput = function() {
                 if (!current()) return;
@@ -8689,6 +8911,57 @@ class UIControlPanel:
             except PlanReviewStale:
                 return stale()
 
+        @self.app.route('/api/composition/browser-review', methods=['POST'])
+        def browser_review():
+            denial = self._contained_workflow_admission_failure()
+            if denial is not None:
+                return denial
+            if not local_owner_host():
+                return jsonify(success=False, error="local_dashboard_required"), 403
+            from project_guardian.browser_review import BrowserTurn, check_window_request
+            from project_guardian.local_plan_review import PlanReviewStale
+
+            try:
+                # The inspected 4096-byte text file can expand in JSON.
+                body = local_owner_json(limit=16384)
+                cid = check_window_request(body)
+            except Exception:
+                return jsonify(success=False, error="invalid_browser_review"), 400
+            exchange = offline_exchange()
+            batch, role = body["batch_id"], body["role"]
+            try:
+                with offline_observed(cid) as (store, record, _):
+                    relay = exchange.claim_window(cid, body)
+            except PlanReviewStale:
+                return jsonify(success=False, error="browser_review_stale"), 409
+            except Exception:
+                return jsonify(success=False, error="invalid_browser_review"), 400
+
+            @_offline_contextmanager
+            def current_window():
+                with offline_observed(cid, store):
+                    exchange.require_current(cid, batch)
+                    yield
+
+            # After claiming this turn an indeterminate result is never retried.
+            # No task lock is held across model inference.
+            try:
+                adapter = self._restricted_adapter() if "use_review_facts" in body else None
+                turn = BrowserTurn(record, current_window, adapter, relay)
+                model, raw = turn.ask_window(role)
+                with turn.guard():
+                    reply = relay.accept(role, raw)
+                    if body["phase"] == "follow_up":
+                        exchange.retire(cid, batch)
+                    return jsonify(success=True, role=role, model=model, reply=reply,
+                                   executed=False, authorization_granted=False)
+            except PlanReviewStale:
+                exchange.retire(cid, batch)
+                return jsonify(success=False, error="browser_review_stale"), 409
+            except Exception:
+                exchange.retire(cid, batch)
+                return jsonify(success=False, error="local_reviewer_unavailable"), 503
+
         @self.app.route('/api/composition/receive-reviews', methods=['POST'])
         def receive_offline_reviews():
             denial = self._contained_workflow_admission_failure()
@@ -8704,6 +8977,11 @@ class UIControlPanel:
                 fields = {"conversation_id", "batch_id", "sequencing", "verification"}
                 evaluate = "evaluate_with_local_ai" in body
                 review_facts = "use_review_facts" in body
+                browser = "browser_relay" in body
+                if browser:
+                    if not evaluate or body["browser_relay"] is not True:
+                        raise ValueError
+                    fields.add("browser_relay")
                 if evaluate:
                     fields.add("evaluate_with_local_ai")
                     if review_facts:
@@ -8727,11 +9005,14 @@ class UIControlPanel:
                 with offline_observed(cid) as (store, record, checkpoint):
                     checked = exchange.receive(batch, body["sequencing"], body["verification"],
                                                record, checkpoint, evaluate=evaluate,
-                                               use_facts=review_facts)
+                                               use_facts=review_facts, browser=browser)
                     if not evaluate:
                         return jsonify({"success": True, "advice": checked, "executed": False,
                                         "authorization_granted": False})
-                    advice, shape, focus = checked
+                    if browser:
+                        advice, shape, focus, relay = checked
+                    else:
+                        advice, shape, focus = checked
             except PlanReviewStale:
                 return jsonify({"success": False, "error": "offline_review_unavailable"}), 409
             except (ValueError, RecursionError, TypeError):
@@ -8746,12 +9027,17 @@ class UIControlPanel:
                     exchange.require_current(cid, batch)
                     yield
 
+            keep_follow_up = False
             # A valid pair is already consumed. Evaluate outside the store
             # lock. Only normalized, plan-bound choices go to the local model.
             try:
                 from project_guardian.plan_review_coordination import LocalReviewTurn
                 adapter = self._restricted_adapter() if review_facts else None
-                turn = LocalReviewTurn(record, current_pair, focus.model, adapter, focus=focus)
+                if browser:
+                    from project_guardian.browser_review import BrowserTurn
+                    turn = BrowserTurn(record, current_pair, adapter, relay)
+                else:
+                    turn = LocalReviewTurn(record, current_pair, focus.model, adapter, focus=focus)
                 try:
                     decision = turn.evaluate(shape, focus, advice)
                 except PlanReviewStale:
@@ -8761,12 +9047,20 @@ class UIControlPanel:
                                 "next": "manual",
                                 "recommendation": "Local evaluation unavailable. Review the two replies manually."}
                 with turn.guard():
-                    return jsonify({"success": True, "advice": advice, "coordination": decision,
-                                    "executed": False, "authorization_granted": False})
+                    result = {"success": True, "advice": advice, "coordination": decision,
+                              "executed": False, "authorization_granted": False}
+                    if browser:
+                        follow_up = relay.choose(decision, advice)
+                        if follow_up:
+                            result["follow_up"] = follow_up
+                    response = jsonify(result)
+                    keep_follow_up = "follow_up" in result
+                    return response
             except Exception:
                 return jsonify({"success": False, "error": "offline_review_unavailable"}), 409
             finally:
-                exchange.retire(cid, batch)
+                if not keep_follow_up:
+                    exchange.retire(cid, batch)
 
         @self.app.route('/api/composition/evaluate-step', methods=['POST'])
         def api_composition_evaluate_step():
@@ -9883,7 +10177,8 @@ class UIControlPanel:
         @self.app.after_request
         def prevent_current_fact_export_cache(response):
             if request.path in ("/api/memory/export-current-facts", "/api/composition/check-inclusion",
-                                "/api/composition/propose", "/api/composition/receive-reviews"):
+                                "/api/composition/propose", "/api/composition/receive-reviews",
+                                "/api/composition/browser-review"):
                 response.headers["Cache-Control"] = "private, no-store"
                 response.headers["X-Content-Type-Options"] = "nosniff"
             return response
@@ -9904,7 +10199,7 @@ class UIControlPanel:
                 return False
             return True
 
-        def local_owner_json(*, cached=False):
+        def local_owner_json(*, cached=False, limit=4096):
             import re
             from project_guardian.local_memory_chat import _unique_json_object
             # Parsed MIME parameters discard malformed fields and collapse
@@ -9914,9 +10209,9 @@ class UIControlPanel:
                     r'[ \t]*application/json[ \t]*(?:;[ \t]*charset=(?:utf-8|"utf-8")[ \t]*)?',
                     request.headers.get("Content-Type", ""), flags=re.IGNORECASE | re.ASCII)
                     or request.query_string
-                    or request.content_length is None or not 0 < request.content_length <= 4096):
+                    or request.content_length is None or not 0 < request.content_length <= limit):
                 raise ValueError
-            raw = request.get_data(cache=True) if cached else request.stream.read(4097)
+            raw = request.get_data(cache=True) if cached else request.stream.read(limit + 1)
             if len(raw) != request.content_length:
                 raise ValueError
             return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object)

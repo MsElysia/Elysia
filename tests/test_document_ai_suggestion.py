@@ -1,6 +1,9 @@
 """Contained intake and recall with real storage, Flask and simulated Ollama HTTP responses."""
 import io
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 
@@ -204,3 +207,36 @@ def test_fresh_domain_uses_only_selected_passage(tmp_path, transport):
     prompt, = transport["payloads"]
     assert json.loads(prompt["messages"][-1]["content"]) == {"passage": raw.decode()}
     assert host._runtime_memory_core().memory_log == []
+
+
+def test_authenticated_suggestion_provenance_in_rendered_queue(tmp_path, transport):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js required for rendered queue contract")
+    root = tmp_path / "runtime"
+    root.mkdir()
+    host = panel_at(root)
+    client = host.app.test_client()
+    preview_response = client.post("/api/documents/preview", headers=_auth(host),
+                                   data={"file": (io.BytesIO(RAW), NAME)})
+    assert preview_response.status_code == 200
+    response = suggest(host)
+    assert response.status_code == 200
+    result = response.get_json()
+    assert result["model"] == MODEL and result["prompt_version"] == "document-concept-v1"
+    before = snapshot(root)
+    html = client.get("/").get_data(as_text=True)
+    start = html.index("        window._documentPreviewQueue = [];")
+    marker = "        window.searchImportedDocuments = function()"
+    end = html.index(marker, start)
+    # Transfer only the actual rendered queue handler, not the page/session token.
+    handler = tmp_path / "rendered_queue.js"
+    handler.write_text(html[start:end] + marker, encoding="utf-8")
+    script = Path(__file__).resolve().with_name("test_document_save_queue.js")
+    completed = subprocess.run([node, str(script), "--suggestion-route"],
+        cwd=script.parent.parent, env=dict(os.environ, ELYSIA_TEST_RENDERED_DASHBOARD=str(handler)),
+        input=json.dumps({"preview": preview_response.get_json()["preview"], "result": result}),
+        text=True, capture_output=True, timeout=20)
+    assert completed.returncode == 0, completed.stderr
+    assert "PASS actual route and rendered advisory provenance" in completed.stdout
+    assert len(transport["payloads"]) == 1 and snapshot(root) == before

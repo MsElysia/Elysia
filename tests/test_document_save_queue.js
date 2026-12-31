@@ -100,6 +100,32 @@ const reset = async fileNames => {
 };
 
 (async () => {
+  if (process.argv.includes('--suggestion-route')) {
+    // Consume the actual authenticated Flask JSON and rendered queue script.
+    // All model/file/save requests here remain intercepted synthetic fixtures.
+    const fixture = JSON.parse(fs.readFileSync(0, 'utf8'));
+    elements['document-association-reviews'] = reviewElement();
+    document.createElement = reviewElement;
+    previewHandler = () => Promise.resolve({ok:true,json:async()=>({success:true,preview:fixture.preview})});
+    suggestHandler = () => Promise.resolve({ok:true,json:async()=>fixture.result});
+    await previewSelectedDocuments([{name:fixture.preview.filename}]);
+    const item = _documentPreviewQueue[0], r = item.review;
+    await r.suggest.fire('click');
+    assert(r.proposal.textContent.includes('Reported model: '+fixture.result.model) &&
+      r.proposal.textContent.includes('Prompt version: '+fixture.result.prompt_version) &&
+      !r.useSuggestion.hidden && !item.approval && !r.approve.checked, 'actual route provenance not shown');
+    r.useSuggestion.fire('click');
+    assert(!r.proposal.textContent && !item.approval && !r.approve.checked, 'applied draft falsely attributed or approved');
+    r.aliases.value = 'operator phrase'; r.aliases.fire('input');
+    r.approve.checked = true; r.approve.fire('change');
+    const payload = JSON.parse(documentAssociationFormValue(item));
+    assert(JSON.stringify(payload)===JSON.stringify({preview_sha256:fixture.preview.sha256,
+      links:[{concept:fixture.result.suggestion.concept,aliases:['operator phrase'],state:'selected_existing'}]}),
+      'provenance or unapproved model wording entered save contract');
+    assert(!r.proposal.textContent && !calls.length && suggestCalls.length===1, 'unexpected provenance or save request');
+    console.log('PASS actual route and rendered advisory provenance');
+    return;
+  }
   // Exercise the handlers actually registered by the rendered dashboard.
   assert(source.includes('id="chat-document-drop-zone"'), 'BASELINE_RED: Chat has no file drop target');
   assert(source.includes('onclick="openDocumentIntakeFromChat()"'), 'keyboard handoff missing');
@@ -259,6 +285,7 @@ const reset = async fileNames => {
   };
   const suggested = (f, overrides = {}) => ({ok:true, status:200, json:async()=>({
     success:true, source_id:previewFor(f).source_id, preview_sha256:previewFor(f).sha256,
+    model:'fixture-local:1', prompt_version:'document-concept-v1',
     suggestion:{concept:'wall_finish',aliases:['coating','wall color'],evidence:'satin on east wall'}, ...overrides
   })});
   const associationKey = 'approved_document_association_v1';
@@ -280,6 +307,8 @@ const reset = async fileNames => {
   assert(!r.useSuggestion.hidden && r.proposal.textContent.includes('wall color') &&
     r.proposal.textContent.includes('satin on east wall') &&
     !r.concept.value && !r.aliases.value && !item.approval && !r.approve.checked, 'suggestion was applied or approved automatically');
+  assert(r.proposal.textContent.includes('Reported model: fixture-local:1') &&
+    r.proposal.textContent.includes('Prompt version: document-concept-v1'), 'current advisory provenance omitted');
   await savePreviewedDocuments();
   assert(!savedFields[associationKey] && !savedFields.authorize_local_suggestion && !names().length, 'ignored proposal affected ordinary import');
   item = await newReview();
@@ -287,7 +316,7 @@ const reset = async fileNames => {
   await r.suggest.fire('click');
   r.useSuggestion.fire('click');
   assert(r.concept.value==='wall_finish' && r.aliases.value==='coating, wall color' &&
-    !r.approve.checked && !item.approval && r.useSuggestion.hidden, 'use should only populate editable fields');
+    !r.approve.checked && !item.approval && r.useSuggestion.hidden && !r.proposal.textContent, 'use should only populate editable fields and clear provenance');
   const beforeReview = calls.length;
   await savePreviewedDocuments();
   assert(calls.length===beforeReview && names().length===1, 'unapproved suggestion dispatched');
@@ -297,7 +326,8 @@ const reset = async fileNames => {
   const payload = JSON.parse(savedFields[associationKey][0]);
   assert(payload.preview_sha256===item.preview.sha256 && payload.links.length===1 &&
     !('evidence' in payload.links[0]) && payload.links[0].aliases.join()==='owner phrase' && payload.links[0].state==='selected_existing' &&
-    !savedFields.authorize_local_suggestion, 'save did not use only the reviewed edit');
+    !savedFields.authorize_local_suggestion && !('model' in payload.links[0]) &&
+    !('prompt_version' in payload.links[0]) && !r.proposal.textContent, 'save did not use only the reviewed edit');
 
   r = (await newReview()).review;
   await r.suggest.fire('click');
@@ -307,6 +337,54 @@ const reset = async fileNames => {
   await r.suggest.fire('click');
   assert(!r.concept.value && r.aliases.value==='manual entry' && r.useSuggestion.hidden &&
     suggestCalls.length===beforeEdit, 'suggestion overwrote or ignored existing edits');
+
+  // Metadata is advisory and independent of suggestion validity. Never display
+  // untrusted strings partially or carry reported provenance to editable fields.
+  const safeModel = 'm' + 'x'.repeat(127), safeVersion = 'v' + '1'.repeat(63);
+  suggestHandler = f => suggested(f, {model:safeModel,prompt_version:safeVersion});
+  r = (await newReview()).review; await r.suggest.fire('click');
+  assert(r.proposal.textContent.includes('Reported model: '+safeModel) &&
+    r.proposal.textContent.includes('Prompt version: '+safeVersion), 'bounded identifier rejected');
+  r.clear.fire('click'); assert(!r.proposal.textContent && r.useSuggestion.hidden, 'clear retained provenance');
+  for (const metadata of [
+    {model:undefined}, {prompt_version:undefined}, {model:null}, {prompt_version:null},
+    {model:42}, {prompt_version:[]}, {model:''}, {prompt_version:''},
+    {model:'m'.repeat(129)}, {prompt_version:'v'.repeat(65)},
+    {model:'<img src=x onerror=alert(1)>'}, {prompt_version:'<script>bad</script>'},
+    {model:'model\n'}, {prompt_version:'version\n'}, {model:'model\u202e'},
+    {prompt_version:'v 1'}, {model:' leading'}, {prompt_version:'trailing '},
+    {model:'m\u0000'}, {prompt_version:{private:'detail'}}
+  ]) {
+    suggestHandler = f => suggested(f, metadata);
+    item = await newReview(); r = item.review; await r.suggest.fire('click');
+    assert(r.proposal.textContent.includes('Suggestion provenance unavailable.') &&
+      r.proposal.textContent.includes('wall color') && !r.useSuggestion.hidden &&
+      !r.proposal.textContent.includes('Reported model:') && !r.proposal.textContent.includes('Prompt version:') &&
+      !r.proposal.textContent.includes('<') && !item.approval, 'malformed metadata exposed or valid advice lost');
+    r.useSuggestion.fire('click');
+    assert(!r.proposal.textContent && !item.approval && !r.approve.checked, 'invalid provenance attached to draft');
+    r.clear.fire('click');
+    await savePreviewedDocuments();
+    assert(!names().length && !savedFields[associationKey], 'metadata failure blocked ordinary import');
+  }
+  // An old result must not replace the provenance from a newer request for the
+  // same preview, even after a clear starts a new request.
+  item = await newReview(); r = item.review;
+  let finishOld;
+  suggestHandler = () => new Promise(resolve => { finishOld = resolve; });
+  const old = r.suggest.fire('click');
+  r.clear.fire('click');
+  suggestHandler = f => suggested(f, {model:'new-local:2',prompt_version:'document-concept-v2'});
+  await r.suggest.fire('click');
+  const currentProvenance = r.proposal.textContent;
+  assert(currentProvenance.includes('Reported model: new-local:2'), 'new request missing provenance');
+  finishOld(suggested(item.file, {model:'old-local:1',prompt_version:'old-prompt'}));
+  await old;
+  assert(r.proposal.textContent===currentProvenance && !r.useSuggestion.hidden, 'old response replaced newer provenance');
+  // A presented proposal disappears on conversation change.
+  elements['conversation-select'].value = 'B'; listeners['conversation-select:change']();
+  assert(!r.proposal.textContent && r.useSuggestion.hidden, 'conversation change retained provenance');
+  elements['conversation-select'].value = 'A'; listeners['conversation-select:change']();
 
   for (const handler of [
     f => suggested(f, {source_id:'wrong'}), f => suggested(f, {preview_sha256:'0'.repeat(64)}),
@@ -320,7 +398,8 @@ const reset = async fileNames => {
     r = (await newReview()).review;
     await r.suggest.fire('click');
     assert(r.useSuggestion.hidden && !r.suggest.disabled && !r.concept.value && !r.aliases.value &&
-      r.proposal.textContent && !r.proposal.textContent.includes('private detail'), 'invalid or failed suggestion not contained');
+      r.proposal.textContent && !r.proposal.textContent.includes('private detail') &&
+      !r.proposal.textContent.includes('Reported model:') && !r.proposal.textContent.includes('Prompt version:'), 'invalid or failed suggestion not contained');
     await savePreviewedDocuments();
     assert(!names().length && !savedFields[associationKey], 'suggestion failure blocked ordinary save');
   }

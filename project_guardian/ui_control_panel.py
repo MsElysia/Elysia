@@ -2626,9 +2626,22 @@ CONTROL_PANEL_TEMPLATE = """
                         !Array.isArray(s.aliases) || !s.aliases.length || s.aliases.length > 3 ||
                         s.aliases.some(a => typeof a !== 'string' || a.length > 56 || !/^[a-z0-9]+(?: [a-z0-9]+){0,3}$/i.test(a)) ||
                         new Set(s.aliases.map(a => a.toLowerCase())).size !== s.aliases.length) throw new Error();
+                    // These identifiers describe this advisory response only. They
+                    // are not evidence of model identity, approval, or saved authorship.
+                    // Mirror the installed-model name bounds; accept only a bounded
+                    // ASCII prompt identifier. Missing/invalid metadata does not
+                    // invalidate otherwise usable advice, and is never echoed.
+                    var model = data.model, version = data.prompt_version;
+                    var modelValid = typeof model === 'string' && model.length <= 128 &&
+                        /^[A-Za-z0-9]/.test(model) && !/[^A-Za-z0-9_.:/-]/.test(model);
+                    var versionValid = typeof version === 'string' && version.length <= 64 &&
+                        /^[A-Za-z0-9]/.test(version) && !/[^A-Za-z0-9_.-]/.test(version);
+                    var provenance = modelValid && versionValid
+                        ? 'Reported model: ' + model + ' · Prompt version: ' + version
+                        : 'Suggestion provenance unavailable.';
                     request.suggestion = s;
                     proposal.textContent = 'Suggested concept: ' + s.concept + ' · Recall phrases: ' +
-                        s.aliases.join(', ') + ' · Check against the source “' + s.evidence + '”';
+                        s.aliases.join(', ') + ' · Check against the source “' + s.evidence + '” · ' + provenance;
                     useSuggestion.hidden = false;
                     suggest.disabled = false;
                 } catch (_) {

@@ -100,4 +100,3 @@ def get_memory_file_path(
 ) -> str:
     """Convenience: return only the resolved memory file path."""
     return resolve_memory_paths(config, project_root)[MEMORY_FILEPATH_KEY]
-

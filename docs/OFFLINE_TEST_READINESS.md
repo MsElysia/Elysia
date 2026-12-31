@@ -25,13 +25,17 @@ To inspect a different disposable checkout, use its explicit path with
 Use `--profile review-storage` there; that new test is not on canonical while
 the candidate is parked. Use `--profile startup-stdlib` for the existing
 pure-standard-library startup tests or `--profile rc-slice` for the existing
-RC runner's direct prerequisites and literal list of test files. With no
-profile the report checks all groups, including candidate-specific source.
+RC runner's direct prerequisites and literal list of test files. Use
+`--profile document-focused` for the direct document preview/advice test
+inventory described in section 4. With no profile the report checks all
+groups, including candidate-specific source.
 
 The script uses only the standard library, checks top-level module discovery
 and installed distribution metadata independently, and reports versions.
 It does not import third-party packages, load pytest plugins, execute the app,
-run tests, start providers, or access the network. `-I -B` excludes inherited
+run tests, start providers, or access the network. The document-focused
+profile also performs a read-only Node executable PATH lookup; it does not
+execute Node or disclose its path. `-I -B` excludes inherited
 Python search paths and bytecode writes; use the same trusted interpreter
 environment for actual testing and disclose any intentionally different
 environment. A discoverable module plus metadata does not prove version
@@ -39,8 +43,9 @@ compatibility, a complete transitive closure, or a successful import.
 
 - `PREREQUISITES_DISCOVERABLE`: the named direct prerequisites and required
   source files were found. Actual execution still required.
-- `BLOCKED`: a package/module, source file or RC test list is missing or
-  incomplete. Exit 2 if any selected subset is blocked; otherwise exit 0.
+- `BLOCKED`: a package/module, source file, RC test list or required
+  executable lookup is missing or incomplete. Exit 2 if any selected
+  subset is blocked; otherwise exit 0.
 - `acceptance: NOT_RUN` and `tests_executed: false` always. A zero exit is
   **not** a TEST pass or release authorization.
 
@@ -162,19 +167,29 @@ This guide does not resume that PR or authorize a new CI run.
 
 Use an existing approved isolated test interpreter with real installed
 packages and a trusted Node executable, preferably the RC's Python 3.12
-environment. Run these read-only checks from the verified checkout root;
+environment. From the verified diagnostic checkout root, use the focused
+profile against the exact disposable candidate checkout (replace the path
+placeholder). This also works when the parked candidate predates the new
+profile; do not modify that checkout just to run the diagnostic. Then run
+the remaining read-only commands using the same trusted environment;
 `python` must resolve to that same selected executable in every command:
 
 ```text
-python -I -B scripts/check_offline_test_readiness.py --profile flask-memory
+python -I -B scripts/check_offline_test_readiness.py --profile document-focused --root "PATH_TO_DISPOSABLE_HEAD"
 python -I -B -c "import sys, shutil, pytest, flask, werkzeug, flask_socketio, requests; from importlib.metadata import version; print(sys.version.split()[0]); print({n: version(n) for n in ('pytest', 'Flask', 'Werkzeug', 'Flask-SocketIO', 'requests')}); assert shutil.which('node'), 'Node is required'"
 node --version
 ```
 
-The existing `flask-memory` profile checks related direct prerequisites and
-its own files, not the focused fixture closure or Node. Read the missing
-files and dependencies separately; the import probe checks real imports,
-not compatibility with every test. In a partial checkout retrieve the
+The `document-focused` profile lists pytest, Flask, Werkzeug, Flask-SocketIO
+and requests by both module discovery and distribution metadata, checks
+the two focused Python suites and their directly named helper/runtime/JS
+and configuration files, and lists Node in `unavailable_executables` if
+its PATH lookup fails. An empty list is discovery only, not Node version
+or trust evidence. The profile is a direct inventory, not a complete
+fixture/import closure or hash verification; adjacent regression files
+still need their own receipts. Read missing files and dependencies
+separately; the import probe checks real imports, not compatibility with
+every test. In a partial checkout retrieve the
 missing verified files or explicitly account for the unexercised subset.
 Use the selected interpreter and environment for both checks and tests;
 `-I` ignores inherited `PYTHONPATH`, including a packages-only target

@@ -13,6 +13,7 @@ import importlib.util
 import json
 from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import sys
 
 
@@ -21,7 +22,7 @@ import sys
 DEPENDENCIES = {
     "pytest": "pytest", "pytest-asyncio": "pytest_asyncio",
     "Flask": "flask", "flask-cors": "flask_cors",
-    "Flask-SocketIO": "flask_socketio", "httpx": "httpx",
+    "Flask-SocketIO": "flask_socketio", "Werkzeug": "werkzeug", "httpx": "httpx",
     "fastapi": "fastapi", "starlette": "starlette", "jinja2": "jinja2",
     "python-multipart": "multipart", "uvicorn": "uvicorn",
     "requests": "requests", "openai": "openai", "PyYAML": "yaml",
@@ -52,6 +53,19 @@ PROFILES = {
         ("tests/test_memory_storage_refusal_contract.py", "tests/test_memory_storage_admission.py",
          "tests/test_control_panel_restricted_runtime.py", "project_guardian/ui_control_panel.py",
          "project_guardian/memory.py")),
+    # Direct focused document fixtures only; not an import/collection or
+    # complete transitive dependency proof. Node discovery is checked below.
+    "document-focused": (
+        ("pytest", "Flask", "Werkzeug", "Flask-SocketIO", "requests"),
+        ("pytest.ini", "tests/conftest.py", "requirements.txt", "requirements-documents.txt",
+         "tests/test_document_exact_chunk_preview.py", "tests/test_document_ai_suggestion.py",
+         "tests/test_document_exact_chunk_preview_ui.js", "tests/test_document_save_queue.js",
+         "tests/test_control_panel_restricted_runtime.py", "tests/test_conversation_store_containment.py",
+         "tests/test_ea11a_local_chat_circuit.py", "project_guardian/__init__.py",
+         "project_guardian/ui_control_panel.py", "project_guardian/document_ingestion.py",
+         "project_guardian/memory.py", "project_guardian/memory_paths.py",
+         "project_guardian/contained_startup.py", "project_guardian/local_memory_chat.py",
+         "project_guardian/approved_fact_recall.py", "project_guardian/restricted_runtime_adapter.py")),
     "rc-slice": (
         ("pytest", "pytest-asyncio", "Flask", "flask-cors", "Flask-SocketIO",
          "cryptography", "PyYAML", "psutil", "httpx", "beautifulsoup4", "lxml",
@@ -207,11 +221,23 @@ def inspect(root: Path, selected: tuple[str, ...], wheelhouse: Path | None = Non
             files += rc or ()
         missing_files = [p for p in files if not (root / p).is_file()]
         unavailable = [p for p in packages if deps[p]["status"] != "DISCOVERABLE"]
-        status = ("BLOCKED" if missing_files or unavailable or unknown_rc_list else
+        unavailable_executables = []
+        if name == "document-focused":
+            # A PATH lookup is not execution, a version check, or trust proof.
+            # Never disclose the resolved absolute executable path.
+            try:
+                node_available = shutil.which("node") is not None
+            except OSError:
+                node_available = False
+            if not node_available:
+                unavailable_executables.append("node")
+        status = ("BLOCKED" if missing_files or unavailable or unknown_rc_list or unavailable_executables else
                   "PREREQUISITES_DISCOVERABLE")
         profiles[name] = {"status": status, "unavailable_dependencies": unavailable,
                           "missing_source_files": missing_files,
                           "rc_test_list_unreadable": unknown_rc_list}
+        if name == "document-focused":
+            profiles[name]["unavailable_executables"] = unavailable_executables
     return {
         "python": ".".join(map(str, sys.version_info[:3])),
         "isolated_python": bool(sys.flags.isolated),

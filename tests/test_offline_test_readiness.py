@@ -230,6 +230,110 @@ class OfflineReadinessTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertFalse(json.loads(output.getvalue())["tests_executed"])
 
+    def test_document_focused_inventory_matches_direct_fixture_contract(self):
+        packages, files = checker.PROFILES["document-focused"]
+        self.assertEqual(set(packages), {"pytest", "Flask", "Werkzeug", "Flask-SocketIO", "requests"})
+        self.assertEqual(len(packages), len(set(packages)))
+        self.assertEqual(checker.DEPENDENCIES["Werkzeug"], "werkzeug")
+        expected = {
+            "pytest.ini", "tests/conftest.py", "requirements.txt", "requirements-documents.txt",
+            "tests/test_document_exact_chunk_preview.py", "tests/test_document_ai_suggestion.py",
+            "tests/test_document_exact_chunk_preview_ui.js", "tests/test_document_save_queue.js",
+            "tests/test_control_panel_restricted_runtime.py", "tests/test_conversation_store_containment.py",
+            "tests/test_ea11a_local_chat_circuit.py", "project_guardian/__init__.py",
+            "project_guardian/ui_control_panel.py", "project_guardian/document_ingestion.py",
+            "project_guardian/memory.py", "project_guardian/memory_paths.py",
+            "project_guardian/contained_startup.py", "project_guardian/local_memory_chat.py",
+            "project_guardian/approved_fact_recall.py", "project_guardian/restricted_runtime_adapter.py",
+        }
+        self.assertEqual(set(files), expected)
+        self.assertEqual(len(files), len(expected))
+
+    def test_document_focused_every_missing_file_and_package_blocks(self):
+        self.populate("document-focused")
+        packages, files = checker.PROFILES["document-focused"]
+        def available(name, module):
+            return {"module": module, "version": "synthetic", "status": "DISCOVERABLE"}
+
+        with patch.object(checker.shutil, "which", return_value=str(self.root / "private-node")), \
+             patch.object(checker, "dependency_state", side_effect=available):
+            for missing in files:
+                with self.subTest(missing_file=missing):
+                    path = self.root / missing
+                    path.unlink()
+                    result = checker.inspect(self.root, ("document-focused",))
+                    self.assertEqual(result["profiles"]["document-focused"]["missing_source_files"], [missing])
+                    self.assertEqual(result["profiles"]["document-focused"]["status"], "BLOCKED")
+                    self.assertEqual(result["acceptance"], "NOT_RUN")
+                    self.assertFalse(result["tests_executed"])
+                    path.write_text("synthetic", encoding="utf-8")
+        with patch.object(checker.shutil, "which", return_value="synthetic-node"):
+            for missing in packages:
+                for state in ("MISSING", "INCOMPLETE"):
+                    with self.subTest(missing_package=missing, state=state):
+                        def probe(name, module):
+                            return {"module": module, "version": None if name == missing else "synthetic",
+                                    "status": state if name == missing else "DISCOVERABLE"}
+                        with patch.object(checker, "dependency_state", side_effect=probe):
+                            result = checker.inspect(self.root, ("document-focused",))
+                        profile = result["profiles"]["document-focused"]
+                        self.assertEqual(profile["unavailable_dependencies"], [missing])
+                        self.assertEqual(profile["missing_source_files"], [])
+                        self.assertEqual(profile["status"], "BLOCKED")
+
+    def test_document_focused_cli_node_and_profile_isolation(self):
+        self.populate("document-focused")
+        self.populate("startup-stdlib")
+        def available(name, module):
+            return {"module": module, "version": "synthetic", "status": "DISCOVERABLE"}
+        with patch.object(checker, "dependency_state", side_effect=available):
+            for node, error, expected in (
+                (None, None, 2), (None, OSError("private path"), 2),
+                (str(self.root / "private-node"), None, 0),
+            ):
+                with self.subTest(node_discoverable=expected == 0, error=bool(error)):
+                    with patch.object(checker.shutil, "which", return_value=node, side_effect=error) as which:
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            code = checker.main(["--root", str(self.root), "--profile", "document-focused",
+                                                 "--profile", "startup-stdlib"])
+                        which.assert_called_once_with("node")
+                    report = json.loads(output.getvalue())
+                    profile = report["profiles"]["document-focused"]
+                    self.assertEqual(code, expected)
+                    self.assertEqual(profile["unavailable_executables"], [] if expected == 0 else ["node"])
+                    self.assertEqual(profile["status"], "PREREQUISITES_DISCOVERABLE" if expected == 0 else "BLOCKED")
+                    self.assertEqual(report["profiles"]["startup-stdlib"]["status"], "PREREQUISITES_DISCOVERABLE")
+                    self.assertNotIn("unavailable_executables", report["profiles"]["startup-stdlib"])
+                    self.assertEqual(report["acceptance"], "NOT_RUN")
+                    self.assertFalse(report["tests_executed"])
+                    self.assertNotIn(str(self.root), output.getvalue())
+            with patch.object(checker.shutil, "which", side_effect=AssertionError("unexpected lookup")):
+                self.assertEqual(checker.inspect(self.root, ("startup-stdlib",))["profiles"]
+                                 ["startup-stdlib"]["status"], "PREREQUISITES_DISCOVERABLE")
+
+    def test_document_focused_reports_combined_blockers_without_execution(self):
+        self.populate("document-focused")
+        (self.root / "tests/test_document_exact_chunk_preview_ui.js").unlink()
+        def probe(name, module):
+            return {"module": module, "version": None if name == "Werkzeug" else "synthetic",
+                    "status": "MISSING" if name == "Werkzeug" else "DISCOVERABLE"}
+        wheelhouse = self.root / "wheels"
+        wheelhouse.mkdir()
+        (wheelhouse / "Werkzeug-3.1.0-py3-none-any.whl").write_bytes(b"synthetic filename only")
+        with patch.object(checker.shutil, "which", return_value=None), \
+             patch.object(checker, "dependency_state", side_effect=probe):
+            report = checker.inspect(self.root, ("document-focused",), wheelhouse)
+        self.assertEqual(report["profiles"]["document-focused"], {
+            "status": "BLOCKED", "unavailable_dependencies": ["Werkzeug"],
+            "missing_source_files": ["tests/test_document_exact_chunk_preview_ui.js"],
+            "rc_test_list_unreadable": False, "unavailable_executables": ["node"],
+        })
+        self.assertTrue(report["dependencies"]["Werkzeug"]["wheel_filename_present"])
+        self.assertEqual(report["cache_resolution"], "NOT_ATTEMPTED")
+        self.assertEqual(report["acceptance"], "NOT_RUN")
+        self.assertFalse(report["tests_executed"])
+
     def test_approval_dependencies_and_source_are_independently_checked(self):
         self.populate("review-pytest")
         (self.root / "tests/test_review_decision_endpoints.py").unlink()

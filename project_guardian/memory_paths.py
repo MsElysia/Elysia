@@ -1,4 +1,3 @@
-# project_guardian/memory_paths.py
 # Centralized memory file path resolution.
 # Single source of truth: no drift between memory_filepath, memory_file, memory_path.
 
@@ -19,6 +18,13 @@ LEGACY_KEYS = ("memory_file", "memory_path")
 _compat_logged: set = set()
 
 
+def _present_path_value(value: Any) -> Any:
+    """Return configured path values, treating whitespace-only strings as absent."""
+    if isinstance(value, str):
+        return value if value.strip() else None
+    return value if value else None
+
+
 def resolve_memory_paths(
     config: Dict[str, Any],
     project_root: Optional[Path] = None,
@@ -37,14 +43,16 @@ def resolve_memory_paths(
         Existing vector_memory_config in config is merged; derived paths override defaults.
     """
     proj = Path(project_root) if project_root else Path.cwd()
-    canonical = config.get(MEMORY_FILEPATH_KEY)
+    canonical = _present_path_value(config.get(MEMORY_FILEPATH_KEY))
     legacy_val = None
     legacy_key_used = None
     for key in LEGACY_KEYS:
-        if key in config and config[key]:
-            legacy_val = config[key]
-            legacy_key_used = key
-            break
+        if key in config:
+            candidate = _present_path_value(config[key])
+            if candidate is not None:
+                legacy_val = candidate
+                legacy_key_used = key
+                break
 
     if canonical and legacy_val and str(canonical).strip() != str(legacy_val).strip():
         logger.warning(
@@ -92,3 +100,4 @@ def get_memory_file_path(
 ) -> str:
     """Convenience: return only the resolved memory file path."""
     return resolve_memory_paths(config, project_root)[MEMORY_FILEPATH_KEY]
+

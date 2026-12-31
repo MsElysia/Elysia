@@ -2555,16 +2555,25 @@ CONTROL_PANEL_TEMPLATE = """
             var status = document.createElement('p');
             status.role = 'status'; fieldset.appendChild(status);
             var text = document.createElement('pre'); fieldset.appendChild(text);
-            var active = null, busy = false;
+            var suggest = document.createElement('button');
+            suggest.type = 'button'; suggest.textContent = 'Ask local AI about this chunk';
+            suggest.disabled = true; fieldset.appendChild(suggest);
+            var notice = document.createElement('p');
+            notice.textContent = 'Only the verified selected chunk is sent to your configured local model once per click. Advice is not saved or approved.';
+            fieldset.appendChild(notice);
+            var advisory = document.createElement('p');
+            advisory.role = 'status'; fieldset.appendChild(advisory);
+            var active = null, busy = false, inspected = null, pendingAdvice = null;
             function discard() {
-                active = null; status.textContent = ''; text.textContent = '';
-                button.disabled = busy;
+                active = null; inspected = null; pendingAdvice = null;
+                status.textContent = ''; text.textContent = ''; advisory.textContent = '';
+                suggest.disabled = true; button.disabled = busy;
             }
             function setBusy(value) {
                 busy = value; discard(); index.disabled = busy;
             }
             item.chunkReview = {index: index, button: button, status: status, text: text,
-                discard: discard, setBusy: setBusy};
+                discard: discard, setBusy: setBusy, suggest: suggest, advisory: advisory};
             index.addEventListener('input', discard);
             function eligible() {
                 return !busy && !window._documentImportBusy && !window._chatNavigationPending &&
@@ -2629,11 +2638,73 @@ CONTROL_PANEL_TEMPLATE = """
                     status.textContent = 'Exact chunk ' + (number + 1) + ' of ' + count +
                         ' · ' + c.chunk_id + ' · SHA-256: ' + hex + ' · Read-only inspection';
                     text.textContent = c.text;
+                    inspected = {request: req, identity: {
+                        source_id: c.source_id, preview_sha256: c.preview_sha256,
+                        processing_version: c.processing_version, chunk_number: c.chunk_number,
+                        chunk_id: c.chunk_id, chunk_count: c.chunk_count, page: c.page,
+                        start: c.start, end: c.end, content_sha256: c.content_sha256}, text: c.text};
+                    suggest.disabled = false;
                     button.disabled = false;
                 } catch (_) {
                     if (!current(req)) return;
                     discard();
                     status.textContent = 'Exact chunk unavailable. Re-extract the file or retry.';
+                }
+            });
+            function adviceCurrent(req) {
+                return pendingAdvice === req && inspected === req.inspected &&
+                    current(req.inspected.request);
+            }
+            suggest.addEventListener('click', async function() {
+                if (suggest.disabled || !inspected || !current(inspected.request)) return;
+                var req = {inspected: inspected};
+                pendingAdvice = req; suggest.disabled = true;
+                advisory.textContent = 'Asking the local model about this chunk…';
+                try {
+                    var identity = req.inspected.identity;
+                    var form = new FormData();
+                    form.append('file', file);
+                    form.append('preview_sha256', identity.preview_sha256);
+                    form.append('processing_version', identity.processing_version);
+                    form.append('chunk_number', String(identity.chunk_number));
+                    form.append('chunk_id', identity.chunk_id);
+                    form.append('preview_chunk_count', String(identity.chunk_count));
+                    form.append('chunk_start', String(identity.start));
+                    form.append('chunk_end', String(identity.end));
+                    form.append('content_sha256', identity.content_sha256);
+                    form.append('authorize_local_suggestion', 'true');
+                    var response = await fetch('/api/documents/suggest-chunk-association', {
+                        method: 'POST', headers: restrictedUploadHeaders(), body: form
+                    });
+                    if (!response.ok) throw new Error();
+                    var data = await response.json();
+                    if (!adviceCurrent(req)) return;
+                    var s = data && data.suggestion, proof = data && data.chunk;
+                    if (!data || data.success !== true || !proof ||
+                        Object.keys(proof).length !== Object.keys(identity).length ||
+                        Object.keys(identity).some(key => proof[key] !== identity[key]) ||
+                        !s || Object.keys(s).length !== 3 ||
+                        typeof s.concept !== 'string' || s.concept !== s.concept.trim() ||
+                        !/^[a-z][a-z0-9_]{1,47}$/.test(s.concept) ||
+                        !Array.isArray(s.aliases) || s.aliases.length < 1 || s.aliases.length > 3 ||
+                        s.aliases.some(a => typeof a !== 'string' || a.length > 56 ||
+                            a !== a.trim() || !/^[a-z0-9]+(?: [a-z0-9]+){0,3}$/.test(a)) ||
+                        new Set(s.aliases).size !== s.aliases.length ||
+                        typeof s.evidence !== 'string' || Array.from(s.evidence.trim()).length < 3 ||
+                        Array.from(s.evidence).length > 120 || !req.inspected.text.includes(s.evidence) ||
+                        typeof data.model !== 'string' || data.model.length > 128 ||
+                        !/^[A-Za-z0-9]/.test(data.model) || /[^A-Za-z0-9_.:/-]/.test(data.model) ||
+                        data.prompt_version !== 'document-concept-v1') throw new Error();
+                    advisory.textContent = 'Advisory only — concept: ' + s.concept + ' · Recall phrases: ' +
+                        s.aliases.join(', ') + ' · Source quote: “' + s.evidence +
+                        '” · Reported model: ' + data.model + ' · Prompt: ' + data.prompt_version;
+                } catch (_) {
+                    if (!adviceCurrent(req)) return;
+                    advisory.textContent = 'Local chunk advice unavailable. Inspection and ordinary import remain available.';
+                } finally {
+                    if (adviceCurrent(req)) {
+                        pendingAdvice = null; suggest.disabled = false;
+                    }
                 }
             });
         };
@@ -7994,6 +8065,74 @@ class UIControlPanel:
             except Exception:
                 logger.error('Document chunk preview unavailable')
                 return jsonify({'success': False, 'error': 'Document chunk preview unavailable'}), 503
+
+        @self.app.route('/api/documents/suggest-chunk-association', methods=['POST'])
+        def api_document_suggest_chunk_association():
+            """Explicit one-chunk local advice; never admit, approve or persist it."""
+            denied = document_request_gate()
+            if denied is not None:
+                return denied
+            import re
+            from werkzeug.exceptions import RequestEntityTooLarge
+            from project_guardian.document_ingestion import (
+                DOCUMENT_CONCEPT_PROMPT_VERSION, DocumentLibrary, ImportFailure,
+                MAX_BYTES, suggest_document_association,
+            )
+            from project_guardian.local_memory_chat import ChatBoundaryError, configured_local_model_name
+
+            request.max_content_length = MAX_BYTES + 64 * 1024
+            try:
+                if request.form.getlist('authorize_local_suggestion') != ['true']:
+                    return jsonify(success=False, error='Local suggestion requires approval'), 403
+                fields = {'preview_sha256', 'processing_version', 'chunk_number', 'chunk_id',
+                          'preview_chunk_count', 'chunk_start', 'chunk_end', 'content_sha256',
+                          'authorize_local_suggestion'}
+                uploads = request.files.getlist('file')
+                if (set(request.files) != {'file'} or len(uploads) != 1
+                        or set(request.form) != fields
+                        or any(len(request.form.getlist(key)) != 1 for key in fields)):
+                    raise ImportFailure('Invalid chunk suggestion request')
+                values = {key: request.form[key] for key in fields}
+                for key in ('chunk_number', 'preview_chunk_count', 'chunk_start', 'chunk_end'):
+                    if not re.fullmatch(r'0|[1-9][0-9]{0,6}', values[key]):
+                        raise ImportFailure('Invalid chunk identity')
+                    values[key] = int(values[key])
+                start, end, content = (values.pop('chunk_start'), values.pop('chunk_end'),
+                                       values.pop('content_sha256'))
+                values.pop('authorize_local_suggestion')
+                upload = uploads[0]
+                library = DocumentLibrary(self._runtime_memory_core())
+                chunk = library.preview_chunk_bytes(upload.filename, upload.stream.read(MAX_BYTES + 1),
+                                                    **values)
+                if (chunk['start'] != start or chunk['end'] != end or
+                        chunk['content_sha256'] != content):
+                    raise ImportFailure('Inspected chunk changed')
+            except (ImportFailure, RequestEntityTooLarge):
+                return jsonify(success=False, error='Review the current exact TXT chunk'), 400
+            except Exception:
+                return jsonify(success=False, error='Document chunk unavailable'), 503
+
+            model = configured_local_model_name()
+            if not model:
+                return jsonify(success=False, error='No local model configured'), 503
+            try:
+                if not library.chunk_suggestion_still_current(chunk['source_id']):
+                    return jsonify(success=False, error='Document changed during suggestion'), 409
+                suggestion = suggest_document_association(
+                    chunk['text'], model, generation_guard=lambda: library.chunk_suggestion_guard(chunk['source_id']))
+                if not library.chunk_suggestion_still_current(chunk['source_id']):
+                    return jsonify(success=False, error='Document changed during suggestion'), 409
+            except ImportFailure:
+                return jsonify(success=False, error='Document changed during suggestion'), 409
+            except ChatBoundaryError:
+                return jsonify(success=False, error='Local model unavailable'), 503
+            except (ValueError, RecursionError):
+                return jsonify(success=False, error='No usable chunk advice returned'), 422
+            except Exception:
+                return jsonify(success=False, error='Local suggestion unavailable'), 503
+            proof = {key: value for key, value in chunk.items() if key != 'text'}
+            return jsonify(success=True, chunk=proof, model=model,
+                           prompt_version=DOCUMENT_CONCEPT_PROMPT_VERSION, suggestion=suggestion)
 
         @self.app.route('/api/documents/suggest-association', methods=['POST'])
         def api_document_suggest_association():

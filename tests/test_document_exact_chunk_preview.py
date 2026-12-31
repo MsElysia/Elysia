@@ -10,7 +10,7 @@ import subprocess
 import pytest
 from werkzeug.datastructures import MultiDict
 
-from test_document_ai_suggestion import panel_at
+from test_document_ai_suggestion import panel_at, transport, MODEL
 from test_control_panel_restricted_runtime import _auth
 from test_conversation_store_containment import snapshot
 from project_guardian.document_ingestion import DOCUMENT_ASSOCIATION_FIELD
@@ -192,7 +192,7 @@ def test_exact_chunk_refuses_orphan_and_race(tmp_path, monkeypatch):
     assert receipt["status"] == "completed" and DOCUMENT_ASSOCIATION_FIELD not in receipt
 
 
-def test_exact_chunk_rendered_queue(tmp_path):
+def test_exact_chunk_rendered_queue(tmp_path, transport):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js required for rendered queue")
@@ -207,6 +207,9 @@ def test_exact_chunk_rendered_queue(tmp_path):
     assert last.status_code == 200
     response = post(host, fields(index=index))
     assert response.status_code == 200, response.get_json()
+    transport["answer"] = json.dumps(ADVICE)
+    advisory = advise(host)
+    assert advisory.status_code == 200, advisory.get_json()
     html = host.app.test_client().get("/").get_data(as_text=True)
     start = html.index("        window._documentPreviewQueue = [];")
     marker = "        window.searchImportedDocuments = function()"
@@ -217,9 +220,152 @@ def test_exact_chunk_rendered_queue(tmp_path):
     before = snapshot(root)
     result = subprocess.run([node, str(script), "--route"], cwd=script.parent.parent,
         input=json.dumps({"preview": p, "result": response.get_json(), "index": index, "first": first.get_json(),
-                          "genuine": [first.get_json(), response.get_json(), last.get_json()]}),
+                          "genuine": [first.get_json(), response.get_json(), last.get_json()],
+                          "advice": advisory.get_json()}),
         env=dict(os.environ, ELYSIA_TEST_RENDERED_DASHBOARD=str(handler)),
         text=True, capture_output=True, timeout=20)
     assert result.returncode == 0, result.stderr
     assert "PASS exact chunk preview" in result.stdout
     assert snapshot(root) == before
+
+
+ADVICE_URL = "/api/documents/suggest-chunk-association"
+ADVICE = {"concept": "middle_text", "aliases": ["middle record"], "evidence": "middle café"}
+
+
+def advice_fields(index=1, raw=RAW, name=NAME, **overrides):
+    start, text = expected_chunks(raw)[index]
+    data = fields(raw=raw, name=name, index=index)
+    data.update({"chunk_start": str(start), "chunk_end": str(start + len(text)),
+                 "content_sha256": sha(text.encode()), "authorize_local_suggestion": "true"})
+    for key, value in overrides.items():
+        data.setlist(key, [value])
+    return data
+
+
+def advise(host, data=None):
+    return host.app.test_client().post(ADVICE_URL, headers=_auth(host),
+                                       data=advice_fields() if data is None else data)
+
+
+def test_exact_chunk_advice_is_local_selected_read_only(tmp_path, transport):
+    host = panel_at(tmp_path)
+    before = snapshot(tmp_path)
+    p = preview(host)
+    selected = post(host, fields(index=1)).get_json()["chunk"]
+    assert transport["requests"] == []
+    assert selected["start"] > 1000
+    transport["answer"] = json.dumps(ADVICE)
+    response = advise(host)
+    assert response.status_code == 200, response.get_json()
+    result = response.get_json()
+    assert set(result) == {"success", "chunk", "model", "prompt_version", "suggestion"}
+    assert result["chunk"] == {k: v for k, v in selected.items() if k != "text"}
+    assert result["suggestion"] == ADVICE and result["model"] == MODEL
+    assert result["prompt_version"] == "document-concept-v1"
+    assert transport["requests"] == [(MODEL, 11434, path) for path in
+                                     ("/api/tags", "/api/show", "/api/chat")]
+    payload, = transport["payloads"]
+    assert json.loads(payload["messages"][-1]["content"]) == {"passage": selected["text"]}
+    assert NAME not in json.dumps(payload) and p["sha256"] not in json.dumps(payload)
+    assert snapshot(tmp_path) == before
+    saved = host.app.test_client().post("/api/documents", headers=_auth(host),
+        data={"file": (io.BytesIO(RAW), NAME), "preview_sha256": sha(RAW)})
+    assert saved.status_code == 200
+    assert DOCUMENT_ASSOCIATION_FIELD not in saved.get_json()["document"]
+    assert advise(host).status_code == 400
+    assert len(transport["payloads"]) == 1
+
+
+def test_exact_chunk_advice_rejects_before_model(tmp_path, transport):
+    host = panel_at(tmp_path)
+    preview(host)
+    before = snapshot(tmp_path)
+    client = host.app.test_client()
+    assert client.post(ADVICE_URL, data=advice_fields()).status_code == 401
+    assert client.post(ADVICE_URL, headers=_auth(host), data=advice_fields(),
+                       environ_overrides={"REMOTE_ADDR": "192.0.2.2"}).status_code == 403
+    for key, value in [("authorize_local_suggestion", "false"),
+        ("chunk_start", "0"), ("chunk_end", "1200"), ("content_sha256", "0"*64),
+        ("preview_sha256", "0"*64), ("processing_version", "document-v2"),
+        ("chunk_number", "0"), ("chunk_number", "01"), ("chunk_id", "wrong"),
+        ("preview_chunk_count", "2"), ("model", "other"), ("text", "other")]:
+        assert advise(host, advice_fields(**{key: value})).status_code in (400, 403)
+    for key in ("authorize_local_suggestion", "chunk_start", "chunk_end", "content_sha256",
+                "preview_sha256", "processing_version", "chunk_number", "chunk_id", "preview_chunk_count"):
+        data = advice_fields(); del data[key]
+        assert advise(host, data).status_code in (400, 403)
+        data = advice_fields(); data.add(key, data[key])
+        assert advise(host, data).status_code in (400, 403)
+    assert advise(host, advice_fields(name="synthetic.md")).status_code == 400
+    data = advice_fields(); data.setlist("file", [(io.BytesIO(RAW+b"!"), NAME)])
+    assert advise(host, data).status_code == 400
+    assert transport["requests"] == [] and snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("reply", ["{}", "private failure", json.dumps(dict(ADVICE, evidence="First line")),
+                                  json.dumps(dict(ADVICE, state="selected_existing")),
+                                  json.dumps(dict(ADVICE, aliases=["duplicate", "Duplicate"]))])
+def test_exact_chunk_advice_rejects_bad_reply(tmp_path, transport, reply):
+    host = panel_at(tmp_path)
+    preview(host)
+    before = snapshot(tmp_path)
+    transport["answer"] = reply
+    response = advise(host)
+    assert response.status_code == 422 and "suggestion" not in response.get_json()
+    assert b"private failure" not in response.data
+    assert snapshot(tmp_path) == before
+
+
+def test_exact_chunk_advice_drops_result_if_source_changes(tmp_path, transport, monkeypatch):
+    from project_guardian.document_ingestion import DocumentLibrary
+    from project_guardian.local_memory_chat import LocalOllama
+
+    host = panel_at(tmp_path)
+    p = preview(host)
+    transport["answer"] = json.dumps(ADVICE)
+    model_request = LocalOllama._request
+    def orphan_during_generation(model, method, path, payload=None):
+        if path == "/api/chat":
+            library = DocumentLibrary(host._runtime_memory_core())
+            (library.root / (p["source_id"] + ".md")).write_bytes(b"synthetic orphan")
+        return model_request(model, method, path, payload)
+    monkeypatch.setattr(LocalOllama, "_request", orphan_during_generation)
+    result = advise(host)
+    assert result.status_code == 409 and "suggestion" not in result.get_json()
+    assert len(transport["payloads"]) == 1
+    assert advise(host).status_code == 400
+    assert len(transport["payloads"]) == 1
+
+
+def test_exact_chunk_advice_no_model_or_remote(tmp_path, transport, monkeypatch):
+    host = panel_at(tmp_path)
+    preview(host)
+    before = snapshot(tmp_path)
+    monkeypatch.delenv("ELYSIA_LOCAL_MODEL")
+    assert advise(host).status_code == 503 and not transport["requests"]
+    monkeypatch.setenv("ELYSIA_LOCAL_MODEL", MODEL)
+    transport["info"] = {"remote_model": "unavailable", "model_info": {"general.architecture": "fixture"}}
+    assert advise(host).status_code == 503
+    assert not transport["payloads"] and snapshot(tmp_path) == before
+
+
+def test_exact_chunk_advice_rechecks_before_model_send(tmp_path, transport, monkeypatch):
+    from project_guardian.document_ingestion import DocumentLibrary
+    from project_guardian.local_memory_chat import LocalOllama
+
+    host = panel_at(tmp_path)
+    p = preview(host)
+    transport["answer"] = json.dumps(ADVICE)
+    model_request = LocalOllama._request
+    def orphan_during_catalog(model, method, path, payload=None):
+        if path == "/api/show":
+            # An intervening import or orphan after consent but before send
+            # must not allow the selected passage to reach the model.
+            library = DocumentLibrary(host._runtime_memory_core())
+            (library.root / (p["source_id"] + ".md")).write_bytes(b"synthetic orphan")
+        return model_request(model, method, path, payload)
+    monkeypatch.setattr(LocalOllama, "_request", orphan_during_catalog)
+    result = advise(host)
+    assert result.status_code == 409 and "suggestion" not in result.get_json()
+    assert not transport["payloads"]

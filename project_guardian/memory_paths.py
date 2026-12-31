@@ -42,7 +42,9 @@ def resolve_memory_paths(
           - vector_memory_config: dict with index_path, metadata_path (derived from memory root)
         Existing vector_memory_config in config is merged; derived paths override defaults.
     """
-    proj = Path(project_root) if project_root else Path.cwd()
+    # Normalize the root once.  Keeping it absolute prevents a relative root
+    # from being joined a second time when the default path is normalized below.
+    proj = (Path(project_root) if project_root else Path.cwd()).resolve()
     canonical = _present_path_value(config.get(MEMORY_FILEPATH_KEY))
     legacy_val = None
     legacy_key_used = None

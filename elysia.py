@@ -949,13 +949,29 @@ class UnifiedElysiaSystem:
                     new_log.extend(log[end:next_start])
         # Preserve failed chunks after the last successful condensation, plus the untouched tail.
         new_log.extend(log[condensed_all[-1][1] :])
-        # Replace and save
-        memory_obj.memory_log = new_log
-        if hasattr(memory_obj, "_save"):
-            try:
-                memory_obj._save()
-            except Exception as e:
-                logger.warning(f"[Condense] Save after condensation failed: {e}")
+        # Publish only if the authoritative list is still the one we read.
+        # MemoryCore reload/clear can replace memory_log while model calls run;
+        # never overwrite that newer list with stale condensation results.
+        def publish_if_current():
+            if memory_obj.memory_log is not log:
+                return False
+            memory_obj.memory_log = new_log
+            if hasattr(memory_obj, "_save"):
+                try:
+                    memory_obj._save()
+                except Exception as e:
+                    logger.warning(f"[Condense] Save after condensation failed: {e}")
+            return True
+
+        publication_lock = getattr(memory_obj, "_save_file_lock", None)
+        if publication_lock is None:
+            published = publish_if_current()
+        else:
+            with publication_lock:
+                published = publish_if_current()
+        if not published:
+            logger.warning("[Condense] Skipping stale condensation result after memory replacement")
+            return False
         logger.info(f"[Condense] AI condensation: {total} -> {len(new_log)} memories (condensed {to_condense} entries)")
         return True
 

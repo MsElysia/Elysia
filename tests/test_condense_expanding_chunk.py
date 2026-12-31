@@ -140,6 +140,23 @@ class CondenseExpandingChunkTests(unittest.TestCase):
                     ["item-0", "item-1", "summary-2a", "summary-2b", "summary-4a", "summary-4b", "item-6", "item-7"],
                 )
 
+    def test_ignored_non_dict_items_do_not_trigger_false_expansion(self):
+        replies = {
+            0: [json.dumps([
+                {"thought": "summary-0a", "category": "consensus", "priority": 0.8},
+                "ignored non-dict item",
+                {"thought": "summary-0b", "category": "consensus", "priority": 0.8},
+            ], separators=(",", ":"))],
+            2: [_reply("summary-2a", "summary-2b")],
+            4: [_reply("summary-4a", "summary-4b")],
+        }
+        result, system, _ = self._run(replies, max_workers=1)
+        self.assertTrue(result)
+        self.assertEqual(
+            [entry["thought"] for entry in system.guardian.memory.memory_log],
+            ["summary-0a", "summary-0b", "summary-2a", "summary-2b", "summary-4a", "summary-4b", "item-6", "item-7"],
+        )
+
     def test_all_expanding_chunks_leave_original_log_and_skip_save(self):
         for max_workers in (1, 3):
             with self.subTest(max_workers=max_workers):

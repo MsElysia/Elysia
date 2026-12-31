@@ -107,7 +107,7 @@ class _System:
 
     def _autonomy_llm_completion(self, _messages, **kwargs):
         task_text = kwargs["prompt_extra"]["task_text"]
-        start = next(index for index in range(0, 6, 2) if f"item-{index}" in task_text)
+        start = next(index for index in (0, 2, 4, 5) if f"item-{index}" in task_text)
         self.calls.append(start)
         reply = self._replies[start].pop(0)
         if isinstance(reply, BaseException):
@@ -163,6 +163,16 @@ class CondenseNonfinitePriorityTests(unittest.TestCase):
             max_workers=max_workers,
         )
         return result, system, original_log
+
+    def _run_finite_fixture(self, replies):
+        system = _System(self.entries, replies)
+        result = system.condense_memory_with_ai(
+            memory_threshold=2,
+            chunk_size=5,
+            max_to_condense=6,
+            max_workers=1,
+        )
+        return result, system
 
     def test_parser_rejects_all_nonfinite_priority_forms_generically(self):
         for priority in _INVALID_PRIORITIES:
@@ -319,11 +329,10 @@ class CondenseNonfinitePriorityTests(unittest.TestCase):
             '{"thought":"low","category":"c","priority":-0.5},'
             '{"thought":"default","category":"c"}]'
         )
-        result, system, _ = self._run(
+        result, system = self._run_finite_fixture(
             {
                 0: [finite],
-                2: [_valid_reply("summary-2")],
-                4: [_valid_reply("summary-4")],
+                5: [_valid_reply("summary-5")],
             }
         )
 

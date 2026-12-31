@@ -23,7 +23,7 @@ function panel(id = 'A') {
     function containedWorkflowFetch(url, options = {}) {
         return new Promise((resolve, reject) => calls.push({
             url, body: options.body && JSON.parse(options.body), reject,
-            reply: data => resolve({ok: true, status: 200, json: async () => data})
+            reply: (data, status=200) => resolve({ok: status < 400, status, json: async () => data})
         }));
     }
     function embedded(start, end) {
@@ -402,4 +402,137 @@ test('save only the inspected role, revoke URLs, never export a new, stale or mo
     assert.equal(p.field('plan-offline-sequencing-file').onclick,null);
     await preparePair(p); saveB();
     assert.equal(files.length,2); assert.equal(p.calls.length,0);
+});
+
+const selected = {...offline, coordination:{status:'selected',selection_calls:1,fact_count:0}};
+const evaluated = {...checked, coordination:{status:'evaluated',evaluation_calls:1,
+    next:'sequencing',recommendation:'Check step 1 first.'}};
+
+function coordinate(p) {
+    p.window.prepareCoordinatedReview();
+    return p.take('/api/composition/propose');
+}
+
+function evaluate(p, facts = false) {
+    p.field('plan-offline-sequencing-reply').value = answerA;
+    p.field('plan-offline-verification-reply').value = answerB;
+    const pending = p.window.receiveOfflinePlanReviews();
+    const request = p.take('/api/composition/receive-reviews');
+    assert.deepEqual(request.body, {conversation_id:'A', batch_id:batch, sequencing:answerA,
+        verification:answerB, evaluate_with_local_ai:true, ...(facts ? {use_review_facts:true} : {})});
+    return {request, pending};
+}
+
+test('AI selects two files using explicit saved settings, then evaluates only on request', async () => {
+    assert.match(source, /onclick="prepareCoordinatedReview\(\)"/);
+    const p = panel(); await p.load();
+    const notes = p.field('plan-coordinate-notes'), facts = p.field('plan-coordinate-facts');
+    notes.value = '  Exclude tax.\n\n  Verify counts.  ';
+    p.field('plan-coordinate-saved').checked = facts.checked = true;
+    const q = coordinate(p);
+    assert.deepEqual(q.body, {conversation_id:'A', goal, constraints:[], completion_condition:condition,
+        expected_revision:2, prepare_offline_review:true, review_saved_plan:true,
+        coordinate_review:{use_facts:true, notes:['Exclude tax.', 'Verify counts.']}});
+    assert.equal(notes.value, ''); assert.equal(facts.checked, false);
+    assert.equal(p.field('plan-coordinate-run').disabled, true);
+    p.window.prepareCoordinatedReview();
+    assert.equal(p.calls.length, 0);
+    const saved = {...selected, planner_calls:0, executed:false, review_saved_plan:true,
+        coordination:{...selected.coordination, fact_count:2}};
+    delete saved.validated;
+    q.reply(saved); await tick();
+    assert.equal(p.field('plan-coordinate-run').disabled, false);
+    assert.equal(p.field('plan-offline-review').hidden, false);
+    assert.equal(p.field('plan-offline-sequencing').value, offline.offline_review.sequencing);
+    assert.match(p.field('plan-review-result').textContent, /2 saved facts/);
+    assert.doesNotMatch(p.field('plan-progress-status').textContent, /No model calls/);
+    assert.match(p.field('plan-offline-receive').textContent, /local AI/);
+    assert.equal(p.downloads.length,0); assert.equal(p.calls.length,0);
+    assert.match(p.field('plan-offline-receive').textContent,/saved facts/);
+    const {request,pending} = evaluate(p, true);
+    await p.window.receiveOfflinePlanReviews(); assert.equal(p.calls.length, 0);
+    request.reply(evaluated); await pending;
+    assert.match(p.field('plan-review-result').textContent, /Next.*Check step 1 first/);
+    assert.equal(p.window._offlinePlanPair, null);
+    assert.equal(p.field('plan-offline-receive').textContent, 'Check both replies locally');
+    assert.equal(p.calls.length, 0);
+});
+
+test('fresh AI review uses no facts by default, handles abstention and leaves manual choice visible', async () => {
+    const p = panel(); await p.load();
+    for (const verdict of [
+        {status:'evaluated', evaluation_calls:1, next:'clarify', recommendation:'Ask which source is current.'},
+        {status:'unavailable', evaluation_calls:0, next:'manual', recommendation:'Choose a check yourself.'}
+    ]) {
+        const q = coordinate(p);
+        assert.deepEqual(q.body.coordinate_review,{use_facts:false, notes:[]});
+        assert.equal(q.body.review_saved_plan, undefined);
+        q.reply(selected); await tick();
+        const {request,pending} = evaluate(p);
+        request.reply({...checked, coordination:verdict}); await pending;
+        const status = p.field('plan-review-result').textContent;
+        assert.ok(status.includes(verdict.recommendation));
+        assert.match(status,/Step 1 — Check inputs/);
+        if (verdict.status === 'unavailable') assert.match(status,/unavailable/i);
+        assert.equal(p.window._offlinePlanPair,null);
+    }
+});
+
+test('oversized notes never submit and local guidance choices clear on navigation', async () => {
+    const p = panel(); await p.load();
+    const notes = p.field('plan-coordinate-notes'), facts = p.field('plan-coordinate-facts');
+    for (const s of ['a\nb\nc\nd\ne', 'é'.repeat(91)]) {
+        notes.value = s; p.window.prepareCoordinatedReview();
+        assert.equal(p.calls.length, 0); assert.equal(notes.value, s);
+    }
+    notes.value = 'é'.repeat(90); facts.checked = true;
+    const q = coordinate(p);
+    assert.deepEqual(q.body.coordinate_review.notes,['é'.repeat(90)]);
+    await p.load(3); q.reply(selected); await tick();
+    assert.equal(p.window._offlinePlanPair,null);
+    notes.value = 'secret'; facts.checked = true;
+    p.window.setDocumentReviewConversation('B',true);
+    assert.equal(notes.value,''); assert.equal(facts.checked,false);
+});
+
+test('metadata mismatch, unavailable local AI and stale requests never expose a coordinated pair', async () => {
+    const p = panel(); await p.load();
+    for (const reply of [offline,{...selected,coordination:{...selected.coordination,fact_count:1}},
+        {...selected,coordination:{...selected.coordination,selection_calls:0}},
+        {...selected,review_status:'unsupported'}, {...selected,authorization_granted:true}]) {
+        coordinate(p).reply(reply); await tick();
+        assert.equal(p.window._offlinePlanPair,null); assert.equal(p.field('plan-offline-review').hidden,true);
+    }
+    await preparePair(p,selected);
+    assert.equal(p.window._offlinePlanPair,null);
+    for (const [code,http] of [['local_model_not_configured',503],['plan_task_state_stale',409],
+        ['local_selection_unavailable',503],['review_context_unavailable',422]]) {
+        coordinate(p).reply({success:false,error:code,detail:'PRIVATE'},http); await tick();
+        assert.equal(p.window._offlinePlanPair,null);
+        assert.ok(p.field('plan-review-result').textContent);
+        assert.doesNotMatch(p.field('plan-validated-view').textContent,/PRIVATE/);
+    }
+});
+
+test('invalid metadata, stale task, unsupported recommendations and replay cannot publish a next step', async () => {
+    const p = panel(); await p.load();
+    for (const reply of [checked, {...evaluated,coordination:{...evaluated.coordination,next:'verification'}},
+        {...evaluated,coordination:{...evaluated.coordination,evaluation_calls:0}},
+        {...evaluated,coordination:{...evaluated.coordination,next:'execute'}}, {...evaluated,executed:true}]) {
+        coordinate(p).reply(selected); await tick();
+        const {request,pending} = evaluate(p);
+        request.reply(reply); await pending;
+        assert.doesNotMatch(p.field('plan-review-result').textContent,/Check step 1 first/);
+        assert.equal(p.window._offlinePlanPair,null);
+    }
+    coordinate(p).reply(selected); await tick();
+    let turn = evaluate(p);
+    await p.load(4);
+    turn.request.reply(evaluated); await turn.pending;
+    assert.equal(p.field('plan-review-result').textContent,'');
+    coordinate(p).reply(selected); await tick();
+    turn = evaluate(p);
+    turn.request.reply({success:false},409); await turn.pending;
+    assert.match(p.field('plan-review-result').textContent,/expired/i);
+    assert.equal(p.window._offlinePlanPair,null);
 });

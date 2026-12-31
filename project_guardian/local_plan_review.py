@@ -185,10 +185,10 @@ class OfflinePlanExchange:
             batch = secrets.token_hex(16)
             if any(entry[1] == batch for entry in self._pending.values()):
                 raise PlanReviewStale("offline review unavailable")
-            self._pending[cid] = (now + 900, batch, snapshot, None, None)
+            self._pending[cid] = (now + 900, batch, snapshot, None, None, None)
             return batch
 
-    def prepare(self, proposal, validated, record, checkpoint, *, reservation=None):
+    def prepare(self, proposal, validated, record, checkpoint, *, reservation=None, focus=None):
         cid, snapshot, constraints = self._snapshot(record, checkpoint)
         if reservation is None:
             reservation = self.begin(record, checkpoint)
@@ -199,14 +199,14 @@ class OfflinePlanExchange:
                       or validated.get("constraints") != constraints):
             self.retire(cid, reservation)
             raise PlanReviewStale("plan does not match current task")
-        return self._publish(cid, snapshot, reservation, shape)
+        return self._publish(cid, snapshot, reservation, shape, focus)
 
-    def prepare_saved(self, record, checkpoint, *, reservation):
+    def prepare_saved(self, record, checkpoint, *, reservation, focus=None):
         cid, snapshot, _ = self._snapshot(record, checkpoint)
-        return self._publish(cid, snapshot, reservation, _saved_plan_shape(record))
+        return self._publish(cid, snapshot, reservation, _saved_plan_shape(record), focus)
 
-    def _publish(self, cid, snapshot, reservation, shape):
-        drafts = _drafts_for_shape(shape, manual=True)
+    def _publish(self, cid, snapshot, reservation, shape, focus):
+        drafts = _drafts_for_shape(shape, manual=True, focus=focus)
         with self._lock:
             entry = self._pending.get(cid)
             if entry is not None and (entry[0] <= monotonic() or entry[2] != snapshot):
@@ -231,10 +231,11 @@ class OfflinePlanExchange:
                 if len(prompts[role].encode()) > 4096:
                     del self._pending[cid]
                     return None
-            self._pending[cid] = (entry[0], reservation, snapshot, tickets, shape)
+            self._pending[cid] = (entry[0], reservation, snapshot, tickets, shape, focus)
             return dict(prompts, batch_id=reservation)
 
-    def receive(self, batch_id, sequencing, verification, record, checkpoint):
+    def receive(self, batch_id, sequencing, verification, record, checkpoint, *,
+                evaluate=False, use_facts=False):
         if type(batch_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", batch_id):
             raise ValueError("invalid offline review batch")
         try:
@@ -247,16 +248,25 @@ class OfflinePlanExchange:
             entry = self._pending.get(cid)
             if entry is None:
                 raise PlanReviewStale("offline review unavailable")
-            expires, batch, expected, tickets, shape = entry
+            expires, batch, expected, tickets, shape, focus = entry
             if expires <= monotonic() or expected != snapshot:
                 del self._pending[cid]
                 raise PlanReviewStale("offline review expired or task changed")
-            if batch_id != batch or tickets is None:
+            if batch_id != batch or not tickets:
                 raise PlanReviewStale("offline review unavailable")
+            if (evaluate is not (focus is not None)
+                    or use_facts is not (focus is not None and focus.fact_digest is not None)):
+                raise ValueError("review mode mismatch")
             # A bad paste leaves a still-current pair available to correct;
             # neither role is released until both are checked.
             pair = {role: _offline_advice(role, text, tickets[role], shape)
                     for role, text in (("sequencing", sequencing), ("verification", verification))}
+            if focus is not None:
+                focus.check_replies(pair, shape)
+                # Consume both tickets before releasing the lock. Keep only the
+                # original reservation and expiry during local evaluation.
+                self._pending[cid] = (expires, batch, expected, {}, None, None)
+                return pair, shape, focus
             del self._pending[cid]
             return pair
 

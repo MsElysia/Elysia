@@ -1,6 +1,6 @@
-# How Elysia coordinates two local plan reviews
+# How Elysia coordinates plan reviews
 
-December 21, 2026 · Reconciled development candidate for [#232](https://github.com/MsElysia/Elysia/issues/232), [#234](https://github.com/MsElysia/Elysia/issues/234) and [#262](https://github.com/MsElysia/Elysia/issues/262)
+December 30, 2026 · Development candidate for [#232](https://github.com/MsElysia/Elysia/issues/232), [#234](https://github.com/MsElysia/Elysia/issues/234) and [#262](https://github.com/MsElysia/Elysia/issues/262)
 
 The local agent should do the work of asking a precise question. A second model often needs only the part of the problem it can help with. Keep intent, source documents, personal history and the decision about what to disclose on the operator's computer.
 
@@ -36,6 +36,36 @@ Inspect the two questions. Reviewer A sees numbered operations with prerequisite
 4. Use the results to check the underlying work. No reply can change the plan, grant permission, or trigger another request. A revised task, server restart, superseding pair, successful check or 15-minute expiry requires new questions.
 
 Both paths require the authenticated local dashboard. The saved option sends `prepare_offline_review: true` and `review_saved_plan: true` with the current task identity, objective, constraints, completion condition and revision. The saved response omits any replacement plan. The service accepts no supplied step list. Each question is at most 4,096 UTF-8 bytes. Each manual reply is at most 768 bytes including its envelope. Inside it the same 512-byte advice limit and closed choices apply.
+
+## Choose context and evaluate replies with local AI
+
+Open **Task State → Plan & Progress → Coordinate with local AI**. This is the optional AI-assisted version of the file exchange above. It uses the [configured local model](LOCAL_REVIEW_LOW_MEMORY.md) and the same two review roles.
+
+1. Resume a task. Check **Use the previously applied plan** to reuse its pending steps. Leave it unchecked for a fresh proposal.
+2. Optionally enable **Use matching saved facts for local guidance**. Elysia finds up to four current matching facts from the objective. Partial, over-budget or ambiguous evidence stops preparation. The local model can use the objective, constraints, completion condition, plan and selected facts. Elysia never inserts that private text into the reviewer files.
+3. Optional notes are the only free text you supply specifically for sharing. Enter up to four short lines, each safe for either reviewer. A note can appear in both files. Avoid personal details, credentials and unique identifiers. The combination of operations and selected notes can still reveal your intent.
+4. Click **Prepare two questions with local AI**. Inspect each exact file before saving and sharing. Reviewer A sees the selected step and the chain of earlier steps it depends on. Reviewer B sees only the chosen operation. The model selects the relevant note numbers for each. Elysia writes the question, the allowed choices and a one-use reply example. Selection failure produces no files.
+5. Manually attach each file to its intended chat. You can also select and copy the text. Paste the replies in either order. Click **Evaluate both replies with local AI**. For a review prepared with facts the button explicitly includes saved facts. Elysia checks them again and rejects changes. No automated website access or upload is involved.
+6. Review the suggested next check and both underlying recommendations. The model can prioritize sequencing, prioritize verification, or ask for clarification. It cannot select a reviewer who deferred. If both defer, only clarification is available. An unavailable or invalid judgment leaves the validated advice for manual review. A stale review must be prepared again. No decisions are automatically applied.
+
+**Example.** On an equipment reimbursement task, you can supply one note about matching receipts to invoices and another about excluding deposits. The local model might give the first to the reviewer checking extraction and the second to the reviewer checking totals. The evaluator can prioritize double-counting checks without showing either reviewer the saved facts or project name.
+
+**Limits.** This workflow asks focused questions about a plan. The outside reviewers do not receive private evidence and cannot certify its contents. Files expire for use in Elysia, but downloads and third-party copies are not deleted automatically. Two chats with the same model do not establish independent verification.
+
+### Request and failure behavior
+
+The local dashboard adds `coordinate_review` with a literal Boolean `use_facts` and an array of up to four `notes` (180 UTF-8 bytes each) to the manual proposal request. The existing 4,096-byte total request limit applies. The selector chooses an existing step, a listed operation and two lists of distinct one-based note numbers. The host builds both files from original approved inputs. It never exports local model prose.
+
+The return request requires `evaluate_with_local_ai: true` for coordinated pairs. A fact-backed pair also requires fresh `use_review_facts: true` consent. The service checks role, ticket, visible target and allowed choice before consuming the pair. Errors in pasted JSON can be corrected while the pair is live. After successful validation, one local evaluation is attempted. Model identity, task snapshot, fact revisions, supersession and the original deadline remain binding through evaluation. No reply can grant authority or trigger another review.
+
+| Path | Local generations to prepare | Additional generations on return |
+|---|---:|---:|
+| Reuse a saved plan with AI coordination | 1 | 1 |
+| Propose a new plan with AI coordination | 2 | 1 |
+| Manual saved-plan exchange | 0 | 0 |
+| Manual exchange with fresh local plan | 1 | 0 |
+
+These are upper bounds per round, excluding work in the outside chats. The original plan, memory and operator choices remain unchanged. A live run still needs measurement on the target hardware.
 
 ## Local review contract
 

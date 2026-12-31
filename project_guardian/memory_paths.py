@@ -74,7 +74,8 @@ def resolve_memory_paths(
                 legacy_key_used,
             )
     else:
-        resolved = "guardian_memory.json"
+        default_path = proj / "guardian_memory.json"
+        resolved = str(default_path) if proj.is_absolute() else "guardian_memory.json"
 
     # Normalize to absolute path
     p = Path(resolved)

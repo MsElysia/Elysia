@@ -882,6 +882,8 @@ class UnifiedElysiaSystem:
                     arr, perr = parse_condensed_memory_json(reply2)
             if perr:
                 return start, end, None, perr
+            if len(arr) > len(mems):
+                return start, end, None, "Expanding condensation result"
             out = []
             now = datetime.now().isoformat()
             for i, item in enumerate(arr):

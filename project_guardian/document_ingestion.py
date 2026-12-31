@@ -21,6 +21,7 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 from datetime import datetime, timezone
+from contextlib import contextmanager
 
 # Source upload / managed-copy bound (browser + API align on this).
 MAX_BYTES = 8 * 1024 * 1024
@@ -412,7 +413,7 @@ _DOCUMENT_APPROVING_ACTOR = 'dashboard-operator'
 DOCUMENT_CONCEPT_PROMPT_VERSION = 'document-concept-v1'
 
 
-def suggest_document_association(passage, model_name):
+def suggest_document_association(passage, model_name, *, generation_guard=None):
     """Propose editable recall terms for one eligible preview. No storage or approval."""
     from project_guardian.local_memory_chat import LocalOllama, canonical, _unique_json_object
     from project_guardian.restricted_runtime_adapter import _normalized_alias, _normalized_concept
@@ -429,7 +430,10 @@ def suggest_document_association(passage, model_name):
         'and one short exact supporting quote copied from the passage (3-120 characters). '
         'If there is no useful supported meaning, return {}.'
     )
-    raw = LocalOllama(model_name, output_limit=192).generate([
+    local = LocalOllama(model_name, output_limit=192)
+    if generation_guard is not None:
+        local.generation_guard = generation_guard
+    raw = local.generate([
         {'role': 'system', 'content': prompt},
         {'role': 'user', 'content': canonical({'passage': passage})},
     ], json_mode=True)
@@ -863,6 +867,19 @@ class DocumentLibrary:
                 and not any((self.root / (source + ext)).exists()
                             or (self.root / (source + ext)).is_symlink()
                             for ext in SUPPORTED))
+
+    def chunk_suggestion_still_current(self, source):
+        """Recheck the same new-source fence before and after local generation."""
+        with _LOCK:
+            return self._chunk_preview_source_free(source, self._source_receipt(source))
+
+    @contextmanager
+    def chunk_suggestion_guard(self, source):
+        """Fence model send against an import during catalog/show probes."""
+        with _LOCK:
+            if not self._chunk_preview_source_free(source, self._source_receipt(source)):
+                raise ImportFailure('Document changed during suggestion')
+            yield
 
     def preview_chunk_bytes(self, filename, raw, *, preview_sha256, processing_version,
                             chunk_number, chunk_id, preview_chunk_count):

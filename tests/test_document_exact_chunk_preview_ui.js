@@ -37,15 +37,26 @@ normal.chunk_preview_manifest=Array.from({length:normal.chunk_count},(_,i)=>{
   const {start,end,content_sha256}=row(i);
   return {start,end,content_sha256};
 });
-let p=normal, chunkCalls=[], saveCalls=[], previewCalls=0;
+let p=normal, chunkCalls=[], adviceCalls=[], saveCalls=[], previewCalls=0;
 let nextChunk=n=>({success:true,chunk:row(n)}), nextSave=()=>({success:true,document:{
   ...p,status:'completed',duplicate:false}});
+function adviceFor(c) {
+  const {text,...chunk}=c;
+  return {success:true,chunk,suggestion:{concept:'test_concept',aliases:['test phrase'],evidence:text.slice(0,8)},
+    model:'fixture-local:1',prompt_version:'document-concept-v1'};
+}
+let nextAdvice=n=>adviceFor(row(n));
 global.fetch=async(url,opt)=>{
   const fields=opt.body.fields;
   if(url==='/api/documents/preview') {previewCalls++; return {ok:true,json:async()=>({success:true,preview:p})};}
   if(url==='/api/documents/preview-chunk') {
     chunkCalls.push(fields);
     const response=await nextChunk(Number(fields.chunk_number[0]));
+    return {ok:response.success===true,json:async()=>response};
+  }
+  if(url==='/api/documents/suggest-chunk-association') {
+    adviceCalls.push(fields);
+    const response=await nextAdvice(Number(fields.chunk_number[0]));
     return {ok:response.success===true,json:async()=>response};
   }
   assert.equal(url,'/api/documents');
@@ -94,6 +105,11 @@ function sent(item,index) {
     nextChunk=()=>fixture.result;
     await r.button.fire('click');
     sent(item,fixture.index); verify(r,fixture.result.chunk);
+    assert.equal(adviceCalls.length,0);
+    nextAdvice=()=>fixture.advice;
+    await r.suggest.fire('click');
+    assert(r.advisory.textContent.includes(fixture.advice.suggestion.evidence));
+    assert.equal(adviceCalls.length,1);
     nextChunk=()=>({success:true,chunk:{...fixture.first.chunk,
       chunk_number:fixture.index,chunk_id:fixture.result.chunk.chunk_id}});
     await r.button.fire('click');
@@ -106,9 +122,46 @@ function sent(item,index) {
   let item=await open(), r=item.chunkReview;
   assert(r && !item.review,'multi-chunk TXT inspection missing or approval expanded');
   assert.equal(chunkCalls.length,0);
+  assert(r.suggest && r.suggest.disabled,'advice requires verified inspection');
+  await r.suggest.fire('click');
+  assert.equal(adviceCalls.length,0);
   assert(elements['document-preview'].textContent.includes(raw),'aggregate preview lost');
   select(r,2); await r.button.fire('click');
   sent(item,1); verify(r,row(1)); assert.equal(chunkCalls.length,1);
+  assert.equal(adviceCalls.length,0);
+  await r.suggest.fire('click');
+  assert.match(r.advisory.textContent,/Advisory only/);
+  assert.equal(adviceCalls.length,1);
+  assert.deepEqual(adviceCalls[0],{...chunkCalls[0],
+    chunk_start:[String(row(1).start)],chunk_end:[String(row(1).end)],
+    content_sha256:[row(1).content_sha256],authorize_local_suggestion:['true']});
+  const goodAdvice=adviceFor(row(1));
+  for(const bad of [
+    {...goodAdvice,chunk:adviceFor(row(0)).chunk},
+    {...goodAdvice,chunk:{...goodAdvice.chunk,start:0}},
+    {...goodAdvice,suggestion:{...goodAdvice.suggestion,evidence:'not in chunk'}},
+    {...goodAdvice,suggestion:{...goodAdvice.suggestion,state:'selected_existing'}},
+    {...goodAdvice,model:'unsafe model'}, {...goodAdvice,prompt_version:'other'}
+  ]) {
+    nextAdvice=()=>bad;
+    await r.suggest.fire('click');
+    assert.match(r.advisory.textContent,/unavailable/);
+    assert.equal(item.approval,undefined);
+    verify(r,row(1));
+  }
+  // Selection change, even back to the same index, discards late advice.
+  let finishAdvice;
+  nextAdvice=()=>new Promise(resolve=>{finishAdvice=resolve;});
+  const advising=r.suggest.fire('click');
+  await r.suggest.fire('click');
+  select(r,1); select(r,2);
+  finishAdvice(goodAdvice); await advising;
+  assert.equal(r.advisory.textContent,'');
+  assert(r.suggest.disabled);
+  nextChunk=n=>({success:true,chunk:row(n)});
+  await r.button.fire('click');
+  verify(r,row(1));
+  nextAdvice=n=>adviceFor(row(n));
   nextChunk=()=>({success:true,chunk:{...row(0),chunk_number:1,chunk_id:row(1).chunk_id}});
   await r.button.fire('click');
   assert.equal(r.text.textContent,'','first-window replay mislabeled as second chunk');
@@ -202,6 +255,30 @@ function sent(item,index) {
     const candidate=await open({...normal,...override});
     assert(!candidate.chunkReview,'ineligible preview exposed inspection');
   }
+  for(const action of ['switch','replace','save','failedSave','reinspect']) {
+    item=await open(); r=item.chunkReview; select(r,2);
+    nextChunk=n=>({success:true,chunk:row(n)});
+    await r.button.fire('click');
+    let finish;
+    nextAdvice=()=>new Promise(resolve=>{finish=resolve;});
+    const inflight=r.suggest.fire('click');
+    if(action==='switch') {
+      setDocumentReviewConversation('other',true);
+      setDocumentReviewConversation('conv-fixture',false);
+      window._chatNavigationPending=false;
+    } else if(action==='replace') {
+      await open();
+    } else if(action==='reinspect') {
+      await r.button.fire('click');
+    } else {
+      nextSave=()=>action==='save'?{success:true,document:{...p,status:'completed',duplicate:false}}:{success:false};
+      await savePreviewedDocuments();
+      assert.deepEqual(Object.keys(saveCalls.at(-1)).sort(),['file','preview_sha256']);
+    }
+    finish(adviceFor(row(1))); await inflight;
+    assert.equal(r.advisory.textContent,'','late advisory '+action);
+  }
+  nextSave=()=>({success:true,document:{...p,status:'completed',duplicate:false}});
   // Ordinary untagged save does not carry chunk fields, even after inspection.
   item=await open(); r=item.chunkReview; nextChunk=i=>({success:true,chunk:row(i)});
   select(r,3); await r.button.fire('click'); verify(r,row(2));

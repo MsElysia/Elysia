@@ -1,0 +1,316 @@
+{
+  "protocol": "https://github.com/MsElysia/Elysia/issues/294",
+  "script_sha256": "04e0943bf695e9437d3817090c9fccb222c9adb017e2d2e5515fb6bcce73f42f",
+  "python": "3.12.16",
+  "os": "Linux",
+  "rounds": 2,
+  "cases": [
+    {
+      "task": "workshop",
+      "facts": {
+        "kits": 12,
+        "each": 3,
+        "stock": 5,
+        "size": 4,
+        "bins": 4,
+        "per_bin": 2,
+        "source": "order-v0"
+      },
+      "updates": [
+        9,
+        null
+      ],
+      "faults": 0
+    },
+    {
+      "task": "withdraw-first",
+      "facts": {
+        "kits": 9,
+        "each": 3,
+        "stock": 5,
+        "size": 4,
+        "bins": 6,
+        "per_bin": 2,
+        "source": "order-v0"
+      },
+      "updates": [
+        null,
+        15
+      ],
+      "faults": 0
+    },
+    {
+      "task": "stock-covers",
+      "facts": {
+        "kits": 8,
+        "each": 3,
+        "stock": 5,
+        "size": 4,
+        "bins": 2,
+        "per_bin": 2,
+        "source": "order-v0"
+      },
+      "updates": [
+        3,
+        null,
+        1
+      ],
+      "faults": 0
+    },
+    {
+      "task": "same-packs",
+      "facts": {
+        "kits": 10,
+        "each": 3,
+        "stock": 5,
+        "size": 4,
+        "bins": 7,
+        "per_bin": 2,
+        "source": "order-v0"
+      },
+      "updates": [
+        null,
+        11
+      ],
+      "faults": 0
+    },
+    {
+      "task": "retry",
+      "facts": {
+        "kits": 16,
+        "each": 3,
+        "stock": 5,
+        "size": 4,
+        "bins": 3,
+        "per_bin": 2,
+        "source": "order-v0"
+      },
+      "updates": [
+        10,
+        7,
+        null
+      ],
+      "faults": 1
+    },
+    {
+      "task": "forced-failure",
+      "facts": {
+        "kits": 10,
+        "each": 3,
+        "stock": 5,
+        "size": 4,
+        "bins": 5,
+        "per_bin": 2,
+        "source": "order-v0"
+      },
+      "updates": [
+        null,
+        5
+      ],
+      "faults": 2
+    }
+  ],
+  "expected": [
+    {
+      "task": "workshop",
+      "packs": 6,
+      "labels": 8,
+      "source": "order-v1",
+      "label_origin": "draft",
+      "invalidated": [
+        "required",
+        "shortage",
+        "packs"
+      ],
+      "old_packs": 8
+    },
+    {
+      "task": "withdraw-first",
+      "packs": 10,
+      "labels": 12,
+      "source": "order-v1",
+      "label_origin": "draft",
+      "invalidated": [
+        "required",
+        "shortage",
+        "packs"
+      ],
+      "old_packs": 6
+    },
+    {
+      "task": "stock-covers",
+      "packs": 0,
+      "labels": 4,
+      "source": "order-v2",
+      "label_origin": "draft",
+      "invalidated": [
+        "required",
+        "shortage",
+        "packs"
+      ],
+      "old_packs": 5
+    },
+    {
+      "task": "same-packs",
+      "packs": 7,
+      "labels": 14,
+      "source": "order-v1",
+      "label_origin": "draft",
+      "invalidated": [
+        "required",
+        "shortage",
+        "packs"
+      ],
+      "old_packs": 7
+    },
+    {
+      "task": "retry",
+      "packs": 4,
+      "labels": 6,
+      "source": "order-v2",
+      "label_origin": "draft",
+      "invalidated": [
+        "required",
+        "shortage",
+        "packs"
+      ],
+      "old_packs": 11
+    },
+    {
+      "task": "forced-failure",
+      "packs": 3,
+      "labels": 10,
+      "source": "order-v1",
+      "label_origin": "draft",
+      "invalidated": [
+        "required",
+        "shortage",
+        "packs"
+      ],
+      "old_packs": 7
+    }
+  ],
+  "tests_passed": 8,
+  "budget_sim_tokens": 220,
+  "prices": {
+    "compute": 10,
+    "propose": 20,
+    "retrieve": 2,
+    "save": 2,
+    "restore": 2,
+    "verify": 2,
+    "replay": 2,
+    "commit": 2,
+    "reuse": 1
+  },
+  "attempt_limit": 2,
+  "notes": [
+    "Synthetic arithmetic, no model. One deliberately impossible case per round.",
+    "elapsed_ns includes subprocess startup through terminal check, excludes setup and cleanup.",
+    "context_bytes counts compact JSON facts per proposal plus reused label record on resume.",
+    "Simulated tokens use fixed event prices. Actual model tokens and energy unknown.",
+    "Null per verified means undefined at zero successes. Other nulls mean unknown.",
+    "Replay re-delivers the same verified candidate to a fresh receipt writer.",
+    "Invalidated required, shortage and packs depend on the superseded order.",
+    "Full mode recomputes all nodes and retains the original label receipt if unchanged.",
+    "Phase events include charged worker work even on failed attempts; verification charges are coordinator-side.",
+    "Worker processes are local stand-ins, not models. No actual Elysia runtime is exercised.",
+    "Context bytes are a JSON payload proxy, not tokenizer measurements or complete IPC bytes."
+  ],
+  "actual_model_tokens": null,
+  "energy_joules": null,
+  "summary": {
+    "full": {
+      "started": 12,
+      "verified": 10,
+      "totals": {
+        "elapsed_ns": 11619147285,
+        "sim_tokens": 1908,
+        "context_bytes": 2224,
+        "checkpoint_bytes_read": 5616,
+        "compute": 112,
+        "reuse": 0,
+        "propose": 28,
+        "retrieve": 28,
+        "save": 12,
+        "restore": 16,
+        "verify": 38,
+        "commit": 10,
+        "replay": 10,
+        "retries": 4,
+        "wrong": 6,
+        "unsupported": 0,
+        "stale": 0,
+        "disclosed_fields": 0,
+        "duplicates": 0
+      },
+      "per_verified": {
+        "elapsed_ns": 1161914728.5,
+        "sim_tokens": 190.8,
+        "context_bytes": 222.4,
+        "checkpoint_bytes_read": 561.6,
+        "compute": 11.2,
+        "reuse": 0.0,
+        "propose": 2.8,
+        "retrieve": 2.8,
+        "save": 1.2,
+        "restore": 1.6,
+        "verify": 3.8,
+        "commit": 1.0,
+        "replay": 1.0,
+        "retries": 0.4,
+        "wrong": 0.6,
+        "unsupported": 0.0,
+        "stale": 0.0,
+        "disclosed_fields": 0.0,
+        "duplicates": 0.0
+      }
+    },
+    "reuse": {
+      "started": 12,
+      "verified": 10,
+      "totals": {
+        "elapsed_ns": 10878737813,
+        "sim_tokens": 1764,
+        "context_bytes": 2920,
+        "checkpoint_bytes_read": 5616,
+        "compute": 96,
+        "reuse": 16,
+        "propose": 28,
+        "retrieve": 28,
+        "save": 12,
+        "restore": 16,
+        "verify": 38,
+        "commit": 10,
+        "replay": 10,
+        "retries": 4,
+        "wrong": 6,
+        "unsupported": 0,
+        "stale": 0,
+        "disclosed_fields": 0,
+        "duplicates": 0
+      },
+      "per_verified": {
+        "elapsed_ns": 1087873781.3,
+        "sim_tokens": 176.4,
+        "context_bytes": 292.0,
+        "checkpoint_bytes_read": 561.6,
+        "compute": 9.6,
+        "reuse": 1.6,
+        "propose": 2.8,
+        "retrieve": 2.8,
+        "save": 1.2,
+        "restore": 1.6,
+        "verify": 3.8,
+        "commit": 1.0,
+        "replay": 1.0,
+        "retries": 0.4,
+        "wrong": 0.6,
+        "unsupported": 0.0,
+        "stale": 0.0,
+        "disclosed_fields": 0.0,
+        "duplicates": 0.0
+      }
+    }
+  }
+}

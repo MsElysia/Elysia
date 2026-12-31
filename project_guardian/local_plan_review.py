@@ -9,6 +9,7 @@ import threading
 from time import monotonic
 
 from contextlib import nullcontext
+from dataclasses import dataclass
 
 from .local_memory_chat import ChatBoundaryError, LocalOllama, _unique_json_object, canonical
 from .prompts.plan_review import CHECKS, REASONS, _drafts_for_shape, _plan_shape, _saved_plan_shape
@@ -126,6 +127,24 @@ def _offline_advice(role, reply, ticket, shape):
         raise ValueError("invalid offline review reply") from None
 
 
+@dataclass
+class _Reservation:
+    expires: float
+    batch: str
+    snapshot: bytes
+    tickets: dict | None = None
+    shape: list | None = None
+    focus: object | None = None
+    relay: object | None = None
+
+
+def review_file(role, draft, ticket):
+    fields = ("step", "reason") if role == "sequencing" else ("operation", "check")
+    example = canonical({"request_id": ticket, "advice": {
+        "decision": "defer", fields[0]: None, fields[1]: None}})
+    return draft["text"] + "\n" + example
+
+
 class OfflinePlanExchange:
     """One bounded process-local registration per conversation; no persistent replies.
 
@@ -140,7 +159,7 @@ class OfflinePlanExchange:
     def retire(self, cid, reservation=None):
         with self._lock:
             entry = self._pending.get(cid)
-            if entry is not None and (reservation is None or entry[1] == reservation):
+            if entry is not None and (reservation is None or entry.batch == reservation):
                 self._pending.pop(cid, None)
 
     def observe(self, cid, record, checkpoint):
@@ -154,7 +173,7 @@ class OfflinePlanExchange:
             raise
         with self._lock:
             entry = self._pending.get(cid)
-            if entry is not None and (entry[0] <= monotonic() or entry[2] != snapshot):
+            if entry is not None and (entry.expires <= monotonic() or entry.snapshot != snapshot):
                 del self._pending[cid]
 
     def _snapshot(self, record, checkpoint):
@@ -168,9 +187,9 @@ class OfflinePlanExchange:
     def require_current(self, cid, reservation):
         with self._lock:
             entry = self._pending.get(cid)
-            if entry is None or entry[1] != reservation:
+            if entry is None or entry.batch != reservation:
                 raise PlanReviewStale("offline review superseded")
-            if entry[0] <= monotonic():
+            if entry.expires <= monotonic():
                 del self._pending[cid]
                 raise PlanReviewStale("offline review expired")
 
@@ -178,14 +197,14 @@ class OfflinePlanExchange:
         cid, snapshot, _ = self._snapshot(record, checkpoint)
         with self._lock:
             now = monotonic()
-            self._pending = {key: entry for key, entry in self._pending.items() if entry[0] > now}
+            self._pending = {key: entry for key, entry in self._pending.items() if entry.expires > now}
             self._pending.pop(cid, None)
             if len(self._pending) >= 32:
                 del self._pending[next(iter(self._pending))]
             batch = secrets.token_hex(16)
-            if any(entry[1] == batch for entry in self._pending.values()):
+            if any(entry.batch == batch for entry in self._pending.values()):
                 raise PlanReviewStale("offline review unavailable")
-            self._pending[cid] = (now + 900, batch, snapshot, None, None, None)
+            self._pending[cid] = _Reservation(now + 900, batch, snapshot)
             return batch
 
     def prepare(self, proposal, validated, record, checkpoint, *, reservation=None, focus=None):
@@ -209,33 +228,45 @@ class OfflinePlanExchange:
         drafts = _drafts_for_shape(shape, manual=True, focus=focus)
         with self._lock:
             entry = self._pending.get(cid)
-            if entry is not None and (entry[0] <= monotonic() or entry[2] != snapshot):
+            if entry is not None and (entry.expires <= monotonic() or entry.snapshot != snapshot):
                 del self._pending[cid]
                 raise PlanReviewStale("offline review expired or task changed")
-            if entry is None or entry[1] != reservation or entry[3] is not None:
+            if entry is None or entry.batch != reservation or entry.tickets is not None:
                 raise PlanReviewStale("offline review superseded")
             if not drafts:
                 del self._pending[cid]
                 return None
             tickets, prompts = {}, {}
-            for role, fields in (("sequencing", ("step", "reason")),
-                                 ("verification", ("operation", "check"))):
+            for role in ("sequencing", "verification"):
                 ticket = secrets.token_hex(16)
                 if ticket == reservation or ticket in tickets.values():
                     del self._pending[cid]
                     raise PlanReviewStale("offline review unavailable")
                 tickets[role] = ticket
-                example = canonical({"request_id": tickets[role], "advice": {
-                    "decision": "defer", fields[0]: None, fields[1]: None}})
-                prompts[role] = drafts[role]["text"] + "\n" + example
+                prompts[role] = review_file(role, drafts[role], ticket)
                 if len(prompts[role].encode()) > 4096:
                     del self._pending[cid]
                     return None
-            self._pending[cid] = (entry[0], reservation, snapshot, tickets, shape, focus)
+            entry.tickets, entry.shape, entry.focus = tickets, shape, focus
             return dict(prompts, batch_id=reservation)
 
+    def claim_window(self, cid, body):
+        """Called under offline_observed. Only one HTTP request may own a turn."""
+        from .browser_review import BrowserRound
+        with self._lock:
+            entry = self._pending.get(cid)
+            if (entry is None or entry.batch != body["batch_id"] or entry.expires <= monotonic()
+                    or entry.focus is None):
+                raise PlanReviewStale("browser review unavailable")
+            if (entry.focus.fact_digest is not None) != ("use_review_facts" in body):
+                raise ValueError("fact permission mismatch")
+            relay = entry.relay or BrowserRound(entry.focus, entry.shape, entry.tickets, body["use_peer"])
+            relay.claim(body)
+            entry.relay = relay
+            return relay
+
     def receive(self, batch_id, sequencing, verification, record, checkpoint, *,
-                evaluate=False, use_facts=False):
+                evaluate=False, use_facts=False, browser=False):
         if type(batch_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", batch_id):
             raise ValueError("invalid offline review batch")
         try:
@@ -248,13 +279,14 @@ class OfflinePlanExchange:
             entry = self._pending.get(cid)
             if entry is None:
                 raise PlanReviewStale("offline review unavailable")
-            expires, batch, expected, tickets, shape, focus = entry
-            if expires <= monotonic() or expected != snapshot:
+            tickets, shape, focus = entry.tickets, entry.shape, entry.focus
+            if entry.expires <= monotonic() or entry.snapshot != snapshot:
                 del self._pending[cid]
                 raise PlanReviewStale("offline review expired or task changed")
-            if batch_id != batch or not tickets:
+            if batch_id != entry.batch or not tickets:
                 raise PlanReviewStale("offline review unavailable")
-            if (evaluate is not (focus is not None)
+            if (browser is not (entry.relay is not None)
+                    or evaluate is not (focus is not None)
                     or use_facts is not (focus is not None and focus.fact_digest is not None)):
                 raise ValueError("review mode mismatch")
             # A bad paste leaves a still-current pair available to correct;
@@ -265,7 +297,11 @@ class OfflinePlanExchange:
                 focus.check_replies(pair, shape)
                 # Consume both tickets before releasing the lock. Keep only the
                 # original reservation and expiry during local evaluation.
-                self._pending[cid] = (expires, batch, expected, {}, None, None)
+                if browser:
+                    entry.relay.claim_judge(sequencing, verification)
+                    entry.tickets = {}
+                    return pair, shape, focus, entry.relay
+                entry.tickets, entry.shape, entry.focus = {}, None, None
                 return pair, shape, focus
             del self._pending[cid]
             return pair

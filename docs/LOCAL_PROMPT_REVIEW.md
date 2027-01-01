@@ -45,7 +45,7 @@ Open **Task State → Plan & Progress → Coordinate with local AI**. This is th
 2. Optionally enable **Use matching saved facts for local guidance**. Elysia finds up to four current matching facts from the objective. Partial, over-budget or ambiguous evidence stops preparation. The local model can use the objective, constraints, completion condition, plan and selected facts. Elysia never inserts that private text into the reviewer files.
 3. Optional notes are the only free text you supply specifically for sharing. Enter up to four short lines, each safe for either reviewer. A note can appear in both files. Avoid personal details, credentials and unique identifiers. The combination of operations and selected notes can still reveal your intent.
 4. Click **Prepare two questions with local AI**. Inspect each exact file before saving and sharing. Reviewer A sees the selected step and the chain of earlier steps it depends on. Reviewer B sees only the chosen operation. The model selects the relevant note numbers for each. Elysia writes the question, the allowed choices and a one-use reply example. Selection failure produces no files.
-5. For automatic local handoff, continue to [Run the two local review windows](#run-the-two-local-review-windows). For outside chats, manually attach each file to its intended chat. You can also select and copy the text. Paste the replies in either order. Click **Evaluate both replies with local AI**. For a review prepared with facts the button explicitly includes saved facts. Elysia checks them again and rejects changes. No automated website access or upload is involved.
+5. For automatic local handoff, continue to [Run the two local review windows](#run-the-two-local-review-windows). For compatible desktop clients, see [Share with desktop AI tools](#share-with-desktop-ai-tools-mcp). For ordinary website chats, manually attach each file to its intended chat. You can also select and copy the text. Paste the replies in either order. Click **Evaluate both replies with local AI**. For a review prepared with facts the button explicitly includes saved facts. Elysia checks them again and rejects changes. No automated website access or upload is involved.
 6. Review the suggested next check and both underlying recommendations. The model can prioritize sequencing, prioritize verification, or ask for clarification. It cannot select a reviewer who deferred. If both defer, only clarification is available. An unavailable or invalid judgment leaves the validated advice for manual review. A stale review must be prepared again. No decisions are automatically applied.
 
 **Example.** On an equipment reimbursement task, you can supply one note about matching receipts to invoices and another about excluding deposits. The local model might give the first to the reviewer checking extraction and the second to the reviewer checking totals. The evaluator can prioritize double-counting checks without showing either reviewer the saved facts or project name.
@@ -60,6 +60,8 @@ The return request requires `evaluate_with_local_ai: true` for coordinated pairs
 
 | Path | Local generations to prepare | Additional generations on return |
 |---|---:|---:|
+| Desktop MCP clients with a saved plan | 1 | 1 |
+| Desktop MCP clients with a new plan | 2 | 1 |
 | Local review windows with a saved plan | 1 | 4 |
 | Local review windows with a new plan | 2 | 4 |
 | Reuse a saved plan with AI coordination | 1 | 1 |
@@ -100,6 +102,81 @@ python -m pytest -q tests/test_browser_review.py tests/test_browser_review_windo
 ```
 
 The browser tests route requests to the real Flask test client and simulate Ollama HTTP. For an authorized live trial, compare the same held-out task with manual review. Record correct routing, irrelevant or omitted context, quality of the follow-up, handoffs, time, peak RAM and any failed attempts. Repeat with missing evidence and a changed task. Keep installed acceptance open until the local model succeeds on the target machine.
+
+## Share with desktop AI tools (MCP)
+
+Use this option when one or both desktop reviewers run outside Elysia. Two desktop tool clients can review separate files and return their advice. The local model still selects the context and decides which check to prioritize. The connector never starts a chat or runs the suggested action.
+
+**Who sees what** · Each assigned AI gets a plan fragment, the notes selected for that reviewer, an answer format and a request ID. The private objective, unselected notes, saved fact text, dashboard credentials and other reviewer's question stay out of its packet. A note you enter yourself can disclose sensitive information. An external model can retain what you share and count the work against your plan. Use synthetic examples first.
+
+### Run one round after setup
+
+1. Open **Task State → Plan & Progress → Coordinate with local AI**. Prefer an existing saved plan on limited hardware. Choose **Prepare two questions with local AI**. Inspect both questions.
+2. Open **Share with desktop AI tools (MCP)**. Choose **Share files and auto-evaluate** and select the private exchange folder configured for the two tools. This approves both files, collection and one local evaluation. A fact-backed review explicitly names saved facts. The browser must support the [directory picker](https://developer.mozilla.org/en-US/docs/Web/API/Window/showDirectoryPicker) on the local dashboard. Use manual exchange if the control is absent.
+3. Click **Copy request for A** and paste it into the desktop chat configured for sequencing. Repeat with **Copy request for B** in the verification chat. The requests carry different file codes. They contain no question text or dashboard login. Confirm the expected tool calls in each client. If a chat returns plain text, ask it to call `submit_review` with the answer.
+4. Keep Elysia open. It collects the two small reply files in either order without further pasting. The ordinary local review checks both answers, task state, facts and deadline. It can recommend A's check, B's check or clarification. The desktop exchange ends there. Automatic follow-up inside Elysia's own local windows is a separate option.
+5. Delete exported files from the dedicated folder when finished. **Stop waiting** cancels collection and restores manual controls. It cannot revoke copies already read, stop a desktop model or erase files. Until expiry or removal, a matching connector can still read an unanswered export. After correcting a task or memory, discard old exports and prepare a fresh pair.
+
+The original 15-minute limit includes time spent selecting the folder. Do not reuse old copies or edit the files. If sharing stops halfway, check for partial files, remove them and start a new pair. If the local evaluator is unavailable, inspect the validated suggestions manually. No silent provider fallback occurs.
+
+### One-time setup for a controlled trial
+
+These are optional configuration examples for an authorized trial. Nothing in this change modifies accounts, installs a client, edits settings or activates a provider. A desktop client must support local MCP over standard input and output. A regular website chat cannot launch this process. Use the existing manual file workflow there.
+
+Use a dedicated, local, unsynced folder with access restricted to the operator. Never use a shared drive, a linked folder, a browser downloads folder or a memory store. Use the same absolute folder for both role processes and the dashboard. A client with independent filesystem access might see more than its assigned file, so use a clean chat with unrelated tools disabled. The role restriction applies to this connector alone.
+
+The optional server uses the Python MCP SDK. It was tested with version 1.29.0. For an isolated Windows development trial, the following PowerShell examples assume a checkout at `C:\Elysia-Dev` and a private directory under your profile. Use your actual paths. Skip package installation when the SDK is already provisioned in the chosen interpreter.
+
+```powershell
+$review = Join-Path $env:LOCALAPPDATA 'ElysiaReview'
+New-Item -ItemType Directory -Force -Path (Join-Path $review 'Exchange')
+py -3 -m venv (Join-Path $review 'Tools')
+$python = Join-Path $review 'Tools\Scripts\python.exe'
+& $python -m pip install 'mcp==1.29.0'
+& $python -I 'C:\Elysia-Dev\scripts\desktop_review_mcp.py' --help
+```
+
+Substitute the printed directory and actual interpreter/script paths below. Merge the entries into existing settings while keeping unrelated configuration intact. One role per client keeps routing straightforward. The example assigns A to [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers) and B to [interactive Codex](https://developers.openai.com/codex/mcp). Other compatible desktop hosts can use the same command and arguments.
+
+**Claude Desktop on Windows** · Add the `elysia-order` entry under `mcpServers` in the desktop configuration at `%APPDATA%\Claude\claude_desktop_config.json`. Restart the desktop client and check that only the two expected Elysia tools appear for this server.
+
+```json
+{
+  "mcpServers": {
+    "elysia-order": {
+      "command": "C:\\Users\\Owner\\AppData\\Local\\ElysiaReview\\Tools\\Scripts\\python.exe",
+      "args": ["-I", "-B", "C:\\Elysia-Dev\\scripts\\desktop_review_mcp.py", "--folder", "C:\\Users\\Owner\\AppData\\Local\\ElysiaReview\\Exchange", "--role", "sequencing"]
+    }
+  }
+}
+```
+
+**Codex CLI** · Add a local entry to your Codex `config.toml` in the user configuration directory. Verify client access and [sign-in options](https://developers.openai.com/codex/auth) separately. The connector requires no provider API key. No claim of free or unlimited provider use is implied.
+
+```toml
+[mcp_servers.elysia-check]
+command = 'C:\Users\Owner\AppData\Local\ElysiaReview\Tools\Scripts\python.exe'
+args = ['-I', '-B', 'C:\Elysia-Dev\scripts\desktop_review_mcp.py', '--folder', 'C:\Users\Owner\AppData\Local\ElysiaReview\Exchange', '--role', 'verification']
+enabled_tools = ['get_review', 'submit_review']
+default_tools_approval_mode = 'prompt'
+```
+
+Disable the two entries and restart the clients to disconnect. No Elysia process depends on this optional SDK for normal use.
+
+### File contract and verification
+
+The two tools are `get_review(code)` and `submit_review(request_id, advice)`. The operator chooses a role and folder at process startup. Tools accept no URL, filesystem path, command, account or dashboard token. The code is the first 32 lowercase hexadecimal characters of SHA-256 over the exact exported UTF-8 packet. The sidecar checks the digest before returning the question and rechecks the file before creating its reply. This detects changes relative to the copied request. It does not authenticate the author of a packet, prove reviewer identity or protect files from other software running as the operator.
+
+The dashboard looks only for the two named replies and rechecks the exported originals before submission. Reply collection is limited to 600 checks at 1.5-second intervals within the original deadline. Each reply must be at most 768 bytes. The service remains authoritative for live task and fact revisions. File expiry uses the local wall clock, so keep it accurate.
+
+For a disposable checkout with the optional SDK in the test interpreter, run these checks with the repository root and tests directory on the import path. Require zero skips for MCP evidence.
+
+```sh
+python -m pytest -q tests/test_desktop_review_mcp.py tests/test_plan_review_exchange_route.py
+node --test tests/test_desktop_review_ui.js tests/test_plan_review_preview_ui.js
+```
+
+These tests cover local MCP subprocesses, client requests, the Flask review path with simulated inference, and dashboard JavaScript with simulated files. Native desktop acceptance still requires a real host, folder chooser and authorized local model. Confirm two different role requests, one return each, automatic collection and a correct local choice on an unfamiliar task. Also try a stopped round, a changed source and a deferred reply. Record latency, peak memory, calls, manual actions and any disclosure or model errors.
 
 ## Local review contract
 

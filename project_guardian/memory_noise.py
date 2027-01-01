@@ -261,4 +261,15 @@ def routine_autonomy_remember_suppressed(
             dead = [k for k, t in _ROUTINE_THROTTLE_LAST.items() if t < cutoff]
             for k in dead[: _ROUTINE_THROTTLE_MAX_KEYS // 2]:
                 _ROUTINE_THROTTLE_LAST.pop(k, None)
+            # Fresh fingerprints can all be live, so TTL pruning alone cannot
+            # bound this process-local cache. Evict the oldest remaining entries
+            # until the configured cap is restored.
+            overflow = len(_ROUTINE_THROTTLE_LAST) - _ROUTINE_THROTTLE_MAX_KEYS
+            if overflow > 0:
+                oldest = sorted(
+                    _ROUTINE_THROTTLE_LAST.items(),
+                    key=lambda item: item[1],
+                )[:overflow]
+                for k, _ in oldest:
+                    _ROUTINE_THROTTLE_LAST.pop(k, None)
     return False

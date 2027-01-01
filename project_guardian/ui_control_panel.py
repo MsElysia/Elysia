@@ -2571,20 +2571,34 @@ CONTROL_PANEL_TEMPLATE = """
             fieldset.appendChild(notice);
             var advisory = document.createElement('p');
             advisory.role = 'status'; fieldset.appendChild(advisory);
+            var useAdvice = document.createElement('button');
+            useAdvice.type = 'button'; useAdvice.textContent = 'Use chunk suggestion';
+            useAdvice.hidden = true; fieldset.appendChild(useAdvice);
             var active = null, busy = false, inspected = null, pendingAdvice = null;
+            function clearAdvice() {
+                pendingAdvice = null; advisory.textContent = ''; useAdvice.hidden = true;
+            }
             function discard() {
-                active = null; inspected = null; pendingAdvice = null;
-                status.textContent = ''; text.textContent = ''; advisory.textContent = '';
+                active = null; inspected = null; clearAdvice();
+                status.textContent = ''; text.textContent = '';
                 suggest.disabled = true; button.disabled = busy;
+                if (item.review) item.review.selectionChanged();
             }
             function setBusy(value) {
-                busy = value; discard(); index.disabled = busy;
+                busy = value; index.disabled = busy;
+                if (!inspected) {
+                    discard();
+                    return;
+                }
+                clearAdvice();
+                button.disabled = busy; suggest.disabled = busy || !selection();
             }
             item.chunkReview = {index: index, button: button, status: status, text: text,
-                discard: discard, setBusy: setBusy, suggest: suggest, advisory: advisory};
+                discard: discard, setBusy: setBusy, suggest: suggest, advisory: advisory,
+                selection: selection, useAdvice: useAdvice};
             index.addEventListener('input', discard);
             function eligible() {
-                return !busy && !window._documentImportBusy && !window._chatNavigationPending &&
+                return !window._chatNavigationPending &&
                     item.generation === window._documentPreviewGeneration &&
                     window._documentPreviewQueue.includes(item) && item.file === file && item.preview === p &&
                     p.sha256 === item.reviewedSha256 && p.source_id === item.reviewedSourceId &&
@@ -2597,8 +2611,11 @@ CONTROL_PANEL_TEMPLATE = """
                 return req === active && eligible() && index.value === req.selection &&
                     window.documentAssociationContext() === req.context;
             }
+            function selection() {
+                return inspected && current(inspected.request) ? inspected.identity : null;
+            }
             button.addEventListener('click', async function() {
-                if (button.disabled || !eligible()) return;
+                if (button.disabled || busy || window._documentImportBusy || !eligible()) return;
                 discard();
                 if (typeof index.value !== 'string' || !/^[1-9][0-9]{0,4}$/.test(index.value) ||
                     index.value !== index.value.trim() || Number(index.value) > count) {
@@ -2653,6 +2670,7 @@ CONTROL_PANEL_TEMPLATE = """
                         start: c.start, end: c.end, content_sha256: c.content_sha256}, text: c.text};
                     suggest.disabled = false;
                     button.disabled = false;
+                    if (item.review) item.review.selectionChanged();
                 } catch (_) {
                     if (!current(req)) return;
                     discard();
@@ -2660,11 +2678,13 @@ CONTROL_PANEL_TEMPLATE = """
                 }
             });
             function adviceCurrent(req) {
-                return pendingAdvice === req && inspected === req.inspected &&
+                return !busy && !window._documentImportBusy &&
+                    pendingAdvice === req && inspected === req.inspected &&
                     current(req.inspected.request);
             }
             suggest.addEventListener('click', async function() {
-                if (suggest.disabled || !inspected || !current(inspected.request)) return;
+                if (suggest.disabled || busy || window._documentImportBusy || !selection()) return;
+                clearAdvice();
                 var req = {inspected: inspected};
                 pendingAdvice = req; suggest.disabled = true;
                 advisory.textContent = 'Asking the local model about this chunk…';
@@ -2706,14 +2726,20 @@ CONTROL_PANEL_TEMPLATE = """
                     advisory.textContent = 'Advisory only — concept: ' + s.concept + ' · Recall phrases: ' +
                         s.aliases.join(', ') + ' · Source quote: “' + s.evidence +
                         '” · Reported model: ' + data.model + ' · Prompt: ' + data.prompt_version;
+                    req.suggestion = s;
+                    useAdvice.hidden = false;
                 } catch (_) {
                     if (!adviceCurrent(req)) return;
                     advisory.textContent = 'Local chunk advice unavailable. Inspection and ordinary import remain available.';
                 } finally {
                     if (adviceCurrent(req)) {
-                        pendingAdvice = null; suggest.disabled = false;
+                        suggest.disabled = false;
                     }
                 }
+            });
+            useAdvice.addEventListener('click', function() {
+                if (!pendingAdvice || !adviceCurrent(pendingAdvice) || !pendingAdvice.suggestion) return;
+                if (item.review) item.review.useSelectedSuggestion(pendingAdvice.suggestion);
             });
         };
         window.addDocumentAssociationReview = function(item) {
@@ -2727,32 +2753,37 @@ CONTROL_PANEL_TEMPLATE = """
             root.appendChild(fieldset);
             item.reviewElement = fieldset;
             window.addDocumentChunkPreview(item, fieldset);
+            var selected = item.chunkReview;
             var status = document.createElement('p');
-            if (p.association_available !== true || p.file_type !== '.txt' || p.chunk_count !== 1 ||
+            if (!selected && (p.association_available !== true || p.file_type !== '.txt' || p.chunk_count !== 1 ||
                 p.already_imported || !/^[a-f0-9]{64}$/.test(p.sha256 || '') ||
-                p.source_id !== 'doc_' + p.sha256) {
-                status.textContent = 'Association unavailable: only new, single-chunk TXT sources can be approved. Existing or interrupted sources cannot be retagged here. Ordinary import remains available.';
+                p.source_id !== 'doc_' + p.sha256)) {
+                status.textContent = 'Association unavailable for this preview. Existing or interrupted sources cannot be retagged here. Ordinary import remains available.';
                 fieldset.appendChild(status);
                 return;
             }
             var hint = document.createElement('p');
-            hint.textContent = 'Optional: explicitly associate this exact preview with a concept and recall phrases. Associations are shared durable memory, not conversation-only grants. SHA-256: ' + p.sha256;
+            hint.textContent = selected
+                ? 'Optional: preview a chunk, then approve a concept and recall phrases for that chunk only. Associations go into shared durable memory.'
+                : 'Optional: explicitly associate this exact preview with a concept and recall phrases. Associations are shared durable memory, not conversation-only grants. SHA-256: ' + p.sha256;
             fieldset.appendChild(hint);
             var notice = document.createElement('p');
             notice.textContent = 'This button shares the selected text with your local model once. You choose what to save.';
-            fieldset.appendChild(notice);
             var suggest = document.createElement('button');
             suggest.type = 'button';
             suggest.textContent = 'Suggest with local AI';
-            fieldset.appendChild(suggest);
             var proposal = document.createElement('p');
             proposal.role = 'status';
-            fieldset.appendChild(proposal);
             var useSuggestion = document.createElement('button');
             useSuggestion.type = 'button';
             useSuggestion.textContent = 'Use suggestion';
             useSuggestion.hidden = true;
-            fieldset.appendChild(useSuggestion);
+            if (!selected) {
+                fieldset.appendChild(notice);
+                fieldset.appendChild(suggest);
+                fieldset.appendChild(proposal);
+                fieldset.appendChild(useSuggestion);
+            }
             function input(label, length) {
                 var wrapper = document.createElement('label');
                 wrapper.textContent = label + ' ';
@@ -2770,7 +2801,8 @@ CONTROL_PANEL_TEMPLATE = """
             approve.type = 'checkbox';
             label.appendChild(approve);
             var caption = document.createElement('span');
-            caption.textContent = ' I approve these associations for this exact preview.';
+            caption.textContent = selected ? ' I approve this association for the verified selected chunk.'
+                : ' I approve these associations for this exact preview.';
             label.appendChild(caption);
             fieldset.appendChild(label);
             var clear = document.createElement('button');
@@ -2779,7 +2811,9 @@ CONTROL_PANEL_TEMPLATE = """
             fieldset.appendChild(clear);
             fieldset.appendChild(status);
             item.review = {concept: concept, aliases: aliases, approve: approve, clear: clear, status: status,
-                suggest: suggest, proposal: proposal, useSuggestion: useSuggestion, discardSuggestion: discardSuggestion};
+                suggest: suggest, proposal: proposal, useSuggestion: useSuggestion, discardSuggestion: discardSuggestion,
+                selectionChanged: selectionChanged, useSelectedSuggestion: useSelectedSuggestion};
+            approve.disabled = !!selected;
             // Keep proposals outside the editable fields until explicitly used.
             // A new request object also distinguishes a change away and back.
             var originalFile = item.file;
@@ -2791,7 +2825,7 @@ CONTROL_PANEL_TEMPLATE = """
                 suggest.disabled = !!(concept.value || aliases.value || approve.checked);
             }
             function canSuggest() {
-                return !window._documentImportBusy && !window._chatNavigationPending &&
+                return !selected && !window._documentImportBusy && !window._chatNavigationPending &&
                     !concept.value && !aliases.value && !approve.checked && !item.approval &&
                     item.generation === window._documentPreviewGeneration && window._documentPreviewQueue.includes(item) &&
                     item.file === originalFile && item.preview === p &&
@@ -2866,6 +2900,17 @@ CONTROL_PANEL_TEMPLATE = """
             function edited() {
                 reset('Association not approved. Review and approve, or clear to save untagged.');
             }
+            function selectionChanged() {
+                approve.disabled = window._documentImportBusy || !selected.selection();
+                if (item.approval || approve.checked) {
+                    reset('Selected chunk changed. Preview and approve again, or clear to save untagged.');
+                }
+            }
+            function useSelectedSuggestion(suggestion) {
+                concept.value = suggestion.concept;
+                aliases.value = suggestion.aliases.join(', ');
+                edited();
+            }
             concept.addEventListener('input', edited);
             aliases.addEventListener('input', edited);
             clear.addEventListener('click', function() {
@@ -2892,15 +2937,26 @@ CONTROL_PANEL_TEMPLATE = """
                     reset('Preview changed. Extract and review again.');
                     return;
                 }
+                var chunk = selected && selected.selection();
+                if (selected && !chunk) {
+                    reset('Preview the selected chunk again before approving.');
+                    return;
+                }
                 item.approval = {
                     file: item.file, source: p.source_id, digest: p.sha256,
                     generation: item.generation, context: window.documentAssociationContext(),
-                    concept: concept.value, aliases: aliases.value,
+                    concept: concept.value, aliases: aliases.value, chunk: chunk,
                     payload: {preview_sha256: p.sha256, links: [
                         {concept: c, aliases: a, state: 'selected_existing'}
                     ]}
                 };
-                status.textContent = 'Approved for this preview. Save to memory to commit; server validation still applies.';
+                if (chunk) {
+                    var proof = Object.assign({}, chunk);
+                    delete proof.preview_sha256;
+                    item.approval.payload.selected_chunk = proof;
+                }
+                status.textContent = chunk ? 'Approved for chunk ' + (chunk.chunk_number + 1) + '. Save to memory to commit.'
+                    : 'Approved for this preview. Save to memory to commit; server validation still applies.';
             });
         };
         window.documentAssociationFormValue = function(item) {
@@ -2912,6 +2968,7 @@ CONTROL_PANEL_TEMPLATE = """
                 a.file !== item.file || a.digest !== item.preview.sha256 ||
                 a.source !== item.preview.source_id || a.generation !== window._documentPreviewGeneration ||
                 a.context !== window.documentAssociationContext() ||
+                (item.chunkReview && (!a.chunk || item.chunkReview.selection() !== a.chunk)) ||
                 a.concept !== r.concept.value || a.aliases !== r.aliases.value) {
                 r.approve.checked = false;
                 item.approval = null;
@@ -2925,7 +2982,8 @@ CONTROL_PANEL_TEMPLATE = """
                 if (item.chunkReview) item.chunkReview.setBusy(busy);
                 if (item.review && item.review.discardSuggestion) item.review.discardSuggestion();
                 if (item.review) ['concept', 'aliases', 'approve', 'clear'].forEach(function(key) {
-                    item.review[key].disabled = busy;
+                    item.review[key].disabled = busy ||
+                        (key === 'approve' && !!item.chunkReview && !item.chunkReview.selection());
                 });
             });
         };
@@ -8176,6 +8234,10 @@ class UIControlPanel:
                                 raise ValueError('Expected JSON object')
                         except (ValueError, TypeError, RecursionError) as exc:
                             raise ImportFailure('Malformed document approval JSON') from exc
+                        if 'selected_chunk' in approval:
+                            if (set(request.files) != {'file'} or len(request.files.getlist('file')) != 1
+                                    or set(request.form) - {DOCUMENT_ASSOCIATION_FIELD, 'preview_sha256'}):
+                                raise ImportFailure('Invalid selected chunk approval form')
                     library = DocumentLibrary(self._runtime_memory_core())
                     if approvals:
                         receipt = library.import_bytes(

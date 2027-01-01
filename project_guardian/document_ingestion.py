@@ -407,7 +407,12 @@ def is_context_document(row):
 
 
 DOCUMENT_ASSOCIATION_FIELD = 'approved_document_association_v1'
+SELECTED_DOCUMENT_ASSOCIATION_FIELD = 'approved_document_association_v2'
 _DOCUMENT_APPROVING_ACTOR = 'dashboard-operator'
+_SELECTED_CHUNK_FIELDS = (
+    'source_id', 'processing_version', 'chunk_number', 'chunk_id', 'page',
+    'start', 'end', 'content_sha256',
+)
 
 
 DOCUMENT_CONCEPT_PROMPT_VERSION = 'document-concept-v1'
@@ -503,26 +508,76 @@ def _document_association(raw_sha, source, text, meta, links):
     }
 
 
+def _selected_document_association(raw_sha, source, text, meta, count, selection, links):
+    error = 'Document approval must match the current selected TXT chunk'
+    if type(meta) is not dict:
+        raise ImportFailure(error)
+    number, page, start, end = (meta.get(key) for key in ('chunk_number', 'page', 'start', 'end'))
+    if (type(selection) is not dict
+            or type(raw_sha) is not str or not re.fullmatch(r'[0-9a-f]{64}', raw_sha)
+            or source != 'doc_' + raw_sha or meta.get('source_id') != source
+            or type(count) is not int or not 2 <= count <= MAX_CHUNK_COUNT
+            or type(number) is not int or not 0 <= number < count
+            or type(page) is not int or page != 1
+            or type(start) is not int or type(end) is not int or start < 0
+            or type(text) is not str or not 1 <= len(text) <= CHUNK_SIZE or end - start != len(text)
+            or meta.get('chunk_id') != f'{source}:{VERSION}:{number}'
+            or meta.get('processing_version') != VERSION
+            or meta.get('trust') != 'untrusted_document'
+            or meta.get('content_sha256') != digest(text.encode('utf-8'))):
+        raise ImportFailure(error)
+    expected = {key: meta[key] for key in _SELECTED_CHUNK_FIELDS}
+    expected['chunk_count'] = count
+    if (selection.keys() != expected.keys()
+            or any(type(selection[key]) is not type(value) or selection[key] != value
+                   for key, value in expected.items())):
+        raise ImportFailure(error)
+    return {
+        'raw_sha256': raw_sha, 'selected_chunk': expected, 'revision': 1,
+        'approving_actor': _DOCUMENT_APPROVING_ACTOR, 'method': 'authenticated_operator',
+        'rule_version': 'document-tags-v2', 'links': _normalized_document_links(links),
+    }
+
+
 def _document_recall_reasons(receipt, row, question):
     # A completed receipt is the only authority for an association. Never use
     # tag metadata from imported content, an unfinished receipt, or a chunk.
     if (not isinstance(receipt, dict) or receipt.get('status') != 'completed'
-            or type(receipt.get('chunk_count')) is not int or receipt['chunk_count'] != 1
-            or type(receipt.get('chunks_written')) is not int or receipt['chunks_written'] != 1
+            or not is_context_document(row)
+            or type(receipt.get('chunk_count')) is not int
+            or type(receipt.get('chunks_written')) is not int
+            or receipt['chunks_written'] != receipt['chunk_count']
             or receipt.get('processing_version') != VERSION
             or receipt.get('file_type') != '.txt'
             or not receipt.get('completed_at')
-            or receipt.get('filename') != row.get('filename')
-            or not is_context_document(row)):
+            or receipt.get('filename') != row.get('filename')):
         return []
-    association = receipt.get(DOCUMENT_ASSOCIATION_FIELD)
+    selected = SELECTED_DOCUMENT_ASSOCIATION_FIELD in receipt
+    if selected:
+        if DOCUMENT_ASSOCIATION_FIELD in receipt or receipt.get('attempt') != 1:
+            return []
+        association = receipt[SELECTED_DOCUMENT_ASSOCIATION_FIELD]
+    else:
+        if receipt['chunk_count'] != 1:
+            return []
+        association = receipt.get(DOCUMENT_ASSOCIATION_FIELD)
     if type(association) is not dict:
         return []
     try:
-        expected = _document_association(
-            receipt.get('sha256'), receipt.get('source_id'), row['text'], row,
-            association.get('links'),
-        )
+        if selected:
+            selection = association.get('selected_chunk')
+            if (type(association.get('revision')) is not int or type(selection) is not dict
+                    or selection.get('chunk_id') != row.get('chunk_id')):
+                return []
+            expected = _selected_document_association(
+                receipt.get('sha256'), receipt.get('source_id'), row['text'], row,
+                receipt['chunk_count'], selection, association.get('links'),
+            )
+        else:
+            expected = _document_association(
+                receipt.get('sha256'), receipt.get('source_id'), row['text'], row,
+                association.get('links'),
+            )
     except (ImportFailure, TypeError, UnicodeError):
         return []
     if association != expected:
@@ -546,6 +601,7 @@ class DocumentLibrary:
         self.memory = memory
         self.root = Path(memory.filepath).absolute().parent / 'documents'
         self._verified_source_proofs = {}
+        self._verified_primary_digest = None
 
     def receipts(self):
         self.memory.load_if_needed()
@@ -573,7 +629,7 @@ class DocumentLibrary:
                 and parsed.utcoffset() == timezone.utc.utcoffset(None)
                 and parsed.isoformat() == value)
 
-    def _durable_records(self):
+    def _durable_records(self, *, expected_generation=None):
         """Read one authoritative primary observation for this MemoryCore.
 
         A changed generation requires reload; its records cannot be combined
@@ -593,7 +649,9 @@ class DocumentLibrary:
                 raise ImportFailure(unavailable) from exc
             except OSError as exc:
                 raise ImportFailure(unavailable) from exc
-            if hashlib.sha256(raw).digest() != self.memory._primary_digest:
+            generation = hashlib.sha256(raw).digest()
+            if (generation != self.memory._primary_digest
+                    or (expected_generation is not None and generation != expected_generation)):
                 raise ImportFailure(unavailable)
             try:
                 saved = json.loads(raw.decode('utf-8'))
@@ -728,6 +786,10 @@ class DocumentLibrary:
                     or meta['char_count'] != meta['chars_processed']
                     or meta['progress_pct'] != 100):
                 raise ImportFailure(error)
+        if (SELECTED_DOCUMENT_ASSOCIATION_FIELD in meta
+                and (status != 'completed' or extension != '.txt' or meta['attempt'] != 1
+                     or meta['chunk_count'] < 2 or DOCUMENT_ASSOCIATION_FIELD in meta)):
+            raise ImportFailure(error)
 
     def _save(self, category, text, meta):
         # Refuse MemoryCore's optional eviction behavior for document writes.
@@ -1007,13 +1069,21 @@ class DocumentLibrary:
         with _LOCK:
             previous = self._source_receipt(source)
             approved_links = None
+            selection = None
             if approval is not None or approving_actor is not None:
+                legacy_fields = {'preview_sha256', 'links'}
                 if (approving_actor != _DOCUMENT_APPROVING_ACTOR or type(approval) is not dict
-                        or set(approval) != {'preview_sha256', 'links'}
+                        or set(approval) not in (legacy_fields, legacy_fields | {'selected_chunk'})
                         or approval['preview_sha256'] != digest(raw)):
                     raise ImportFailure('Document approval must match authenticated preview SHA-256')
                 if extension != '.txt':
-                    raise ImportFailure('Document approval currently supports single-chunk TXT only')
+                    raise ImportFailure('Document approval is available for TXT only')
+                if 'selected_chunk' in approval:
+                    selection = approval['selected_chunk']
+                    if type(selection) is not dict or type(selection.get('chunk_number')) is not int:
+                        raise ImportFailure('Document approval must match the current selected TXT chunk')
+                    if not self._chunk_preview_source_free(source, previous):
+                        raise ImportFailure('Document approval requires a new source')
                 approved_links = _normalized_document_links(approval['links'])
                 if (previous or getattr(self.memory, 'persistence_blocked', False)
                         or any(e.get('category') == 'document_chunk'
@@ -1048,26 +1118,33 @@ class DocumentLibrary:
             original = physical(self.root / (source + extension))
             approved_payload = None
             association = None
+            association_field = DOCUMENT_ASSOCIATION_FIELD
+            approved_number = 0
             if approved_links is not None:
                 if original.exists():
                     raise ImportFailure('Document approval cannot retag an existing managed source')
                 # Extract before committing original bytes, chunks or receipts.
                 # Reuse this exact worker payload; no second extraction or
                 # association write outside the completed source receipt.
-                with TemporaryDirectory(prefix='.extract-', dir=self.root) as directory:
-                    staging = Path(directory) / ('input' + extension)
-                    with staging.open('xb') as handle:
-                        handle.write(raw)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    output = Path(directory) / 'output.json'
-                    approved_payload = self._run_extract_worker(staging, extension, output, len(raw))
-                if len(approved_payload['chunks']) != 1:
-                    raise ImportFailure('Document approval requires exactly one extracted chunk')
-                only = approved_payload['chunks'][0]
-                association = _document_association(
-                    digest(raw), source, only['t'], only['m'], approved_links,
-                )
+                approved_payload = self._extract_upload(raw, extension)
+                chunks = approved_payload['chunks']
+                if selection is None:
+                    if len(chunks) != 1:
+                        raise ImportFailure('Document approval requires exactly one extracted chunk')
+                    association = _document_association(
+                        digest(raw), source, chunks[0]['t'], chunks[0]['m'], approved_links,
+                    )
+                else:
+                    approved_number = selection['chunk_number']
+                    if not 0 <= approved_number < len(chunks):
+                        raise ImportFailure('Document approval must match the current selected TXT chunk')
+                    selected = chunks[approved_number]
+                    association = _selected_document_association(
+                        digest(raw), source, selected['t'], selected['m'], len(chunks), selection, approved_links,
+                    )
+                    association_field = SELECTED_DOCUMENT_ASSOCIATION_FIELD
+                    if not self._chunk_preview_source_free(source, self._source_receipt(source)):
+                        raise ImportFailure('Document changed during approval')
             if original.exists():
                 if digest(original.read_bytes()) != digest(raw):
                     raise ImportFailure('Preserved source hash mismatch')
@@ -1136,25 +1213,26 @@ class DocumentLibrary:
                     elapsed_ms=int((time.perf_counter() - started) * 1000),
                     completed_at=now(),
                 )
+                if association is not None:
+                    completed[association_field] = association
                 self._validate_receipt(completed, 'Document chunks persisted and verified',
                                        None, source, 'Saved document receipt inconsistent; recovery needed')
                 self._verify_passages(completed, payload, saved)
                 if association is not None:
                     # For an approved link, require the exact durable chunk, not
                     # only an ID. Publish approval atomically with completion.
-                    text, meta = rows[0]
+                    text, meta = rows[approved_number]
                     matching = [entry for entry in saved
                                 if entry.get('category') == 'document_chunk'
                                 and entry.get('metadata', {}).get('chunk_id') == meta['chunk_id']]
                     if (len(matching) != 1 or matching[0].get('thought') != text
                             or matching[0].get('metadata') != dict(meta, filename=filename)):
                         raise ImportFailure('Durable approved chunk verification failed')
-                    completed[DOCUMENT_ASSOCIATION_FIELD] = association
                 receipt = completed
                 self._save('document_source', 'Document chunks persisted and verified', receipt.copy())
                 return dict(receipt, duplicate=False)
             except Exception as exc:
-                receipt.pop(DOCUMENT_ASSOCIATION_FIELD, None)
+                receipt.pop(association_field, None)
                 detail = str(exc) if isinstance(exc, ImportFailure) else 'Extraction or indexing failed; retry is safe'
                 receipt.update(
                     status='failed',
@@ -1174,13 +1252,31 @@ class DocumentLibrary:
 
     def approved_recall_reasons(self, row, question):
         """Recheck source binding at the model context boundary, not row claims."""
+        if not is_context_document(row):
+            return []
         with _LOCK:
             receipt = next((r for r in self.receipts()
                             if r['source_id'] == row.get('source_id')), None)
             reasons = _document_recall_reasons(receipt, row, question)
             if not reasons:
                 return []
-            matching = [entry for entry in self.memory.memory_log
+            records = self.memory.memory_log
+            if SELECTED_DOCUMENT_ASSOCIATION_FIELD in receipt:
+                # Search proved every passage from this generation. Recheck
+                # that proof and the original without repeating extraction
+                # outside the search budget.
+                source = row['source_id']
+                proof = self._verified_source_proofs.get(source)
+                if proof is None or self._verified_primary_digest is None:
+                    return []
+                try:
+                    records = self._durable_records(expected_generation=self._verified_primary_digest)
+                    if self._journal_identity(source, records) != (receipt, proof):
+                        return []
+                    self._read_original(receipt)
+                except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                    return []
+            matching = [entry for entry in records
                         if isinstance(entry, dict) and entry.get('category') == 'document_chunk'
                         and isinstance(entry.get('metadata'), dict)
                         and entry['metadata'].get('chunk_id') == row['chunk_id']]
@@ -1362,6 +1458,7 @@ class DocumentLibrary:
             # Only expose partial results after the same final integrity checks.
             raise SearchBudgetExceeded(exhausted, matches)
         self._verified_source_proofs = proofs if matches else {}
+        self._verified_primary_digest = generation if matches else None
         return matches
 
     def search(self, query, limit=6, *, context_distinct=False, approved_associations=False):
@@ -1375,6 +1472,7 @@ class DocumentLibrary:
         # Import holds the same lock through durable receipt publication.
         with _LOCK:
             self._verified_source_proofs = {}
+            self._verified_primary_digest = None
             return self._search(query, limit, context_distinct=context_distinct,
                                 approved_associations=approved_associations is True and not context_distinct)
 

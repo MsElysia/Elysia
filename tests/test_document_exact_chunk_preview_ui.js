@@ -92,7 +92,7 @@ function sent(item,index) {
   if(process.argv.includes('--route')){
     const fixture=JSON.parse(fs.readFileSync(0,'utf8'));
     const item=await open(fixture.preview);
-    assert(item.chunkReview && !item.review,'actual multi-chunk preview omitted or tagged');
+    assert(item.chunkReview && item.review.approve.disabled,'approval enabled before exact inspection');
     const r=item.chunkReview;
     assert.equal(chunkCalls.length,0,'hidden chunk request');
     for(const result of fixture.genuine) {
@@ -120,7 +120,7 @@ function sent(item,index) {
     return;
   }
   let item=await open(), r=item.chunkReview;
-  assert(r && !item.review,'multi-chunk TXT inspection missing or approval expanded');
+  assert(r && item.review.approve.disabled,'approval enabled before exact inspection');
   assert.equal(chunkCalls.length,0);
   assert(r.suggest && r.suggest.disabled,'advice requires verified inspection');
   await r.suggest.fire('click');
@@ -279,6 +279,54 @@ function sent(item,index) {
     assert.equal(r.advisory.textContent,'','late advisory '+action);
   }
   nextSave=()=>({success:true,document:{...p,status:'completed',duplicate:false}});
+  // Accepting advice puts it in the editable form. Only checking approval can
+  // authorize a save, and a later edit needs fresh approval for that same chunk.
+  item=await open(); r=item.chunkReview;
+  select(r,2); await r.button.fire('click');
+  assert.equal(item.review.approve.disabled,false);
+  nextAdvice=i=>adviceFor(row(i));
+  await r.suggest.fire('click'); await r.useAdvice.fire('click');
+  assert.equal(item.review.concept.value,'test_concept');
+  assert.equal(item.review.approve.checked,false);
+  let saves=saveCalls.length;
+  await savePreviewedDocuments();
+  assert.equal(saveCalls.length,saves,'unapproved suggestion reached Save');
+  item.review.approve.checked=true; item.review.approve.fire('change');
+  item.review.aliases.value='approved phrase'; item.review.aliases.fire('input');
+  assert.equal(item.review.approve.checked,false);
+  await savePreviewedDocuments();
+  assert.equal(saveCalls.length,saves,'edited approval reached Save without reapproval');
+  item.review.approve.checked=true; item.review.approve.fire('change');
+  await savePreviewedDocuments();
+  assert.equal(saveCalls.length,saves+1);
+  const {preview_sha256, text, ...selectedChunk}=row(1);
+  assert.deepEqual(JSON.parse(saveCalls.at(-1).approved_document_association_v1[0]),{
+    preview_sha256,
+    links:[{concept:'test_concept',aliases:['approved phrase'],state:'selected_existing'}],
+    selected_chunk:selectedChunk
+  });
+  assert.equal(_documentPreviewQueue.length,0);
+
+  for(const change of ['selection','navigation']) {
+    item=await open(); r=item.chunkReview; select(r,2);
+    await r.button.fire('click');
+    item.review.concept.value='manual_concept'; item.review.aliases.value='manual phrase';
+    item.review.approve.checked=true; item.review.approve.fire('change');
+    assert(item.approval,'manual approval must work without local advice');
+    if(change==='selection') {
+      select(r,1); select(r,2); await r.button.fire('click');
+    } else {
+      elements['conversation-select'].value='other'; elements['conversation-select'].fire('change');
+      elements['conversation-select'].value=''; elements['conversation-select'].fire('change');
+    }
+    assert.equal(item.review.approve.checked,false);
+    saves=saveCalls.length;
+    await savePreviewedDocuments();
+    assert.equal(saveCalls.length,saves,'stale approval reached Save after '+change);
+    item.review.clear.fire('click');
+    await savePreviewedDocuments();
+    assert.deepEqual(Object.keys(saveCalls.at(-1)).sort(),['file','preview_sha256']);
+  }
   // Ordinary untagged save does not carry chunk fields, even after inspection.
   item=await open(); r=item.chunkReview; nextChunk=i=>({success:true,chunk:row(i)});
   select(r,3); await r.button.fire('click'); verify(r,row(2));

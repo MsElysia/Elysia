@@ -13,7 +13,8 @@ from werkzeug.datastructures import MultiDict
 from test_document_ai_suggestion import panel_at, transport, MODEL
 from test_control_panel_restricted_runtime import _auth
 from test_conversation_store_containment import snapshot
-from project_guardian.document_ingestion import DOCUMENT_ASSOCIATION_FIELD
+from test_ea11a_local_chat_circuit import _answer_sources
+from project_guardian.document_ingestion import DOCUMENT_ASSOCIATION_FIELD, DocumentLibrary
 
 URL = "/api/documents/preview-chunk"
 NAME = "synthetic.txt"
@@ -369,3 +370,291 @@ def test_exact_chunk_advice_rechecks_before_model_send(tmp_path, transport, monk
     result = advise(host)
     assert result.status_code == 409 and "suggestion" not in result.get_json()
     assert not transport["payloads"]
+
+
+SELECTED_ASSOCIATION = "approved_document_association_v2"
+RECALL_ALIAS = "zephyr chronometer"
+RECALL_QUESTION = "Which zephyr chronometer did we decide on?"
+
+
+def selected_approval(host):
+    p = preview(host)
+    assert p["chunk_count"] > 2 and p["chunk_preview_available"] is True
+    response = post(host, fields(index=1))
+    assert response.status_code == 200, response.get_json()
+    selected = response.get_json()["chunk"]
+    assert selected["start"] > 1000
+    approval = {
+        "preview_sha256": selected["preview_sha256"],
+        "links": [{"concept": "#clock_archive", "aliases": ["Zephyr  Chronometer"],
+                   "state": "selected_existing"}],
+        "selected_chunk": {key: selected[key] for key in (
+            "source_id", "processing_version", "chunk_number", "chunk_id", "chunk_count",
+            "page", "start", "end", "content_sha256")},
+    }
+    return selected, approval
+
+
+def save_fields(approval_json=None, *, raw=RAW, name=NAME, preview_hash=None):
+    data = MultiDict([("file", (io.BytesIO(raw), name)),
+                      ("preview_sha256", sha(raw) if preview_hash is None else preview_hash)])
+    if approval_json is not None:
+        data.add(DOCUMENT_ASSOCIATION_FIELD, approval_json)
+    return data
+
+
+def save_selected(host, approval, **kwargs):
+    return host.app.test_client().post(
+        "/api/documents", headers=_auth(host), data=save_fields(json.dumps(approval), **kwargs))
+
+
+def lookup_approved(host, query=RECALL_QUESTION):
+    response = host.app.test_client().post(
+        "/api/documents/search", headers=_auth(host),
+        json={"query": query, "approved_associations": True})
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+    assert body["success"] and body["complete"]
+    return body["matches"]
+
+
+def test_selected_chunk_approval_reopens_for_ordinary_chat(tmp_path, transport):
+    host = panel_at(tmp_path)
+    selected, approval = selected_approval(host)
+    assert transport["requests"] == []
+    saved = save_selected(host, approval)
+    assert saved.status_code == 200, saved.get_json()
+    receipt = saved.get_json()["document"]
+    assert receipt["status"] == "completed" and receipt["duplicate"] is False
+    assert receipt["chunk_count"] == selected["chunk_count"]
+    assert receipt["source_id"] == selected["source_id"]
+    assert DOCUMENT_ASSOCIATION_FIELD not in receipt
+    association = receipt[SELECTED_ASSOCIATION]
+    assert association["selected_chunk"] == approval["selected_chunk"]
+    assert association["raw_sha256"] == sha(RAW)
+    assert association["approving_actor"] == "dashboard-operator"
+    assert association["method"] == "authenticated_operator" and association["revision"] == 1
+    assert association["rule_version"] == "document-tags-v2"
+    assert association["links"] == [{"concept": "clock_archive", "aliases": [RECALL_ALIAS],
+                                     "state": "selected_existing"}]
+    assert transport["requests"] == []
+
+    reopened = panel_at(tmp_path)
+    library = DocumentLibrary(reopened._runtime_memory_core())
+    durable, = library.receipts()
+    assert receipt == dict(durable, duplicate=False)
+    assert (library.root / durable["managed_copy"]).read_bytes() == RAW
+    records = json.loads((tmp_path / "memory.json").read_text(encoding="utf-8"))
+    chunks = [entry for entry in records if entry["category"] == "document_chunk"]
+    assert len(chunks) == selected["chunk_count"]
+    assert all(SELECTED_ASSOCIATION not in entry["metadata"] and
+               DOCUMENT_ASSOCIATION_FIELD not in entry["metadata"] for entry in chunks)
+    assert all(SELECTED_ASSOCIATION not in entry["metadata"] for entry in records
+               if entry["category"] == "document_source" and entry["metadata"]["status"] != "completed")
+
+    before = snapshot(tmp_path)
+    result, = lookup_approved(reopened)
+    assert result["chunk_id"] == selected["chunk_id"]
+    assert result["source_id"] == selected["source_id"]
+    assert result["content_sha256"] == selected["content_sha256"]
+    assert result["text"] == selected["text"]
+    assert result["recall_reason"] == "approved_association"
+    assert lookup_approved(reopened, "Which ultraviolet cymbal?") == []
+    assert snapshot(tmp_path) == before and transport["requests"] == []
+
+    response = reopened.app.test_client().post("/api/chat", headers=_auth(reopened),
+        json={"message": RECALL_QUESTION, "use_local_model": True})
+    assert response.status_code == 200, response.get_json()
+    chat = response.get_json()
+    assert chat["kind"] == "generated_local_model" and chat["memory_written"] is False
+    assert chat["tools_executed"] == []
+    assert transport["requests"] == [(MODEL, 11434, path) for path in
+                                    ("/api/tags", "/api/show", "/api/chat")]
+    payload, = transport["payloads"]
+    rows = json.loads(payload["messages"][-1]["content"])["context_bundle"]["evidence"]
+    row, = rows
+    assert row["matched_tokens"] == [] and row["revision"] == 1
+    assert row["source_id"] == selected["source_id"] and row["chunk_id"] == selected["chunk_id"]
+    assert row["source_sha256"] == selected["content_sha256"] and row["page"] == selected["page"]
+    assert row["highlights"] == [{"highlight_id": selected["chunk_id"], "text": selected["text"]}]
+    assert row["recall_reasons"][0]["matched_alias"] == RECALL_ALIAS
+    assert row["recall_reasons"][0]["rule_version"] == "document-tags-v2"
+    assert chat["answer_sources"] == _answer_sources(rows)
+    assert (tmp_path / "memory.json").read_bytes() == before["memory.json"][1]
+
+
+def test_selected_chunk_approval_rejects_forged_or_ambiguous_requests(tmp_path, transport):
+    host = panel_at(tmp_path)
+    selected, approval = selected_approval(host)
+    client = host.app.test_client()
+    auth = _auth(host)
+    before = snapshot(tmp_path)
+    encoded = json.dumps(approval)
+    assert client.post("/api/documents", data=save_fields(encoded)).status_code == 401
+    assert client.post("/api/documents", headers=auth, data=save_fields(encoded),
+                       environ_overrides={"REMOTE_ADDR": "192.0.2.2"}).status_code == 403
+    chunk = approval["selected_chunk"]
+    for key, value in {
+        "source_id": "doc_" + "0" * 64, "processing_version": "document-v2",
+        "chunk_number": 0, "chunk_id": selected["chunk_id"].rsplit(":", 1)[0] + ":0",
+        "chunk_count": selected["chunk_count"] + 1, "page": 2,
+        "start": selected["start"] + 1, "end": selected["end"] - 1,
+        "content_sha256": "0" * 64, "text": "unsolicited content",
+    }.items():
+        wrong = dict(approval, selected_chunk=dict(chunk, **{key: value}))
+        result = save_selected(host, wrong)
+        assert result.status_code == 400, (key, result.get_json())
+    for key in chunk:
+        incomplete = dict(approval, selected_chunk={k: v for k, v in chunk.items() if k != key})
+        assert save_selected(host, incomplete).status_code == 400, key
+    wrong_values = [dict(approval, selected_chunk=value) for value in
+                    (None, [chunk], dict(chunk, chunk_number=True))]
+    wrong_values.extend([
+        dict(approval, links=[dict(approval["links"][0], state="candidate_proposed")]),
+        dict(approval, links=[dict(approval["links"][0], aliases=[RECALL_ALIAS, RECALL_ALIAS.upper()])]),
+        dict(approval, preview_sha256="0" * 64),
+        dict(approval, approving_actor="dashboard-operator"),
+    ])
+    for wrong in wrong_values:
+        assert save_selected(host, wrong).status_code == 400
+
+    duplicate_key = encoded.replace('"chunk_number": 1', '"chunk_number": 0, "chu\\u006ek_number": 1')
+    assert duplicate_key != encoded
+    assert client.post("/api/documents", headers=auth, data=save_fields(duplicate_key)).status_code == 400
+    duplicate_field = save_fields(encoded)
+    duplicate_field.add(DOCUMENT_ASSOCIATION_FIELD, encoded)
+    assert client.post("/api/documents", headers=auth, data=duplicate_field).status_code == 400
+    duplicate_file = save_fields(encoded)
+    duplicate_file.add("file", (io.BytesIO(RAW), NAME))
+    assert client.post("/api/documents", headers=auth, data=duplicate_file).status_code == 400
+    assert save_selected(host, approval, raw=RAW + b"!", preview_hash=sha(RAW)).status_code == 400
+    assert save_selected(host, approval, name="renamed.md").status_code == 400
+    assert snapshot(tmp_path) == before and transport["requests"] == []
+    assert not DocumentLibrary(host._runtime_memory_core()).receipts()
+
+
+def test_selected_chunk_approval_cannot_tag_an_intervening_upload(tmp_path, transport):
+    host = panel_at(tmp_path)
+    _, approval = selected_approval(host)
+    competitor = panel_at(tmp_path)
+    ordinary = competitor.app.test_client().post("/api/documents", headers=_auth(competitor),
+                                                 data=save_fields())
+    assert ordinary.status_code == 200, ordinary.get_json()
+    receipt = ordinary.get_json()["document"]
+    assert not receipt["duplicate"] and SELECTED_ASSOCIATION not in receipt
+    before = snapshot(tmp_path)
+    # The previewing host is older than the competing panel and its memory.
+    assert save_selected(host, approval).status_code == 400
+    assert save_selected(competitor, approval).status_code == 400
+    reopened = panel_at(tmp_path)
+    assert lookup_approved(reopened) == []
+    duplicate = reopened.app.test_client().post("/api/documents", headers=_auth(reopened),
+                                                data=save_fields())
+    assert duplicate.status_code == 200 and duplicate.get_json()["document"] == dict(receipt, duplicate=True)
+    assert snapshot(tmp_path) == before and transport["requests"] == []
+
+
+def test_selected_chunk_approval_never_survives_failed_completion(tmp_path, transport, monkeypatch):
+    host = panel_at(tmp_path)
+    _, approval = selected_approval(host)
+    original_save = DocumentLibrary._save
+    failures = []
+
+    def fail_completion(library, category, text, metadata):
+        if category == "document_source" and metadata.get("status") == "completed":
+            failures.append(metadata[SELECTED_ASSOCIATION]["selected_chunk"])
+            raise OSError("synthetic interrupted completion")
+        return original_save(library, category, text, metadata)
+
+    monkeypatch.setattr(DocumentLibrary, "_save", fail_completion)
+    saved = save_selected(host, approval)
+    assert saved.status_code == 400 and failures == [approval["selected_chunk"]]
+    reopened = panel_at(tmp_path)
+    library = DocumentLibrary(reopened._runtime_memory_core())
+    partial, = library.receipts()
+    assert partial["status"] != "completed" and SELECTED_ASSOCIATION not in partial
+    assert lookup_approved(reopened) == []
+    before = snapshot(tmp_path)
+    assert save_selected(reopened, approval).status_code == 400
+    assert snapshot(tmp_path) == before
+    monkeypatch.setattr(DocumentLibrary, "_save", original_save)
+    retry = reopened.app.test_client().post("/api/documents", headers=_auth(reopened),
+                                            data=save_fields())
+    assert retry.status_code == 200, retry.get_json()
+    receipt = retry.get_json()["document"]
+    assert receipt["status"] == "completed" and SELECTED_ASSOCIATION not in receipt
+    records = json.loads((tmp_path / "memory.json").read_text(encoding="utf-8"))
+    assert len([entry for entry in records if entry["category"] == "document_chunk"]) == receipt["chunk_count"]
+    assert lookup_approved(panel_at(tmp_path)) == [] and transport["requests"] == []
+
+
+def test_selected_chunk_approval_requires_fresh_search_proof(tmp_path, transport, monkeypatch):
+    from project_guardian import document_ingestion
+
+    host = panel_at(tmp_path)
+    selected, approval = selected_approval(host)
+    saved = save_selected(host, approval)
+    assert saved.status_code == 200, saved.get_json()
+    library = DocumentLibrary(host._runtime_memory_core())
+    row, = library.search(RECALL_QUESTION, context_distinct=True)
+    assert row["chunk_id"] == selected["chunk_id"]
+
+    def unexpected_extraction(*args, **kwargs):
+        pytest.fail("Rechecking an already verified selection must not extract passages again")
+
+    monkeypatch.setattr(document_ingestion, "_extract_bytes", unexpected_extraction)
+    reason, = library.approved_recall_reasons(row, RECALL_QUESTION)
+    assert reason["matched_alias"] == RECALL_ALIAS
+    assert DocumentLibrary(library.memory).approved_recall_reasons(row, RECALL_QUESTION) == []
+
+    records = json.loads((tmp_path / "memory.json").read_text(encoding="utf-8"))
+    sibling = next(entry for entry in records if entry["category"] == "document_chunk"
+                   and entry["metadata"]["chunk_id"] != selected["chunk_id"])
+    sibling["thought"] += " altered after search"
+    assert library.memory._save(replacement_log=records) is True
+    assert library.approved_recall_reasons(row, RECALL_QUESTION) == []
+    assert transport["requests"] == []
+
+
+@pytest.mark.parametrize("damage", ["original", "other_chunk", "selected_offset", "mixed_ordinal", "wrong_source"])
+def test_selected_chunk_approval_withholds_damaged_durable_sources(tmp_path, transport, damage):
+    host = panel_at(tmp_path)
+    selected, approval = selected_approval(host)
+    saved = save_selected(host, approval)
+    assert saved.status_code == 200, saved.get_json()
+    receipt = saved.get_json()["document"]
+    # Replay cannot move approval to another passage or recreate it.
+    before = snapshot(tmp_path)
+    assert save_selected(host, approval).status_code == 400
+    assert snapshot(tmp_path) == before
+    exact, = lookup_approved(panel_at(tmp_path))
+    assert exact["chunk_id"] == selected["chunk_id"]
+    if damage == "original":
+        (tmp_path / "documents" / receipt["managed_copy"]).write_bytes(RAW + b"synthetic alteration")
+    else:
+        primary = tmp_path / "memory.json"
+        records = json.loads(primary.read_text(encoding="utf-8"))
+        completed = next(entry["metadata"] for entry in records
+                         if entry["category"] == "document_source" and entry["metadata"]["status"] == "completed")
+        chunks = [entry for entry in records if entry["category"] == "document_chunk"]
+        if damage == "other_chunk":
+            other = next(entry for entry in chunks if entry["metadata"]["chunk_id"] != selected["chunk_id"])
+            other["thought"] += " synthetic alteration"
+        elif damage == "selected_offset":
+            exact_chunk = next(entry for entry in chunks if entry["metadata"]["chunk_id"] == selected["chunk_id"])
+            exact_chunk["metadata"]["start"] += 1
+        elif damage == "mixed_ordinal":
+            completed[SELECTED_ASSOCIATION]["selected_chunk"]["chunk_number"] = 0
+        else:
+            completed[SELECTED_ASSOCIATION]["selected_chunk"]["source_id"] = "doc_" + "0" * 64
+        primary.write_text(json.dumps(records), encoding="utf-8")
+    before = snapshot(tmp_path)
+    reopened = panel_at(tmp_path)
+    assert lookup_approved(reopened) == []
+    chat = reopened.app.test_client().post("/api/chat", headers=_auth(reopened),
+        json={"message": RECALL_QUESTION, "use_local_model": True})
+    assert chat.status_code == 200 and chat.get_json()["kind"] == "memory_abstention"
+    assert chat.get_json()["answer_sources"] == []
+    payload, = transport["payloads"]
+    assert json.loads(payload["messages"][-1]["content"])["context_bundle"]["evidence"] == []
+    assert (tmp_path / "memory.json").read_bytes() == before["memory.json"][1]

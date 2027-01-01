@@ -121,6 +121,26 @@ class BrowserRound:
         # Keep the envelope, ticket and formatting example out of inference.
         return _drafts_for_shape(self.shape, manual=True, focus=self.focus, structured=True)[role]
 
+    def initial_replies(self, role):
+        """Enumerate only choices the existing validators admit for this focus."""
+        target, code, value, allowed = (
+            ("step", "reason", self.focus.step, REASONS)
+            if role == "sequencing" else
+            ("operation", "check", self.focus.operation, CHECKS)
+        )
+        other = "verification" if role == "sequencing" else "sequencing"
+        replies = []
+        for choice in allowed:
+            candidate = {"decision": "check", target: value, code: choice}
+            try:
+                checked = _advice(role, chat.canonical(candidate), self.shape)
+                self.focus.check_replies({role: checked, other: {"status": "deferred"}}, self.shape)
+            except ValueError:
+                continue
+            replies.append(candidate)
+        replies.append({"decision": "defer", target: None, code: None})
+        return replies
+
     def accept(self, role, raw):
         if len(raw.encode()) > 512:
             raise ValueError("oversize answer")
@@ -179,21 +199,14 @@ class BrowserTurn(LocalReviewTurn):
             context = self.relay.context(role)
             context.pop("contract")
             content = chat.canonical(context)
-            target, code, value, example, allowed = (
-                ("step", "reason", self.relay.focus.step, "missing_input", REASONS)
-                if role == "sequencing" else
-                ("operation", "check", self.relay.focus.operation, "source_match", CHECKS)
-            )
-            check = chat.canonical({"decision": "check", target: value, code: example})
-            defer = chat.canonical({"decision": "defer", target: None, code: None})
+            # Enumerate complete, currently valid objects instead of independent
+            # field choices. The model still decides the useful check.
             rule = (
-                f"Return only one JSON object with exactly the keys decision, {target}, {code}. "
-                f"Valid check example: {check}. If checking, keep the target exactly as shown "
-                f"and choose one {code} from {chat.canonical(list(allowed))} that fits the task. "
-                "The example is not a recommendation. If no check fits or evidence is "
-                f"insufficient, return exactly {defer}. Use literal JSON null for both "
-                "abstention fields, never a string such as \"null\", an empty string, or a number. "
-                "Do not add fields, explanation, Markdown, or a request_id."
+                "Choose one useful reply for the review task. Copy exactly one complete JSON "
+                "object from the lines below. Do not combine lines, add keys, nest objects, "
+                "return an array, or write prose. For insufficient evidence choose the defer "
+                "line (literal JSON null, not a string). Allowed replies (copy one line):\n"
+                + "\n".join(chat.canonical(reply) for reply in self.relay.initial_replies(role))
             )
         with self.guard():
             pass

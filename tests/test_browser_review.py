@@ -322,3 +322,110 @@ def test_native_malformed_sequencing_replies_still_retire_round(actual_wire, ans
     _rejected(rig, order)
     _rejected(rig, check)
     _rejected(rig, judge, RETURN)
+
+
+def _menu(payload):
+    system = payload["messages"][0]["content"]
+    return [json.loads(line) for line in system.split(
+        "Allowed replies (copy one line):\n", 1)[1].splitlines()]
+
+
+@pytest.mark.parametrize("role", [ORDER, CHECK])
+def test_initial_window_menu_excludes_inadmissible_checks(actual_wire, role):
+    rig = actual_wire
+    order, check, judge = _prepare(rig, peer=True)
+    if role == CHECK:
+        _initial(rig, order, judge)
+    request = order if role == ORDER else check
+    _initial(rig, request, judge)
+    menu = _menu(rig.calls[-1][1])
+    if role == ORDER:
+        assert menu == [
+            {"decision": "check", "step": 2, "reason": "missing_input"},
+            {"decision": "check", "step": 2, "reason": "prerequisites"},
+            {"decision": "defer", "step": None, "reason": None},
+        ]
+    else:
+        assert menu == [
+            {"decision": "check", "operation": "extract values", "check": code}
+            for code in ("source_match", "completeness", "duplicate_inputs")
+        ] + [{"decision": "defer", "operation": None, "check": None}]
+
+
+@pytest.mark.parametrize("deferred", [(), (ORDER,), (CHECK,), (ORDER, CHECK)])
+def test_judge_prompt_lists_only_current_complete_decision_pairs(actual_wire, deferred):
+    rig = actual_wire
+    order, check, judge = _prepare(rig)
+    for request in (order, check):
+        if request["role"] in deferred:
+            judge[request["role"]] = request["file_text"].splitlines()[-1]
+        _initial(rig, request, judge)
+    result = _ok(rig, RETURN, judge, {"next": "clarify", "reason": "scope"})
+    expected = [{"next": "clarify", "reason": "scope"}]
+    expected += [{"next": role, "reason": reason}
+                 for role, reason in ((ORDER, "dependency"), (CHECK, "evidence"))
+                 if role not in deferred]
+    assert _menu(rig.calls[-1][1]) == expected
+    assert result["coordination"]["next"] == "clarify" and not result.get("follow_up")
+    assert len(rig.calls) == 4
+    _rejected(rig, judge, RETURN)
+
+
+def test_native_malformed_verification_still_retires_round(actual_wire, tmp_path):
+    rig = actual_wire
+    order, check, judge = _prepare(rig)
+    before = snapshot(tmp_path)
+    _initial(rig, order, judge)
+    rig.replies.append({"decision": "extract records", "operation": "extract records",
+                        "check": {"check": "source_match"}})
+    response = _post_review(rig, WINDOW, check)
+    assert response.status_code in (400, 409, 422, 503)
+    assert not {"reply", "advice", "follow_up"} & response.json.keys()
+    assert len(rig.calls) == 3
+    _rejected(rig, check)
+    _rejected(rig, judge, RETURN)
+    assert snapshot(tmp_path) == before
+
+
+def test_native_malformed_judge_still_returns_only_checked_advice(actual_wire, tmp_path):
+    rig = actual_wire
+    order, check, judge = _prepare(rig)
+    before = snapshot(tmp_path)
+    _initial(rig, order, judge)
+    _initial(rig, check, judge)
+    result = _ok(rig, RETURN, judge, {
+        "next": "Step 3 (sum amounts) – Confirm every required input is available.",
+        "reason": "missing_input",
+    })
+    assert result["coordination"]["status"] == "unavailable"
+    assert result["coordination"]["next"] == "manual"
+    assert set(result["advice"]) == {ORDER, CHECK}
+    assert all(v["status"] == "check" for v in result["advice"].values())
+    assert "follow_up" not in result and len(rig.calls) == 4
+    _rejected(rig, judge, RETURN)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("shape,step,operation,order_codes,check_codes", [
+    ([{"step": 1, "operation": "find evidence", "requires": []}],
+     1, "find evidence", ["missing_input"], ["source_match", "completeness", "duplicate_inputs"]),
+    ([{"step": 1, "operation": "sum amounts", "requires": []},
+      {"step": 2, "operation": "sum amounts", "requires": [1]}],
+     2, "sum amounts", ["missing_input", "prerequisites", "duplicate_work"],
+     ["source_match", "completeness", "duplicate_inputs", "recalculate"]),
+    ([{"step": 1, "operation": "find evidence", "requires": []},
+      {"step": 2, "operation": "find evidence", "requires": []}],
+     2, "find evidence", ["missing_input"], ["source_match", "completeness", "duplicate_inputs"]),
+])
+def test_finite_menu_matches_existing_focus_and_shape_admission(
+        shape, step, operation, order_codes, check_codes):
+    from project_guardian.browser_review import BrowserRound
+    from project_guardian.plan_review_coordination import Focus
+    focus = Focus(A, "a" * 64, None, step, operation, (), ())
+    relay = BrowserRound(focus, shape, {}, False)
+    for role, target, code, value, codes in (
+            (ORDER, "step", "reason", step, order_codes),
+            (CHECK, "operation", "check", operation, check_codes)):
+        assert relay.initial_replies(role) == [
+            {"decision": "check", target: value, code: choice} for choice in codes
+        ] + [{"decision": "defer", target: None, code: None}]

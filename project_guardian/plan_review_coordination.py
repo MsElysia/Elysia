@@ -185,9 +185,13 @@ class LocalReviewTurn:
         if pair["verification"]["status"] == "check":
             options["verification"] = "evidence"
         answer = self._ask(
-            'Compare the two recommendations against the goal, constraints and evidence. Pick the '
-            'most useful check to do first. Choose clarify if both defer, conflict, or neither is '
-            'supported. Return {"next":"one key from options","reason":"its corresponding value"}.',
+            'Compare the checked recommendations against the goal, constraints and evidence. '
+            'Pick the most useful check to do first. Choose clarify if both defer, conflict, '
+            'or neither is supported. Copy exactly one complete JSON object from the lines '
+            'below. Do not use advice text as next, mix fields, add keys, nest objects, '
+            'return an array or write prose. Allowed replies (copy one line):\n'
+            + "\n".join(chat.canonical({"next": key, "reason": reason})
+                        for key, reason in options.items()),
             plan=shape, advice=pair, options=options,
             requested_step=focus.step, requested_operation=focus.operation,
             sequencing_notes=focus.sequencing_notes, verification_notes=focus.verification_notes)

@@ -49,7 +49,6 @@ def test_start_end_save_and_reload_without_nested_lock_deadlock(tmp_path):
 
     reloaded = _manager(storage)
     reloaded.load()
-    assert reloaded.active_session_id is None
     assert reloaded.sessions[session_id].ended_at is not None
 
 

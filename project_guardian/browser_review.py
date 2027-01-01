@@ -173,9 +173,28 @@ class BrowserTurn(LocalReviewTurn):
             rule = ("Return one JSON object with exactly one field called choice. "
                     "Its value must be an integer, 1, 2 or 3. Choose 3 for insufficient evidence.")
         else:
-            content = chat.canonical(self.relay.context(role))
-            rule = ("Answer the review task. Use only the JSON fields in contract. "
-                    "Choose one allowed value per field. If uncertain, defer with both other fields null.")
+            # The structured window request is host-built, not the ticketed
+            # manual exchange. Give the small model concrete valid JSON rather
+            # than prose placeholders (e.g. "one integer or null").
+            context = self.relay.context(role)
+            context.pop("contract")
+            content = chat.canonical(context)
+            target, code, value, example, allowed = (
+                ("step", "reason", self.relay.focus.step, "missing_input", REASONS)
+                if role == "sequencing" else
+                ("operation", "check", self.relay.focus.operation, "source_match", CHECKS)
+            )
+            check = chat.canonical({"decision": "check", target: value, code: example})
+            defer = chat.canonical({"decision": "defer", target: None, code: None})
+            rule = (
+                f"Return only one JSON object with exactly the keys decision, {target}, {code}. "
+                f"Valid check example: {check}. If checking, keep the target exactly as shown "
+                f"and choose one {code} from {chat.canonical(list(allowed))} that fits the task. "
+                "The example is not a recommendation. If no check fits or evidence is "
+                f"insufficient, return exactly {defer}. Use literal JSON null for both "
+                "abstention fields, never a string such as \"null\", an empty string, or a number. "
+                "Do not add fields, explanation, Markdown, or a request_id."
+            )
         with self.guard():
             pass
         client = chat.LocalOllama(model, output_limit=160)

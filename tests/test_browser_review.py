@@ -271,3 +271,54 @@ def test_follow_up_can_choose_alternative_or_abstain(actual_wire, number):
     result = _ok(rig, WINDOW, last, {"choice": number})
     assert result["reply"] == json.loads(last["file_text"])["questions"][str(number)]
     _rejected(rig, last)
+
+
+@pytest.mark.parametrize("role,decision", [(ORDER, "check"), (ORDER, "defer"),
+                                           (CHECK, "check"), (CHECK, "defer")])
+def test_initial_window_prompt_uses_exact_role_examples(actual_wire, role, decision):
+    rig = actual_wire
+    order, check, judge = _prepare(rig, peer=True)
+    if role == CHECK:
+        _initial(rig, order, judge)
+    request = order if role == ORDER else check
+    expected = json.loads(judge[role])["advice"]
+    target, code = ("step", "reason") if role == ORDER else ("operation", "check")
+    example = {"decision": "check", target: expected[target],
+               code: "missing_input" if role == ORDER else "source_match"}
+    defer = {"decision": "defer", target: None, code: None}
+    answer = expected if decision == "check" else defer
+    count = len(rig.calls)
+    result = _ok(rig, WINDOW, request, answer)
+    assert len(rig.calls) == count + 1
+    assert json.loads(result["reply"])["advice"] == answer
+    model, payload = rig.calls[-1]
+    assert model == (A if role == ORDER else B)
+    assert payload["format"] == "json"
+    assert payload["options"]["num_predict"] == 160
+    system, user = payload["messages"]
+    from project_guardian.local_memory_chat import canonical
+    assert canonical(example) in system["content"]
+    assert canonical(defer) in system["content"]
+    assert "literal JSON null" in system["content"]
+    assert "contract" not in json.loads(user["content"])
+    assert all(secret not in str(payload) for secret in (
+        PRIVATE, RULE, request["conversation_id"], request["batch_id"],
+        json.loads(judge[role])["request_id"], rig.headers["X-Elysia-Token"],
+    ))
+
+
+@pytest.mark.parametrize("answer", [
+    {"answer": 3, "reason": "null", "decision": "defer"},
+    {"decision": "defer", "reason": "", "step": 2},
+])
+def test_native_malformed_sequencing_replies_still_retire_round(actual_wire, answer):
+    rig = actual_wire
+    order, check, judge = _prepare(rig)
+    rig.replies.append(answer)
+    result = _post_review(rig, WINDOW, order)
+    assert result.status_code in (400, 409, 422, 503)
+    assert not {"reply", "advice", "follow_up"} & result.json.keys()
+    assert len(rig.calls) == 2 and not rig.replies
+    _rejected(rig, order)
+    _rejected(rig, check)
+    _rejected(rig, judge, RETURN)

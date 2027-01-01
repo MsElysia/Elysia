@@ -1,6 +1,7 @@
 """Rendered dashboard and real Chromium popups. Only the Ollama transport is scripted."""
 import json
 import os
+import socket
 
 import pytest
 
@@ -14,10 +15,39 @@ ROLE_ROUTE = "/api/composition/browser-review"
 
 
 @pytest.fixture
-def dashboard(actual_wire, tmp_path):
-    """Route browser HTTP into the real Flask test client without binding a port."""
+def chromium_browser():
+    """Start the driver's event loop before creating the guarded application."""
     pw = pytest.importorskip("playwright.sync_api")
-    server = actual_wire
+    with pw.sync_playwright() as runtime:
+        executable = os.getenv("ELYSIA_TEST_CHROMIUM")
+        try:
+            browser = runtime.chromium.launch(executable_path=executable)
+        except pw.Error as exc:
+            if not executable and "Executable doesn't exist" in str(exc):
+                pytest.skip("Install Playwright Chromium or set ELYSIA_TEST_CHROMIUM")
+            raise
+        try:
+            yield browser
+        finally:
+            browser.close()
+
+
+def _assert_application_network_guard():
+    # Use a non-socket receiver so a missing guard cannot make a real connection.
+    # Both local model and external destinations must still hit the rig's denial.
+    for address in (("127.0.0.1", 11434), ("192.0.2.1", 443)):
+        with pytest.raises(pytest.fail.Exception, match="unexpected network"):
+            socket.socket.connect(object(), address)
+
+
+@pytest.fixture
+def dashboard(chromium_browser, request, tmp_path):
+    """Route intercepted browser HTTP into Flask after the driver has started."""
+    # Resolve dynamically, not as a static fixture dependency: on Windows the
+    # Proactor event loop creates a loopback self-pipe during driver startup,
+    # which conflicts with the rig's unconditional application connect guard.
+    server = request.getfixturevalue("actual_wire")
+    _assert_application_network_guard()
     cid = _saved_request(server)["conversation_id"]
     server.replies.extend([
         _FOCUS,
@@ -53,36 +83,30 @@ def dashboard(actual_wire, tmp_path):
         else:
             deliver()
 
-    with pw.sync_playwright() as runtime:
-        executable = os.getenv("ELYSIA_TEST_CHROMIUM")
-        try:
-            browser = runtime.chromium.launch(executable_path=executable)
-        except pw.Error as exc:
-            if not executable and "Executable doesn't exist" in str(exc):
-                pytest.skip("Install Playwright Chromium or set ELYSIA_TEST_CHROMIUM")
-            raise
-        try:
-            context = browser.new_context(service_workers="block")
-            context.route("**/*", dispatch)
-            context.on("weberror", lambda e: errors.append(str(e.error)))
-            page = context.new_page()
-            page.set_default_timeout(5000)
-            page.goto(ORIGIN)
-            page.locator("#conversation-select").select_option(cid)
-            page.get_by_role("button", name="Resume", exact=True).click()
-            page.get_by_text("Coordinate with local AI", exact=True).click()
-            page.locator("#plan-coordinate-saved").check()
-            page.locator("#plan-coordinate-notes").fill("\n".join(_SHARE["notes"]))
-            before = snapshot(tmp_path)
-            page.locator("#plan-coordinate-run").click()
-            page.locator("#plan-offline-review").wait_for()
-            assert not errors and len(server.calls) == 1
-            posted.clear()
-            yield server, page, posted
-            assert not errors
-            assert snapshot(tmp_path) == before
-        finally:
-            browser.close()
+    browser = chromium_browser
+    context = browser.new_context(service_workers="block")
+    try:
+        context.route("**/*", dispatch)
+        context.on("weberror", lambda e: errors.append(str(e.error)))
+        page = context.new_page()
+        page.set_default_timeout(5000)
+        page.goto(ORIGIN)
+        page.locator("#conversation-select").select_option(cid)
+        page.get_by_role("button", name="Resume", exact=True).click()
+        page.get_by_text("Coordinate with local AI", exact=True).click()
+        page.locator("#plan-coordinate-saved").check()
+        page.locator("#plan-coordinate-notes").fill("\n".join(_SHARE["notes"]))
+        before = snapshot(tmp_path)
+        page.locator("#plan-coordinate-run").click()
+        page.locator("#plan-offline-review").wait_for()
+        assert not errors and len(server.calls) == 1
+        posted.clear()
+        yield server, page, posted
+        assert not errors
+        assert snapshot(tmp_path) == before
+        _assert_application_network_guard()
+    finally:
+        context.close()
 
 
 def _attachments(window):

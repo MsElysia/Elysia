@@ -7,7 +7,7 @@ import json
 from typing import Dict, Any, List, Optional
 from datetime import datetime, timedelta
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 from dataclasses import dataclass, field
 import uuid
 
@@ -86,7 +86,7 @@ class ConversationContextManager:
             logger.warning(f"Could not create directory {self.storage_path.parent}: {e}")
         
         # Thread-safe operations
-        self._lock = Lock()
+        self._lock = RLock()
         
         # Conversation sessions
         self.sessions: Dict[str, ConversationSession] = {}
